@@ -46,6 +46,7 @@ fn create_gbdt_wick_strategy(
             init_timestamp_ms,
             micro_toxicity,
             regime_sizing,
+            dual_depth_routing,
         } = &config.params
         else {
             return Err(
@@ -85,6 +86,13 @@ fn create_gbdt_wick_strategy(
                 isolated_mult: cfg.isolated_mult,
                 partial_sync_mult: cfg.partial_sync_mult,
                 broad_sync_mult: cfg.broad_sync_mult,
+            });
+        core_config.dual_depth_routing =
+            dual_depth_routing.map(|cfg| strategy_gbdt_wick::config::DualDepthRoutingPolicy {
+                secondary_depth_bps: cfg.secondary_depth_bps,
+                allow_secondary_in_isolated: cfg.allow_secondary_in_isolated,
+                allow_secondary_in_partial_sync: cfg.allow_secondary_in_partial_sync,
+                allow_secondary_in_broad_sync: cfg.allow_secondary_in_broad_sync,
             });
         let effective_init_timestamp_ms = if *init_timestamp_ms == 0 {
             (hft_core::now_micros() / 1_000) as i64

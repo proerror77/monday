@@ -311,6 +311,7 @@ fn stressed_paper_config_accepts_the_governed_gbdt_wick_paper_target() {
                 state_path: None,
                 micro_toxicity_guard: None,
                 regime_sizing: None,
+                dual_depth_routing: None,
             }),
         },
         bundle_hash: String::new(),

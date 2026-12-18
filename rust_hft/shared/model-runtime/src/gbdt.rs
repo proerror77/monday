@@ -8,6 +8,7 @@ use sha2::{Digest, Sha256};
 
 pub const LIGHTGBM_ENSEMBLE_SCHEMA_V1: &str = "monday.lightgbm_ensemble.v1";
 pub const STRATEGY_B_V2_SLEEVE_KEY: &str = "bps_200__long_only";
+pub const STRATEGY_B_V2_SLEEVE_KEY_120: &str = "bps_120__long_only";
 pub const MAX_MODEL_TEXT_BYTES: usize = 4 * 1024 * 1024;
 pub const MAX_TREES_PER_BOOSTER: usize = 1_024;
 pub const MAX_LEAVES_PER_TREE: usize = 256;
@@ -26,6 +27,8 @@ pub struct LightGbmEnsembleV1 {
     pub lgbm_clf_et_model: String,
     pub lgbm_reg_huber_model: String,
     pub rolling_seed_scores: Vec<f64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub rolling_seed_scores_120: Option<Vec<f64>>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
@@ -386,6 +389,7 @@ pub struct PreparedLightGbmEnsemble {
     model_sha256: String,
     feature_names: Vec<String>,
     rolling_seed_scores: Vec<f64>,
+    rolling_seed_scores_120: Option<Vec<f64>>,
     clf_std: PreparedLightGbmBooster,
     clf_et: PreparedLightGbmBooster,
     reg_huber: PreparedLightGbmBooster,
@@ -431,6 +435,48 @@ impl LightGbmEnsembleV1 {
             lgbm_clf_et_model: parsed.pooled_model.lgbm_clf_et_model,
             lgbm_reg_huber_model: parsed.pooled_model.lgbm_reg_huber_model,
             rolling_seed_scores,
+            rolling_seed_scores_120: None,
+        };
+        ensemble.validate_contract()?;
+        Ok(ensemble)
+    }
+
+    /// Parse a Strategy B v2 model JSON file and populate BOTH the primary `200bp` and
+    /// secondary `120bp` in-support rolling seed score distributions (failing closed if
+    /// `bps_120__long_only` is absent).
+    pub fn from_strategy_b_model_json_dual_depth(raw_json: &str) -> Result<Self, String> {
+        let model_sha256 = sha256_hex(raw_json.as_bytes());
+        let parsed: StrategyBModelFileJson = serde_json::from_str(raw_json)
+            .map_err(|err| format!("failed to parse strategy B model JSON: {err}"))?;
+        let rolling_seed_scores = parsed
+            .rolling_seed_scores
+            .get(STRATEGY_B_V2_SLEEVE_KEY)
+            .ok_or_else(|| {
+                format!(
+                    "strategy B model JSON missing rolling_seed_scores[\"{STRATEGY_B_V2_SLEEVE_KEY}\"]"
+                )
+            })?
+            .clone();
+        let rolling_seed_scores_120 = parsed
+            .rolling_seed_scores
+            .get(STRATEGY_B_V2_SLEEVE_KEY_120)
+            .ok_or_else(|| {
+                format!(
+                    "strategy B model JSON missing rolling_seed_scores[\"{STRATEGY_B_V2_SLEEVE_KEY_120}\"]"
+                )
+            })?
+            .clone();
+
+        let ensemble = Self {
+            schema_version: LIGHTGBM_ENSEMBLE_SCHEMA_V1.to_string(),
+            model_id: parsed.model_id,
+            model_sha256,
+            feature_names: parsed.feature_names,
+            lgbm_clf_std_model: parsed.pooled_model.lgbm_clf_std_model,
+            lgbm_clf_et_model: parsed.pooled_model.lgbm_clf_et_model,
+            lgbm_reg_huber_model: parsed.pooled_model.lgbm_reg_huber_model,
+            rolling_seed_scores,
+            rolling_seed_scores_120: Some(rolling_seed_scores_120),
         };
         ensemble.validate_contract()?;
         Ok(ensemble)
@@ -477,6 +523,15 @@ impl LightGbmEnsembleV1 {
                 ));
             }
         }
+        if let Some(scores_120) = &self.rolling_seed_scores_120 {
+            for (idx, &score) in scores_120.iter().enumerate() {
+                if !score.is_finite() || !(0.0..=1.0).contains(&score) {
+                    return Err(format!(
+                        "rolling_seed_scores_120[{idx}]={score} must be finite within [0.0, 1.0]"
+                    ));
+                }
+            }
+        }
         Ok(())
     }
 
@@ -512,6 +567,7 @@ impl LightGbmEnsembleV1 {
             model_sha256: self.model_sha256.clone(),
             feature_names: self.feature_names.clone(),
             rolling_seed_scores: self.rolling_seed_scores.clone(),
+            rolling_seed_scores_120: self.rolling_seed_scores_120.clone(),
             clf_std,
             clf_et,
             reg_huber,
@@ -535,6 +591,10 @@ impl PreparedLightGbmEnsemble {
 
     pub fn rolling_seed_scores(&self) -> &[f64] {
         &self.rolling_seed_scores
+    }
+
+    pub fn rolling_seed_scores_120(&self) -> Option<&[f64]> {
+        self.rolling_seed_scores_120.as_deref()
     }
 
     pub fn clf_std_booster(&self) -> &PreparedLightGbmBooster {
@@ -1395,6 +1455,7 @@ mod tests {
             lgbm_clf_et_model: minimal_booster("binary sigmoid:1", minimal_tree_body()),
             lgbm_reg_huber_model: minimal_booster("huber", minimal_tree_body()),
             rolling_seed_scores: vec![0.4, 0.6],
+            rolling_seed_scores_120: None,
         }
     }
 
@@ -1690,6 +1751,7 @@ mod tests {
             lgbm_reg_huber_model: minimal_booster("huber", valid_depth4_tree)
                 .replace("max_feature_idx=1", "max_feature_idx=4"),
             rolling_seed_scores: vec![0.4, 0.6],
+            rolling_seed_scores_120: None,
         };
         let ens = ens_v1.prepare().expect("prepare depth4");
         assert!(ens.all_flat_depth4());
@@ -1767,5 +1829,48 @@ mod tests {
             let single = deep_ens.predict_sanitized(row).expect("deep single");
             assert_eq!(deep_batch[idx], single);
         }
+    }
+
+    #[test]
+    fn dual_depth_seed_scores_are_backward_compatible_and_fail_closed() {
+        let base = minimal_ensemble();
+        let json = serde_json::to_string(&base).expect("ser");
+        assert!(
+            !json.contains("rolling_seed_scores_120"),
+            "omitting rolling_seed_scores_120 when None preserves canonical digests"
+        );
+        let prepared_base = base.prepare().expect("prepare base");
+        assert!(prepared_base.rolling_seed_scores_120().is_none());
+
+        let mut with_120 = base.clone();
+        with_120.rolling_seed_scores_120 = Some(vec![0.3, 0.7]);
+        let prepared = with_120.prepare().expect("prepare with 120 seeds");
+        assert_eq!(prepared.rolling_seed_scores_120(), Some(&[0.3, 0.7][..]));
+
+        let mut bad_120 = base;
+        bad_120.rolling_seed_scores_120 = Some(vec![0.5, 1.2]);
+        assert!(bad_120.validate_contract().is_err());
+
+        let raw_json = serde_json::json!({
+            "model_id": "strategy_b_gbdt_v2",
+            "feature_names": ["f0", "f1"],
+            "pooled_model": {
+                "lgbm_clf_std_model": minimal_booster("binary sigmoid:1", minimal_tree_body()),
+                "lgbm_clf_et_model": minimal_booster("binary sigmoid:1", minimal_tree_body()),
+                "lgbm_reg_huber_model": minimal_booster("huber", minimal_tree_body()),
+            },
+            "rolling_seed_scores": {
+                "bps_200__long_only": [0.4, 0.6],
+                "bps_120__long_only": [0.35, 0.65],
+            }
+        })
+        .to_string();
+        let single_depth =
+            LightGbmEnsembleV1::from_strategy_b_model_json(&raw_json).expect("single");
+        assert!(single_depth.rolling_seed_scores_120.is_none());
+        let dual_depth =
+            LightGbmEnsembleV1::from_strategy_b_model_json_dual_depth(&raw_json).expect("dual");
+        assert_eq!(dual_depth.rolling_seed_scores, vec![0.4, 0.6]);
+        assert_eq!(dual_depth.rolling_seed_scores_120, Some(vec![0.35, 0.65]));
     }
 }

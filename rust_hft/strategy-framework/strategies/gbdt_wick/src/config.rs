@@ -10,6 +10,7 @@ pub const REQUIRED_ANCHOR_SYMBOL: &str = "BTCUSDT";
 pub const FEATURE_COUNT: usize = 51;
 
 pub const FROZEN_DEPTH_BPS: f64 = 200.0;
+pub const SECONDARY_DEPTH_BPS_120: f64 = 120.0;
 pub const FROZEN_CATASTROPHIC_SL_BPS: f64 = 800.0;
 pub const FROZEN_MAX_CONCURRENT: usize = 4;
 pub const FROZEN_MAX_PER_SYMBOL: usize = 1;
@@ -174,6 +175,80 @@ impl RegimeSizingPolicy {
     }
 }
 
+/// Optional in-support dual-depth routing policy (RSI-R31 `P6`/`P7`/`P2` on `{120, 200}bp`).
+/// Primary depth remains frozen at `200.0 bps`; secondary depth is strictly constrained to
+/// `120.0 bps` (inside the frozen Strategy B v2 pooled model support) and gated monotonically
+/// by `MarketSyncRegime`.
+#[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct DualDepthRoutingPolicy {
+    pub secondary_depth_bps: f64,
+    pub allow_secondary_in_isolated: bool,
+    pub allow_secondary_in_partial_sync: bool,
+    pub allow_secondary_in_broad_sync: bool,
+}
+
+impl DualDepthRoutingPolicy {
+    /// Sealed-holdout #1 champion `P6`: arm `120bp` ONLY during `BroadSync`, keeping `200bp` across all regimes.
+    pub const fn p6_broad_sync_only() -> Self {
+        Self {
+            secondary_depth_bps: SECONDARY_DEPTH_BPS_120,
+            allow_secondary_in_isolated: false,
+            allow_secondary_in_partial_sync: false,
+            allow_secondary_in_broad_sync: true,
+        }
+    }
+
+    /// Phase 3 candidate `P7`: arm `120bp` during `BroadSync` and `PartialSync`, `200bp`-only during `Isolated`.
+    pub const fn p7_sync_and_partial() -> Self {
+        Self {
+            secondary_depth_bps: SECONDARY_DEPTH_BPS_120,
+            allow_secondary_in_isolated: false,
+            allow_secondary_in_partial_sync: true,
+            allow_secondary_in_broad_sync: true,
+        }
+    }
+
+    /// Combined `{120, 200}bp` across all regimes (`P2` when paired with `RegimeSizingPolicy::p2_soft()`).
+    pub const fn p2_all_regimes() -> Self {
+        Self {
+            secondary_depth_bps: SECONDARY_DEPTH_BPS_120,
+            allow_secondary_in_isolated: true,
+            allow_secondary_in_partial_sync: true,
+            allow_secondary_in_broad_sync: true,
+        }
+    }
+
+    #[inline]
+    pub const fn allows_secondary(self, regime: MarketSyncRegime) -> bool {
+        match regime {
+            MarketSyncRegime::Isolated => self.allow_secondary_in_isolated,
+            MarketSyncRegime::PartialSync => self.allow_secondary_in_partial_sync,
+            MarketSyncRegime::BroadSync => self.allow_secondary_in_broad_sync,
+        }
+    }
+
+    pub fn validate(&self) -> Result<(), GbdtWickError> {
+        check_exact_f64(
+            "dual_depth_routing.secondary_depth_bps",
+            self.secondary_depth_bps,
+            SECONDARY_DEPTH_BPS_120,
+        )?;
+        if !self.allow_secondary_in_broad_sync {
+            return Err(GbdtWickError::InvalidConfig(
+                "dual_depth_routing.allow_secondary_in_broad_sync must be true".to_string(),
+            ));
+        }
+        if self.allow_secondary_in_isolated && !self.allow_secondary_in_partial_sync {
+            return Err(GbdtWickError::InvalidConfig(
+                "dual_depth_routing cannot allow 120bp in Isolated while blocking PartialSync"
+                    .to_string(),
+            ));
+        }
+        Ok(())
+    }
+}
+
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct GbdtWickConfig {
@@ -201,6 +276,8 @@ pub struct GbdtWickConfig {
     pub taker_fee_bps: f64,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub regime_sizing: Option<RegimeSizingPolicy>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub dual_depth_routing: Option<DualDepthRoutingPolicy>,
 }
 
 impl GbdtWickConfig {
@@ -235,6 +312,7 @@ impl GbdtWickConfig {
             maker_fee_bps: FROZEN_MAKER_FEE_BPS,
             taker_fee_bps: FROZEN_TAKER_FEE_BPS,
             regime_sizing: None,
+            dual_depth_routing: None,
         }
     }
 
@@ -385,6 +463,9 @@ impl GbdtWickConfig {
         if let Some(policy) = self.regime_sizing {
             policy.validate()?;
         }
+        if let Some(routing) = self.dual_depth_routing {
+            routing.validate()?;
+        }
 
         Ok(())
     }
@@ -525,6 +606,44 @@ mod tests {
                 cfg.validate().is_err(),
                 "must reject invalid regime_sizing {bad_policy:?}"
             );
+        }
+    }
+
+    #[test]
+    fn dual_depth_routing_validates_in_support_presets_and_rejects_out_of_support_or_inverted() {
+        for preset in [
+            DualDepthRoutingPolicy::p6_broad_sync_only(),
+            DualDepthRoutingPolicy::p7_sync_and_partial(),
+            DualDepthRoutingPolicy::p2_all_regimes(),
+        ] {
+            let mut cfg = GbdtWickConfig::strategy_b_v2_default(test_precisions(), 1000.0);
+            cfg.dual_depth_routing = Some(preset);
+            assert!(cfg.validate().is_ok());
+        }
+
+        for bad in [
+            DualDepthRoutingPolicy {
+                secondary_depth_bps: 80.0,
+                allow_secondary_in_isolated: false,
+                allow_secondary_in_partial_sync: false,
+                allow_secondary_in_broad_sync: true,
+            },
+            DualDepthRoutingPolicy {
+                secondary_depth_bps: 120.0,
+                allow_secondary_in_isolated: false,
+                allow_secondary_in_partial_sync: false,
+                allow_secondary_in_broad_sync: false,
+            },
+            DualDepthRoutingPolicy {
+                secondary_depth_bps: 120.0,
+                allow_secondary_in_isolated: true,
+                allow_secondary_in_partial_sync: false,
+                allow_secondary_in_broad_sync: true,
+            },
+        ] {
+            let mut cfg = GbdtWickConfig::strategy_b_v2_default(test_precisions(), 1000.0);
+            cfg.dual_depth_routing = Some(bad);
+            assert!(cfg.validate().is_err(), "must reject {bad:?}");
         }
     }
 }

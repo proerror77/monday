@@ -47,6 +47,7 @@ fn make_test_ensemble(leaf_logit: f64) -> LightGbmEnsembleV1 {
         lgbm_clf_et_model: make_booster("binary sigmoid:1", leaf_logit),
         lgbm_reg_huber_model: make_booster("huber", leaf_logit * 100.0),
         rolling_seed_scores: vec![0.50; 25],
+        rolling_seed_scores_120: None,
     }
 }
 
@@ -272,6 +273,7 @@ async fn system_builder_wires_bybit_linear_gbdt_wick_and_trade_through_paper_sim
                 init_timestamp_ms: 1_765_152_000_000,
                 micro_toxicity: None,
                 regime_sizing: None,
+                dual_depth_routing: None,
             },
             risk_limits: StrategyRiskLimits::default(),
         }],
@@ -913,6 +915,7 @@ async fn real_system_builder_boot_e2e_clears_cb_winning_tp_36_bid_requote_and_pa
                 init_timestamp_ms: 0,
                 micro_toxicity: None,
                 regime_sizing: None,
+                dual_depth_routing: None,
             },
             risk_limits: StrategyRiskLimits::default(),
         }],
@@ -2211,6 +2214,7 @@ async fn full_stack_four_concurrent_positions_with_resting_reduce_only_tps_and_s
                 init_timestamp_ms: 0,
                 micro_toxicity: None,
                 regime_sizing: None,
+                dual_depth_routing: None,
             },
             risk_limits: StrategyRiskLimits::default(),
         }],
@@ -3775,6 +3779,7 @@ async fn gbdt_wick_factory_propagates_r31_regime_sizing_into_live_strategy() {
                     partial_sync_mult: 0.50,
                     broad_sync_mult: 1.00,
                 }),
+                dual_depth_routing: None,
             },
             risk_limits: StrategyRiskLimits::default(),
         }],
@@ -3801,4 +3806,117 @@ async fn gbdt_wick_factory_propagates_r31_regime_sizing_into_live_strategy() {
         Some(strategy_gbdt_wick::RegimeSizingPolicy::p2_soft())
     );
     assert!(strat.last_regime_snapshot().is_none());
+}
+
+#[tokio::test]
+async fn gbdt_wick_factory_propagates_r31_p6_dual_depth_routing_and_fails_closed_without_120_seeds()
+{
+    let symbols: Vec<Symbol> = ESTABLISHED_ALL_36.iter().map(Symbol::new).collect();
+    let p6_cfg = runtime::GbdtWickDualDepthRoutingConfig {
+        secondary_depth_bps: 120.0,
+        allow_secondary_in_isolated: false,
+        allow_secondary_in_partial_sync: false,
+        allow_secondary_in_broad_sync: true,
+    };
+
+    // Missing rolling_seed_scores_120 must fail closed at strategy_factory construction.
+    let bad_sys_cfg = SystemConfig {
+        engine: SystemEngineConfig {
+            queue_capacity: 512,
+            ..Default::default()
+        },
+        venues: Vec::new(),
+        strategies: vec![RuntimeStrategyConfig {
+            name: "strategy-b-v2-r31-p6-missing-seed".to_string(),
+            strategy_type: StrategyType::GbdtWick,
+            symbols: symbols.clone(),
+            params: StrategyParams::GbdtWick {
+                ensemble: Box::new(make_test_ensemble(2.0)),
+                precisions: test_precisions(),
+                initial_equity_usd: 1_000.0,
+                target_venue: VenueId::BYBIT_LINEAR,
+                clock_interval_micros: Some(500_000),
+                state_path: None,
+                init_timestamp_ms: 1_765_152_000_000,
+                micro_toxicity: None,
+                regime_sizing: Some(runtime::GbdtWickRegimeSizingConfig {
+                    isolated_mult: 0.25,
+                    partial_sync_mult: 0.50,
+                    broad_sync_mult: 1.00,
+                }),
+                dual_depth_routing: Some(p6_cfg),
+            },
+            risk_limits: StrategyRiskLimits::default(),
+        }],
+        risk: RiskConfig::default(),
+        quotes_only: false,
+        router: None,
+        infra: None,
+        strategy_accounts: HashMap::new(),
+        portfolios: Vec::new(),
+    };
+    assert!(SystemBuilder::new(bad_sys_cfg)
+        .register_strategies_from_config_strict()
+        .is_err());
+
+    let mut dual_ens = make_test_ensemble(2.0);
+    dual_ens.rolling_seed_scores_120 = Some(vec![0.52; 25]);
+    let ok_sys_cfg = SystemConfig {
+        engine: SystemEngineConfig {
+            queue_capacity: 512,
+            ..Default::default()
+        },
+        venues: Vec::new(),
+        strategies: vec![RuntimeStrategyConfig {
+            name: "strategy-b-v2-r31-p6".to_string(),
+            strategy_type: StrategyType::GbdtWick,
+            symbols,
+            params: StrategyParams::GbdtWick {
+                ensemble: Box::new(dual_ens),
+                precisions: test_precisions(),
+                initial_equity_usd: 1_000.0,
+                target_venue: VenueId::BYBIT_LINEAR,
+                clock_interval_micros: Some(500_000),
+                state_path: None,
+                init_timestamp_ms: 1_765_152_000_000,
+                micro_toxicity: None,
+                regime_sizing: Some(runtime::GbdtWickRegimeSizingConfig {
+                    isolated_mult: 0.25,
+                    partial_sync_mult: 0.50,
+                    broad_sync_mult: 1.00,
+                }),
+                dual_depth_routing: Some(p6_cfg),
+            },
+            risk_limits: StrategyRiskLimits::default(),
+        }],
+        risk: RiskConfig::default(),
+        quotes_only: false,
+        router: None,
+        infra: None,
+        strategy_accounts: HashMap::new(),
+        portfolios: Vec::new(),
+    };
+    let runtime = SystemBuilder::new(ok_sys_cfg)
+        .register_strategies_from_config_strict()
+        .expect("register P6 strategy")
+        .build();
+    let engine = runtime.engine.lock().await;
+    let strat = engine
+        .get_strategy_by_id("strategy-b-v2-r31-p6")
+        .expect("registered strategy")
+        .as_any()
+        .downcast_ref::<GbdtWickStrategy>()
+        .expect("downcast GbdtWickStrategy");
+    assert_eq!(
+        strat.core().config().dual_depth_routing,
+        Some(strategy_gbdt_wick::DualDepthRoutingPolicy::p6_broad_sync_only())
+    );
+    assert_eq!(
+        strat
+            .core()
+            .rolling_q50_120()
+            .expect("q50_120 seeded")
+            .len(),
+        25
+    );
 }

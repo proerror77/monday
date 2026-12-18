@@ -48,6 +48,7 @@ fn make_constant_gbdt_model() -> LightGbmEnsembleV1 {
         lgbm_clf_et_model: make_booster("binary sigmoid:1", 2.0),
         lgbm_reg_huber_model: make_booster("huber", 200.0),
         rolling_seed_scores: vec![0.2; 68],
+        rolling_seed_scores_120: None,
     };
     let raw = serde_json::to_vec(&ens).expect("serialize");
     ens.model_sha256 = hft_model_runtime::gbdt::sha256_hex(&raw);

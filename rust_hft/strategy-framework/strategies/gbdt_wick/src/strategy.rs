@@ -2165,6 +2165,7 @@ mod tests {
             lgbm_clf_et_model: make_booster("binary sigmoid:1", leaf_logit),
             lgbm_reg_huber_model: make_booster("huber", leaf_logit * 100.0),
             rolling_seed_scores: vec![0.50; 25],
+            rolling_seed_scores_120: None,
         }
     }
 

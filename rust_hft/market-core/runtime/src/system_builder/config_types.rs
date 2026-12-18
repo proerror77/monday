@@ -360,6 +360,15 @@ pub struct GbdtWickSymbolPrecisionConfig {
 
 #[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
+pub struct GbdtWickDualDepthRoutingConfig {
+    pub secondary_depth_bps: f64,
+    pub allow_secondary_in_isolated: bool,
+    pub allow_secondary_in_partial_sync: bool,
+    pub allow_secondary_in_broad_sync: bool,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct GbdtWickRegimeSizingConfig {
     pub isolated_mult: f64,
     pub partial_sync_mult: f64,
@@ -411,5 +420,7 @@ pub enum StrategyParams {
         micro_toxicity: Option<Box<GbdtWickMicroToxicityConfig>>,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         regime_sizing: Option<GbdtWickRegimeSizingConfig>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        dual_depth_routing: Option<GbdtWickDualDepthRoutingConfig>,
     },
 }

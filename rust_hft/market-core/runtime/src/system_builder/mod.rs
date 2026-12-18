@@ -32,11 +32,12 @@ mod tests;
 
 pub use config_types::{
     ClickHouseConfig, CpuAffinityConfig, EnhancedRiskSettings, ExecutionQueueSettings,
-    FormulaExecutionContract, GbdtWickMicroToxicityConfig, GbdtWickRegimeSizingConfig,
-    GbdtWickSymbolPrecisionConfig, InfraConfig, InitialTradingMode, InstrumentId, PortfolioSpec,
-    RedisConfig, RiskConfig, RuntimeStrategyConfig, StrategyEnhancedRiskOverride, StrategyParams,
-    StrategyRiskLimits, StrategyRiskOverride, StrategyType, SystemEngineConfig,
-    TokenizedSecuritiesRiskConfig, TradingWindowConfig, VenueCapabilities, VenueConfig, VenueType,
+    FormulaExecutionContract, GbdtWickDualDepthRoutingConfig, GbdtWickMicroToxicityConfig,
+    GbdtWickRegimeSizingConfig, GbdtWickSymbolPrecisionConfig, InfraConfig, InitialTradingMode,
+    InstrumentId, PortfolioSpec, RedisConfig, RiskConfig, RuntimeStrategyConfig,
+    StrategyEnhancedRiskOverride, StrategyParams, StrategyRiskLimits, StrategyRiskOverride,
+    StrategyType, SystemEngineConfig, TokenizedSecuritiesRiskConfig, TradingWindowConfig,
+    VenueCapabilities, VenueConfig, VenueType,
 };
 pub use runtime_lifecycle::SystemRuntime;
 pub use simulated_execution::{

@@ -338,6 +338,26 @@ pub fn compute_features_breaker_and_regime(
     Some((features, cb_snapshot, regime_snapshot))
 }
 
+/// Patch ONLY the three depth-dependent columns (`depth_over_atr60`, `depth_over_atr240`,
+/// `depth_bps`) in place for compacted symbol rows `rows[i]` corresponding to `sym_indices[i]`.
+/// Bit-identical to recomputing `compute_features_and_breaker(ring, depth_bps, bar_close_ms)`.
+pub fn update_compacted_features_for_depth(
+    rows: &mut [[f32; FEATURE_COUNT]],
+    sym_indices: &[usize],
+    ring: &MultiSymbolBarRing,
+    depth_bps: f64,
+) {
+    debug_assert_eq!(rows.len(), sym_indices.len());
+    let hot = ring.hot_states();
+    let depth_col = feature_f32(depth_bps);
+    for (row, &sym_idx) in rows.iter_mut().zip(sym_indices.iter()) {
+        let st = &hot[sym_idx];
+        row[16] = feature_f32(depth_bps / np_maximum(st.atr60.mean(), 1.0));
+        row[17] = feature_f32(depth_bps / np_maximum(st.atr240.mean(), 1.0));
+        row[50] = depth_col;
+    }
+}
+
 #[inline]
 fn feature_f32(value: f64) -> f32 {
     let value = value as f32;
@@ -1014,5 +1034,46 @@ mod tests {
             classify_market_sync_regime(f64::NAN, f64::NAN, f64::NAN, 0),
             MarketSyncRegime::PartialSync
         );
+    }
+
+    #[test]
+    fn update_compacted_features_for_depth_matches_full_recompute_bit_for_bit() {
+        let syms: Vec<String> = ESTABLISHED_ALL_36
+            .iter()
+            .map(|s| (*s).to_string())
+            .collect();
+        let mut ring = MultiSymbolBarRing::new(syms, FROZEN_GRACE_WINDOW_MS).expect("ring");
+        let base_ts = 1_765_000_020_000_i64;
+        for m in 0..WARMUP_BARS_REQUIRED {
+            let open_ms = base_ts - ((WARMUP_BARS_REQUIRED - m) as i64) * MINUTE_MS;
+            for s in 0..EXPECTED_SYMBOL_COUNT {
+                let px = 100.0 + ((s as f64) * 0.5) + ((m % 17) as f64) * 0.1;
+                ring.ingest_closed_bar(
+                    s,
+                    OhlcvBar {
+                        bar_open_ms: open_ms,
+                        open: px,
+                        high: px * 1.004,
+                        low: px * 0.996,
+                        close: px * 1.001,
+                        turnover: 2_000.0 + (s as f64) * 100.0,
+                    },
+                )
+                .expect("bar");
+            }
+        }
+        let (mut f200, _) = compute_features_and_breaker(&ring, 200.0, base_ts).expect("200");
+        let (f120, _) = compute_features_and_breaker(&ring, 120.0, base_ts).expect("120");
+        let all_idx: [usize; EXPECTED_SYMBOL_COUNT] = std::array::from_fn(|i| i);
+        update_compacted_features_for_depth(&mut f200, &all_idx, &ring, 120.0);
+        for s in 0..EXPECTED_SYMBOL_COUNT {
+            for c in 0..FEATURE_COUNT {
+                assert_eq!(
+                    f200[s][c].to_bits(),
+                    f120[s][c].to_bits(),
+                    "mismatch at sym={s} col={c}"
+                );
+            }
+        }
     }
 }
