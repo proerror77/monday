@@ -52,9 +52,13 @@ pub(crate) struct GammaMarket {
     #[serde(rename = "groupItemThreshold", default)]
     pub(crate) group_item_threshold: Option<String>,
     #[serde(default)]
+    pub(crate) version: Option<String>,
+    #[serde(default)]
     pub(crate) outcomes: Option<Value>,
     #[serde(rename = "clobTokenIds", default)]
     pub(crate) clob_token_ids: Option<Value>,
+    #[serde(rename = "positionIds", default)]
+    pub(crate) position_ids: Option<Value>,
     #[serde(default)]
     pub(crate) events: Option<Vec<GammaEvent>>,
 }
@@ -89,6 +93,19 @@ fn decode_string_list(value: Option<&Value>) -> Option<Vec<String>> {
         Value::String(raw) => serde_json::from_str::<Vec<String>>(raw).ok(),
         _ => None,
     }
+}
+
+fn market_token_ids(market: &GammaMarket) -> Option<Vec<String>> {
+    let raw = if market
+        .version
+        .as_deref()
+        .is_some_and(|version| version.eq_ignore_ascii_case("v2"))
+    {
+        market.position_ids.as_ref()
+    } else {
+        market.clob_token_ids.as_ref()
+    };
+    decode_string_list(raw)
 }
 
 fn semantic_up_down_tokens(market: &GammaMarket, token_ids: &[String]) -> Option<(String, String)> {
@@ -226,7 +243,7 @@ async fn normalize_crypto_market(
         return None;
     }
 
-    let token_ids = decode_string_list(market.clob_token_ids.as_ref())?;
+    let token_ids = market_token_ids(market)?;
     if token_ids.len() != 2 {
         return None;
     }

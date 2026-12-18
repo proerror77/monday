@@ -593,17 +593,59 @@ fn unique_string_pair(
     Ok([strings[0].to_owned(), strings[1].to_owned()])
 }
 
+fn is_v2_raw_trade(trade: &Map<String, Value>) -> bool {
+    trade.contains_key("transaction_hash")
+        || trade.contains_key("condition_id")
+        || trade.contains_key("token_id")
+        || trade.contains_key("proxy_wallet")
+        || trade.contains_key("outcome_index")
+}
+
+fn raw_trade_field_names(trade: &Map<String, Value>) -> (&'static str, &'static str, &'static str, &'static str, &'static str) {
+    if is_v2_raw_trade(trade) {
+        (
+            "transaction_hash",
+            "condition_id",
+            "token_id",
+            "proxy_wallet",
+            "outcome_index",
+        )
+    } else {
+        (
+            "transactionHash",
+            "conditionId",
+            "asset",
+            "proxyWallet",
+            "outcomeIndex",
+        )
+    }
+}
+
+fn market_token_field(market: &Map<String, Value>) -> &'static str {
+    if market
+        .get("version")
+        .and_then(Value::as_str)
+        .is_some_and(|version| version.eq_ignore_ascii_case("v2"))
+    {
+        "positionIds"
+    } else {
+        "clobTokenIds"
+    }
+}
+
 pub(crate) fn derived_trade_record_id(trade: &Map<String, Value>) -> String {
+    let (tx_key, condition_key, token_key, wallet_key, outcome_index_key) =
+        raw_trade_field_names(trade);
     let parts = [
-        value_text(trade.get("transactionHash")),
-        value_text(trade.get("conditionId")),
-        value_text(trade.get("asset")),
+        value_text(trade.get(tx_key)),
+        value_text(trade.get(condition_key)),
+        value_text(trade.get(token_key)),
         value_text(trade.get("side")),
         value_text(trade.get("timestamp")),
-        value_text(trade.get("proxyWallet")),
+        value_text(trade.get(wallet_key)),
         canonical_decimal(trade.get("size")),
         canonical_decimal(trade.get("price")),
-        value_text(trade.get("outcomeIndex")),
+        value_text(trade.get(outcome_index_key)),
     ];
     hex::encode(Sha256::digest(parts.join("|").as_bytes()))
 }
@@ -644,15 +686,16 @@ pub(crate) fn validate_canonical_trade(
         .get("trade")
         .and_then(Value::as_object)
         .ok_or_else(|| anyhow!("line {line_number}: polymarket_trade.trade must be an object"))?;
-    let transaction_hash =
-        required_object_text(trade, "transactionHash", "raw trade", line_number)?;
-    let condition_id = required_object_text(trade, "conditionId", "raw trade", line_number)?;
-    let asset = required_object_text(trade, "asset", "raw trade", line_number)?;
+    let (tx_key, condition_key, token_key, wallet_key, outcome_index_key) =
+        raw_trade_field_names(trade);
+    let transaction_hash = required_object_text(trade, tx_key, "raw trade", line_number)?;
+    let condition_id = required_object_text(trade, condition_key, "raw trade", line_number)?;
+    let asset = required_object_text(trade, token_key, "raw trade", line_number)?;
     let side = required_object_text(trade, "side", "raw trade", line_number)?;
     if !matches!(side, "BUY" | "SELL") {
         bail!("line {line_number}: raw trade side must be BUY or SELL");
     }
-    let proxy_wallet = required_object_text(trade, "proxyWallet", "raw trade", line_number)?;
+    let proxy_wallet = required_object_text(trade, wallet_key, "raw trade", line_number)?;
     let outcome = required_object_text(trade, "outcome", "raw trade", line_number)?;
     let timestamp = raw_trade_timestamp(trade.get("timestamp"), line_number)?;
     let size = decimal_or_none(trade.get("size"), "raw trade size", line_number)?;
@@ -663,9 +706,9 @@ pub(crate) fn validate_canonical_trade(
     if !price.is_some_and(|value| (Decimal::ZERO..=Decimal::ONE).contains(&value)) {
         bail!("line {line_number}: raw trade price must be within [0, 1]");
     }
-    let outcome_index = trade.get("outcomeIndex").and_then(Value::as_i64);
+    let outcome_index = trade.get(outcome_index_key).and_then(Value::as_i64);
     if !matches!(outcome_index, Some(0 | 1)) {
-        bail!("line {line_number}: raw trade outcomeIndex must be 0 or 1");
+        bail!("line {line_number}: raw trade {outcome_index_key} must be 0 or 1");
     }
 
     for (field, expected) in [
@@ -830,7 +873,8 @@ fn validate_market_context(
     if !matches!(window, Some(300 | 900)) || raw_market_window(market) != window {
         bail!("line {line_number}: {record_kind} window is unsupported or contradicts raw market");
     }
-    let tokens = unique_string_pair(market, "clobTokenIds", record_kind, line_number)?;
+    let token_field = market_token_field(market);
+    let tokens = unique_string_pair(market, token_field, record_kind, line_number)?;
     let outcomes = unique_string_pair(market, "outcomes", record_kind, line_number)?;
     Ok((tokens, outcomes))
 }
@@ -7586,6 +7630,88 @@ mod tests {
         assert_eq!(manifest["quote_coverage_complete"], false);
         assert_eq!(manifest["canonical"], false);
         assert_eq!(manifest["binance_reference_counts"]["spot_price"], 1);
+    }
+
+    #[test]
+    fn validates_data_api_v2_trade_and_gamma_v2_position_ids() {
+        let v2_raw_trade = json!({
+            "transaction_hash": "0xtx",
+            "condition_id": "0xcondition",
+            "token_id": "up-token",
+            "side": "BUY",
+            "timestamp": 1_784_084_995_i64,
+            "proxy_wallet": "0xwallet",
+            "size": "10.0",
+            "price": "0.780",
+            "outcome": "Up",
+            "outcome_index": 0,
+        });
+        let record_id = derived_trade_record_id(v2_raw_trade.as_object().unwrap());
+        assert_eq!(
+            record_id,
+            "6a476c3be58fcb8d789224feba3e079f372bc933e838cd0dbb76435d4fad9cbe"
+        );
+        let trade_ts = DateTime::from_timestamp(1_784_084_995_i64, 0)
+            .unwrap()
+            .to_rfc3339_opts(chrono::SecondsFormat::Secs, true);
+        let trade_update = json!({
+            "kind": "polymarket_trade",
+            "record_id": record_id,
+            "record_id_version": "v2",
+            "market_id": "market-1",
+            "condition_id": "0xcondition",
+            "token_id": "up-token",
+            "symbol": "BTCUSDT",
+            "market_window_secs": 300,
+            "side": "BUY",
+            "size": "10.0",
+            "price": "0.780",
+            "trade_ts": trade_ts,
+            "trade_ts_unix": 1_784_084_995_i64,
+            "transaction_hash": "0xtx",
+            "proxy_wallet": "0xwallet",
+            "outcome": "Up",
+            "outcome_index": 0,
+            "source": "polymarket_data_api",
+            "trade": v2_raw_trade,
+        });
+        assert_eq!(
+            validate_canonical_trade(trade_update.as_object().unwrap(), 1).unwrap(),
+            record_id
+        );
+
+        let mut mixed_trade = trade_update.clone();
+        mixed_trade["trade"].as_object_mut().unwrap().remove("token_id");
+        mixed_trade["trade"]["asset"] = json!("up-token");
+        assert!(validate_canonical_trade(mixed_trade.as_object().unwrap(), 2).is_err());
+
+        let v2_metadata = json!({
+            "kind": "market_metadata",
+            "market_id": "market-v2",
+            "condition_id": "0xcondition",
+            "symbol": "BTCUSDT",
+            "market_window_secs": 300,
+            "retrieved_at": "2026-12-18T00:00:00Z",
+            "market": {
+                "id": "market-v2",
+                "conditionId": "0xcondition",
+                "version": "v2",
+                "question": "Bitcoin Up or Down - 5 minutes",
+                "startDate": "2026-12-18T00:00:00Z",
+                "endDate": "2026-12-18T00:05:00Z",
+                "positionIds": ["pos-up", "pos-down"],
+                "outcomes": ["Up", "Down"],
+            },
+        });
+        validate_market_metadata(v2_metadata.as_object().unwrap(), 3).unwrap();
+
+        let mut missing_position_ids = v2_metadata;
+        missing_position_ids["market"]
+            .as_object_mut()
+            .unwrap()
+            .remove("positionIds");
+        missing_position_ids["market"]["clobTokenIds"] = json!(["pos-up", "pos-down"]);
+        assert!(validate_market_metadata(missing_position_ids.as_object().unwrap(), 4).is_err());
     }
 
     #[cfg(unix)]
