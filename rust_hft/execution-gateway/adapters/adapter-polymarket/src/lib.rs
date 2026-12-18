@@ -81,10 +81,40 @@ enum MarketProtocolVersion {
 struct DataPosition {
     asset: U256,
     size: Decimal,
-    avg_price: Decimal,
-    current_value: Decimal,
-    cash_pnl: Decimal,
-    realized_pnl: Decimal,
+    avg_price: Option<Decimal>,
+    current_value: Option<Decimal>,
+    cash_pnl: Option<Decimal>,
+    realized_pnl: Option<Decimal>,
+}
+
+impl DataPosition {
+    fn into_ports_position(self) -> HftResult<Position> {
+        let avg_price = self.avg_price.ok_or_else(|| {
+            HftError::Parse(format!(
+                "Polymarket Data API v2 position {} omitted avg_price",
+                self.asset
+            ))
+        })?;
+        let unrealized_pnl = self.cash_pnl.ok_or_else(|| {
+            HftError::Parse(format!(
+                "Polymarket Data API v2 position {} omitted unrealized_pnl",
+                self.asset
+            ))
+        })?;
+        let realized_pnl = self.realized_pnl.ok_or_else(|| {
+            HftError::Parse(format!(
+                "Polymarket Data API v2 position {} omitted realized_pnl",
+                self.asset
+            ))
+        })?;
+        Ok(Position {
+            symbol: Symbol::new(self.asset.to_string()),
+            quantity: Quantity(self.size),
+            avg_price: Price(avg_price),
+            unrealized_pnl,
+            realized_pnl,
+        })
+    }
 }
 
 #[derive(Clone)]
@@ -123,13 +153,13 @@ struct DataApiV2PositionRow {
     token_id: String,
     current_size: Decimal,
     #[serde(default)]
-    avg_price: Decimal,
+    avg_price: Option<Decimal>,
     #[serde(default)]
-    current_value: Decimal,
+    current_value: Option<Decimal>,
     #[serde(default)]
-    unrealized_pnl: Decimal,
+    unrealized_pnl: Option<Decimal>,
     #[serde(default)]
-    realized_pnl: Decimal,
+    realized_pnl: Option<Decimal>,
 }
 
 impl DataApiV2Client {
@@ -177,6 +207,7 @@ impl DataApiV2Client {
         for _ in 0..DATA_API_V2_MAX_PAGES {
             let mut request = self.http.get(url.clone()).query(&[
                 ("user", user_param.as_str()),
+                ("include_archived", "true"),
                 ("filter_type", "TOKENS"),
                 ("filter_amount", "0"),
             ]);
@@ -3231,7 +3262,7 @@ fn finalized_pending_private_recovery(
     for (venue_order_id, expected) in &pending.order_fills {
         let mut observed_terminal_trade = false;
         let mut confirmed_qty = Decimal::ZERO;
-        let mut has_failed_trade = false;
+        let mut failed_qty = Decimal::ZERO;
         for trade in trades {
             let Some(matched_qty) = trade_matched_quantity_for_order(trade, venue_order_id, api_key)?
             else {
@@ -3250,7 +3281,7 @@ fn finalized_pending_private_recovery(
                 }
                 TradeStatusType::Failed => {
                     observed_terminal_trade = true;
-                    has_failed_trade = true;
+                    failed_qty += matched_qty;
                 }
                 _ => {
                     return Err(HftError::Execution(format!(
@@ -3260,12 +3291,12 @@ fn finalized_pending_private_recovery(
                 }
             }
         }
-        let quantity_covered = expected.min_matched.is_zero()
-            || confirmed_qty >= expected.min_matched
-            || has_failed_trade;
+        let terminal_qty = confirmed_qty + failed_qty;
+        let quantity_covered =
+            expected.min_matched.is_zero() || terminal_qty >= expected.min_matched;
         if !observed_terminal_trade || !quantity_covered {
             return Err(HftError::Execution(format!(
-                "Polymarket REST catch-up has not observed terminal trades covering pending filled order {venue_order_id} (observed_confirmed={confirmed_qty}, required_min_matched={})",
+                "Polymarket REST catch-up has not observed terminal trades covering pending filled order {venue_order_id} (observed_confirmed={confirmed_qty}, observed_failed={failed_qty}, required_min_matched={})",
                 expected.min_matched
             )));
         }
@@ -4721,7 +4752,7 @@ impl ExecutionClient for PolymarketExecutionClient {
                         )?,
                         frozen,
                         total: position.size,
-                        usd_value: Some(position.current_value),
+                        usd_value: position.current_value,
                     })
                 })
                 .collect::<HftResult<Vec<_>>>()?,
@@ -4734,18 +4765,11 @@ impl ExecutionClient for PolymarketExecutionClient {
     }
 
     async fn get_positions(&self) -> HftResult<Vec<Position>> {
-        Ok(self
-            .load_positions()
+        self.load_positions()
             .await?
             .into_iter()
-            .map(|position| Position {
-                symbol: Symbol::new(position.asset.to_string()),
-                quantity: Quantity(position.size),
-                avg_price: Price(position.avg_price),
-                unrealized_pnl: position.cash_pnl,
-                realized_pnl: position.realized_pnl,
-            })
-            .collect())
+            .map(DataPosition::into_ports_position)
+            .collect()
     }
 
     fn supports_recent_fills_snapshot(&self) -> bool {
@@ -5865,16 +5889,42 @@ mod tests {
         second.size = Decimal::ONE;
         second.status = TradeStatusType::Confirmed;
         assert_eq!(
-            finalized_pending_private_recovery(&[partial, second], &snapshot, api_key()).unwrap(),
+            finalized_pending_private_recovery(&[partial.clone(), second], &snapshot, api_key())
+                .unwrap(),
             FinalizedPendingRecovery {
                 trades: HashSet::new(),
                 order_fills: HashSet::from(["venue-1".to_string()]),
             }
         );
 
-        // Also recovers cleanly if the matched trade settles as FAILED.
+        // A partial FAILED trade (< min_matched) must keep the recovery gate closed.
+        let mut partial_failed = rest_trade("venue-1");
+        partial_failed.id = "t-failed-partial".to_string();
+        partial_failed.size = Decimal::ONE;
+        partial_failed.status = TradeStatusType::Failed;
+        assert!(
+            finalized_pending_private_recovery(
+                std::slice::from_ref(&partial_failed),
+                &snapshot,
+                api_key()
+            )
+            .is_err()
+        );
+
+        // Recovers cleanly once terminal Confirmed + Failed trades cover min_matched.
+        assert_eq!(
+            finalized_pending_private_recovery(&[partial, partial_failed], &snapshot, api_key())
+                .unwrap(),
+            FinalizedPendingRecovery {
+                trades: HashSet::new(),
+                order_fills: HashSet::from(["venue-1".to_string()]),
+            }
+        );
+
+        // Also recovers cleanly if failed settlement covers the full matched quantity.
         let mut failed = rest_trade("venue-1");
         failed.id = "t-failed".to_string();
+        failed.size = Decimal::from(2);
         failed.status = TradeStatusType::Failed;
         assert_eq!(
             finalized_pending_private_recovery(&[failed], &snapshot, api_key()).unwrap(),
@@ -7477,8 +7527,31 @@ mod tests {
             "744061289384939774515099498303906275046845724944994156828799239646382915585"
         );
         assert_eq!(rows[0].size, Decimal::new(525, 2));
-        assert_eq!(rows[0].cash_pnl, Decimal::new(295, 3));
+        assert_eq!(rows[0].avg_price, Some(Decimal::new(42, 2)));
+        assert_eq!(rows[0].current_value, Some(Decimal::new(250, 2)));
+        assert_eq!(rows[0].cash_pnl, Some(Decimal::new(295, 3)));
+        assert_eq!(rows[0].realized_pnl, Some(Decimal::new(-5, 2)));
         assert_eq!(next.as_deref(), Some("cursor-page-2"));
+        let port_position = rows[0].clone().into_ports_position().expect("complete financials");
+        assert_eq!(port_position.avg_price, Price(Decimal::new(42, 2)));
+
+        // Missing or null financial fields stay None instead of defaulting to zero, and fail closed for Position snapshots.
+        let unavailable_financials = r#"{
+            "data": [{
+                "token_id": "123",
+                "current_size": 5,
+                "avg_price": null,
+                "current_value": null,
+                "unrealized_pnl": null
+            }],
+            "pagination": {"has_more": false, "next_cursor": null}
+        }"#;
+        let (partial_rows, partial_next) =
+            parse_data_api_v2_positions_page(unavailable_financials).expect("optional financials");
+        assert!(partial_next.is_none());
+        assert_eq!(partial_rows[0].current_value, None);
+        assert_eq!(partial_rows[0].avg_price, None);
+        assert!(partial_rows[0].clone().into_ports_position().is_err());
 
         let missing_cursor = r#"{"data":[],"pagination":{"has_more":true,"next_cursor":null}}"#;
         assert!(parse_data_api_v2_positions_page(missing_cursor).is_err());

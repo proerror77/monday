@@ -1020,51 +1020,50 @@ fn convert_message(
                         .cloned()
                         .map(|seq| (seq, false))
                 });
-                let next_provider_sequence = match (existing_sequence, incoming_sequence) {
-                    (Some((current, advanced_in_frame)), Some(incoming)) => {
-                        if incoming.epoch != current.epoch {
-                            return Ok(vec![venue_disconnect(format!(
-                                "Polymarket NEX epoch changed for {token}: expected {}, received {}",
-                                current.epoch, incoming.epoch
-                            ))]);
-                        }
-                        if incoming.seq <= current.seq {
-                            if !advanced_in_frame {
-                                // Already covered by the current snapshot or prior update in the same epoch.
-                                continue;
-                            }
-                            if incoming.seq == current.seq {
-                                Some(current)
-                            } else {
+                let has_baseline_sequence = existing_sequence.is_some();
+                let (next_provider_sequence, seed_frame_sequence) =
+                    match (existing_sequence, incoming_sequence) {
+                        (Some((current, advanced_in_frame)), Some(incoming)) => {
+                            if incoming.epoch != current.epoch {
                                 return Ok(vec![venue_disconnect(format!(
-                                    "Polymarket NEX sequence regressed within frame for {token}: current {}, received {}",
-                                    current.seq, incoming.seq
+                                    "Polymarket NEX epoch changed for {token}: expected {}, received {}",
+                                    current.epoch, incoming.epoch
                                 ))]);
                             }
-                        } else if incoming.seq == current.seq.saturating_add(1) {
-                            frame_sequences.insert(token.clone(), (incoming.clone(), true));
-                            Some(incoming)
-                        } else {
+                            if incoming.seq <= current.seq {
+                                if !advanced_in_frame {
+                                    // Already covered by the current snapshot or prior update in the same epoch.
+                                    continue;
+                                }
+                                if incoming.seq == current.seq {
+                                    (Some(current), false)
+                                } else {
+                                    return Ok(vec![venue_disconnect(format!(
+                                        "Polymarket NEX sequence regressed within frame for {token}: current {}, received {}",
+                                        current.seq, incoming.seq
+                                    ))]);
+                                }
+                            } else if incoming.seq == current.seq.saturating_add(1) {
+                                frame_sequences.insert(token.clone(), (incoming.clone(), true));
+                                (Some(incoming), false)
+                            } else {
+                                return Ok(vec![venue_disconnect(format!(
+                                    "Polymarket NEX sequence gap for {token}: expected {}, received {}",
+                                    current.seq.saturating_add(1),
+                                    incoming.seq
+                                ))]);
+                            }
+                        }
+                        (Some(_), None) => {
                             return Ok(vec![venue_disconnect(format!(
-                                "Polymarket NEX sequence gap for {token}: expected {}, received {}",
-                                current.seq.saturating_add(1),
-                                incoming.seq
+                                "Polymarket price change stopped carrying NEX epoch/seq for {token}"
                             ))]);
                         }
-                    }
-                    (Some(_), None) => {
-                        return Ok(vec![venue_disconnect(format!(
-                            "Polymarket price change stopped carrying NEX epoch/seq for {token}"
-                        ))]);
-                    }
-                    (None, Some(incoming)) => {
-                        frame_sequences.insert(token.clone(), (incoming.clone(), true));
-                        Some(incoming)
-                    }
-                    (None, None) => None,
-                };
+                        (None, Some(incoming)) => (Some(incoming), true),
+                        (None, None) => (None, false),
+                    };
 
-                if next_provider_sequence.is_none()
+                if (!has_baseline_sequence || next_provider_sequence.is_none())
                     && state
                         .timestamps
                         .get(&token)
@@ -1078,6 +1077,11 @@ fn convert_message(
                     return Err(HftError::Parse(format!(
                         "Polymarket price-change source time moved backwards for {token}"
                     )));
+                }
+                if seed_frame_sequence {
+                    if let Some(incoming) = next_provider_sequence.clone() {
+                        frame_sequences.insert(token.clone(), (incoming, true));
+                    }
                 }
                 let size = entry
                     .size
@@ -2762,15 +2766,25 @@ mod tests {
     fn nex_unsequenced_snapshot_seeds_tracking_from_first_numbered_delta() {
         let mut state = BookState::default();
         let snapshot = parse_one(
-            r#"{"event_type":"book","asset_id":"123","market":"$MARKET","timestamp":"1000","hash":"","bids":[{"price":"0.40","size":"2"}],"asks":[{"price":"0.60","size":"3"}]}"#,
+            r#"{"event_type":"book","asset_id":"123","market":"$MARKET","timestamp":"2000","hash":"","bids":[{"price":"0.40","size":"2"}],"asks":[{"price":"0.60","size":"3"}]}"#,
         );
         assert!(matches!(
             convert_message(snapshot, &symbols(), &mut state).unwrap().as_slice(),
             [MarketEvent::Snapshot(_)]
         ));
 
+        // Before a sequence baseline exists, an older-timestamp numbered delta must not roll back the snapshot.
+        let older_numbered = parse_one(
+            r#"{"event_type":"price_change","market":"$MARKET","timestamp":"1000","price_changes":[{"asset_id":"123","price":"0.40","size":"1","side":"BUY","hash":"","epoch":"epoch-1","seq":9,"best_bid":"0.40","best_ask":"0.60"}]}"#,
+        );
+        assert!(convert_message(older_numbered, &symbols(), &mut state).is_err());
+        assert!(
+            !state.provider_sequences.contains_key("123"),
+            "rejected stale delta must not install a provider sequence baseline"
+        );
+
         let first_numbered = parse_one(
-            r#"{"event_type":"price_change","market":"$MARKET","timestamp":"1001","price_changes":[{"asset_id":"123","price":"0.45","size":"4","side":"BUY","hash":"","epoch":"epoch-1","seq":10,"best_bid":"0.45","best_ask":"0.60"}]}"#,
+            r#"{"event_type":"price_change","market":"$MARKET","timestamp":"2001","price_changes":[{"asset_id":"123","price":"0.45","size":"4","side":"BUY","hash":"","epoch":"epoch-1","seq":10,"best_bid":"0.45","best_ask":"0.60"}]}"#,
         );
         assert!(matches!(
             convert_message(first_numbered, &symbols(), &mut state)
@@ -2780,7 +2794,7 @@ mod tests {
         ));
 
         let next_gap = parse_one(
-            r#"{"event_type":"price_change","market":"$MARKET","timestamp":"1002","price_changes":[{"asset_id":"123","price":"0.46","size":"4","side":"BUY","hash":"","epoch":"epoch-1","seq":12,"best_bid":"0.46","best_ask":"0.60"}]}"#,
+            r#"{"event_type":"price_change","market":"$MARKET","timestamp":"2002","price_changes":[{"asset_id":"123","price":"0.46","size":"4","side":"BUY","hash":"","epoch":"epoch-1","seq":12,"best_bid":"0.46","best_ask":"0.60"}]}"#,
         );
         assert!(matches!(
             convert_message(next_gap, &symbols(), &mut state).unwrap().as_slice(),
