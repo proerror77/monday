@@ -7,19 +7,28 @@ risk manager, OMS, execution worker, reconciliation loop, cancellation controls,
 mode remain on the path for every Polymarket order. The imported prediction-market compatibility
 module supplies protocol reference code only and cannot place orders for Monday.
 
-The venue uses the official `polymarket_client_sdk_v2` 0.6.0 client. Monday models each outcome as
+The venue uses the official `polymarket_client_sdk_v2` 0.10.0 client. Monday models each outcome as
 `AssetClass::PredictionMarket` / `ProductType::PredictionMarket`, with the decimal CLOB outcome
-token ID as `Symbol`. A condition ID, Gamma slug, or display label is not an execution symbol.
+token ID (or Protocol V2 position ID) as `Symbol`. A condition ID, Gamma slug, or display label is
+not an execution symbol.
 
 ## Supported surface
 
-- Public CLOB book snapshots, price-level deltas, best bid/ask, and last trades.
+- Public CLOB book snapshots, price-level deltas, best bid/ask, and last trades. Under Polymarket
+  NEX, book `hash` may be empty (`""`) and continuity is enforced by `(epoch, seq)`: stale deltas
+  (`seq <= current`) are ignored, while `seq` gaps, `epoch` restarts, or dropped sequence metadata
+  trigger fail-closed reconnect invalidation.
 - Reconnect invalidation is connection-global: if one token on the shared socket loses continuity,
   every Polymarket book is invalidated and deltas are rejected until each token receives a fresh
   snapshot. Synthetic public trade IDs include all stable fields exposed by the market channel.
 - Signer-derived L2 authentication for EOA, proxy, Gnosis Safe, and Poly1271 wallet modes.
-- Startup readiness checks for CLOB v2, geoblock, closed-only mode, collateral balance, and both
-  standard and negative-risk exchange allowances.
+- Startup readiness checks for CLOB v2, Data API v2 (`/v2/status`), geoblock, closed-only mode,
+  collateral balance, and maximum (`U256::MAX`) pUSD allowances across standard V2, negative-risk
+  V2, and Protocol V2 (`ExchangeV3`) spenders.
+- Protocol-aware order routing via `GET /clob-markets/{condition_id}`: `v1` markets sign with
+  `token_id` against `ExchangeV2` (`CONDITIONAL` sell balances), while `v2` markets sign with
+  `position_id` against `ExchangeV3` (`CONDITIONAL-V2` sell balances). Unknown or missing versions
+  fail closed.
 - Limit and immediate orders, venue-confirmed cancellation, and cancel-confirm-replace order
   modification for unfilled orders. Replacement may only reduce quantity or move price away from
   the market (lower for buys, higher for sells); an aggressive repricing or size increase must be a
@@ -31,8 +40,8 @@ token ID as `Symbol`. A condition ID, Gamma slug, or display label is not an exe
   slippage are copied into every intent envelope. The engine and worker enforce both independent
   size ceilings, while the adapter requires them again at the final prepared-order boundary and
   consumes slippage for both immediate and limit order paths.
-- Fully paginated open-order and recent-fill inspection, collateral balance, and Data API position
-  snapshots.
+- Fully paginated open-order and recent-fill inspection, collateral balance, and Data API v2
+  cursor-paginated `/v2/positions` snapshots.
 - Authenticated user order/trade events. Private confirmed fills and startup/gap-recovery REST
   catch-up events use a bounded, single-consumer reliable outbox. Every required batch slot is
   reserved and every batch is staged before fill-dedupe or order state commits; the now-infallible
@@ -55,8 +64,11 @@ token ID as `Symbol`. A condition ID, Gamma slug, or display label is not an exe
   their event publication share one transition guard, so an older recovery cannot publish ready
   after a newer fault or replacement stream. A private order/trade that may contain fill state
   queues `ReconciliationRequired` before its first async processing step, disables new intents,
-  and requires account-wide REST order/trade reconciliation before recovery. The adapter's own
-  placement gate remains closed until the matching engine-applied generation acknowledgement.
+  and requires account-wide REST order/trade reconciliation before recovery. Because NEX private
+  order updates may omit `associate_trades`, an order update with matched size latches by
+  `venue_order_id` and minimum matched quantity until REST `/data/trades` confirms terminal fills
+  covering that quantity (or a failed trade). The adapter's own placement gate remains closed until
+  the matching engine-applied generation acknowledgement.
   Any failure that occurs before the venue POST is typed as definitely not submitted; only a
   transport failure at the POST boundary can enter sticky unknown-outcome handling.
 - A pristine startup that discovers exchange-only orders enters a sticky operator-recovery mode.
@@ -182,6 +194,6 @@ default and this repository change does not submit a funded order.
 - [Authentication and signature types](https://docs.polymarket.com/api-reference/authentication)
 - [Order types and placement](https://docs.polymarket.com/trading/orders/overview)
 - [Order and trade lifecycle](https://docs.polymarket.com/concepts/order-lifecycle)
-- [Current positions API](https://docs.polymarket.com/api-reference/core/get-current-positions-for-a-user)
-- [Trade history API](https://docs.polymarket.com/api-reference/trade/get-trades)
+- [Data API v2 overview](https://docs.polymarket.com/api-reference/data-api/overview)
+- [Polymarket v2 migration overview](https://docs.polymarket.com/migrate/polymarket-v2/overview)
 - [Trading fees](https://docs.polymarket.com/trading/fees)
