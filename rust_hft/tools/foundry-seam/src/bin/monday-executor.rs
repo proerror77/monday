@@ -5,8 +5,9 @@
 use chrono::{DateTime, Utc};
 use clap::{Args, Parser, Subcommand};
 use hft_foundry_seam::executor::{
-    execute_intent, load_intent_file, replay_receipt_file, resolve_bearer_token, CommandAllowlist,
-    ExecuteOptions, FoundryHttpClient, FoundryTargetConfig,
+    execute_intent, execute_v3_mandate, fetch_v3_mandate_intent, load_intent_file,
+    poll_v3_actionable_mandates, replay_receipt_file, resolve_bearer_token, CommandAllowlist,
+    ExecuteOptions, FoundryHttpClient, FoundryTargetConfig, V3ExecuteOptions,
 };
 use hft_foundry_seam::SeamError;
 use std::path::PathBuf;
@@ -114,6 +115,76 @@ enum Commands {
         /// Path to the persisted receipt JSON file.
         #[arg(long)]
         receipt_file: PathBuf,
+        /// Optional explicit RFC-3339 UTC timestamp.
+        #[arg(long)]
+        now: Option<DateTime<Utc>>,
+    },
+    /// Poll MondayV3 for actionable TradingMandate intents (Activating / SuspensionRequested / RetirementRequested).
+    PollV3 {
+        #[command(flatten)]
+        target: TargetArgs,
+        /// Directory where verified V3 receipts are atomically persisted BEFORE posting.
+        #[arg(long)]
+        receipt_dir: PathBuf,
+        /// Directory where compiled Ontology bundles are atomically materialized for host runners.
+        #[arg(long)]
+        bundle_dir: PathBuf,
+        /// JSON allowlist of host command templates (no shell interpolation).
+        #[arg(long)]
+        allowlist: PathBuf,
+        /// Stable executor identity recorded in `verifiedSource`.
+        #[arg(long, default_value = "gcp-v3-executor")]
+        executor_id: String,
+        /// Provider/node reference recorded in `ExecutionReceipt.providerRef`.
+        #[arg(long, default_value = "gcp-monday-control-plane")]
+        provider_ref: String,
+        /// Run a single poll cycle and exit.
+        #[arg(long, default_value_t = false)]
+        once: bool,
+        /// Poll interval in seconds when not using `--once`.
+        #[arg(long, default_value_t = 15)]
+        interval_secs: u64,
+        /// Optional maximum poll iterations before exiting.
+        #[arg(long)]
+        max_iterations: Option<u64>,
+        /// Explicitly allow live execution (default false: fail-closed on live mandates).
+        #[arg(long, default_value_t = false)]
+        allow_live: bool,
+        /// Validate intents without mutating host state or posting receipts.
+        #[arg(long, default_value_t = false)]
+        dry_run: bool,
+        /// Optional explicit RFC-3339 UTC timestamp.
+        #[arg(long)]
+        now: Option<DateTime<Utc>>,
+    },
+    /// Execute one explicit MondayV3 TradingMandate by ID.
+    ExecuteV3Mandate {
+        #[command(flatten)]
+        target: TargetArgs,
+        /// Live TradingMandate ID to fetch from `--foundry-url`.
+        #[arg(long)]
+        mandate_id: String,
+        /// Directory where verified V3 receipts are atomically persisted BEFORE posting.
+        #[arg(long)]
+        receipt_dir: PathBuf,
+        /// Directory where compiled Ontology bundles are atomically materialized for host runners.
+        #[arg(long)]
+        bundle_dir: PathBuf,
+        /// JSON allowlist of host command templates (no shell interpolation).
+        #[arg(long)]
+        allowlist: PathBuf,
+        /// Stable executor identity recorded in `verifiedSource`.
+        #[arg(long, default_value = "gcp-v3-executor")]
+        executor_id: String,
+        /// Provider/node reference recorded in `ExecutionReceipt.providerRef`.
+        #[arg(long, default_value = "gcp-monday-control-plane")]
+        provider_ref: String,
+        /// Explicitly allow live execution (default false: fail-closed on live mandates).
+        #[arg(long, default_value_t = false)]
+        allow_live: bool,
+        /// Validate intent without mutating host state or posting receipts.
+        #[arg(long, default_value_t = false)]
+        dry_run: bool,
         /// Optional explicit RFC-3339 UTC timestamp.
         #[arg(long)]
         now: Option<DateTime<Utc>>,
@@ -266,6 +337,120 @@ async fn run(cli: Cli) -> Result<serde_json::Value, SeamError> {
                 )
             })?;
             let report = replay_receipt_file(&receipt_file, &foundry, resolve_now(now)).await?;
+            Ok(serde_json::to_value(report)?)
+        }
+        Commands::PollV3 {
+            target,
+            receipt_dir,
+            bundle_dir,
+            allowlist,
+            executor_id,
+            provider_ref,
+            once,
+            interval_secs,
+            max_iterations,
+            allow_live,
+            dry_run,
+            now,
+        } => {
+            let mut v3_target = target.clone();
+            if v3_target.ontology.is_none() && env_nonempty("FOUNDRY_ONTOLOGY").is_none() {
+                v3_target.ontology = Some("MondayV3".to_string());
+            }
+            let allowlist = CommandAllowlist::load(&allowlist)?;
+            let mut iteration = 0_u64;
+            let mut reports = Vec::new();
+            loop {
+                iteration += 1;
+                // Re-read bearer token from --token-file every cycle so rotating JWTs never expire a daemon.
+                let foundry = build_target(&v3_target)?.ok_or_else(|| {
+                    SeamError::Validation(
+                        "poll-v3 requires --foundry-url (or FOUNDRY_URL)".to_string(),
+                    )
+                })?;
+                let client = FoundryHttpClient::new(foundry.clone())?;
+                match poll_v3_actionable_mandates(&client).await {
+                    Ok(intents) => {
+                        let current_now = resolve_now(now);
+                        let opts = V3ExecuteOptions {
+                            receipt_dir: receipt_dir.clone(),
+                            bundle_dir: bundle_dir.clone(),
+                            executor_id: executor_id.clone(),
+                            provider_ref: provider_ref.clone(),
+                            allowlist: allowlist.clone(),
+                            foundry: foundry.clone(),
+                            allow_live,
+                            dry_run,
+                            now: current_now,
+                        };
+                        for intent in &intents {
+                            match execute_v3_mandate(intent, &opts).await {
+                                Ok(report) => {
+                                    if !once {
+                                        if let Ok(line) = serde_json::to_string(&report) {
+                                            eprintln!("[monday-executor:v3] executed: {line}");
+                                        }
+                                    }
+                                    reports.push(report);
+                                }
+                                Err(err) if !once => {
+                                    eprintln!(
+                                        "[monday-executor:v3] mandate '{}' rejected/failed: {err}",
+                                        intent.mandate.mandate_id
+                                    );
+                                }
+                                Err(err) => return Err(err),
+                            }
+                        }
+                    }
+                    Err(err) if !once => {
+                        eprintln!("[monday-executor:v3] poll error: {err}");
+                    }
+                    Err(err) => return Err(err),
+                }
+                if once || max_iterations.is_some_and(|max| iteration >= max) {
+                    break;
+                }
+                tokio::time::sleep(Duration::from_secs(interval_secs.max(1))).await;
+            }
+            Ok(serde_json::to_value(reports)?)
+        }
+        Commands::ExecuteV3Mandate {
+            target,
+            mandate_id,
+            receipt_dir,
+            bundle_dir,
+            allowlist,
+            executor_id,
+            provider_ref,
+            allow_live,
+            dry_run,
+            now,
+        } => {
+            let mut v3_target = target.clone();
+            if v3_target.ontology.is_none() && env_nonempty("FOUNDRY_ONTOLOGY").is_none() {
+                v3_target.ontology = Some("MondayV3".to_string());
+            }
+            let foundry = build_target(&v3_target)?.ok_or_else(|| {
+                SeamError::Validation(
+                    "execute-v3-mandate requires --foundry-url (or FOUNDRY_URL)".to_string(),
+                )
+            })?;
+            let allowlist = CommandAllowlist::load(&allowlist)?;
+            let client = FoundryHttpClient::new(foundry.clone())?;
+            let intent = fetch_v3_mandate_intent(&client, &mandate_id).await?;
+            let opts = V3ExecuteOptions {
+                receipt_dir,
+                bundle_dir,
+                executor_id,
+                provider_ref,
+                allowlist,
+                foundry,
+                allow_live,
+                dry_run,
+                now: resolve_now(now),
+            };
+            let report = execute_v3_mandate(&intent, &opts).await?;
             Ok(serde_json::to_value(report)?)
         }
     }
