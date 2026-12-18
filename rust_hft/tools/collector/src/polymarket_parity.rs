@@ -574,7 +574,8 @@ fn metadata_contract(value: &Value) -> Result<Value> {
         }
     }
     let outcomes = normalized_array(market.get("outcomes"), "outcomes")?;
-    let token_ids = normalized_array(market.get("clobTokenIds"), "clobTokenIds")?;
+    let token_field = market_token_field(market);
+    let token_ids = normalized_array(market.get(token_field), token_field)?;
     for (label, values) in [("outcomes", &outcomes), ("token IDs", &token_ids)] {
         let strings = values
             .iter()
@@ -606,6 +607,12 @@ fn metadata_contract(value: &Value) -> Result<Value> {
         };
         raw.insert(field.to_owned(), normalized);
     }
+    if let Some(version) = market.get("version") {
+        raw.insert("version".to_owned(), version.clone());
+    }
+    if token_field == "positionIds" {
+        raw.insert("positionIds".to_owned(), Value::Array(token_ids));
+    }
     Ok(json!({
         "kind": "market_metadata",
         "market_id": market_id,
@@ -616,6 +623,18 @@ fn metadata_contract(value: &Value) -> Result<Value> {
         "retrieved_at": retrieved_at,
         "market": raw,
     }))
+}
+
+fn market_token_field(market: &Map<String, Value>) -> &'static str {
+    if market
+        .get("version")
+        .and_then(Value::as_str)
+        .is_some_and(|version| version.eq_ignore_ascii_case("v2"))
+    {
+        "positionIds"
+    } else {
+        "clobTokenIds"
+    }
 }
 
 fn metadata_parity_contract(contract: &Value) -> Result<Value> {
@@ -843,8 +862,22 @@ fn settlement_contract(value: &Value) -> Result<Value> {
     let raw_market_id = required_text(market, "id", "settlement market")?;
     let raw_condition_id = required_text(market, "conditionId", "settlement market")?;
     let outcomes = normalized_array(market.get("outcomes"), "outcomes")?;
-    let token_ids = normalized_array(market.get("clobTokenIds"), "clobTokenIds")?;
+    let token_field = market_token_field(market);
+    let token_ids = normalized_array(market.get(token_field), token_field)?;
     let end_epoch = market_end_epoch(value, &format!("settlement {market_id}"))?;
+
+    let mut settlement_market = Map::from_iter([
+        ("id".to_owned(), Value::String(raw_market_id.to_owned())),
+        (
+            "conditionId".to_owned(),
+            Value::String(raw_condition_id.to_owned()),
+        ),
+        ("outcomes".to_owned(), Value::Array(outcomes)),
+        (token_field.to_owned(), Value::Array(token_ids)),
+    ]);
+    if let Some(version) = market.get("version") {
+        settlement_market.insert("version".to_owned(), version.clone());
+    }
 
     // Provider responses contain polling-time fields such as updatedAt and
     // volume. Validate the complete raw row above, then compare only the
@@ -860,12 +893,7 @@ fn settlement_contract(value: &Value) -> Result<Value> {
         "resolved_up_won": resolved_up_won,
         "resolution_source": resolution_source,
         "market_end_epoch": end_epoch,
-        "market": {
-            "id": raw_market_id,
-            "conditionId": raw_condition_id,
-            "outcomes": outcomes,
-            "clobTokenIds": token_ids,
-        },
+        "market": Value::Object(settlement_market),
     }))
 }
 
@@ -915,12 +943,19 @@ fn settlement_metadata_context_mismatch_ids(
         let metadata_market = context["market"]
             .as_object()
             .expect("metadata contract requires a market object");
-        for field in ["outcomes", "clobTokenIds"] {
-            if normalized_array(settlement_market.get(field), field)?
-                != normalized_array(metadata_market.get(field), field)?
-            {
-                context_matches = false;
-            }
+        let settlement_token_field = market_token_field(settlement_market);
+        let metadata_token_field = market_token_field(metadata_market);
+        if normalized_array(settlement_market.get("outcomes"), "outcomes")?
+            != normalized_array(metadata_market.get("outcomes"), "outcomes")?
+            || normalized_array(
+                settlement_market.get(settlement_token_field),
+                settlement_token_field,
+            )? != normalized_array(
+                metadata_market.get(metadata_token_field),
+                metadata_token_field,
+            )?
+        {
+            context_matches = false;
         }
         if !context_matches {
             mismatches.push(market_id.clone());
@@ -952,7 +987,8 @@ fn trade_metadata_context_mismatch_ids(
             .as_object()
             .expect("metadata contract requires a market object");
         // Data API timestamps can reflect settlement; event-time admission is a research contract.
-        let tokens = normalized_array(metadata_market.get("clobTokenIds"), "clobTokenIds")?;
+        let token_field = market_token_field(metadata_market);
+        let tokens = normalized_array(metadata_market.get(token_field), token_field)?;
         let outcomes = normalized_array(metadata_market.get("outcomes"), "outcomes")?;
         let Some(outcome_index) = trade.get("outcome_index").and_then(Value::as_u64) else {
             mismatches.insert(market_id.to_owned());

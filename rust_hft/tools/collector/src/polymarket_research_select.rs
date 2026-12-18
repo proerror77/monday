@@ -3,7 +3,7 @@ use crate::polymarket_research_import::{
     with_validated_research_segments, ResearchSegmentValidationConfig,
     ResearchSegmentValidationReport,
 };
-use crate::polymarket_upload::validate_market_metadata;
+use crate::polymarket_upload::{market_token_field, validate_market_metadata};
 use anyhow::{anyhow, bail, Context, Result};
 use chrono::{DateTime, Duration, SecondsFormat, Utc};
 use rust_decimal::Decimal;
@@ -225,11 +225,18 @@ pub(crate) fn decimal_text(value: Option<&Value>, field: &str) -> Result<String>
 }
 
 pub(crate) fn json_strings(value: Option<&Value>, field: &str) -> Result<[String; 2]> {
-    let values: Vec<String> = serde_json::from_str(
-        value
-            .and_then(Value::as_str)
-            .ok_or_else(|| anyhow!("{field} must be a JSON string array"))?,
-    )?;
+    let values: Vec<String> = match value {
+        Some(Value::Array(items)) => items
+            .iter()
+            .map(|item| {
+                item.as_str()
+                    .map(str::to_owned)
+                    .ok_or_else(|| anyhow!("{field} must contain only strings"))
+            })
+            .collect::<Result<Vec<_>>>()?,
+        Some(Value::String(raw)) => serde_json::from_str(raw)?,
+        _ => bail!("{field} must be a JSON string array"),
+    };
     values
         .try_into()
         .map_err(|_| anyhow!("{field} must contain exactly two strings"))
@@ -426,7 +433,8 @@ fn metadata(
     let market = update["market"]
         .as_object()
         .expect("metadata validator checked market");
-    let tokens = json_strings(market.get("clobTokenIds"), "clobTokenIds")?;
+    let token_field = market_token_field(market);
+    let tokens = json_strings(market.get(token_field), token_field)?;
     let outcomes = json_strings(market.get("outcomes"), "outcomes")?;
     let up = semantic_index(&outcomes, true)?;
     let down = semantic_index(&outcomes, false)?;
@@ -862,5 +870,45 @@ mod tests {
             Err(error) => error,
         };
         assert!(error.to_string().contains("invalid retrieved_at"));
+    }
+
+    #[test]
+    fn metadata_selects_position_ids_for_gamma_v2_markets() {
+        let event_start = timestamp("2026-12-18T05:30:00Z", "start").unwrap();
+        let contract = contract("market-v2", "BTCUSDT", event_start);
+        let mut update = json!({
+            "market_id": "market-v2",
+            "condition_id": "0xcondition-v2",
+            "symbol": "BTCUSDT",
+            "market_window_secs": 300,
+            "retrieved_at": "2026-12-18T05:30:01Z",
+            "market": {
+                "id": "market-v2",
+                "conditionId": "0xcondition-v2",
+                "version": "v2",
+                "question": "Bitcoin Up or Down - 5 minutes",
+                "slug": "btc-updown-5m-v2",
+                "startDate": "2026-12-18T05:30:00Z",
+                "endDate": "2026-12-18T05:35:00Z",
+                "positionIds": ["market-v2-up", "market-v2-down"],
+                "clobTokenIds": ["legacy-up", "legacy-down"],
+                "outcomes": ["Up", "Down"],
+                "resolutionSource": "https://data.chain.link/streams/btc-usd",
+                "makerBaseFee": 1000,
+                "takerBaseFee": 1000
+            }
+        });
+        let selected = metadata(update.as_object_mut().unwrap(), &contract, 1)
+            .expect("v2 metadata must select positionIds");
+        assert_eq!(selected.tokens, ["market-v2-up", "market-v2-down"]);
+
+        // Also succeeds when clobTokenIds is completely absent on a v2 market.
+        update["market"].as_object_mut().unwrap().remove("clobTokenIds");
+        let selected_without_legacy = metadata(update.as_object_mut().unwrap(), &contract, 2)
+            .expect("v2 metadata must not require clobTokenIds");
+        assert_eq!(
+            selected_without_legacy.tokens,
+            ["market-v2-up", "market-v2-down"]
+        );
     }
 }

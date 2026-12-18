@@ -1,6 +1,7 @@
 //! In-memory bounded history of reference prices (Binance, Chainlink 60s TWAP, Pyth).
 
 use std::collections::{HashMap, VecDeque};
+use std::str::FromStr;
 use std::sync::Arc;
 
 use chrono::{DateTime, Utc};
@@ -77,7 +78,9 @@ pub struct ChainlinkTwapPrice {
     pub timestamp: i64,
     pub value: Decimal,
     pub full_accuracy_value: String,
-    pub window_s: u64,
+    pub window_seconds: u64,
+    #[serde(default)]
+    pub source: Option<String>,
 }
 
 pub type ReferencePriceRegistry =
@@ -89,10 +92,29 @@ pub fn new_reference_price_registry() -> ReferencePriceRegistry {
 }
 
 #[must_use]
+pub fn prefer_full_accuracy_decimal(value: Decimal, full_accuracy_value: Option<&str>) -> Decimal {
+    full_accuracy_value
+        .map(str::trim)
+        .filter(|raw| !raw.is_empty())
+        .and_then(|raw| Decimal::from_str(raw).ok())
+        .unwrap_or(value)
+}
+
+#[must_use]
 pub fn parse_chainlink_twap_price(payload: &Value) -> Option<ChainlinkTwapPrice> {
-    serde_json::from_value::<ChainlinkTwapPrice>(payload.clone())
-        .ok()
-        .filter(|price| price.window_s == CHAINLINK_TWAP_WINDOW_SECS)
+    let mut price = serde_json::from_value::<ChainlinkTwapPrice>(payload.clone()).ok()?;
+    if price.window_seconds != CHAINLINK_TWAP_WINDOW_SECS {
+        return None;
+    }
+    if price
+        .source
+        .as_deref()
+        .is_some_and(|source| !source.eq_ignore_ascii_case("chainlink"))
+    {
+        return None;
+    }
+    price.value = prefer_full_accuracy_decimal(price.value, Some(&price.full_accuracy_value));
+    Some(price)
 }
 
 #[must_use]
@@ -110,6 +132,29 @@ pub fn market_symbol_to_chainlink_symbol(symbol: &str) -> String {
     let normalized = normalize_reference_symbol(symbol);
     let base = normalized.strip_suffix("usdt").unwrap_or(&normalized);
     format!("{base}/usd")
+}
+
+#[must_use]
+pub fn market_symbol_to_polybolt_crypto_symbol(symbol: &str) -> String {
+    let normalized = normalize_reference_symbol(symbol);
+    let base = normalized
+        .strip_suffix("usdt")
+        .or_else(|| normalized.strip_suffix("/usd"))
+        .or_else(|| normalized.strip_suffix("usd"))
+        .unwrap_or(&normalized);
+    format!("{base}usd")
+}
+
+#[must_use]
+pub fn polybolt_crypto_symbol_to_chainlink_symbol(symbol: &str) -> String {
+    let normalized = normalize_reference_symbol(symbol);
+    if normalized.contains('/') {
+        return normalized;
+    }
+    if let Some(base) = normalized.strip_suffix("usd").filter(|base| !base.is_empty()) {
+        return format!("{base}/usd");
+    }
+    normalized
 }
 
 #[must_use]
