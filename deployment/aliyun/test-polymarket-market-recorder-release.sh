@@ -365,7 +365,22 @@ grep -Fq 'candidate matches current runtime; no distinct rollback target' \
   "$fixture/same-sha-preflight.out"
 [[ -z $(find "$fixture/opt/monday/releases/polymarket-market-recorder" -mindepth 1 -maxdepth 1 -print -quit) && ! -s $mutation_log ]]
 write_runner "$baseline_binary" "$baseline_source"
+# Verify controlled upgrade from the exact pre-PolyBolt parent-commit unit
+# (identical to the new unit template minus EnvironmentFile=...), while still
+# rejecting arbitrary unit drift and requiring EnvironmentFile= post-install.
+sed "s|/opt/monday/releases/polymarket-market-recorder/@POLYMARKET_MARKET_RECORDER_SHA256@/polymarket-market-recorder|$baseline_binary|" \
+  "$SERVICE" | grep -Fvxe 'EnvironmentFile=/etc/monday/polymarket-market-tape.env' >"$unit"
+chmod 0644 "$unit"
+run_deploy preflight "$archive" "$source_revision" "$image_digest"
+[[ ! -s $mutation_log ]]
+printf '# arbitrary drift\n' >>"$unit"
+run_deploy preflight "$archive" "$source_revision" "$image_digest" >/dev/null 2>&1 && exit 1
+sed "s|/opt/monday/releases/polymarket-market-recorder/@POLYMARKET_MARKET_RECORDER_SHA256@/polymarket-market-recorder|$baseline_binary|" \
+  "$SERVICE" | grep -Fvxe 'EnvironmentFile=/etc/monday/polymarket-market-tape.env' >"$unit"
+chmod 0644 "$unit"
+
 run_deploy install "$archive" "$source_revision" "$image_digest"
+grep -Fqx 'EnvironmentFile=/etc/monday/polymarket-market-tape.env' "$unit"
 baseline_release="$fixture/opt/monday/releases/polymarket-market-recorder/$baseline_sha"
 state_file="$fixture/opt/monday/state/polymarket-market-recorder-deploy.json"
 [[ -x $candidate_binary && ! -L $candidate_binary ]]
@@ -457,9 +472,14 @@ run_deploy preflight "$archive" "$source_revision" "$image_digest" \
   >"$fixture/inactive-config-group.out" 2>&1 && exit 1
 chgrp "$(id -g)" "$config"
 
+# Inactive pre-PolyBolt baseline unit also upgrades cleanly once the env file is provisioned.
+sed "s|/opt/monday/releases/polymarket-market-recorder/@POLYMARKET_MARKET_RECORDER_SHA256@/polymarket-market-recorder|$baseline_release_binary|" \
+  "$SERVICE" | grep -Fvxe 'EnvironmentFile=/etc/monday/polymarket-market-tape.env' >"$unit"
+chmod 0644 "$unit"
 run_deploy preflight "$archive" "$source_revision" "$image_digest"
 [[ ! -s $mutation_log && ! -s $output ]]
 run_deploy install "$archive" "$source_revision" "$image_digest"
+grep -Fqx 'EnvironmentFile=/etc/monday/polymarket-market-tape.env' "$unit"
 jq -e '.active == true and .substate == "running" and .enabled == "enabled" and .pid != "0"' "$state" >/dev/null
 pid=$(jq -r .pid "$state")
 [[ $(readlink -f "$fixture/proc/$pid/exe") == "$candidate_binary" ]]
