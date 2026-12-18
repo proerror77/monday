@@ -112,6 +112,10 @@ use crate::ring_buffer::{OhlcvBar, MINUTE_MS};
 use crate::GbdtWickError;
 
 pub const DEFAULT_CLOCK_INTERVAL_MICROS: u64 = 500_000;
+/// Default minimum spacing between two entry bids on the same symbol so dual-depth
+/// `{120, 200}bp` submissions clear `DefaultRiskManager`'s 100ms per-symbol cooldown
+/// without weakening any risk limit.
+pub const DEFAULT_ENTRY_COOLDOWN_STAGGER_MS: i64 = 150;
 const WARMUP_LAG_THRESHOLD_MS: i64 = 120_000;
 
 #[derive(Debug, Clone)]
@@ -247,15 +251,23 @@ struct PendingEmittedIntent {
     meta: SubmittedOrderMeta,
 }
 
+struct DeferredEntryBid {
+    release_at_ms: i64,
+    item: PendingEmittedIntent,
+}
+
 pub struct GbdtWickStrategy {
     name: String,
     target_venue: VenueId,
     clock_interval_micros: u64,
+    entry_cooldown_stagger_ms: i64,
     core: GbdtWickCore,
     symbol_lookup: FastSymbolLookup,
     symbol_steps: Vec<SymbolDecimalSteps>,
     checkpoint: Option<CheckpointWriter>,
     buffered_intents: VecDeque<PendingEmittedIntent>,
+    deferred_entry_bids: VecDeque<DeferredEntryBid>,
+    last_entry_emit_ms: Vec<Option<i64>>,
     current_batch_meta: Vec<BatchIntentMeta>,
     /// Strategy-private order classification `(sym_idx, EntryBid|TpSell|IocSell)` keyed by
     /// `client_order_id` (~36 active orders max). Authoritative order IDs, order metadata,
@@ -272,6 +284,9 @@ pub struct GbdtWickStrategy {
     /// and persisted-profit restarts (`core > ledger`) without distorting slot sizing or drawdowns.
     ledger_equity_offset: Option<Decimal>,
     last_known_now_ms: i64,
+    /// Monotonic local-receive / engine-clock timestamp (ms) aligned with `DefaultRiskManager`'s
+    /// cooldown clock domain, never contaminated by exchange-clock skew on trade/bar timestamps.
+    entry_cooldown_clock_ms: i64,
     in_warmup: bool,
 }
 
@@ -322,15 +337,24 @@ impl GbdtWickStrategy {
                 MicroToxicityGuard::new(tox_cfg.guard_config, prepared_tox, core.ring().symbols())?;
             core.attach_micro_toxicity(guard);
         }
+        let n_syms = core.config().symbols.len();
+        let entry_cooldown_stagger_ms = if core.config().dual_depth_routing.is_some() {
+            DEFAULT_ENTRY_COOLDOWN_STAGGER_MS
+        } else {
+            0
+        };
         Ok(Self {
             name: config.name,
             target_venue: config.target_venue,
             clock_interval_micros: config.clock_interval_micros.max(100_000),
+            entry_cooldown_stagger_ms,
             core,
             symbol_lookup,
             symbol_steps,
             checkpoint,
             buffered_intents: VecDeque::new(),
+            deferred_entry_bids: VecDeque::new(),
+            last_entry_emit_ms: vec![None; n_syms],
             current_batch_meta: Vec::with_capacity(36),
             strategy_order_kind: FastHashMap::default(),
             pending_cancels_by_client: FastHashSet::default(),
@@ -338,6 +362,7 @@ impl GbdtWickStrategy {
             last_swept_ledger_seq: None,
             ledger_equity_offset: None,
             last_known_now_ms: config.init_timestamp_ms,
+            entry_cooldown_clock_ms: config.init_timestamp_ms,
             in_warmup: false,
         })
     }
@@ -350,6 +375,26 @@ impl GbdtWickStrategy {
         if ts_ms > self.last_known_now_ms {
             self.last_known_now_ms = ts_ms;
         }
+    }
+
+    fn advance_cooldown_clock_ms(&mut self, ts_ms: i64) {
+        if ts_ms > self.entry_cooldown_clock_ms {
+            self.entry_cooldown_clock_ms = ts_ms;
+        }
+    }
+
+    fn event_local_receive_ms(event: &MarketEvent) -> Option<i64> {
+        let ts = match event {
+            MarketEvent::Bar(e) => e.timestamps.local_receive,
+            MarketEvent::Quote(e) => e.timestamps.local_receive,
+            MarketEvent::Snapshot(e) => e.timestamps.local_receive,
+            MarketEvent::Update(e) => e.timestamps.local_receive,
+            MarketEvent::Trade(e) => e.timestamps.local_receive,
+            MarketEvent::TickerMeta(e) => e.timestamps.local_receive,
+            MarketEvent::Liquidation(e) => e.timestamps.local_receive,
+            MarketEvent::Arbitrage(_) | MarketEvent::Disconnect { .. } => None,
+        }?;
+        Some((ts.as_micros() / 1_000) as i64)
     }
 
     pub fn core(&self) -> &GbdtWickCore {
@@ -381,6 +426,12 @@ impl GbdtWickStrategy {
 
     pub fn last_regime_snapshot(&self) -> Option<MarketRegimeSnapshot> {
         self.core.last_regime_snapshot()
+    }
+
+    /// Configure the minimum per-symbol spacing between consecutive entry bids (used to
+    /// stagger secondary `120bp` bids cleanly past any configured per-symbol risk cooldown).
+    pub fn set_entry_cooldown_stagger_ms(&mut self, stagger_ms: i64) {
+        self.entry_cooldown_stagger_ms = stagger_ms.max(0);
     }
 
     pub fn micro_toxicity_telemetry(&self) -> Option<MicroToxicityTelemetry> {
@@ -503,12 +554,16 @@ impl GbdtWickStrategy {
             self.last_swept_ledger_seq = Some(current_seq);
         }
         let buffered = &self.buffered_intents;
+        let deferred = &self.deferred_entry_bids;
         let pending_cancels = &mut self.pending_cancels_by_client;
         self.strategy_order_kind.retain(|cid, _| {
             let keep = ledger.is_client_order_open(cid)
                 || buffered
                     .iter()
-                    .any(|item| item.meta.client_order_id == *cid);
+                    .any(|item| item.meta.client_order_id == *cid)
+                || deferred
+                    .iter()
+                    .any(|entry| entry.item.meta.client_order_id == *cid);
             if !keep {
                 pending_cancels.remove(cid);
             }
@@ -625,6 +680,28 @@ impl GbdtWickStrategy {
         ledger: Option<&dyn LedgerReadView>,
         account: Option<&AccountView>,
     ) {
+        if let Some(pos) = self
+            .deferred_entry_bids
+            .iter()
+            .position(|entry| entry.item.meta.client_order_id == client_order_id)
+        {
+            let removed = self
+                .deferred_entry_bids
+                .remove(pos)
+                .expect("checked index")
+                .item;
+            self.strategy_order_kind
+                .remove(&removed.meta.client_order_id);
+            self.pending_cancels_by_client
+                .remove(&removed.meta.client_order_id);
+            let actions = self.core.on_order_canceled(
+                removed.meta.sym_idx,
+                &removed.meta.client_order_id,
+                self.last_known_now_ms,
+            );
+            self.translate_actions(actions, out, ledger, account);
+            return;
+        }
         if let Some(pos) = self
             .buffered_intents
             .iter()
@@ -845,19 +922,43 @@ impl GbdtWickStrategy {
             .map(|entry| &entry.meta)
     }
 
+    fn has_ready_deferred_entry_bids(&self) -> bool {
+        self.deferred_entry_bids
+            .iter()
+            .any(|entry| entry.release_at_ms <= self.entry_cooldown_clock_ms)
+    }
+
     fn finalize_batch(&mut self, batch: Vec<PendingEmittedIntent>) -> Vec<OrderIntent> {
         self.current_batch_meta.clear();
         self.flush_state_if_dirty();
-        if self.buffered_intents.is_empty() && batch.is_empty() {
+        let has_ready_deferred = self.has_ready_deferred_entry_bids();
+        if self.buffered_intents.is_empty() && batch.is_empty() && !has_ready_deferred {
             return Vec::new();
         }
-        let total = self.buffered_intents.len() + batch.len();
+        let mut ready_deferred = Vec::new();
+        if has_ready_deferred {
+            let mut remaining = VecDeque::with_capacity(self.deferred_entry_bids.len());
+            while let Some(entry) = self.deferred_entry_bids.pop_front() {
+                if entry.release_at_ms <= self.entry_cooldown_clock_ms {
+                    ready_deferred.push(entry.item);
+                } else {
+                    remaining.push_back(entry);
+                }
+            }
+            self.deferred_entry_bids = remaining;
+        }
+
+        let total = ready_deferred.len() + self.buffered_intents.len() + batch.len();
         let mut intents = Vec::with_capacity(total);
         let entry_allowed = self
             .checkpoint
             .as_ref()
             .is_none_or(CheckpointWriter::healthy);
-        for item in self.buffered_intents.drain(..).chain(batch) {
+        for item in ready_deferred
+            .into_iter()
+            .chain(self.buffered_intents.drain(..))
+            .chain(batch)
+        {
             // A known storage failure suppresses new exposure only. Revoke
             // the local proposal as if the engine had rejected it before send.
             if !entry_allowed && item.meta.kind == TrackedOrderKind::EntryBid {
@@ -867,6 +968,27 @@ impl GbdtWickStrategy {
                 self.strategy_order_kind.remove(cid);
                 self.pending_cancels_by_client.remove(cid);
                 continue;
+            }
+            if item.meta.kind == TrackedOrderKind::EntryBid && self.entry_cooldown_stagger_ms > 0 {
+                let cooldown_now_ms = self.entry_cooldown_clock_ms;
+                if let Some(prev_ms) = self
+                    .last_entry_emit_ms
+                    .get(item.meta.sym_idx)
+                    .copied()
+                    .flatten()
+                {
+                    let earliest_ms = prev_ms.saturating_add(self.entry_cooldown_stagger_ms);
+                    if cooldown_now_ms < earliest_ms {
+                        self.deferred_entry_bids.push_back(DeferredEntryBid {
+                            release_at_ms: earliest_ms,
+                            item,
+                        });
+                        continue;
+                    }
+                }
+                if let Some(slot) = self.last_entry_emit_ms.get_mut(item.meta.sym_idx) {
+                    *slot = Some(cooldown_now_ms);
+                }
             }
             self.current_batch_meta.push(BatchIntentMeta {
                 symbol: item.intent.symbol.clone(),
@@ -1009,6 +1131,9 @@ impl GbdtWickStrategy {
                 }
             }
             return Vec::new();
+        }
+        if let Some(recv_ms) = Self::event_local_receive_ms(event) {
+            self.advance_cooldown_clock_ms(recv_ms);
         }
         if let Some(view) = ledger {
             self.capture_ledger_equity_baseline(view);
@@ -1371,6 +1496,26 @@ impl GbdtWickStrategy {
         }
         self.buffered_intents = retained;
 
+        let mut retained_deferred = VecDeque::with_capacity(self.deferred_entry_bids.len());
+        while let Some(entry) = self.deferred_entry_bids.pop_front() {
+            let matches_scope = target_sym_idx.is_none_or(|idx| idx == entry.item.meta.sym_idx);
+            if matches_scope {
+                dropped_buffered += 1;
+                self.strategy_order_kind
+                    .remove(&entry.item.meta.client_order_id);
+                self.pending_cancels_by_client
+                    .remove(&entry.item.meta.client_order_id);
+                let _ = self.core.on_order_canceled(
+                    entry.item.meta.sym_idx,
+                    &entry.item.meta.client_order_id,
+                    self.last_known_now_ms,
+                );
+            } else {
+                retained_deferred.push_back(entry);
+            }
+        }
+        self.deferred_entry_bids = retained_deferred;
+
         let mut queued_cancels = 0usize;
         let mut pending_pre_ack_cancels = 0usize;
         for (client_order_id, &(sym_idx, kind)) in &self.strategy_order_kind {
@@ -1422,6 +1567,7 @@ impl GbdtWickStrategy {
         }
         let now_ms = (timestamp / 1000) as i64;
         self.advance_clock_ms(now_ms);
+        self.advance_cooldown_clock_ms(now_ms);
         let mut emitted = Vec::new();
         if !self.in_warmup {
             if let Some(committed_close_ms) = self.core.ring_mut().flush_if_grace_elapsed(now_ms) {
@@ -3755,5 +3901,143 @@ mod tests {
         assert!((next_snap.market_long_liq_60s_usd - 14_000_000.0).abs() < 1e-6);
         assert!((next_snap.max_symbol_long_liq_60s_usd - 9_000_000.0).abs() < 1e-6);
         assert!(next_snap.cond_dual_liq_60s);
+    }
+
+    #[test]
+    fn dual_depth_deferred_bids_release_on_clock_and_cancel_locally_on_sibling_fill_or_disconnect()
+    {
+        let base_open_ms: i64 = 1_797_000_000_000 - (1_797_000_000_000 % MINUTE_MS);
+        let init_ms = base_open_ms + (WARMUP_BARS_REQUIRED as i64 + 1) * MINUTE_MS;
+        let precisions: Vec<SymbolPrecision> = ESTABLISHED_ALL_36
+            .iter()
+            .map(|sym| SymbolPrecision {
+                symbol: (*sym).to_string(),
+                tick_size: 0.01,
+                qty_step: 0.01,
+                min_order_qty: 0.01,
+                min_notional_value: 5.0,
+            })
+            .collect();
+        let mut core_cfg = GbdtWickConfig::strategy_b_v2_default(precisions, 1_000.0);
+        core_cfg.dual_depth_routing = Some(crate::config::DualDepthRoutingPolicy::p2_all_regimes());
+        let mut ensemble = test_ensemble(2.0);
+        ensemble.rolling_seed_scores_120 = Some(vec![0.52; 25]);
+        let mut strat = GbdtWickStrategy::new(GbdtWickStrategyConfig {
+            name: "strategy-b-v2-dual-stagger".to_string(),
+            core_config: core_cfg,
+            ensemble,
+            target_venue: VenueId::BYBIT_LINEAR,
+            clock_interval_micros: DEFAULT_CLOCK_INTERVAL_MICROS,
+            state_path: None,
+            init_timestamp_ms: init_ms,
+            micro_toxicity: None,
+        })
+        .expect("dual-depth strategy");
+        strat.set_entry_cooldown_stagger_ms(150);
+
+        let mut ledger = TestLedger::with_cash(Decimal::from(1_000));
+        for sym in ESTABLISHED_ALL_36 {
+            let q = make_quote(sym, Decimal::new(9995, 2), Decimal::new(10005, 2), init_ms);
+            assert!(strat
+                .on_market_event_with_context(&q, &ledger.context())
+                .is_empty());
+        }
+        for step in 0..WARMUP_BARS_REQUIRED {
+            let open_ms = base_open_ms + (step as i64) * MINUTE_MS;
+            for sym in ESTABLISHED_ALL_36 {
+                let bar = make_bar(sym, open_ms, None);
+                assert!(strat
+                    .on_market_event_with_context(&bar, &ledger.context())
+                    .is_empty());
+            }
+        }
+
+        // 1. Live bar close emits 36 primary 200bp bids immediately and defers 36 secondary 120bp bids.
+        let live_open_ms = base_open_ms + (WARMUP_BARS_REQUIRED as i64) * MINUTE_MS;
+        let live_close_ms = live_open_ms + MINUTE_MS;
+        let recv_ms = live_close_ms + 500;
+        let mut emitted = Vec::new();
+        for sym in ESTABLISHED_ALL_36 {
+            let bar = make_bar(sym, live_open_ms, Some(recv_ms));
+            emitted.extend(strat.on_market_event_with_context(&bar, &ledger.context()));
+        }
+        assert_eq!(emitted.len(), ESTABLISHED_ALL_36.len());
+        assert!(emitted
+            .iter()
+            .all(|intent| intent.price == Some(Price(Decimal::from(98)))));
+        assert_eq!(strat.deferred_entry_bids.len(), ESTABLISHED_ALL_36.len());
+
+        // Bind BTC primary 200bp bid and fill it BEFORE the 150ms stagger elapses:
+        // BTC's deferred 120bp sibling must be dropped locally (never emitted on clock!).
+        let btc_idx = emitted
+            .iter()
+            .position(|intent| intent.symbol.as_str() == "BTCUSDT")
+            .expect("BTC primary 200bp bid");
+        let btc_primary = emitted[btc_idx].clone();
+        let btc_cid = strat.current_batch_meta[btc_idx]
+            .meta
+            .client_order_id
+            .clone();
+        let btc_oid = OrderId("oid-btc-200".to_string());
+        ledger.bind_order_new(
+            &mut strat,
+            btc_oid.clone(),
+            btc_cid,
+            &btc_primary,
+            recv_ms + 10,
+        );
+        ledger.deliver_fill(
+            &mut strat,
+            &btc_oid,
+            Decimal::from(98),
+            btc_primary.quantity.0,
+            recv_ms + 20,
+            "fill-btc-200",
+        );
+        assert_eq!(
+            strat.deferred_entry_bids.len(),
+            ESTABLISHED_ALL_36.len() - 1,
+            "BTC deferred 120bp sibling must be canceled locally on primary fill"
+        );
+
+        // 2. Symbol-scoped Disconnect on ETH drops ETH's deferred 120bp bid locally too.
+        let disc_eth = MarketEvent::Disconnect {
+            reason: "eth feed gap".to_string(),
+            source_venue: Some(VenueId::BYBIT_LINEAR),
+            symbol: Some(Symbol::new("ETHUSDT")),
+            connection_started_at: None,
+        };
+        assert!(strat
+            .on_market_event_with_context(&disc_eth, &ledger.context())
+            .is_empty());
+        assert_eq!(
+            strat.deferred_entry_bids.len(),
+            ESTABLISHED_ALL_36.len() - 2
+        );
+
+        // 3. Premature clock (+100ms < 150ms stagger) releases only BTC's TP sell (0 deferred 120bp bids).
+        let early_clock = strat.on_clock_with_ledger(((recv_ms + 100) as u64) * 1_000, &ledger);
+        assert!(
+            early_clock.iter().all(|intent| intent.side == Side::Sell),
+            "no deferred 120bp entry bids may release before stagger elapses"
+        );
+        assert!(
+            early_clock
+                .iter()
+                .any(|intent| intent.symbol.as_str() == "BTCUSDT" && intent.side == Side::Sell),
+            "filling BTC primary 200bp bid must emit TP sell"
+        );
+
+        // 4. Staggered clock (+200ms >= 150ms) releases ONLY the 34 remaining 120bp bids
+        //    (neither BTC nor ETH is emitted).
+        let released = strat.on_clock_with_ledger(((recv_ms + 200) as u64) * 1_000, &ledger);
+        assert_eq!(released.len(), ESTABLISHED_ALL_36.len() - 2);
+        assert!(released
+            .iter()
+            .all(|intent| intent.price == Some(Price(Decimal::new(9880, 2)))));
+        assert!(released.iter().all(
+            |intent| intent.symbol.as_str() != "BTCUSDT" && intent.symbol.as_str() != "ETHUSDT"
+        ));
+        assert!(strat.deferred_entry_bids.is_empty());
     }
 }

@@ -3920,3 +3920,320 @@ async fn gbdt_wick_factory_propagates_r31_p6_dual_depth_routing_and_fails_closed
         25
     );
 }
+
+#[tokio::test]
+async fn gbdt_wick_dual_depth_p6_passes_full_risk_stack_under_default_and_enhanced_cooldowns() {
+    let symbols: Vec<Symbol> = ESTABLISHED_ALL_36.iter().map(Symbol::new).collect();
+    let p6_cfg = runtime::GbdtWickDualDepthRoutingConfig {
+        secondary_depth_bps: 120.0,
+        allow_secondary_in_isolated: false,
+        allow_secondary_in_partial_sync: false,
+        allow_secondary_in_broad_sync: true,
+    };
+    let mut dual_ens = make_test_ensemble(2.0);
+    dual_ens.rolling_seed_scores_120 = Some(vec![0.52; 25]);
+
+    for (case_name, enhanced_risk, strategy_override_ms, clock_step_us) in [
+        ("default_100ms_cooldown", None, None, 500_000_u64),
+        (
+            "enhanced_200ms_cooldown",
+            Some(EnhancedRiskSettings {
+                max_position_per_symbol: Decimal::from(100_000),
+                max_order_notional: Decimal::from(500),
+                max_orders_per_minute: 1_000,
+                max_orders_per_hour: 10_000,
+                market_data_staleness_us: 60_000_000,
+                starting_balance: Some(Decimal::from(1_000)),
+                max_concurrent_positions: Some(4),
+                max_pending_order_notional: Some(Decimal::from(18_000)),
+                symbol_order_cooldown_ms: 200,
+                ..Default::default()
+            }),
+            Some(200_u64),
+            500_000_u64,
+        ),
+    ] {
+        let now_ms = (hft_core::now_micros() / 1_000) as i64;
+        let live_close_ms: i64 = ((now_ms / MINUTE_MS) + 1) * MINUTE_MS;
+        let init_ms = live_close_ms - 60_000;
+        let strat_name = format!("strategy-b-v2-p6-{case_name}");
+
+        let mut strategy_overrides = HashMap::new();
+        if let Some(cd_ms) = strategy_override_ms {
+            strategy_overrides.insert(
+                strat_name.clone(),
+                runtime::StrategyRiskOverride {
+                    max_position: Some(Decimal::from(100_000)),
+                    max_notional: Some(Decimal::from(1_000)),
+                    max_orders_per_second: Some(500),
+                    order_cooldown_ms: Some(cd_ms),
+                    staleness_threshold_us: Some(60_000_000),
+                    max_daily_loss: Some(Decimal::from(50)),
+                    aggressive_mode: Some(false),
+                    enhanced_overrides: None,
+                },
+            );
+        }
+
+        let risk_cfg = RiskConfig {
+            risk_type: if enhanced_risk.is_some() {
+                "Enhanced".to_string()
+            } else {
+                "Default".to_string()
+            },
+            global_position_limit: Decimal::from(100_000),
+            global_notional_limit: Decimal::from(1_000),
+            max_daily_trades: 10_000,
+            max_orders_per_second: 500,
+            staleness_threshold_us: 60_000_000,
+            max_daily_loss: Decimal::from(50),
+            max_drawdown_pct: 15.0,
+            starting_balance: Some(Decimal::from(1_000)),
+            max_concurrent_positions: Some(4),
+            max_pending_order_notional: Some(Decimal::from(18_000)),
+            enhanced: enhanced_risk,
+            strategy_overrides,
+            ..Default::default()
+        };
+
+        let sys_cfg = SystemConfig {
+            engine: SystemEngineConfig {
+                queue_capacity: 1024,
+                intent_max_latency_us: 60_000_000,
+                intent_max_slippage_bps: Some(250),
+                intent_max_order_notional: Some(Decimal::from(500)),
+                intent_max_order_quantity: Some(Decimal::from(100_000)),
+                ..Default::default()
+            },
+            venues: Vec::new(),
+            strategies: vec![RuntimeStrategyConfig {
+                name: strat_name.clone(),
+                strategy_type: StrategyType::GbdtWick,
+                symbols: symbols.clone(),
+                params: StrategyParams::GbdtWick {
+                    ensemble: Box::new(dual_ens.clone()),
+                    precisions: test_precisions(),
+                    initial_equity_usd: 1_000.0,
+                    target_venue: VenueId::BYBIT_LINEAR,
+                    clock_interval_micros: Some(clock_step_us),
+                    state_path: None,
+                    init_timestamp_ms: init_ms,
+                    micro_toxicity: None,
+                    regime_sizing: Some(runtime::GbdtWickRegimeSizingConfig {
+                        isolated_mult: 0.25,
+                        partial_sync_mult: 0.50,
+                        broad_sync_mult: 1.00,
+                    }),
+                    dual_depth_routing: Some(p6_cfg),
+                },
+                risk_limits: StrategyRiskLimits {
+                    max_notional: Decimal::from(1_000),
+                    max_position: Decimal::from(100_000),
+                    daily_loss_limit: Decimal::from(50),
+                    cooldown_ms: strategy_override_ms.unwrap_or(100),
+                },
+            }],
+            risk: risk_cfg.clone(),
+            quotes_only: false,
+            router: None,
+            infra: None,
+            strategy_accounts: HashMap::from([(
+                strat_name.clone(),
+                "paper-bybit-linear".to_string(),
+            )]),
+            portfolios: Vec::new(),
+        };
+
+        // Build through real SystemBuilder so effective per-symbol cooldown stagger and full
+        // RiskManagerFactory stack (DefaultRiskManager / EnhancedRiskManager + decorators) are wired.
+        let built_rt = SystemBuilder::new(sys_cfg.clone())
+            .register_strategies_from_config_strict()
+            .expect("register P6 strategy")
+            .build();
+        let venue_specs = HashMap::from([(
+            VenueId::BYBIT_LINEAR,
+            ports::VenueSpec {
+                name: VenueId::BYBIT_LINEAR.as_str().into(),
+                tick_size: Price(Decimal::new(1, 2)),
+                lot_size: Quantity(Decimal::new(1, 3)),
+                min_qty: Quantity(Decimal::new(1, 3)),
+                max_quantity: None,
+                min_notional: Decimal::from(5),
+                maker_fee_bps: Some(Decimal::from(2)),
+                taker_fee_bps: Some(Decimal::new(55, 1)),
+                rate_limit: None,
+            },
+        )]);
+
+        let mut eng = built_rt.engine.lock().await;
+        eng.set_strategy_venue_mapping(HashMap::from([(
+            strat_name.clone(),
+            VenueId::BYBIT_LINEAR,
+        )]));
+        eng.set_venue_specs(venue_specs);
+
+        let close_ts_us = hft_core::now_micros();
+        let seed_ts_us = close_ts_us.saturating_sub(1_000_000);
+        let seed_snaps: Vec<MarketEvent> = ESTABLISHED_ALL_36
+            .iter()
+            .map(|sym| {
+                MarketEvent::Snapshot(MarketSnapshot {
+                    symbol: Symbol::new(*sym),
+                    timestamp: seed_ts_us,
+                    sequence: 1,
+                    bids: vec![BookLevel::new_unchecked(99.95, 100.0)],
+                    asks: vec![BookLevel::new_unchecked(100.05, 100.0)],
+                    source_venue: Some(VenueId::BYBIT_LINEAR),
+                    timestamps: hft_core::MarketDataTimestamps {
+                        exchange_event: Some(hft_core::ExchangeEventTimestamp::new(seed_ts_us)),
+                        exchange_trade: None,
+                        exchange_publish: Some(hft_core::ExchangeEventTimestamp::new(seed_ts_us)),
+                        local_receive: Some(hft_core::LocalReceiveTimestamp::new(seed_ts_us)),
+                    },
+                    provider_identity: None,
+                    is_synthetic: false,
+                })
+            })
+            .collect();
+        eng.step_wire_packet_deterministic(seed_ts_us, seed_snaps, |_| Vec::new())
+            .expect("seed snaps");
+
+        let start_open_ms = live_close_ms - (WARMUP_BARS_REQUIRED as i64) * MINUTE_MS;
+        for m in 0..(WARMUP_BARS_REQUIRED - 1) {
+            let open_ms = start_open_ms + (m as i64) * MINUTE_MS;
+            let close_ms = open_ms + MINUTE_MS;
+            let bars: Vec<MarketEvent> = ESTABLISHED_ALL_36
+                .iter()
+                .map(|sym| {
+                    MarketEvent::Bar(AggregatedBar {
+                        symbol: Symbol::new(*sym),
+                        interval_ms: MINUTE_MS as u64,
+                        open_time: (open_ms as u64) * 1_000,
+                        close_time: (close_ms as u64) * 1_000,
+                        open: Price(Decimal::from(100)),
+                        high: Price(Decimal::new(1005, 1)),
+                        low: Price(Decimal::new(995, 1)),
+                        close: Price(Decimal::from(100)),
+                        volume: Quantity(Decimal::from(50)),
+                        quote_volume: Some(Decimal::from(5_000)),
+                        trade_count: 10,
+                        source_venue: Some(VenueId::BYBIT_LINEAR),
+                        timestamps: Default::default(),
+                    })
+                })
+                .collect();
+            eng.step_wire_packet_deterministic(seed_ts_us, bars, |_| Vec::new())
+                .expect("warmup bars");
+        }
+
+        // 1. BroadSync bar close: all 36 primary 200bp bids clear the full risk stack.
+        let bar_close_us = (live_close_ms as u64) * 1_000;
+        let live_open_us = ((live_close_ms - MINUTE_MS) as u64) * 1_000;
+        let live_bars: Vec<MarketEvent> = ESTABLISHED_ALL_36
+            .iter()
+            .map(|sym| {
+                MarketEvent::Bar(AggregatedBar {
+                    symbol: Symbol::new(*sym),
+                    interval_ms: MINUTE_MS as u64,
+                    open_time: live_open_us,
+                    close_time: bar_close_us,
+                    open: Price(Decimal::from(100)),
+                    high: Price(Decimal::from(100)),
+                    low: Price(Decimal::new(9930, 2)),
+                    close: Price(Decimal::new(9930, 2)),
+                    volume: Quantity(Decimal::from(50)),
+                    quote_volume: Some(Decimal::from(4_965)),
+                    trade_count: 10,
+                    source_venue: Some(VenueId::BYBIT_LINEAR),
+                    timestamps: hft_core::MarketDataTimestamps {
+                        exchange_event: Some(hft_core::ExchangeEventTimestamp::new(bar_close_us)),
+                        exchange_trade: None,
+                        exchange_publish: Some(hft_core::ExchangeEventTimestamp::new(bar_close_us)),
+                        local_receive: Some(hft_core::LocalReceiveTimestamp::new(close_ts_us)),
+                    },
+                })
+            })
+            .collect();
+        let close_out = eng
+            .step_wire_packet_deterministic(close_ts_us, live_bars, |_| Vec::new())
+            .expect("live BroadSync close");
+        assert_eq!(
+            close_out.submitted_intents.len(),
+            ESTABLISHED_ALL_36.len(),
+            "{case_name}: bar_close must admit all 36 primary 200bp bids through full risk stack"
+        );
+        assert!(
+            close_out
+                .submitted_intents
+                .iter()
+                .all(|env| env.intent.price == Some(Price(Decimal::from(98)))),
+            "{case_name}: primary batch must be 200bp bids ($98.00)"
+        );
+
+        // 2. Premature local-receive tick (+20ms < 100ms/200ms cooldown) must keep all 36
+        //    secondary 120bp bids deferred (even if an exchange trade timestamp is skewed ahead).
+        let early_ts_us = close_ts_us + 20_000;
+        let early_skewed_trade = MarketEvent::Trade(ports::Trade {
+            symbol: Symbol::new("BTCUSDT"),
+            price: Price(Decimal::new(9930, 2)),
+            quantity: Quantity(Decimal::from(1)),
+            side: Side::Buy,
+            timestamp: close_ts_us + 400_000, // +400ms exchange clock skew must NOT trigger early release
+            trade_id: "skew-1".to_string(),
+            source_venue: Some(VenueId::BYBIT_LINEAR),
+            aggregate: None,
+            timestamps: hft_core::MarketDataTimestamps {
+                exchange_event: Some(hft_core::ExchangeEventTimestamp::new(close_ts_us + 400_000)),
+                exchange_trade: None,
+                exchange_publish: Some(hft_core::ExchangeEventTimestamp::new(
+                    close_ts_us + 400_000,
+                )),
+                local_receive: Some(hft_core::LocalReceiveTimestamp::new(early_ts_us)),
+            },
+        });
+        let early_out = eng
+            .step_wire_packet_deterministic(early_ts_us, vec![early_skewed_trade], |_| Vec::new())
+            .expect("early skewed trade");
+        assert!(
+            early_out.submitted_intents.is_empty(),
+            "{case_name}: secondary 120bp bids must stay deferred at +20ms local_receive even under exchange clock skew"
+        );
+
+        // 3. Real wall-clock wait past per-symbol cooldown (100ms default / 200ms enhanced + 50ms
+        //    margin): all 36 secondary 120bp bids release cleanly through the FULL production
+        //    SystemRiskClock risk stack (72 total dual-depth bids admitted).
+        tokio::time::sleep(Duration::from_millis(280)).await;
+        let release_ts_us = hft_core::now_micros().max(close_ts_us + 280_000);
+        let release_trade = MarketEvent::Trade(ports::Trade {
+            symbol: Symbol::new("BTCUSDT"),
+            price: Price(Decimal::new(9930, 2)),
+            quantity: Quantity(Decimal::from(1)),
+            side: Side::Buy,
+            timestamp: release_ts_us,
+            trade_id: "release-1".to_string(),
+            source_venue: Some(VenueId::BYBIT_LINEAR),
+            aggregate: None,
+            timestamps: hft_core::MarketDataTimestamps {
+                exchange_event: Some(hft_core::ExchangeEventTimestamp::new(release_ts_us)),
+                exchange_trade: None,
+                exchange_publish: Some(hft_core::ExchangeEventTimestamp::new(release_ts_us)),
+                local_receive: Some(hft_core::LocalReceiveTimestamp::new(release_ts_us)),
+            },
+        });
+        let clock_out = eng
+            .step_wire_packet_deterministic(release_ts_us, vec![release_trade], |_| Vec::new())
+            .expect("staggered release");
+        assert_eq!(
+            clock_out.submitted_intents.len(),
+            ESTABLISHED_ALL_36.len(),
+            "{case_name}: staggered release must admit all 36 secondary 120bp bids past per-symbol cooldown"
+        );
+        assert!(
+            clock_out
+                .submitted_intents
+                .iter()
+                .all(|env| env.intent.price == Some(Price(Decimal::new(9880, 2)))),
+            "{case_name}: staggered batch must be 120bp bids ($98.80)"
+        );
+    }
+}
