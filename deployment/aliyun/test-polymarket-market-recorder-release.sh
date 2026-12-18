@@ -169,10 +169,10 @@ cp "$CONFIG" "$config"
 chmod 0640 "$config"
 write_valid_env() {
   cat >"$env_file" <<'ENV_FIXTURE'
-POLYMARKET_API_KEY=fixture-clob-key
-POLYMARKET_API_SECRET=fixture-clob-secret
-POLYMARKET_API_PASSPHRASE=fixture-clob-passphrase
-POLYMARKET_CHAINLINK_API_KEY=11111111-2222-3333-4444-555555555555
+POLYMARKET_API_KEY=example_clob_key
+POLYMARKET_API_SECRET=example_clob_secret
+POLYMARKET_API_PASSPHRASE=example_clob_passphrase
+POLYMARKET_CHAINLINK_API_KEY=example_chainlink_key
 ENV_FIXTURE
   chmod 0640 "$env_file"
 }
@@ -448,16 +448,6 @@ run_deploy preflight "$archive" "$source_revision" "$image_digest" \
   >"$fixture/inactive-config-drift.out" 2>&1 && exit 1
 cp "$CONFIG" "$config"
 chmod 0640 "$config"
-write_valid_env() {
-  cat >"$env_file" <<'ENV_FIXTURE'
-POLYMARKET_API_KEY=fixture-clob-key
-POLYMARKET_API_SECRET=fixture-clob-secret
-POLYMARKET_API_PASSPHRASE=fixture-clob-passphrase
-POLYMARKET_CHAINLINK_API_KEY=11111111-2222-3333-4444-555555555555
-ENV_FIXTURE
-  chmod 0640 "$env_file"
-}
-write_valid_env
 
 wrong_config_gid=$(id -G | tr ' ' '\n' | awk -v expected="$(id -g)" \
   '$0 != expected {print; exit}')
