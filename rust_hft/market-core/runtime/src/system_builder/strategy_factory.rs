@@ -21,18 +21,43 @@ impl From<StrategyFactoryError> for HftError {
     }
 }
 
-pub fn create_strategy_instances_from_config(
+pub(super) fn create_strategy_instances_from_config_with_risk(
     config: &RuntimeStrategyConfig,
+    risk_config: Option<&super::RiskConfig>,
 ) -> HftResult<Vec<Box<dyn StrategyTrait>>> {
     match config.strategy_type {
         StrategyType::Formula | StrategyType::FrozenModel => create_formula_strategies(config),
         StrategyType::ProbabilityReversal => create_probability_reversal(config),
-        StrategyType::GbdtWick => create_gbdt_wick_strategy(config),
+        StrategyType::GbdtWick => create_gbdt_wick_strategy(config, risk_config),
     }
+}
+
+#[cfg(feature = "strategy-gbdt-wick")]
+fn effective_gbdt_symbol_cooldown_ms(
+    risk_config: Option<&super::RiskConfig>,
+    strategy_config: &RuntimeStrategyConfig,
+) -> i64 {
+    // DefaultRiskManager in risk_manager_factory.rs defaults to 100ms per-symbol cooldown when
+    // `enhanced` is absent, so always enforce at least 100ms as the base floor.
+    let mut cooldown_ms = 100_u64.max(strategy_config.risk_limits.cooldown_ms);
+    if let Some(risk) = risk_config {
+        if let Some(enhanced) = risk.enhanced.as_ref() {
+            cooldown_ms = cooldown_ms.max(enhanced.symbol_order_cooldown_ms);
+        }
+        if let Some(override_cfg) = risk.strategy_overrides.get(&strategy_config.name) {
+            if let Some(override_ms) = override_cfg.order_cooldown_ms {
+                cooldown_ms = cooldown_ms.max(override_ms);
+            }
+        }
+    }
+    i64::try_from(cooldown_ms)
+        .unwrap_or(1_000)
+        .saturating_add(50)
 }
 
 fn create_gbdt_wick_strategy(
     config: &RuntimeStrategyConfig,
+    risk_config: Option<&super::RiskConfig>,
 ) -> HftResult<Vec<Box<dyn StrategyTrait>>> {
     #[cfg(feature = "strategy-gbdt-wick")]
     {
@@ -46,6 +71,7 @@ fn create_gbdt_wick_strategy(
             init_timestamp_ms,
             micro_toxicity,
             regime_sizing,
+            dual_depth_routing,
         } = &config.params
         else {
             return Err(
@@ -86,12 +112,20 @@ fn create_gbdt_wick_strategy(
                 partial_sync_mult: cfg.partial_sync_mult,
                 broad_sync_mult: cfg.broad_sync_mult,
             });
+        core_config.dual_depth_routing =
+            dual_depth_routing.map(|cfg| strategy_gbdt_wick::config::DualDepthRoutingPolicy {
+                secondary_depth_bps: cfg.secondary_depth_bps,
+                allow_secondary_in_isolated: cfg.allow_secondary_in_isolated,
+                allow_secondary_in_partial_sync: cfg.allow_secondary_in_partial_sync,
+                allow_secondary_in_broad_sync: cfg.allow_secondary_in_broad_sync,
+            });
         let effective_init_timestamp_ms = if *init_timestamp_ms == 0 {
             (hft_core::now_micros() / 1_000) as i64
         } else {
             *init_timestamp_ms
         };
-        let strategy =
+        let has_dual_depth = core_config.dual_depth_routing.is_some();
+        let mut strategy =
             strategy_gbdt_wick::GbdtWickStrategy::new(strategy_gbdt_wick::GbdtWickStrategyConfig {
                 name: config.name.clone(),
                 core_config,
@@ -109,11 +143,15 @@ fn create_gbdt_wick_strategy(
                 }),
             })
             .map_err(|error| StrategyFactoryError::BuildFailure(error.to_string()))?;
+        if has_dual_depth {
+            let stagger_ms = effective_gbdt_symbol_cooldown_ms(risk_config, config);
+            strategy.set_entry_cooldown_stagger_ms(stagger_ms);
+        }
         Ok(vec![Box::new(strategy)])
     }
     #[cfg(not(feature = "strategy-gbdt-wick"))]
     {
-        let _ = config;
+        let _ = (config, risk_config);
         Err(StrategyFactoryError::FeatureDisabled("strategy-gbdt-wick").into())
     }
 }
@@ -173,7 +211,10 @@ impl SystemBuilder {
         mut self,
         strategy_config: &RuntimeStrategyConfig,
     ) -> Self {
-        match create_strategy_instances_from_config(strategy_config) {
+        match create_strategy_instances_from_config_with_risk(
+            strategy_config,
+            Some(&self.config.risk),
+        ) {
             Ok(instances) => {
                 for strategy in instances {
                     info!("註冊策略實例: {}", strategy.id());
@@ -195,7 +236,10 @@ impl SystemBuilder {
             .collect::<HashSet<_>>();
         let configured = self.config.strategies.clone();
         for strategy_config in &configured {
-            let instances = create_strategy_instances_from_config(strategy_config)?;
+            let instances = create_strategy_instances_from_config_with_risk(
+                strategy_config,
+                Some(&self.config.risk),
+            )?;
             if instances.is_empty() {
                 return Err(HftError::Config(format!(
                     "strategy '{}' created no runtime instances",

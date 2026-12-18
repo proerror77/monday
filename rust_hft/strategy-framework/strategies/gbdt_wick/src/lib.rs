@@ -12,7 +12,7 @@ pub mod rolling_quantile;
 pub mod state;
 pub mod strategy;
 
-pub use config::RegimeSizingPolicy;
+pub use config::{DualDepthRoutingPolicy, RegimeSizingPolicy};
 pub use dual_liq_shadow::{
     is_long_liquidation, DualLiqShadowConfig, DualLiqShadowSnapshot, DualLiqShadowTracker,
     LiquidationVenue, RawLiquidationSide, SHADOW_DUAL_LIQ_MARKET_60S_THRESHOLD_USD,

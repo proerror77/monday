@@ -74,7 +74,8 @@ fn frozen_model_factory_uses_the_native_clocked_strategy_actor() {
         },
     };
     let mut strategies =
-        super::strategy_factory::create_strategy_instances_from_config(&config).unwrap();
+        super::strategy_factory::create_strategy_instances_from_config_with_risk(&config, None)
+            .unwrap();
     assert_eq!(strategies.len(), 1);
     let account = ports::AccountView::default();
     assert!(strategies[0]

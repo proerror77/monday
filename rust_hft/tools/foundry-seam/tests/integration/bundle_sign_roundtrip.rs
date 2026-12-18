@@ -438,6 +438,7 @@ fn gbdt_wick_bundle_sign_cli_and_verify_roundtrip_paper_and_shadow() {
                 state_path: Some("/app/state/strategy_b_v2_state.json".to_string()),
                 micro_toxicity_guard: None,
                 regime_sizing: None,
+                dual_depth_routing: None,
             }),
         },
         bundle_hash: String::new(),

@@ -335,6 +335,28 @@ impl RuntimeRegimeSizingPolicy {
     }
 }
 
+/// Optional in-support dual-depth routing policy (RSI-R31 `P6`/`P7`/`P2` on `{120, 200}bp`).
+/// Secondary depth is strictly constrained to `120.0 bps` inside Strategy B v2's trained support.
+#[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct RuntimeDualDepthRoutingPolicy {
+    pub secondary_depth_bps: f64,
+    pub allow_secondary_in_isolated: bool,
+    pub allow_secondary_in_partial_sync: bool,
+    pub allow_secondary_in_broad_sync: bool,
+}
+
+impl RuntimeDualDepthRoutingPolicy {
+    pub fn validate(&self) -> Result<(), RuntimeBundleError> {
+        require(
+            self.secondary_depth_bps.is_finite()
+                && (self.secondary_depth_bps - 120.0).abs() <= 1e-12
+                && self.allow_secondary_in_broad_sync
+                && (!self.allow_secondary_in_isolated || self.allow_secondary_in_partial_sync),
+        )
+    }
+}
+
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct RuntimeGbdtWickStrategy {
@@ -375,6 +397,8 @@ pub struct RuntimeGbdtWickStrategy {
     pub micro_toxicity_guard: Option<RuntimeMicroToxicityGuard>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub regime_sizing: Option<RuntimeRegimeSizingPolicy>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub dual_depth_routing: Option<RuntimeDualDepthRoutingPolicy>,
 }
 
 impl RuntimeGbdtWickStrategy {
@@ -491,6 +515,10 @@ impl RuntimeGbdtWickStrategy {
         }
         if let Some(policy) = self.regime_sizing.as_ref() {
             policy.validate()?;
+        }
+        if let Some(routing) = self.dual_depth_routing.as_ref() {
+            routing.validate()?;
+            require(self.model.rolling_seed_scores_120.is_some())?;
         }
 
         Ok(())
@@ -786,6 +814,7 @@ mod tests {
             state_path: Some("/app/state/strategy_b_v2_state.json".to_string()),
             micro_toxicity_guard: None,
             regime_sizing: None,
+            dual_depth_routing: None,
         }
     }
 
@@ -1047,6 +1076,93 @@ mod tests {
         ] {
             let mut s = base.clone();
             s.regime_sizing = Some(bad);
+            assert_eq!(s.validate(), Err(RuntimeBundleError::Invalid));
+        }
+    }
+
+    #[test]
+    fn gbdt_wick_dual_depth_routing_is_backward_compatible_and_fail_closed() {
+        let base = gbdt_wick_strategy_fixture();
+        let base_json = serde_json::to_string(&base).expect("serialize base strategy");
+        assert!(
+            !base_json.contains("dual_depth_routing")
+                && !base_json.contains("rolling_seed_scores_120"),
+            "omitting dual-depth fields when None preserves bit-identical canonical hashes"
+        );
+
+        let p6 = RuntimeDualDepthRoutingPolicy {
+            secondary_depth_bps: 120.0,
+            allow_secondary_in_isolated: false,
+            allow_secondary_in_partial_sync: false,
+            allow_secondary_in_broad_sync: true,
+        };
+
+        // Missing rolling_seed_scores_120 must fail closed.
+        let mut missing_120_seed = base.clone();
+        missing_120_seed.dual_depth_routing = Some(p6);
+        assert_eq!(
+            missing_120_seed.validate(),
+            Err(RuntimeBundleError::Invalid)
+        );
+
+        let mut with_p6 = base.clone();
+        with_p6.model.rolling_seed_scores_120 = Some(vec![0.52; 25]);
+        with_p6.regime_sizing = Some(RuntimeRegimeSizingPolicy {
+            isolated_mult: 0.25,
+            partial_sync_mult: 0.50,
+            broad_sync_mult: 1.00,
+        });
+        with_p6.dual_depth_routing = Some(p6);
+        with_p6
+            .validate()
+            .expect("P6 dual-depth strategy validates");
+
+        let mut bundle = fixture();
+        bundle.bundle_id = "bundle-gbdt-wick-v2-r31-p6".to_string();
+        bundle.candidate_id = "sv:strategy-b-gbdt-v2-r31-p6".to_string();
+        bundle.artifact = RuntimeArtifact::GbdtWick {
+            strategy: Box::new(with_p6.clone()),
+        };
+        let sealed = bundle.finalize().expect("finalize P6 bundle");
+        sealed.validate().expect("validate sealed P6 bundle");
+        let reparsed: RuntimeBundle =
+            serde_json::from_str(&serde_json::to_string(&sealed).expect("serialize"))
+                .expect("deserialize");
+        assert_eq!(reparsed, sealed);
+        reparsed.validate().expect("reparsed validates");
+
+        let mut tampered = sealed;
+        if let RuntimeArtifact::GbdtWick { strategy } = &mut tampered.artifact {
+            strategy
+                .dual_depth_routing
+                .as_mut()
+                .unwrap()
+                .allow_secondary_in_partial_sync = true;
+        }
+        assert_eq!(tampered.validate(), Err(RuntimeBundleError::HashMismatch));
+
+        for bad in [
+            RuntimeDualDepthRoutingPolicy {
+                secondary_depth_bps: 80.0,
+                allow_secondary_in_isolated: false,
+                allow_secondary_in_partial_sync: false,
+                allow_secondary_in_broad_sync: true,
+            },
+            RuntimeDualDepthRoutingPolicy {
+                secondary_depth_bps: 120.0,
+                allow_secondary_in_isolated: false,
+                allow_secondary_in_partial_sync: false,
+                allow_secondary_in_broad_sync: false,
+            },
+            RuntimeDualDepthRoutingPolicy {
+                secondary_depth_bps: 120.0,
+                allow_secondary_in_isolated: true,
+                allow_secondary_in_partial_sync: false,
+                allow_secondary_in_broad_sync: true,
+            },
+        ] {
+            let mut s = with_p6.clone();
+            s.dual_depth_routing = Some(bad);
             assert_eq!(s.validate(), Err(RuntimeBundleError::Invalid));
         }
     }

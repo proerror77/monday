@@ -631,6 +631,14 @@ fn apply_strategy_bundle(
                         partial_sync_mult: policy.partial_sync_mult,
                         broad_sync_mult: policy.broad_sync_mult,
                     });
+            let dual_depth_routing = strategy.dual_depth_routing.map(|routing| {
+                runtime::GbdtWickDualDepthRoutingConfig {
+                    secondary_depth_bps: routing.secondary_depth_bps,
+                    allow_secondary_in_isolated: routing.allow_secondary_in_isolated,
+                    allow_secondary_in_partial_sync: routing.allow_secondary_in_partial_sync,
+                    allow_secondary_in_broad_sync: routing.allow_secondary_in_broad_sync,
+                }
+            });
             (
                 runtime::RuntimeStrategyConfig {
                     name: strategy_name.clone(),
@@ -647,6 +655,7 @@ fn apply_strategy_bundle(
                         init_timestamp_ms,
                         micro_toxicity,
                         regime_sizing,
+                        dual_depth_routing,
                     },
                 },
                 vec![strategy_name.clone()],
@@ -998,10 +1007,21 @@ fn gbdt_wick_execution_contract(
         "daily_kill_switch_usd",
         strategy.starting_balance_usd * (strategy.daily_kill_switch_pct.abs() / 100.0),
     )?;
-    // Separate passive resting PostOnly bid budget (up to 36 symbols * slot notional = $9,000)
+    // Separate passive resting PostOnly bid budget (up to 36 symbols * slot notional = $9,000,
+    // or 2x = $18,000 when dual-depth {120, 200}bp rests two bids per symbol during BroadSync)
     // from filled-position caps (max_concurrent = 4, global_notional_limit = $1,000).
+    let max_resting_depths_per_symbol = if strategy.dual_depth_routing.is_some() {
+        2usize
+    } else {
+        1usize
+    };
     let passive_bid_budget = symbol_notional
-        .checked_mul(rust_decimal::Decimal::from(strategy.symbols.len()))
+        .checked_mul(rust_decimal::Decimal::from(
+            strategy
+                .symbols
+                .len()
+                .saturating_mul(max_resting_depths_per_symbol),
+        ))
         .ok_or_else(|| "GBDT wick passive pending order notional overflowed".to_string())?;
     config.risk.starting_balance = Some(starting_balance);
     config.risk.max_concurrent_positions = Some(strategy.max_concurrent);

@@ -17,6 +17,8 @@ pub struct StrategyBV2PersistedState {
     pub schema_version: String,
     pub model_sha256: String,
     pub rolling_q50: Vec<f64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub rolling_q50_120: Option<Vec<f64>>,
     pub cb_blocked_until_ms: i64,
     pub emergency_max_dd_halted: bool,
     pub daily_kill_halted: bool,
@@ -34,11 +36,26 @@ impl StrategyBV2PersistedState {
         now_ms: i64,
         initial_equity_usd: f64,
     ) -> Result<Self, GbdtWickError> {
+        Self::initial_with_secondary(model_sha256, seed_scores, None, now_ms, initial_equity_usd)
+    }
+
+    pub fn initial_with_secondary(
+        model_sha256: impl Into<String>,
+        seed_scores: &[f64],
+        seed_scores_120: Option<&[f64]>,
+        now_ms: i64,
+        initial_equity_usd: f64,
+    ) -> Result<Self, GbdtWickError> {
         let start = seed_scores.len().saturating_sub(ROLLING_WINDOW);
+        let rolling_q50_120 = seed_scores_120.map(|scores| {
+            let s120 = scores.len().saturating_sub(ROLLING_WINDOW);
+            scores[s120..].to_vec()
+        });
         let state = Self {
             schema_version: STATE_SCHEMA_VERSION_V1.to_string(),
             model_sha256: model_sha256.into(),
             rolling_q50: seed_scores[start..].to_vec(),
+            rolling_q50_120,
             cb_blocked_until_ms: 0,
             emergency_max_dd_halted: false,
             daily_kill_halted: false,
@@ -77,6 +94,21 @@ impl StrategyBV2PersistedState {
                 )));
             }
         }
+        if let Some(q120) = &self.rolling_q50_120 {
+            if q120.len() > ROLLING_WINDOW {
+                return Err(GbdtWickError::InvalidState(format!(
+                    "rolling_q50_120 length {} exceeds {ROLLING_WINDOW}",
+                    q120.len()
+                )));
+            }
+            for (idx, &val) in q120.iter().enumerate() {
+                if !val.is_finite() || !(0.0..=1.0).contains(&val) {
+                    return Err(GbdtWickError::InvalidState(format!(
+                        "rolling_q50_120[{idx}]={val} must be finite within [0.0, 1.0]"
+                    )));
+                }
+            }
+        }
         if !is_valid_day_utc(&self.day_utc) {
             return Err(GbdtWickError::InvalidState(format!(
                 "invalid day_utc '{}', expected YYYY-MM-DD",
@@ -112,6 +144,23 @@ impl StrategyBV2PersistedState {
         now_ms: i64,
         current_equity_usd: f64,
     ) -> Result<(), GbdtWickError> {
+        self.reconcile_on_load_with_secondary(
+            expected_model_sha256,
+            seed_scores,
+            None,
+            now_ms,
+            current_equity_usd,
+        )
+    }
+
+    pub fn reconcile_on_load_with_secondary(
+        &mut self,
+        expected_model_sha256: &str,
+        seed_scores: &[f64],
+        seed_scores_120: Option<&[f64]>,
+        now_ms: i64,
+        current_equity_usd: f64,
+    ) -> Result<(), GbdtWickError> {
         if !valid_sha256(expected_model_sha256) {
             return Err(GbdtWickError::InvalidState(format!(
                 "invalid expected_model_sha256 '{expected_model_sha256}'"
@@ -123,10 +172,29 @@ impl StrategyBV2PersistedState {
             )));
         }
 
+        let seed_tail_120 = |scores: &[f64]| {
+            let start = scores.len().saturating_sub(ROLLING_WINDOW);
+            scores[start..].to_vec()
+        };
+
         if self.model_sha256 != expected_model_sha256 {
             let start = seed_scores.len().saturating_sub(ROLLING_WINDOW);
             self.model_sha256 = expected_model_sha256.to_string();
             self.rolling_q50 = seed_scores[start..].to_vec();
+            self.rolling_q50_120 = seed_scores_120.map(seed_tail_120);
+        } else {
+            match seed_scores_120 {
+                Some(seeds) => {
+                    if self.rolling_q50_120.is_none() {
+                        // Legacy single-depth v1 state upgraded to dual-depth: seed 120bp cleanly
+                        // without disturbing persisted 200bp scores or risk latches.
+                        self.rolling_q50_120 = Some(seed_tail_120(seeds));
+                    }
+                }
+                None => {
+                    self.rolling_q50_120 = None;
+                }
+            }
         }
 
         let cur_day = utc_day_string(now_ms);

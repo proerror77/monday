@@ -6,8 +6,8 @@ use flate2::read::GzDecoder;
 use governance::{
     deployment_scope_hash,
     runtime_bundle::{
-        RuntimeArtifact, RuntimeBundle, RuntimeGbdtWickStrategy, RuntimeMicroToxicityGuard,
-        RuntimeRegimeSizingPolicy, RuntimeSymbolPrecision,
+        RuntimeArtifact, RuntimeBundle, RuntimeDualDepthRoutingPolicy, RuntimeGbdtWickStrategy,
+        RuntimeMicroToxicityGuard, RuntimeRegimeSizingPolicy, RuntimeSymbolPrecision,
     },
     sign_envelope, AllowedIntentType, ApprovalClass, DeploymentEnvelope, GovernanceError,
     RuntimeApprovalEvidence, RuntimeEnvelopePolicy, SignedDeploymentEnvelope,
@@ -138,6 +138,7 @@ fn gbdt_wick_strategy() -> RuntimeGbdtWickStrategy {
         state_path: Some("/app/state/strategy_b_v2_state.json".to_string()),
         micro_toxicity_guard: None,
         regime_sizing: None,
+        dual_depth_routing: None,
     }
 }
 
@@ -1095,6 +1096,7 @@ mod full_stack_boot_e2e {
             lgbm_clf_et_model: make_booster("binary sigmoid:1", leaf_logit),
             lgbm_reg_huber_model: make_booster("huber", leaf_logit * 100.0),
             rolling_seed_scores: vec![0.50; 25],
+            rolling_seed_scores_120: None,
         }
     }
 
@@ -2999,6 +3001,7 @@ mod binance_usdm_full_stack_boot_e2e {
             lgbm_clf_et_model: make_booster("binary sigmoid:1", leaf_logit),
             lgbm_reg_huber_model: make_booster("huber", leaf_logit * 100.0),
             rolling_seed_scores: vec![0.50; 25],
+            rolling_seed_scores_120: None,
         }
     }
 
@@ -3707,4 +3710,133 @@ fn gbdt_wick_signed_intake_propagates_r31_regime_sizing_and_blocks_tampering_and
     )
     .expect_err("tampered regime_sizing must fail closed");
     assert!(matches!(err_tamper, IntakeError::Activation(_)));
+}
+
+#[test]
+fn gbdt_wick_signed_intake_propagates_r31_p6_dual_depth_doubles_passive_budget_and_blocks_live_small(
+) {
+    let now = ts("2026-12-18T00:00:00Z");
+    let key = SigningKey::from_bytes(&[32_u8; 32]);
+    let keys = trusted_keys(&key);
+
+    let state_dir = tempdir().expect("state tempdir");
+    let dir = tempdir().expect("intake tempdir");
+    let mut bundle = gbdt_wick_bundle(now);
+    if let RuntimeArtifact::GbdtWick { strategy } = &mut bundle.artifact {
+        strategy.state_path = Some(
+            state_dir
+                .path()
+                .join("state.json")
+                .to_string_lossy()
+                .into_owned(),
+        );
+        strategy.model.rolling_seed_scores_120 = Some(vec![0.52; 25]);
+        strategy.regime_sizing = Some(RuntimeRegimeSizingPolicy {
+            isolated_mult: 0.25,
+            partial_sync_mult: 0.50,
+            broad_sync_mult: 1.00,
+        });
+        strategy.dual_depth_routing = Some(RuntimeDualDepthRoutingPolicy {
+            secondary_depth_bps: 120.0,
+            allow_secondary_in_isolated: false,
+            allow_secondary_in_partial_sync: false,
+            allow_secondary_in_broad_sync: true,
+        });
+    }
+    let bundle = bundle
+        .finalize()
+        .expect("finalize r31 P6 dual-depth bundle");
+
+    let mut config = bybit_linear_runtime_config();
+    let env = envelope_for(
+        now,
+        &bundle,
+        "dep-gbdt-r31-p6",
+        "nonce-r31-p6-paper-1",
+        AllowedIntentType::StartPaper,
+        ApprovalClass::Paper,
+        symbols_36(),
+    );
+    let policy = policy_for(&env);
+    let signed = sign_envelope(env, "deploy-key-1", &key).expect("sign envelope");
+    let request = run_intake(
+        &signed,
+        &keys,
+        &policy,
+        now,
+        dir.path(),
+        &mut config,
+        bundle,
+    )
+    .expect("signed intake must accept valid R31 P6 dual-depth bundle in Paper mode");
+    assert_eq!(request.mode, ActivationMode::Paper);
+    assert_eq!(request.artifact, ActivationArtifact::GbdtWick);
+
+    // Passive resting budget doubles to 36 * 2 * $250 = $18,000 while filled exposure cap stays $1,000 & max_concurrent = 4.
+    assert_eq!(config.risk.max_concurrent_positions, Some(4));
+    assert_eq!(config.risk.global_notional_limit, Decimal::from(1_000));
+    assert_eq!(
+        config.risk.max_pending_order_notional,
+        Some(Decimal::from(18_000))
+    );
+
+    match &config.strategies[0].params {
+        runtime::StrategyParams::GbdtWick {
+            ensemble,
+            regime_sizing,
+            dual_depth_routing,
+            ..
+        } => {
+            assert_eq!(
+                ensemble.rolling_seed_scores_120.as_ref().map(Vec::len),
+                Some(25)
+            );
+            let rs = regime_sizing.expect("regime_sizing propagated");
+            assert!((rs.isolated_mult - 0.25).abs() <= 1e-12);
+            let dd = dual_depth_routing.expect("dual_depth_routing propagated");
+            assert!((dd.secondary_depth_bps - 120.0).abs() <= 1e-12);
+            assert!(!dd.allow_secondary_in_isolated);
+            assert!(!dd.allow_secondary_in_partial_sync);
+            assert!(dd.allow_secondary_in_broad_sync);
+        }
+        other => panic!("expected StrategyParams::GbdtWick, got {other:?}"),
+    }
+
+    // LiveSmall remains hard-blocked even with a valid R31 P6 dual-depth bundle.
+    let mut ls_bundle = gbdt_wick_bundle(now);
+    if let RuntimeArtifact::GbdtWick { strategy } = &mut ls_bundle.artifact {
+        strategy.state_path = None;
+        strategy.model.rolling_seed_scores_120 = Some(vec![0.52; 25]);
+        strategy.dual_depth_routing = Some(RuntimeDualDepthRoutingPolicy {
+            secondary_depth_bps: 120.0,
+            allow_secondary_in_isolated: false,
+            allow_secondary_in_partial_sync: false,
+            allow_secondary_in_broad_sync: true,
+        });
+    }
+    let ls_bundle = ls_bundle.finalize().expect("finalize");
+    let dir_ls = tempdir().expect("tempdir");
+    let mut config_ls = bybit_linear_runtime_config();
+    let env_ls = envelope_for(
+        now,
+        &ls_bundle,
+        "dep-gbdt-r31-p6-ls",
+        "nonce-r31-p6-ls-denied",
+        AllowedIntentType::StartLiveSmall,
+        ApprovalClass::HumanApprovedLiveSmall,
+        symbols_36(),
+    );
+    let policy_ls = policy_for(&env_ls);
+    let signed_ls = sign_envelope(env_ls, "deploy-key-1", &key).expect("sign");
+    let err_ls = run_intake(
+        &signed_ls,
+        &keys,
+        &policy_ls,
+        now,
+        dir_ls.path(),
+        &mut config_ls,
+        ls_bundle,
+    )
+    .expect_err("LiveSmall must remain rejected");
+    assert!(matches!(err_ls, IntakeError::Activation(_)));
 }

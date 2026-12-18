@@ -6,7 +6,8 @@ use crate::dual_liq_shadow::{
     DualLiqShadowSnapshot, DualLiqShadowTracker, LiquidationVenue, RawLiquidationSide,
 };
 use crate::features::{
-    compute_features_breaker_and_regime, CircuitBreakerSnapshot, MarketRegimeSnapshot,
+    compute_features_breaker_and_regime, update_compacted_features_for_depth,
+    CircuitBreakerSnapshot, MarketRegimeSnapshot,
 };
 use crate::micro_toxicity::{
     MicroLiqInput, MicroTickerMetaInput, MicroToxicityGuard, MicroToxicityMode,
@@ -120,9 +121,37 @@ pub struct OpenPositionSnapshot {
     pub entry_ms: i64,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum DepthSlot {
+    Primary200,
+    Secondary120,
+}
+
+impl DepthSlot {
+    #[inline]
+    const fn idx(self) -> usize {
+        match self {
+            Self::Primary200 => 0,
+            Self::Secondary120 => 1,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy)]
+struct DepthBidRequest {
+    sym_idx: usize,
+    depth_slot: DepthSlot,
+    depth_bps: f64,
+    anchor_mid: f64,
+    slot_notional_usd: f64,
+    score: f64,
+    threshold: f64,
+}
+
 #[derive(Debug, Clone)]
 struct ArmedBid {
     client_order_id: String,
+    depth_slot: DepthSlot,
     price: f64,
     qty: f64,
     cum_filled_qty: f64,
@@ -166,7 +195,8 @@ struct PendingIocExit {
 
 #[derive(Debug, Clone)]
 struct OpenPosition {
-    entry_order_id: String,
+    entry_order_ids: Vec<String>,
+    entry_depths_filled: [bool; 2],
     fill_px: f64,
     total_entry_notional_usd: f64,
     initial_qty: f64,
@@ -209,8 +239,9 @@ pub struct GbdtWickCore {
     model_sha256: String,
     ring: MultiSymbolBarRing,
     rolling_q50: RollingQuantileGate,
+    rolling_q50_120: Option<RollingQuantileGate>,
     quotes: Vec<QuoteState>,
-    armed_bids: Vec<Option<ArmedBid>>,
+    armed_bids: Vec<Vec<ArmedBid>>,
     canceling_bids: Vec<Vec<ArmedBid>>,
     open_positions: Vec<Option<OpenPosition>>,
     equity_usd: f64,
@@ -249,27 +280,51 @@ impl GbdtWickCore {
         let precisions = config.precision_by_symbol_index()?;
         let ring = MultiSymbolBarRing::new(config.symbols.clone(), config.grace_window_ms)?;
 
+        let seed_scores_120 = if config.dual_depth_routing.is_some() {
+            let seeds = ensemble.rolling_seed_scores_120().ok_or_else(|| {
+                GbdtWickError::InvalidConfig(
+                    "dual_depth_routing requires ensemble rolling_seed_scores_120 (bps_120__long_only)"
+                        .to_string(),
+                )
+            })?;
+            Some(seeds)
+        } else {
+            None
+        };
+
         let state = match persisted {
             Some(mut loaded) => {
                 loaded.validate()?;
                 let effective_equity = loaded.equity_usd.unwrap_or(config.initial_equity_usd);
-                loaded.reconcile_on_load(
+                loaded.reconcile_on_load_with_secondary(
                     ensemble.model_sha256(),
                     ensemble.rolling_seed_scores(),
+                    seed_scores_120,
                     now_ms,
                     effective_equity,
                 )?;
                 loaded
             }
-            None => StrategyBV2PersistedState::initial(
+            None => StrategyBV2PersistedState::initial_with_secondary(
                 ensemble.model_sha256(),
                 ensemble.rolling_seed_scores(),
+                seed_scores_120,
                 now_ms,
                 config.initial_equity_usd,
             )?,
         };
         state.validate()?;
         let rolling_q50 = RollingQuantileGate::new(&state.rolling_q50)?;
+        let rolling_q50_120 = match (&config.dual_depth_routing, &state.rolling_q50_120) {
+            (Some(_), Some(scores_120)) => Some(RollingQuantileGate::new(scores_120)?),
+            (Some(_), None) => {
+                return Err(GbdtWickError::InvalidState(
+                    "dual_depth_routing active but rolling_q50_120 missing after reconcile"
+                        .to_string(),
+                ));
+            }
+            (None, _) => None,
+        };
         let restored_equity = state.equity_usd.unwrap_or(config.initial_equity_usd);
         let n = config.symbols.len();
 
@@ -291,8 +346,9 @@ impl GbdtWickCore {
             model_sha256: state.model_sha256,
             ring,
             rolling_q50,
+            rolling_q50_120,
             quotes: vec![QuoteState::default(); n],
-            armed_bids: vec![None; n],
+            armed_bids: vec![Vec::new(); n],
             canceling_bids: vec![Vec::new(); n],
             open_positions: vec![None; n],
             last_cb_snapshot: None,
@@ -320,6 +376,10 @@ impl GbdtWickCore {
 
     pub fn rolling_q50(&self) -> &RollingQuantileGate {
         &self.rolling_q50
+    }
+
+    pub fn rolling_q50_120(&self) -> Option<&RollingQuantileGate> {
+        self.rolling_q50_120.as_ref()
     }
 
     pub fn equity_usd(&self) -> f64 {
@@ -455,7 +515,7 @@ impl GbdtWickCore {
         };
         if trigger_sym_idx == btc_idx {
             for s in 0..self.armed_bids.len() {
-                if self.armed_bids[s].is_none() {
+                if self.armed_bids[s].is_empty() {
                     continue;
                 }
                 let cancel = self
@@ -469,7 +529,7 @@ impl GbdtWickCore {
         } else if self
             .armed_bids
             .get(trigger_sym_idx)
-            .is_some_and(Option::is_some)
+            .is_some_and(|bids| !bids.is_empty())
         {
             let cancel = self
                 .micro_toxicity
@@ -500,7 +560,7 @@ impl GbdtWickCore {
     }
 
     pub fn armed_bid_count(&self) -> usize {
-        self.armed_bids.iter().filter(|b| b.is_some()).count()
+        self.armed_bids.iter().map(Vec::len).sum()
     }
 
     pub fn canceling_bid_count(&self) -> usize {
@@ -551,6 +611,10 @@ impl GbdtWickCore {
             schema_version: STATE_SCHEMA_VERSION_V1.to_string(),
             model_sha256: self.model_sha256.clone(),
             rolling_q50: self.rolling_q50.as_vec(),
+            rolling_q50_120: self
+                .rolling_q50_120
+                .as_ref()
+                .map(RollingQuantileGate::as_vec),
             cb_blocked_until_ms: self.cb_blocked_until_ms,
             emergency_max_dd_halted: self.emergency_max_dd_halted,
             daily_kill_halted: self.daily_kill_halted,
@@ -627,8 +691,7 @@ impl GbdtWickCore {
             return Ok(actions);
         }
 
-        let threshold = self.rolling_q50.threshold();
-        let depth_frac = self.config.depth_bps * 1e-4;
+        let threshold_200 = self.rolling_q50.threshold();
         let regime_mult = self
             .config
             .regime_sizing
@@ -650,15 +713,47 @@ impl GbdtWickCore {
             active_syms[active_len] = s;
             active_len += 1;
         }
-        let mut active_scores = [0.0; EXPECTED_SYMBOL_COUNT];
+        let mut active_scores_200 = [0.0; EXPECTED_SYMBOL_COUNT];
         self.model
-            .score_into(&features[..active_len], &mut active_scores[..active_len])
+            .score_into(
+                &features[..active_len],
+                &mut active_scores_200[..active_len],
+            )
             .map_err(GbdtWickError::ModelInference)?;
+
+        let secondary_routing = self
+            .config
+            .dual_depth_routing
+            .filter(|routing| routing.allows_secondary(regime_snap.regime));
+        let mut active_scores_120 = [0.0; EXPECTED_SYMBOL_COUNT];
+        let threshold_120 = if let Some(routing) = secondary_routing {
+            update_compacted_features_for_depth(
+                &mut features[..active_len],
+                &active_syms[..active_len],
+                &self.ring,
+                routing.secondary_depth_bps,
+            );
+            self.model
+                .score_into(
+                    &features[..active_len],
+                    &mut active_scores_120[..active_len],
+                )
+                .map_err(GbdtWickError::ModelInference)?;
+            Some(
+                self.rolling_q50_120
+                    .as_ref()
+                    .expect("dual_depth_routing validated rolling_q50_120")
+                    .threshold(),
+            )
+        } else {
+            None
+        };
 
         for i in 0..active_len {
             let s = active_syms[i];
-            let scored = active_scores[i];
-            if scored < threshold {
+            let pass_200 = active_scores_200[i] >= threshold_200;
+            let pass_120 = threshold_120.is_some_and(|thr| active_scores_120[i] >= thr);
+            if !pass_200 && !pass_120 {
                 continue;
             }
 
@@ -672,50 +767,87 @@ impl GbdtWickCore {
                 }
             }
             let anchor_mid = 0.5 * (q.bid1 + q.ask1);
-            let raw_bid_px = anchor_mid * (1.0 - depth_frac);
-            let quantized = match quantize_entry_bid(
-                raw_bid_px,
-                slot_notional_usd,
-                &self.precisions[s],
-                self.config.under_alloc_warn_ratio,
-            ) {
-                Ok(q_entry) => q_entry,
-                Err(_) => continue,
-            };
-
-            if quantized.under_allocated {
-                actions.push(WickAction::WarnUnderAllocated {
-                    symbol: self.config.symbols[s].clone(),
-                    sym_idx: s,
-                    quantized_notional_usd: quantized.notional_usd,
-                    slot_notional_usd,
-                    ratio: quantized.allocation_ratio,
-                });
+            if pass_200 {
+                self.arm_entry_bid_for_depth(
+                    DepthBidRequest {
+                        sym_idx: s,
+                        depth_slot: DepthSlot::Primary200,
+                        depth_bps: self.config.depth_bps,
+                        anchor_mid,
+                        slot_notional_usd,
+                        score: active_scores_200[i],
+                        threshold: threshold_200,
+                    },
+                    &mut actions,
+                );
             }
-
-            let client_order_id = self.alloc_order_id("entry", s);
-            self.armed_bids[s] = Some(ArmedBid {
-                client_order_id: client_order_id.clone(),
-                price: quantized.price,
-                qty: quantized.qty,
-                cum_filled_qty: 0.0,
-                anchor_mid,
-                score: scored,
-            });
-            actions.push(WickAction::PlacePostOnlyBid {
-                client_order_id,
-                symbol: self.config.symbols[s].clone(),
-                sym_idx: s,
-                price: quantized.price,
-                qty: quantized.qty,
-                notional_usd: quantized.notional_usd,
-                anchor_mid,
-                score: scored,
-                threshold,
-            });
+            if let (true, Some(routing), Some(thr_120)) =
+                (pass_120, secondary_routing, threshold_120)
+            {
+                self.arm_entry_bid_for_depth(
+                    DepthBidRequest {
+                        sym_idx: s,
+                        depth_slot: DepthSlot::Secondary120,
+                        depth_bps: routing.secondary_depth_bps,
+                        anchor_mid,
+                        slot_notional_usd,
+                        score: active_scores_120[i],
+                        threshold: thr_120,
+                    },
+                    &mut actions,
+                );
+            }
         }
 
         Ok(actions)
+    }
+
+    fn arm_entry_bid_for_depth(&mut self, req: DepthBidRequest, actions: &mut Vec<WickAction>) {
+        let raw_bid_px = req.anchor_mid * (1.0 - req.depth_bps * 1e-4);
+        let Ok(quantized) = quantize_entry_bid(
+            raw_bid_px,
+            req.slot_notional_usd,
+            &self.precisions[req.sym_idx],
+            self.config.under_alloc_warn_ratio,
+        ) else {
+            return;
+        };
+
+        if quantized.under_allocated {
+            actions.push(WickAction::WarnUnderAllocated {
+                symbol: self.config.symbols[req.sym_idx].clone(),
+                sym_idx: req.sym_idx,
+                quantized_notional_usd: quantized.notional_usd,
+                slot_notional_usd: req.slot_notional_usd,
+                ratio: quantized.allocation_ratio,
+            });
+        }
+
+        let prefix = match req.depth_slot {
+            DepthSlot::Primary200 => "entry",
+            DepthSlot::Secondary120 => "entry120",
+        };
+        let client_order_id = self.alloc_order_id(prefix, req.sym_idx);
+        self.armed_bids[req.sym_idx].push(ArmedBid {
+            client_order_id: client_order_id.clone(),
+            depth_slot: req.depth_slot,
+            price: quantized.price,
+            qty: quantized.qty,
+            cum_filled_qty: 0.0,
+            anchor_mid: req.anchor_mid,
+            score: req.score,
+        });
+        actions.push(WickAction::PlacePostOnlyBid {
+            client_order_id,
+            symbol: self.config.symbols[req.sym_idx].clone(),
+            sym_idx: req.sym_idx,
+            price: quantized.price,
+            qty: quantized.qty,
+            notional_usd: quantized.notional_usd,
+            anchor_mid: req.anchor_mid,
+            score: req.score,
+            threshold: req.threshold,
+        });
     }
 
     pub fn on_trade(&mut self, sym_idx: usize, px: f64, now_ms: i64) -> Vec<WickAction> {
@@ -760,7 +892,7 @@ impl GbdtWickCore {
                 guard.advance_to_ts(now_ms);
             }
             for s in 0..self.armed_bids.len() {
-                if self.armed_bids[s].is_none() {
+                if self.armed_bids[s].is_empty() {
                     continue;
                 }
                 let cancel = self
@@ -936,7 +1068,7 @@ impl GbdtWickCore {
                 guard.advance_to_ts(now_ms);
             }
             for s in 0..self.armed_bids.len() {
-                if self.armed_bids[s].is_none() {
+                if self.armed_bids[s].is_empty() {
                     continue;
                 }
                 let cancel = self
@@ -971,25 +1103,57 @@ impl GbdtWickCore {
             )));
         }
 
-        // Subsequent partial-fill clip on the SAME entry order: accumulate VWAP & qty cleanly,
-        // never duplicate rolling_q50, and cancel/replace resting TP SELL for updated cumulative qty.
-        if let Some(existing_entry_id) = self.open_positions[sym_idx]
-            .as_ref()
-            .map(|p| p.entry_order_id.as_str())
-        {
-            if existing_entry_id != client_order_id {
+        // Subsequent partial-fill clip on an existing entry order OR a dual-depth cancel-race fill
+        // on the DISTINCT sibling depth still in armed/canceling state: merge VWAP & qty cleanly,
+        // resize the reduce-only TP SELL to cover full combined qty, and never leak an unmanaged fill.
+        // Same-depth duplicate fills (including single-depth requote races) remain fail-closed.
+        if self.open_positions[sym_idx].is_some() {
+            let (already_tracked, allow_sibling_merge) = {
+                let pos = self.open_positions[sym_idx]
+                    .as_ref()
+                    .expect("checked open pos");
+                let tracked = pos.entry_order_ids.iter().any(|id| id == client_order_id);
+                let sibling_ok = !tracked
+                    && self.config.dual_depth_routing.is_some()
+                    && self
+                        .peek_entry_bid_depth(sym_idx, client_order_id)
+                        .is_some_and(|slot| !pos.entry_depths_filled[slot.idx()]);
+                (tracked, sibling_ok)
+            };
+            if !already_tracked && !allow_sibling_merge {
+                let first_id = self.open_positions[sym_idx]
+                    .as_ref()
+                    .and_then(|p| p.entry_order_ids.first())
+                    .map(String::as_str)
+                    .unwrap_or("unknown");
                 return Err(GbdtWickError::InvalidExecutionEvent(format!(
-                    "symbol {} already has an open position from '{existing_entry_id}' (got '{client_order_id}')",
+                    "symbol {} already has an open position from '{first_id}' (got '{client_order_id}')",
                     self.config.symbols[sym_idx]
                 )));
             }
 
+            let matched_bid = self.consume_entry_bid_fill(sym_idx, client_order_id, filled_qty);
+            let sibling_depth_slot = if let Some((bid, first_fill_of_order)) = matched_bid {
+                if !already_tracked && first_fill_of_order {
+                    self.record_depth_entry_score(bid.depth_slot, bid.score)?;
+                }
+                Some(bid.depth_slot)
+            } else {
+                None
+            };
+
             let mut actions = Vec::new();
             let mut need_immediate_tp = false;
-            let total_filled_qty = {
+            {
                 let pos = self.open_positions[sym_idx]
                     .as_mut()
                     .expect("checked open pos");
+                if !already_tracked {
+                    pos.entry_order_ids.push(client_order_id.to_string());
+                    if let Some(slot) = sibling_depth_slot {
+                        pos.entry_depths_filled[slot.idx()] = true;
+                    }
+                }
                 pos.total_entry_notional_usd += fill_px * filled_qty;
                 pos.initial_qty += filled_qty;
                 pos.remaining_qty += filled_qty;
@@ -1019,27 +1183,16 @@ impl GbdtWickCore {
                         need_immediate_tp = true;
                     }
                 }
-                pos.initial_qty
-            };
+            }
 
-            if let Some(bid) = self.armed_bids[sym_idx].as_mut() {
-                if bid.client_order_id == client_order_id {
-                    bid.cum_filled_qty += filled_qty;
-                    if bid.cum_filled_qty + 1e-12 >= bid.qty || total_filled_qty + 1e-12 >= bid.qty
-                    {
-                        self.armed_bids[sym_idx] = None;
-                    }
-                }
+            if !already_tracked {
+                self.cancel_other_armed_bids(
+                    sym_idx,
+                    client_order_id,
+                    CancelReason::Requote,
+                    &mut actions,
+                );
             }
-            for bid in &mut self.canceling_bids[sym_idx] {
-                if bid.client_order_id == client_order_id {
-                    bid.cum_filled_qty += filled_qty;
-                }
-            }
-            self.canceling_bids[sym_idx].retain(|b| {
-                !(b.client_order_id == client_order_id
-                    && (b.cum_filled_qty + 1e-12 >= b.qty || total_filled_qty + 1e-12 >= b.qty))
-            });
 
             if need_immediate_tp {
                 self.place_tp_order_for_open_position(sym_idx, &mut actions);
@@ -1049,35 +1202,9 @@ impl GbdtWickCore {
         }
 
         // First clip for this symbol: match active armed_bids OR in-flight canceling_bids (cancel-race!).
-        let (armed, from_canceling, first_fill_of_order) = if self.armed_bids[sym_idx]
-            .as_ref()
-            .is_some_and(|b| b.client_order_id == client_order_id)
-        {
-            let (bid, first_fill) = {
-                let bid = self.armed_bids[sym_idx].as_mut().expect("checked");
-                let first_fill = bid.cum_filled_qty <= 1e-12;
-                bid.cum_filled_qty += filled_qty;
-                (bid.clone(), first_fill)
-            };
-            if bid.cum_filled_qty + 1e-12 >= bid.qty {
-                self.armed_bids[sym_idx] = None;
-            }
-            (bid, false, first_fill)
-        } else if let Some(idx) = self.canceling_bids[sym_idx]
-            .iter()
-            .position(|b| b.client_order_id == client_order_id)
-        {
-            let (bid, first_fill) = {
-                let bid = &mut self.canceling_bids[sym_idx][idx];
-                let first_fill = bid.cum_filled_qty <= 1e-12;
-                bid.cum_filled_qty += filled_qty;
-                (bid.clone(), first_fill)
-            };
-            if bid.cum_filled_qty + 1e-12 >= bid.qty {
-                self.canceling_bids[sym_idx].remove(idx);
-            }
-            (bid, true, first_fill)
-        } else {
+        let Some((armed, first_fill_of_order)) =
+            self.consume_entry_bid_fill(sym_idx, client_order_id, filled_qty)
+        else {
             return Err(GbdtWickError::InvalidExecutionEvent(format!(
                 "no armed or canceling bid for symbol {} matching '{client_order_id}'",
                 self.config.symbols[sym_idx]
@@ -1091,16 +1218,19 @@ impl GbdtWickCore {
         }
 
         if first_fill_of_order {
-            self.rolling_q50.record_entry_fill(armed.score)?;
-            self.rolling_dirty = true;
+            self.record_depth_entry_score(armed.depth_slot, armed.score)?;
         }
 
         let tp_px = ceil_to_tick(armed.anchor_mid, self.precisions[sym_idx].tick_size);
         let sl_px = fill_px * (1.0 - self.config.catastrophic_sl_bps * 1e-4);
         let tp_order_id = self.alloc_order_id("tp", sym_idx);
 
+        let mut entry_depths_filled = [false; 2];
+        entry_depths_filled[armed.depth_slot.idx()] = true;
+
         self.open_positions[sym_idx] = Some(OpenPosition {
-            entry_order_id: client_order_id.to_string(),
+            entry_order_ids: vec![client_order_id.to_string()],
+            entry_depths_filled,
             fill_px,
             total_entry_notional_usd: fill_px * filled_qty,
             initial_qty: filled_qty,
@@ -1130,10 +1260,15 @@ impl GbdtWickCore {
             qty: filled_qty,
         }];
 
-        // If a cancel-race fill arrived on a canceling bid, immediately cancel any replacement armed bid!
-        if from_canceling {
-            self.cancel_armed_bid(sym_idx, CancelReason::Requote, &mut actions);
-        }
+        // Immediately cancel any sibling resting bid on this symbol (dual-depth sibling or
+        // replacement bid after a cancel-race fill) while preserving partial-fill remainder of
+        // `client_order_id` itself.
+        self.cancel_other_armed_bids(
+            sym_idx,
+            client_order_id,
+            CancelReason::Requote,
+            &mut actions,
+        );
 
         if self.open_position_count() >= self.config.max_concurrent {
             self.cancel_all_armed_bids_except(
@@ -1146,14 +1281,73 @@ impl GbdtWickCore {
         Ok(actions)
     }
 
-    pub fn on_entry_post_only_rejected(&mut self, sym_idx: usize, client_order_id: &str) {
-        if let Some(slot) = self.armed_bids.get_mut(sym_idx) {
-            if slot
-                .as_ref()
-                .is_some_and(|armed| armed.client_order_id == client_order_id)
-            {
-                *slot = None;
+    fn peek_entry_bid_depth(&self, sym_idx: usize, client_order_id: &str) -> Option<DepthSlot> {
+        self.armed_bids[sym_idx]
+            .iter()
+            .chain(self.canceling_bids[sym_idx].iter())
+            .find(|b| b.client_order_id == client_order_id)
+            .map(|b| b.depth_slot)
+    }
+
+    fn consume_entry_bid_fill(
+        &mut self,
+        sym_idx: usize,
+        client_order_id: &str,
+        filled_qty: f64,
+    ) -> Option<(ArmedBid, bool)> {
+        if let Some(idx) = self.armed_bids[sym_idx]
+            .iter()
+            .position(|b| b.client_order_id == client_order_id)
+        {
+            let (bid, first_fill) = {
+                let bid = &mut self.armed_bids[sym_idx][idx];
+                let first_fill = bid.cum_filled_qty <= 1e-12;
+                bid.cum_filled_qty += filled_qty;
+                (bid.clone(), first_fill)
+            };
+            if bid.cum_filled_qty + 1e-12 >= bid.qty {
+                self.armed_bids[sym_idx].remove(idx);
             }
+            return Some((bid, first_fill));
+        }
+        if let Some(idx) = self.canceling_bids[sym_idx]
+            .iter()
+            .position(|b| b.client_order_id == client_order_id)
+        {
+            let (bid, first_fill) = {
+                let bid = &mut self.canceling_bids[sym_idx][idx];
+                let first_fill = bid.cum_filled_qty <= 1e-12;
+                bid.cum_filled_qty += filled_qty;
+                (bid.clone(), first_fill)
+            };
+            if bid.cum_filled_qty + 1e-12 >= bid.qty {
+                self.canceling_bids[sym_idx].remove(idx);
+            }
+            return Some((bid, first_fill));
+        }
+        None
+    }
+
+    fn record_depth_entry_score(
+        &mut self,
+        depth_slot: DepthSlot,
+        score: f64,
+    ) -> Result<(), GbdtWickError> {
+        match depth_slot {
+            DepthSlot::Primary200 => self.rolling_q50.record_entry_fill(score)?,
+            DepthSlot::Secondary120 => {
+                if let Some(q120) = self.rolling_q50_120.as_mut() {
+                    q120.record_entry_fill(score)?;
+                }
+            }
+        }
+        self.rolling_dirty = true;
+        Ok(())
+    }
+
+    pub fn on_entry_post_only_rejected(&mut self, sym_idx: usize, client_order_id: &str) {
+        if let Some(bids) = self.armed_bids.get_mut(sym_idx) {
+            bids.retain(|armed| armed.client_order_id != client_order_id);
         }
         if let Some(canceling) = self.canceling_bids.get_mut(sym_idx) {
             canceling.retain(|b| b.client_order_id != client_order_id);
@@ -1172,12 +1366,7 @@ impl GbdtWickCore {
         }
 
         self.canceling_bids[sym_idx].retain(|b| b.client_order_id != client_order_id);
-        if self.armed_bids[sym_idx]
-            .as_ref()
-            .is_some_and(|b| b.client_order_id == client_order_id)
-        {
-            self.armed_bids[sym_idx] = None;
-        }
+        self.armed_bids[sym_idx].retain(|b| b.client_order_id != client_order_id);
 
         let matched_canceling_tp = self.open_positions[sym_idx]
             .as_ref()
@@ -1214,7 +1403,7 @@ impl GbdtWickCore {
                 guard.advance_to_ts(now_ms);
             }
             for s in 0..self.armed_bids.len() {
-                if self.armed_bids[s].is_none() {
+                if self.armed_bids[s].is_empty() {
                     continue;
                 }
                 let cancel = self
@@ -1290,7 +1479,7 @@ impl GbdtWickCore {
                 guard.advance_to_ts(now_ms);
             }
             for s in 0..self.armed_bids.len() {
-                if self.armed_bids[s].is_none() {
+                if self.armed_bids[s].is_empty() {
                     continue;
                 }
                 let cancel = self
@@ -1367,7 +1556,7 @@ impl GbdtWickCore {
                 guard.advance_to_ts(now_ms);
             }
             for s in 0..self.armed_bids.len() {
-                if self.armed_bids[s].is_none() {
+                if self.armed_bids[s].is_empty() {
                     continue;
                 }
                 let cancel = self
@@ -1596,7 +1785,7 @@ impl GbdtWickCore {
         reason: CancelReason,
         actions: &mut Vec<WickAction>,
     ) {
-        if let Some(armed) = self.armed_bids[sym_idx].take() {
+        for armed in self.armed_bids[sym_idx].drain(..) {
             actions.push(WickAction::CancelOrder {
                 client_order_id: armed.client_order_id.clone(),
                 symbol: self.config.symbols[sym_idx].clone(),
@@ -1605,6 +1794,30 @@ impl GbdtWickCore {
             });
             self.canceling_bids[sym_idx].push(armed);
         }
+    }
+
+    fn cancel_other_armed_bids(
+        &mut self,
+        sym_idx: usize,
+        keep_client_order_id: &str,
+        reason: CancelReason,
+        actions: &mut Vec<WickAction>,
+    ) {
+        let mut kept = Vec::new();
+        for armed in self.armed_bids[sym_idx].drain(..) {
+            if armed.client_order_id == keep_client_order_id {
+                kept.push(armed);
+            } else {
+                actions.push(WickAction::CancelOrder {
+                    client_order_id: armed.client_order_id.clone(),
+                    symbol: self.config.symbols[sym_idx].clone(),
+                    sym_idx,
+                    reason,
+                });
+                self.canceling_bids[sym_idx].push(armed);
+            }
+        }
+        self.armed_bids[sym_idx] = kept;
     }
 
     fn cancel_all_armed_bids(&mut self, reason: CancelReason, actions: &mut Vec<WickAction>) {
@@ -1861,6 +2074,7 @@ mod tests {
             lgbm_clf_et_model: make_booster("binary sigmoid:1", leaf_logit),
             lgbm_reg_huber_model: make_booster("huber", leaf_logit * 100.0),
             rolling_seed_scores: vec![0.50; 25],
+            rolling_seed_scores_120: None,
         }
     }
 
@@ -3215,5 +3429,225 @@ mod tests {
             .1;
         assert!((alt_base - 250.0).abs() < 1.0);
         assert_eq!(iso_state, base_state);
+    }
+
+    #[test]
+    fn dual_depth_p6_and_p7_route_120bp_by_regime_cancel_sibling_and_merge_cancel_race() {
+        use crate::config::{DualDepthRoutingPolicy, RegimeSizingPolicy};
+        use crate::ring_buffer::{OhlcvBar, MINUTE_MS, WARMUP_BARS_REQUIRED};
+
+        let t0 = 1_765_152_000_000_i64;
+        // 1. Fail closed when dual_depth_routing is configured without rolling_seed_scores_120.
+        let mut cfg_missing_seed = GbdtWickConfig::strategy_b_v2_default(test_precisions(), 1000.0);
+        cfg_missing_seed.dual_depth_routing = Some(DualDepthRoutingPolicy::p6_broad_sync_only());
+        assert!(GbdtWickCore::new(cfg_missing_seed, test_ensemble(2.0), t0, None).is_err());
+
+        let make_dual_ensemble = |leaf_logit: f64| {
+            let mut m = test_model(leaf_logit);
+            m.rolling_seed_scores = vec![0.45; 25];
+            m.rolling_seed_scores_120 = Some(vec![0.55; 25]);
+            m.prepare().expect("prepare dual")
+        };
+
+        let run_regime = |btc_bp: f64,
+                          alt_bp: f64,
+                          routing: DualDepthRoutingPolicy,
+                          persisted: Option<StrategyBV2PersistedState>|
+         -> (GbdtWickCore, Vec<WickAction>) {
+            let mut cfg = GbdtWickConfig::strategy_b_v2_default(test_precisions(), 1000.0);
+            cfg.regime_sizing = Some(RegimeSizingPolicy::p2_soft());
+            cfg.dual_depth_routing = Some(routing);
+            let mut core =
+                GbdtWickCore::new(cfg, make_dual_ensemble(2.0), t0, persisted).expect("core");
+            let start = t0 - (WARMUP_BARS_REQUIRED as i64) * MINUTE_MS;
+            let btc_scale = (btc_bp * 1e-4).exp();
+            let alt_scale = (alt_bp * 1e-4).exp();
+            for m in 0..WARMUP_BARS_REQUIRED {
+                let open_ms = start + (m as i64) * MINUTE_MS;
+                let is_last = m + 1 == WARMUP_BARS_REQUIRED;
+                for s in 0..EXPECTED_SYMBOL_COUNT {
+                    let close = if is_last {
+                        100.0 * if s == 0 { btc_scale } else { alt_scale }
+                    } else {
+                        100.0
+                    };
+                    core.ring_mut()
+                        .ingest_closed_bar(
+                            s,
+                            OhlcvBar {
+                                bar_open_ms: open_ms,
+                                open: 100.0,
+                                high: 100.0_f64.max(close),
+                                low: 100.0_f64.min(close),
+                                close,
+                                turnover: 5_000.0,
+                            },
+                        )
+                        .expect("bar");
+                }
+            }
+            for s in 0..EXPECTED_SYMBOL_COUNT {
+                core.on_quote(s, 99.95, 100.05);
+            }
+            let actions = core.on_minute_close(t0, t0 + 100).expect("minute close");
+            (core, actions)
+        };
+
+        // 2. P6 blocks 120bp in BOTH Isolated and PartialSync, and unlocks {120, 200}bp in BroadSync.
+        let (p6_iso, _) = run_regime(
+            20.0,
+            0.0,
+            DualDepthRoutingPolicy::p6_broad_sync_only(),
+            None,
+        );
+        assert_eq!(p6_iso.armed_bid_count(), EXPECTED_SYMBOL_COUNT);
+        let (p6_part, _) = run_regime(
+            -15.0,
+            -10.0,
+            DualDepthRoutingPolicy::p6_broad_sync_only(),
+            None,
+        );
+        assert_eq!(p6_part.armed_bid_count(), EXPECTED_SYMBOL_COUNT);
+
+        // 3. P7 blocks 120bp in Isolated, unlocks {120, 200}bp in PartialSync (0.5x) & BroadSync (1.0x).
+        let (p7_iso, _) = run_regime(
+            20.0,
+            0.0,
+            DualDepthRoutingPolicy::p7_sync_and_partial(),
+            None,
+        );
+        assert_eq!(p7_iso.armed_bid_count(), EXPECTED_SYMBOL_COUNT);
+        let (p7_part, p7_part_actions) = run_regime(
+            -15.0,
+            -10.0,
+            DualDepthRoutingPolicy::p7_sync_and_partial(),
+            None,
+        );
+        assert_eq!(p7_part.armed_bid_count(), EXPECTED_SYMBOL_COUNT * 2);
+        let s1_part: Vec<(String, f64, f64)> = p7_part_actions
+            .iter()
+            .filter_map(|a| match a {
+                WickAction::PlacePostOnlyBid {
+                    sym_idx: 1,
+                    client_order_id,
+                    price,
+                    notional_usd,
+                    ..
+                } => Some((client_order_id.clone(), *price, *notional_usd)),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(s1_part.len(), 2);
+        assert!(s1_part.iter().all(|(_, _, n)| (*n - 125.0).abs() < 1.0));
+
+        // 4. Legacy v1 single-depth persisted state migrates cleanly into P6 dual-depth without losing 200bp state.
+        let mut legacy = StrategyBV2PersistedState::initial(
+            make_dual_ensemble(2.0).model_sha256(),
+            &[0.42; 22],
+            t0 - MINUTE_MS,
+            1_050.0,
+        )
+        .expect("legacy");
+        legacy.peak_usd = 1_100.0;
+        let (mut p6_sync, sync_actions) = run_regime(
+            -70.0,
+            -65.0,
+            DualDepthRoutingPolicy::p6_broad_sync_only(),
+            Some(legacy),
+        );
+        assert_eq!(p6_sync.armed_bid_count(), EXPECTED_SYMBOL_COUNT * 2);
+        assert_eq!(p6_sync.rolling_q50().len(), 22);
+        assert_eq!(p6_sync.rolling_q50_120().expect("q120").len(), 25);
+        assert!((p6_sync.peak_usd() - 1_100.0).abs() < 1e-6);
+
+        let mut sym1_200 = None;
+        let mut sym1_120 = None;
+        for a in &sync_actions {
+            if let WickAction::PlacePostOnlyBid {
+                sym_idx: 1,
+                client_order_id,
+                price,
+                qty,
+                ..
+            } = a
+            {
+                if client_order_id.starts_with("sbv2-entry120-") {
+                    sym1_120 = Some((client_order_id.clone(), *price, *qty));
+                } else if client_order_id.starts_with("sbv2-entry-") {
+                    sym1_200 = Some((client_order_id.clone(), *price, *qty));
+                }
+            }
+        }
+        let (id120, px120, qty120) = sym1_120.expect("120bp bid on sym 1");
+        let (id200, px200, qty200) = sym1_200.expect("200bp bid on sym 1");
+        assert!((px120 - 98.80).abs() < 0.02);
+        assert!((px200 - 98.00).abs() < 0.02);
+
+        // 5. Fill 120bp bid -> records ONLY into rolling_q50_120 and IMMEDIATELY cancels sibling 200bp bid!
+        let fill120_actions = p6_sync
+            .on_entry_fill(1, &id120, px120, qty120, t0 + 300)
+            .expect("fill 120");
+        assert_eq!(p6_sync.rolling_q50().len(), 22);
+        assert_eq!(p6_sync.rolling_q50_120().expect("q120").len(), 26);
+        assert!(fill120_actions.iter().any(|a| matches!(
+            a,
+            WickAction::CancelOrder {
+                client_order_id,
+                sym_idx: 1,
+                ..
+            } if client_order_id == &id200
+        )));
+        let tp1_id = fill120_actions
+            .iter()
+            .find_map(|a| match a {
+                WickAction::PlacePostOnlyTpSell {
+                    client_order_id, ..
+                } => Some(client_order_id.clone()),
+                _ => None,
+            })
+            .expect("tp1 placed");
+
+        // 6. Cancel-race flash crash fills the canceling sibling 200bp bid before cancel ack!
+        //    Engine must merge VWAP & qty cleanly, record into rolling_q50 (200bp), and cancel/replace TP.
+        let race_actions = p6_sync
+            .on_entry_fill(1, &id200, px200, qty200, t0 + 400)
+            .expect("cancel-race sibling merge");
+        assert_eq!(p6_sync.rolling_q50().len(), 23);
+        assert_eq!(p6_sync.rolling_q50_120().expect("q120").len(), 26);
+        assert!(race_actions.iter().any(|a| matches!(
+            a,
+            WickAction::CancelOrder {
+                client_order_id, ..
+            } if client_order_id == &tp1_id
+        )));
+        let pos = p6_sync.open_position_snapshot(1).expect("merged open pos");
+        let expected_qty = qty120 + qty200;
+        let expected_vwap = (px120 * qty120 + px200 * qty200) / expected_qty;
+        assert!((pos.remaining_qty - expected_qty).abs() < 1e-9);
+        assert!((pos.fill_px - expected_vwap).abs() < 1e-6);
+
+        // Once TP1 cancel ack arrives, replacement TP2 covers the FULL combined qty!
+        let tp2_actions = p6_sync.on_order_canceled(1, &tp1_id, t0 + 450);
+        let tp2_qty = tp2_actions
+            .iter()
+            .find_map(|a| match a {
+                WickAction::PlacePostOnlyTpSell { qty, .. } => Some(*qty),
+                _ => None,
+            })
+            .expect("replacement tp2 placed");
+        assert!((tp2_qty - expected_qty).abs() < 1e-9);
+
+        // Unknown order ID while open still fails closed!
+        assert!(p6_sync
+            .on_entry_fill(1, "unknown_order_999", 97.0, 1.0, t0 + 500)
+            .is_err());
+
+        // Persisted state roundtrips BOTH rolling_q50 and rolling_q50_120 cleanly!
+        let persisted = p6_sync.persisted_state();
+        assert_eq!(persisted.rolling_q50.len(), 23);
+        assert_eq!(persisted.rolling_q50_120.as_ref().expect("q120").len(), 26);
+        let roundtripped: StrategyBV2PersistedState =
+            serde_json::from_str(&serde_json::to_string(&persisted).expect("ser")).expect("de");
+        assert_eq!(roundtripped, persisted);
     }
 }
