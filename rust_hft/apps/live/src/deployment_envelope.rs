@@ -623,6 +623,14 @@ fn apply_strategy_bundle(
                     model: guard.model.clone(),
                 })
             });
+            let regime_sizing =
+                strategy
+                    .regime_sizing
+                    .map(|policy| runtime::GbdtWickRegimeSizingConfig {
+                        isolated_mult: policy.isolated_mult,
+                        partial_sync_mult: policy.partial_sync_mult,
+                        broad_sync_mult: policy.broad_sync_mult,
+                    });
             (
                 runtime::RuntimeStrategyConfig {
                     name: strategy_name.clone(),
@@ -638,6 +646,7 @@ fn apply_strategy_bundle(
                         state_path: strategy.state_path.clone(),
                         init_timestamp_ms,
                         micro_toxicity,
+                        regime_sizing,
                     },
                 },
                 vec![strategy_name.clone()],

@@ -45,6 +45,7 @@ fn create_gbdt_wick_strategy(
             state_path,
             init_timestamp_ms,
             micro_toxicity,
+            regime_sizing,
         } = &config.params
         else {
             return Err(
@@ -79,6 +80,12 @@ fn create_gbdt_wick_strategy(
                 .map(|s| s.as_str().to_string())
                 .collect();
         }
+        core_config.regime_sizing =
+            regime_sizing.map(|cfg| strategy_gbdt_wick::config::RegimeSizingPolicy {
+                isolated_mult: cfg.isolated_mult,
+                partial_sync_mult: cfg.partial_sync_mult,
+                broad_sync_mult: cfg.broad_sync_mult,
+            });
         let effective_init_timestamp_ms = if *init_timestamp_ms == 0 {
             (hft_core::now_micros() / 1_000) as i64
         } else {

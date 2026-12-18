@@ -358,6 +358,14 @@ pub struct GbdtWickSymbolPrecisionConfig {
     pub min_notional_value: f64,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct GbdtWickRegimeSizingConfig {
+    pub isolated_mult: f64,
+    pub partial_sync_mult: f64,
+    pub broad_sync_mult: f64,
+}
+
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct GbdtWickMicroToxicityConfig {
@@ -401,5 +409,7 @@ pub enum StrategyParams {
         init_timestamp_ms: i64,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         micro_toxicity: Option<Box<GbdtWickMicroToxicityConfig>>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        regime_sizing: Option<GbdtWickRegimeSizingConfig>,
     },
 }

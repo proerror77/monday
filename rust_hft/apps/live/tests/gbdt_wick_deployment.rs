@@ -7,7 +7,7 @@ use governance::{
     deployment_scope_hash,
     runtime_bundle::{
         RuntimeArtifact, RuntimeBundle, RuntimeGbdtWickStrategy, RuntimeMicroToxicityGuard,
-        RuntimeSymbolPrecision,
+        RuntimeRegimeSizingPolicy, RuntimeSymbolPrecision,
     },
     sign_envelope, AllowedIntentType, ApprovalClass, DeploymentEnvelope, GovernanceError,
     RuntimeApprovalEvidence, RuntimeEnvelopePolicy, SignedDeploymentEnvelope,
@@ -137,6 +137,7 @@ fn gbdt_wick_strategy() -> RuntimeGbdtWickStrategy {
         cancel_delay_ms: 250,
         state_path: Some("/app/state/strategy_b_v2_state.json".to_string()),
         micro_toxicity_guard: None,
+        regime_sizing: None,
     }
 }
 
@@ -3565,5 +3566,145 @@ fn gbdt_wick_signed_intake_propagates_r29_micro_toxicity_guard_and_blocks_tamper
         tampered,
     )
     .expect_err("tampered micro_toxicity_guard must fail closed");
+    assert!(matches!(err_tamper, IntakeError::Activation(_)));
+}
+
+#[test]
+fn gbdt_wick_signed_intake_propagates_r31_regime_sizing_and_blocks_tampering_and_live_small() {
+    let now = ts("2026-12-17T12:00:00Z");
+    let key = SigningKey::from_bytes(&[31_u8; 32]);
+    let keys = trusted_keys(&key);
+
+    let state_dir = tempdir().expect("state tempdir");
+    let dir = tempdir().expect("intake tempdir");
+    let mut bundle = gbdt_wick_bundle(now);
+    if let RuntimeArtifact::GbdtWick { strategy } = &mut bundle.artifact {
+        strategy.state_path = Some(
+            state_dir
+                .path()
+                .join("state.json")
+                .to_string_lossy()
+                .into_owned(),
+        );
+        strategy.regime_sizing = Some(RuntimeRegimeSizingPolicy {
+            isolated_mult: 0.25,
+            partial_sync_mult: 0.50,
+            broad_sync_mult: 1.00,
+        });
+    }
+    let bundle = bundle
+        .finalize()
+        .expect("finalize r31 regime sizing bundle");
+
+    let mut config = bybit_linear_runtime_config();
+    let env = envelope_for(
+        now,
+        &bundle,
+        "dep-gbdt-r31",
+        "nonce-r31-paper-1",
+        AllowedIntentType::StartPaper,
+        ApprovalClass::Paper,
+        symbols_36(),
+    );
+    let policy = policy_for(&env);
+    let signed = sign_envelope(env, "deploy-key-1", &key).expect("sign envelope");
+    let request = run_intake(
+        &signed,
+        &keys,
+        &policy,
+        now,
+        dir.path(),
+        &mut config,
+        bundle,
+    )
+    .expect("signed intake must accept valid R31 regime_sizing in Paper mode");
+    assert_eq!(request.mode, ActivationMode::Paper);
+    assert_eq!(request.artifact, ActivationArtifact::GbdtWick);
+
+    match &config.strategies[0].params {
+        runtime::StrategyParams::GbdtWick { regime_sizing, .. } => {
+            let rs = regime_sizing
+                .as_ref()
+                .expect("regime_sizing propagated into StrategyParams::GbdtWick");
+            assert!((rs.isolated_mult - 0.25).abs() <= 1e-12);
+            assert!((rs.partial_sync_mult - 0.50).abs() <= 1e-12);
+            assert!((rs.broad_sync_mult - 1.00).abs() <= 1e-12);
+        }
+        other => panic!("expected StrategyParams::GbdtWick, got {other:?}"),
+    }
+
+    // LiveSmall remains hard-blocked even with a valid R31 regime_sizing policy.
+    let mut live_small_bundle = gbdt_wick_bundle(now);
+    if let RuntimeArtifact::GbdtWick { strategy } = &mut live_small_bundle.artifact {
+        strategy.state_path = None;
+        strategy.regime_sizing = Some(RuntimeRegimeSizingPolicy {
+            isolated_mult: 0.50,
+            partial_sync_mult: 0.50,
+            broad_sync_mult: 1.00,
+        });
+    }
+    let live_small_bundle = live_small_bundle.finalize().expect("finalize");
+    let dir_ls = tempdir().expect("tempdir");
+    let mut config_ls = bybit_linear_runtime_config();
+    let env_ls = envelope_for(
+        now,
+        &live_small_bundle,
+        "dep-gbdt-r31-ls",
+        "nonce-r31-ls-denied",
+        AllowedIntentType::StartLiveSmall,
+        ApprovalClass::HumanApprovedLiveSmall,
+        symbols_36(),
+    );
+    let policy_ls = policy_for(&env_ls);
+    let signed_ls = sign_envelope(env_ls, "deploy-key-1", &key).expect("sign");
+    let err_ls = run_intake(
+        &signed_ls,
+        &keys,
+        &policy_ls,
+        now,
+        dir_ls.path(),
+        &mut config_ls,
+        live_small_bundle,
+    )
+    .expect_err("LiveSmall must remain rejected");
+    assert!(matches!(err_ls, IntakeError::Activation(_)));
+
+    // Tampered regime_sizing inside a finalized bundle must fail closed at intake.
+    let mut tampered = gbdt_wick_bundle(now);
+    if let RuntimeArtifact::GbdtWick { strategy } = &mut tampered.artifact {
+        strategy.state_path = None;
+        strategy.regime_sizing = Some(RuntimeRegimeSizingPolicy {
+            isolated_mult: 0.25,
+            partial_sync_mult: 0.50,
+            broad_sync_mult: 1.00,
+        });
+    }
+    let mut tampered = tampered.finalize().expect("finalize before tamper");
+    if let RuntimeArtifact::GbdtWick { strategy } = &mut tampered.artifact {
+        strategy.regime_sizing.as_mut().unwrap().isolated_mult = 0.75;
+    }
+    let dir_tamper = tempdir().expect("tempdir");
+    let mut config_tamper = bybit_linear_runtime_config();
+    let env_tamper = envelope_for(
+        now,
+        &tampered,
+        "dep-gbdt-r31-tamper",
+        "nonce-r31-tamper-denied",
+        AllowedIntentType::StartPaper,
+        ApprovalClass::Paper,
+        symbols_36(),
+    );
+    let policy_tamper = policy_for(&env_tamper);
+    let signed_tamper = sign_envelope(env_tamper, "deploy-key-1", &key).expect("sign");
+    let err_tamper = run_intake(
+        &signed_tamper,
+        &keys,
+        &policy_tamper,
+        now,
+        dir_tamper.path(),
+        &mut config_tamper,
+        tampered,
+    )
+    .expect_err("tampered regime_sizing must fail closed");
     assert!(matches!(err_tamper, IntakeError::Activation(_)));
 }

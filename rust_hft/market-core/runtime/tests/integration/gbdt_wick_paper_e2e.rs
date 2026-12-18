@@ -271,6 +271,7 @@ async fn system_builder_wires_bybit_linear_gbdt_wick_and_trade_through_paper_sim
                 state_path: None,
                 init_timestamp_ms: 1_765_152_000_000,
                 micro_toxicity: None,
+                regime_sizing: None,
             },
             risk_limits: StrategyRiskLimits::default(),
         }],
@@ -911,6 +912,7 @@ async fn real_system_builder_boot_e2e_clears_cb_winning_tp_36_bid_requote_and_pa
                 // P0-5/P0-6: leave init_timestamp_ms=0 to verify strategy_factory defaults to now!
                 init_timestamp_ms: 0,
                 micro_toxicity: None,
+                regime_sizing: None,
             },
             risk_limits: StrategyRiskLimits::default(),
         }],
@@ -2208,6 +2210,7 @@ async fn full_stack_four_concurrent_positions_with_resting_reduce_only_tps_and_s
                 state_path: Some(state_path.to_string_lossy().to_string()),
                 init_timestamp_ms: 0,
                 micro_toxicity: None,
+                regime_sizing: None,
             },
             risk_limits: StrategyRiskLimits::default(),
         }],
@@ -3743,4 +3746,59 @@ fn engine_routes_cross_venue_trade_canonical_book_ticker_meta_and_primary_liq_fo
         disc_out.cancel_requests.is_empty(),
         "reference BINANCE_FUTURES disconnect must not cancel primary Bybit orders"
     );
+}
+
+#[tokio::test]
+async fn gbdt_wick_factory_propagates_r31_regime_sizing_into_live_strategy() {
+    let symbols: Vec<Symbol> = ESTABLISHED_ALL_36.iter().map(Symbol::new).collect();
+    let cfg = SystemConfig {
+        engine: SystemEngineConfig {
+            queue_capacity: 512,
+            ..Default::default()
+        },
+        venues: Vec::new(),
+        strategies: vec![RuntimeStrategyConfig {
+            name: "strategy-b-v2-r31-p2".to_string(),
+            strategy_type: StrategyType::GbdtWick,
+            symbols,
+            params: StrategyParams::GbdtWick {
+                ensemble: Box::new(make_test_ensemble(2.0)),
+                precisions: test_precisions(),
+                initial_equity_usd: 1_000.0,
+                target_venue: VenueId::BYBIT_LINEAR,
+                clock_interval_micros: Some(500_000),
+                state_path: None,
+                init_timestamp_ms: 1_765_152_000_000,
+                micro_toxicity: None,
+                regime_sizing: Some(runtime::GbdtWickRegimeSizingConfig {
+                    isolated_mult: 0.25,
+                    partial_sync_mult: 0.50,
+                    broad_sync_mult: 1.00,
+                }),
+            },
+            risk_limits: StrategyRiskLimits::default(),
+        }],
+        risk: RiskConfig::default(),
+        quotes_only: false,
+        router: None,
+        infra: None,
+        strategy_accounts: HashMap::new(),
+        portfolios: Vec::new(),
+    };
+    let runtime = SystemBuilder::new(cfg)
+        .register_strategies_from_config_strict()
+        .expect("register strategies")
+        .build();
+    let engine = runtime.engine.lock().await;
+    let strat = engine
+        .get_strategy_by_id("strategy-b-v2-r31-p2")
+        .expect("registered strategy")
+        .as_any()
+        .downcast_ref::<GbdtWickStrategy>()
+        .expect("downcast GbdtWickStrategy");
+    assert_eq!(
+        strat.core().config().regime_sizing,
+        Some(strategy_gbdt_wick::RegimeSizingPolicy::p2_soft())
+    );
+    assert!(strat.last_regime_snapshot().is_none());
 }

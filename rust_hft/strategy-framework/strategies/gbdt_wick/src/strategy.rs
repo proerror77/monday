@@ -103,6 +103,7 @@ use crate::dual_liq_shadow::{
     is_long_liquidation, DualLiqShadowSnapshot, LiquidationVenue, RawLiquidationSide,
 };
 use crate::engine::{GbdtWickCore, WickAction};
+use crate::features::MarketRegimeSnapshot;
 use crate::micro_toxicity::{
     MicroLiqInput, MicroTickerMetaInput, MicroToxicityGuard, MicroToxicityGuardConfig,
     MicroToxicityMode, MicroToxicityTelemetry, MicroTradeInput, PrimaryBboInput,
@@ -376,6 +377,10 @@ impl GbdtWickStrategy {
 
     pub fn last_shadow_dual_liq_snapshot(&self) -> Option<DualLiqShadowSnapshot> {
         self.core.last_shadow_dual_liq_snapshot()
+    }
+
+    pub fn last_regime_snapshot(&self) -> Option<MarketRegimeSnapshot> {
+        self.core.last_regime_snapshot()
     }
 
     pub fn micro_toxicity_telemetry(&self) -> Option<MicroToxicityTelemetry> {
