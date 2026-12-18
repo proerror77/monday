@@ -53,12 +53,14 @@ if [[ -n $TEST_ROOT ]]; then
   STATE_DIR="${STATE_ROOT}/${SERVICE_PROFILE}"
   ETC_DIR="${TEST_ROOT}/etc/monday-deep-wick-live-small"
   SYSTEMD_DIR="${TEST_ROOT}/etc/systemd/system"
+  NEEDRESTART_DIR="${TEST_ROOT}/etc/needrestart"
 else
   APP_DIR="/opt/monday-deep-wick-live"
   STATE_ROOT="/var/lib/monday-deep-wick-live-small"
   STATE_DIR="${STATE_ROOT}/${SERVICE_PROFILE}"
   ETC_DIR="/etc/monday-deep-wick-live-small"
   SYSTEMD_DIR="/etc/systemd/system"
+  NEEDRESTART_DIR="/etc/needrestart"
 fi
 
 SECRETS_FILE="${ETC_DIR}/secrets.env"
@@ -559,6 +561,93 @@ EOF
   sed "s/deep_wick_180_micro/${SERVICE_PROFILE}/g" "${SCRIPT_DIR}/${SERVICE_UNIT}" > "${TMP_STAGE}/${SERVICE_UNIT}"
   install -m 0644 "${TMP_STAGE}/${SERVICE_UNIT}" "${SYSTEMD_DIR}/${SERVICE_UNIT}"
 
+  # When Ubuntu needrestart is installed on the host, exempt deep-wick-live-small.service from
+  # unattended-upgrades auto-restarts using dirfd + O_NOFOLLOW atomic replace (fail closed on symlinks).
+  local needrestart_installed
+  needrestart_installed=$(PYTHONDONTWRITEBYTECODE=1 python3 - "$NEEDRESTART_DIR" "${TEST_ROOT:-}" <<'PY'
+import errno, os, stat, sys
+
+nr_dir, test_root = sys.argv[1:3]
+in_prod = (test_root == "")
+O_NOFOLLOW = getattr(os, "O_NOFOLLOW", 0)
+O_DIRECTORY = getattr(os, "O_DIRECTORY", 0)
+
+conf_name = "90-monday-deep-wick-live-small.conf"
+conf_body = (
+    "# Managed by deep-wick-hostctl: prevent unattended-upgrades needrestart from interrupting live trading.\n"
+    "$nrconf{override_rc}{qr(^deep-wick-live-small(?:\\.service)?$)} = 0;\n"
+).encode("utf-8")
+
+parent_dir = os.path.dirname(nr_dir)
+nr_base = os.path.basename(nr_dir)
+try:
+    pfd = os.open(parent_dir, os.O_RDONLY | O_DIRECTORY | O_NOFOLLOW)
+except FileNotFoundError:
+    print("false")
+    raise SystemExit(0)
+
+try:
+    try:
+        nr_fd = os.open(nr_base, os.O_RDONLY | O_DIRECTORY | O_NOFOLLOW, dir_fd=pfd)
+    except FileNotFoundError:
+        print("false")
+        raise SystemExit(0)
+    try:
+        try:
+            cd_fd = os.open("conf.d", os.O_RDONLY | O_DIRECTORY | O_NOFOLLOW, dir_fd=nr_fd)
+        except FileNotFoundError:
+            print("false")
+            raise SystemExit(0)
+        try:
+            if in_prod:
+                for label, dfd in (("needrestart", nr_fd), ("needrestart/conf.d", cd_fd)):
+                    dst = os.fstat(dfd)
+                    if dst.st_uid != 0 or (dst.st_mode & 0o022) != 0:
+                        print(f"ERROR: refusing insecure ownership/mode on {label}", file=sys.stderr)
+                        raise SystemExit(2)
+            try:
+                existing_st = os.lstat(conf_name, dir_fd=cd_fd)
+                if stat.S_ISLNK(existing_st.st_mode) or not stat.S_ISREG(existing_st.st_mode):
+                    print(f"ERROR: refusing unsafe needrestart override target: {nr_dir}/conf.d/{conf_name}", file=sys.stderr)
+                    raise SystemExit(2)
+            except FileNotFoundError:
+                pass
+            tmp_name = f".{conf_name}.tmp.{os.getpid()}"
+            tfd = os.open(tmp_name, os.O_WRONLY | os.O_CREAT | os.O_EXCL | O_NOFOLLOW, 0o644, dir_fd=cd_fd)
+            try:
+                with os.fdopen(tfd, "wb") as fp:
+                    tfd = -1
+                    fp.write(conf_body)
+                    fp.flush()
+                    os.fsync(fp.fileno())
+                    if in_prod:
+                        os.fchown(fp.fileno(), 0, 0)
+                    os.fchmod(fp.fileno(), 0o644)
+                os.replace(tmp_name, conf_name, src_dir_fd=cd_fd, dst_dir_fd=cd_fd)
+            except Exception:
+                try:
+                    os.unlink(tmp_name, dir_fd=cd_fd)
+                except OSError:
+                    pass
+                raise
+            finally:
+                if tfd >= 0:
+                    os.close(tfd)
+            print("true")
+        finally:
+            os.close(cd_fd)
+    finally:
+        os.close(nr_fd)
+except OSError as exc:
+    if exc.errno in (errno.ELOOP, errno.ENOTDIR):
+        print(f"ERROR: refusing symlinked or non-directory needrestart path ({nr_dir}): {exc}", file=sys.stderr)
+        raise SystemExit(2)
+    raise
+finally:
+    os.close(pfd)
+PY
+)
+
   if [[ -z $TEST_ROOT ]]; then
     # Harden staged APP_DIR tree via O_NOFOLLOW + fchown/fchmod (strictly read-only to mondaydw).
     PYTHONDONTWRITEBYTECODE=1 python3 - "$APP_DIR" "$SERVICE_USER" <<'PY'
@@ -614,6 +703,7 @@ PY
   "code_archive_sha256": "${actual_sha}",
   "spec_sha256": "${spec_sha}",
   "live_service_enabled": false,
+  "needrestart_override_installed": ${needrestart_installed},
   "staged_at_utc": "${staged_at}"
 }
 EOF

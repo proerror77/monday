@@ -1600,8 +1600,11 @@ class DeepWickRunner:
                 ask1 = float(data.get("ask1Price") or 0.0)
                 last_px = float(data.get("lastPrice") or 0.0)
                 self.engine.update_ticker(sym, bid1, ask1, last_px, now_ms)
-                # Fast-path check for two-stage arming!
-                await self._maybe_arm_entry(sym, now_ms)
+                # Fast-path O(1) gate: skip coroutine & lock overhead unless quote changed and crossed -trigger_arm_bps.
+                if (bid1 > 0.0 or ask1 > 0.0 or last_px > 0.0) and self.engine.is_entry_price_trigger_hot(
+                    sym, now_ms
+                ):
+                    await self._maybe_arm_entry(sym, now_ms)
         elif topic.startswith("kline.1."):
             sym = topic.split(".", 2)[2]
             rows = data if isinstance(data, list) else [data]
