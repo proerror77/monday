@@ -160,4 +160,25 @@ if "$HOSTCTL" --test-root "$ROOT_BADTAR" stage --profile deep_wick_180_micro "$B
   exit 1
 fi
 
+# 11. stage installs needrestart override when etc/needrestart/conf.d exists
+ROOT_NR="${TEST_TMP}/root-nr"
+mkdir -p "${ROOT_NR}/etc/needrestart/conf.d"
+out_nr=$("$HOSTCTL" --test-root "$ROOT_NR" stage --profile deep_wick_180_micro "$TAR" "$TAR_SHA" "$COMMIT_SHA")
+echo "$out_nr" | grep -q '"needrestart_override_installed": true'
+grep -q 'deep-wick-live-small' "${ROOT_NR}/etc/needrestart/conf.d/90-monday-deep-wick-live-small.conf"
+
+# 12. stage refuses symlinked needrestart conf.d fail-closed
+ROOT_NRSYM="${TEST_TMP}/root-nrsym"
+NR_VICTIM="${TEST_TMP}/nr-victim"
+mkdir -p "${ROOT_NRSYM}/etc/needrestart" "$NR_VICTIM"
+ln -s "$NR_VICTIM" "${ROOT_NRSYM}/etc/needrestart/conf.d"
+if "$HOSTCTL" --test-root "$ROOT_NRSYM" stage --profile deep_wick_180_micro "$TAR" "$TAR_SHA" "$COMMIT_SHA" 2>/dev/null; then
+  echo "FAIL: expected stage rejection on symlinked needrestart/conf.d" >&2
+  exit 1
+fi
+if [[ -e "${NR_VICTIM}/90-monday-deep-wick-live-small.conf" ]]; then
+  echo "FAIL: wrote through symlinked needrestart/conf.d" >&2
+  exit 1
+fi
+
 echo "PASS: all deep-wick-hostctl contract tests passed"

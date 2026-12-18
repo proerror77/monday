@@ -480,11 +480,22 @@ class TestReconciliationAndExecution(unittest.TestCase):
         runner.warmup_sync()
         return runner, priv, now_ms
 
+    @staticmethod
+    def _same_day_t0(runner: DeepWickRunner) -> int:
+        t0 = int(datetime.datetime.now(tz=datetime.timezone.utc).timestamp() * 1000)
+        rem_ms = 86_400_000 - (t0 % 86_400_000)
+        if rem_ms <= 30_000:
+            t0 += rem_ms + 1_000
+            runner.state.day_utc = datetime.datetime.fromtimestamp(
+                t0 / 1000.0, tz=datetime.timezone.utc
+            ).strftime("%Y-%m-%d")
+        return t0
+
     def test_reconcile_attaches_tp_handles_daily_halt_and_sl_and_emergency(self):
         with tempfile.TemporaryDirectory() as td:
             runner, priv, _ = self._make_live_runner(td)
             assert runner.engine is not None
-            t0 = int(datetime.datetime.now(tz=datetime.timezone.utc).timestamp() * 1000)
+            t0 = self._same_day_t0(runner)
             runner.state.ws_last_msg_ms = t0
             runner.engine.update_ticker("SOLUSDT", 9.85, 9.86, 9.855, t0)
 
@@ -1027,7 +1038,8 @@ class TestReconciliationAndExecution(unittest.TestCase):
                 raise AssertionError("kline backfill must not block emergency reconcile")
 
             runner.public_client.fetch_closed_1m_klines = forbidden_backfill  # type: ignore[method-assign]
-            priv.equity = 75.0
+            # Drop >25% from peak so emergency_paused trips deterministically even across UTC midnight rollover.
+            priv.equity = 70.0
             runner._reconcile_live_sync(t_gap)
             self.assertTrue(runner.state.emergency_paused)
             self.assertIn(False, priv.cancel_all_calls)
@@ -1949,6 +1961,100 @@ class TestReconciliationAndExecution(unittest.TestCase):
             sol_iocs = [o for o in priv.placed_ioc if o["symbol"] == "SOLUSDT"]
             self.assertEqual(len(sol_iocs), 1)
             self.assertAlmostEqual(sol_iocs[0]["qty"], 4.0, places=4)
+
+    def test_non_triggering_ticker_skips_systemic_cb_scan_but_triggering_tick_enforces_cb(self):
+        with tempfile.TemporaryDirectory() as td:
+            runner, _, _ = self._make_live_runner(td)
+            assert runner.engine is not None
+            eng = runner.engine
+            t0 = int(datetime.datetime.now(tz=datetime.timezone.utc).timestamp() * 1000)
+            runner.state.ws_last_msg_ms = t0
+
+            cb_calls = 0
+            warm_calls = 0
+            orig_cb = eng.evaluate_systemic_cb
+            orig_warm = eng.is_warmed_up
+
+            def counted_cb(now_ms: int):
+                nonlocal cb_calls
+                cb_calls += 1
+                return orig_cb(now_ms)
+
+            def counted_warm(now_ms=None):
+                nonlocal warm_calls
+                warm_calls += 1
+                return orig_warm(now_ms)
+
+            eng.evaluate_systemic_cb = counted_cb  # type: ignore[method-assign]
+            eng.is_warmed_up = counted_warm  # type: ignore[method-assign]
+
+            # 1. Non-triggering tick (-10 bp < 105 bp): MUST return None in O(1) with ZERO bar scans!
+            eng.update_ticker("SOLUSDT", 9.985, 9.995, 9.99, t0)
+            self.assertFalse(eng.is_entry_price_trigger_hot("SOLUSDT", t0))
+            self.assertIsNone(eng.evaluate_entry_candidate("SOLUSDT", t0))
+            self.assertEqual(cb_calls, 0)
+            self.assertEqual(warm_calls, 0)
+
+            # 2. Triggering tick (-125 bp >= 105 bp): MUST run full warmup + systemic CB check!
+            eng.update_ticker("SOLUSDT", 9.87, 9.88, 9.875, t0)
+            self.assertTrue(eng.is_entry_price_trigger_hot("SOLUSDT", t0))
+            intent = eng.evaluate_entry_candidate("SOLUSDT", t0)
+            self.assertIsNotNone(intent)
+            self.assertEqual(cb_calls, 1)
+            self.assertGreaterEqual(warm_calls, 1)
+
+            # 3. If BTC crashed >150 bp in 15m, triggering tick MUST still be blocked by systemic CB!
+            btc_bars = list(eng.bars["BTCUSDT"])
+            last_btc = btc_bars[-1]
+            btc_bars[-1] = Bar1m(
+                last_btc.ts_ms, last_btc.open, last_btc.high, last_btc.close * 0.975, last_btc.close * 0.980
+            )
+            eng.bars["BTCUSDT"].clear()
+            eng.bars["BTCUSDT"].extend(btc_bars)
+            self.assertIsNone(eng.evaluate_entry_candidate("SOLUSDT", t0))
+            self.assertEqual(cb_calls, 2)
+
+    def test_ws_ticker_fast_path_skips_arm_when_flat_and_arms_on_wick(self):
+        with tempfile.TemporaryDirectory() as td:
+            runner, priv, _ = self._make_live_runner(td)
+            assert runner.engine is not None
+            now_ms = int(datetime.datetime.now(tz=datetime.timezone.utc).timestamp() * 1000)
+            runner.state.ws_last_msg_ms = now_ms
+            runner.state.last_reconcile_ms = now_ms
+            runner._reconcile_healthy = True
+
+            arm_calls: List[str] = []
+            orig_arm = runner._maybe_arm_entry
+
+            async def counted_arm(sym: str, ts_ms: int):
+                arm_calls.append(sym)
+                await orig_arm(sym, ts_ms)
+
+            runner._maybe_arm_entry = counted_arm  # type: ignore[method-assign]
+
+            async def _run():
+                # Non-triggering SOL tick, BTC tick, and funding-only delta MUST NOT invoke _maybe_arm_entry
+                await runner._handle_ws_message(
+                    json.dumps({"topic": "tickers.SOLUSDT", "data": {"bid1Price": "9.99", "ask1Price": "10.00", "lastPrice": "9.995"}})
+                )
+                await runner._handle_ws_message(
+                    json.dumps({"topic": "tickers.BTCUSDT", "data": {"bid1Price": "99990", "ask1Price": "100000", "lastPrice": "99995"}})
+                )
+                await runner._handle_ws_message(
+                    json.dumps({"topic": "tickers.SOLUSDT", "data": {"fundingRate": "0.0001"}})
+                )
+                self.assertEqual(arm_calls, [])
+                self.assertEqual(len(priv.placed_post_only), 0)
+
+                # Triggering -125 bp wick tick MUST invoke _maybe_arm_entry and place PostOnly Buy!
+                await runner._handle_ws_message(
+                    json.dumps({"topic": "tickers.SOLUSDT", "data": {"bid1Price": "9.87", "ask1Price": "9.88", "lastPrice": "9.875"}})
+                )
+
+            asyncio.run(_run())
+            self.assertEqual(arm_calls, ["SOLUSDT"])
+            self.assertEqual(len(priv.placed_post_only), 1)
+            self.assertEqual(priv.placed_post_only[0]["symbol"], "SOLUSDT")
 
 
 class TestStdlibWebSocketClient(unittest.TestCase):
