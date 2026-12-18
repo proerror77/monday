@@ -29,6 +29,7 @@ fi
 grep -Fq 'option_env!("MONDAY_SOURCE_REVISION")' "$RUNNER"
 grep -Fq 'name = "polymarket-market-recorder"' "$RUNNER"
 grep -Fq 'version = BUILD_SOURCE_REVISION' "$RUNNER"
+grep -Fq 'EnvironmentFile=/etc/monday/polymarket-market-tape.env' "$SERVICE"
 
 grep -Fq 'Extract bare-metal Polymarket market recorder' "$WORKFLOW"
 grep -Fq 'polymarket-market-recorder-release-artifact.sh create' "$WORKFLOW"
@@ -115,6 +116,7 @@ archive="$fixture/polymarket-market-recorder-linux-amd64.tar"
 baseline_binary="$fixture/opt/monday/bin/polymarket-market-recorder"
 unit="$fixture/etc/systemd/system/polymarket-market-tape.service"
 config="$fixture/etc/monday/polymarket-market-tape.toml"
+env_file="$fixture/etc/monday/polymarket-market-tape.env"
 output="$fixture/data/monday/spool/polymarket/market-updates.ndjson"
 mkdir -p "$fake_bin" "$release_dir" "${baseline_binary%/*}" "${unit%/*}" \
   "${config%/*}" \
@@ -165,6 +167,16 @@ sed "s|/opt/monday/releases/polymarket-market-recorder/@POLYMARKET_MARKET_RECORD
 chmod 0644 "$unit"
 cp "$CONFIG" "$config"
 chmod 0640 "$config"
+write_valid_env() {
+  cat >"$env_file" <<'ENV_FIXTURE'
+POLYMARKET_API_KEY=fixture-clob-key
+POLYMARKET_API_SECRET=fixture-clob-secret
+POLYMARKET_API_PASSPHRASE=fixture-clob-passphrase
+POLYMARKET_CHAINLINK_API_KEY=11111111-2222-3333-4444-555555555555
+ENV_FIXTURE
+  chmod 0640 "$env_file"
+}
+write_valid_env
 ln -s "$baseline_binary" "$fixture/proc/4101/exe"
 printf '{"fixture":"fresh"}\n' >"$output"
 
@@ -307,6 +319,15 @@ chmod 0755 "${ARTIFACT_HELPER%/*}"
 run_deploy preflight "$archive" "$source_revision" "$image_digest"
 [[ ! -s $mutation_log ]]
 [[ ! -e $fixture/opt/monday/releases/polymarket-market-recorder/$candidate_sha ]]
+chmod 0644 "$env_file"
+run_deploy preflight "$archive" "$source_revision" "$image_digest" >/dev/null 2>&1 && exit 1
+write_valid_env
+grep -v '^POLYMARKET_CHAINLINK_API_KEY=' "$env_file" >"$env_file.tmp" && mv "$env_file.tmp" "$env_file"
+chmod 0640 "$env_file"
+run_deploy preflight "$archive" "$source_revision" "$image_digest" >/dev/null 2>&1 && exit 1
+rm -f -- "$env_file"
+run_deploy preflight "$archive" "$source_revision" "$image_digest" >/dev/null 2>&1 && exit 1
+write_valid_env
 bad_archive="$fixture/unexpected.tar"
 cp "$archive" "$bad_archive"
 printf 'unexpected\n' >"$fixture/unexpected"
@@ -427,6 +448,16 @@ run_deploy preflight "$archive" "$source_revision" "$image_digest" \
   >"$fixture/inactive-config-drift.out" 2>&1 && exit 1
 cp "$CONFIG" "$config"
 chmod 0640 "$config"
+write_valid_env() {
+  cat >"$env_file" <<'ENV_FIXTURE'
+POLYMARKET_API_KEY=fixture-clob-key
+POLYMARKET_API_SECRET=fixture-clob-secret
+POLYMARKET_API_PASSPHRASE=fixture-clob-passphrase
+POLYMARKET_CHAINLINK_API_KEY=11111111-2222-3333-4444-555555555555
+ENV_FIXTURE
+  chmod 0640 "$env_file"
+}
+write_valid_env
 
 wrong_config_gid=$(id -G | tr ' ' '\n' | awk -v expected="$(id -g)" \
   '$0 != expected {print; exit}')

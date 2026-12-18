@@ -1,7 +1,7 @@
 use crate::archive_io::command_status_with_timeout;
 use crate::polymarket_upload::{
-    ensure_canonical_directory, scan_tape, validate_canonical_trade, validate_market_settlement,
-    TRADE_COMPLETION_KIND,
+    ensure_canonical_directory, market_token_field, scan_tape, validate_canonical_trade,
+    validate_market_settlement, TRADE_COMPLETION_KIND,
 };
 use anyhow::{anyhow, bail, Context, Result};
 use chrono::{DateTime, TimeDelta, Utc};
@@ -637,9 +637,10 @@ fn settlement_merge_identity(update: &Value, line: usize) -> Result<(String, [u8
         "resolved_up_won",
         "resolution_source",
     ];
+    let token_field = market_token_field(market);
     let identity = semantic_digest(
         fields.into_iter().map(|field| update.get(field)).chain(
-            ["conditionId", "clobTokenIds", "outcomes", "outcomePrices"]
+            ["conditionId", token_field, "outcomes", "outcomePrices"]
                 .into_iter()
                 .map(|field| market.get(field)),
         ),

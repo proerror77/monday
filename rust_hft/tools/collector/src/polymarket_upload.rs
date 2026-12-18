@@ -621,7 +621,7 @@ fn raw_trade_field_names(trade: &Map<String, Value>) -> (&'static str, &'static 
     }
 }
 
-fn market_token_field(market: &Map<String, Value>) -> &'static str {
+pub(crate) fn market_token_field(market: &Map<String, Value>) -> &'static str {
     if market
         .get("version")
         .and_then(Value::as_str)

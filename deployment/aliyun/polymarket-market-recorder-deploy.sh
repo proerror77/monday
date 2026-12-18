@@ -13,6 +13,7 @@ readonly UNIT_BINARY_MARKER=/opt/monday/releases/polymarket-market-recorder/@POL
 readonly RELEASE_SUBDIR=/opt/monday/releases/polymarket-market-recorder
 readonly UNIT_SUBPATH="/etc/systemd/system/$UNIT_NAME"
 readonly CONFIG_SUBPATH=/etc/monday/polymarket-market-tape.toml
+readonly ENV_SUBPATH=/etc/monday/polymarket-market-tape.env
 readonly OUTPUT_SUBDIR=/data/monday/spool/polymarket
 readonly LOCK_SUBPATH=/run/lock/monday-polymarket-market-recorder-deploy.lock
 readonly STATE_SUBPATH=/opt/monday/state/polymarket-market-recorder-deploy.json
@@ -40,6 +41,7 @@ readonly test_root expected_uid expected_config_gid verify_user PATH
 readonly RELEASE_ROOT="$test_root$RELEASE_SUBDIR"
 readonly UNIT_PATH="$test_root$UNIT_SUBPATH"
 readonly CONFIG_PATH="$test_root$CONFIG_SUBPATH"
+readonly ENV_PATH="$test_root$ENV_SUBPATH"
 readonly PROC_ROOT="$test_root/proc"
 readonly OUTPUT_DIR="$test_root$OUTPUT_SUBDIR"
 readonly LOCK_PATH="$test_root$LOCK_SUBPATH"
@@ -142,6 +144,16 @@ verify_config() {
   [[ $(stat_gid "$CONFIG_PATH") == "$expected_config_gid" ]] || return 1
   cmp -s "$CONFIG_TEMPLATE" "$CONFIG_PATH"
 }
+verify_env_file() {
+  local key value
+  secure_regular_file "$ENV_PATH" 640 || return 1
+  [[ $(stat_gid "$ENV_PATH") == "$expected_config_gid" ]] || return 1
+  for key in POLYMARKET_API_KEY POLYMARKET_API_SECRET POLYMARKET_API_PASSPHRASE \
+    POLYMARKET_CHAINLINK_API_KEY; do
+    value=$(awk -v k="$key" 'index($0, k "=") == 1 { v = substr($0, length(k) + 2) } END { print v }' "$ENV_PATH")
+    [[ -n $value && $value != [[:space:]]* && $value != REPLACE_WITH_* ]] || return 1
+  done
+}
 verify_fresh_output() {
   local not_before=$1 file mtime latest=0 now
   [[ -d $OUTPUT_DIR && ! -L $OUTPUT_DIR ]] || return 1
@@ -162,6 +174,7 @@ capture_runtime() {
   runtime_binary=${configured_exec%% *}
   [[ $configured_exec == "$runtime_binary $EXPECTED_ARGS" ]] || return 1
   verify_unit "$runtime_binary" || return 1
+  verify_env_file || return 1
   secure_regular_file "$runtime_binary" || return 1
   runtime_pid=$(systemctl_value "$UNIT_NAME" MainPID) || return 1
   [[ $runtime_pid =~ ^[1-9][0-9]*$ ]] || return 1
@@ -228,6 +241,7 @@ capture_inactive_runtime() {
   [[ $configured_exec == "$runtime_binary $EXPECTED_ARGS" ]] || return 1
   verify_unit "$runtime_binary" || return 1
   verify_config || return 1
+  verify_env_file || return 1
   secure_regular_file "$runtime_binary" 555 || return 1
   runtime_sha=$(sha256sum "$runtime_binary" | awk '{print $1}') || return 1
   [[ $runtime_sha =~ ^[0-9a-f]{64}$ ]] || return 1
@@ -446,6 +460,8 @@ pre_mutation_feasibility() {
     || die 'immutable release root is not owned by root'
   (( (8#$(stat_mode "$RELEASE_ROOT") & 8#022) == 0 )) \
     || die 'immutable release root is writable outside its owner'
+  verify_env_file \
+    || die 'market-recorder PolyBolt credentials env file is missing, insecure, or incomplete'
   if systemctl is-active --quiet "$UNIT_NAME"; then
     capture_runtime || die 'current active market-recorder runtime identity is not exact'
     runtime_activity=active
