@@ -14,15 +14,17 @@ alloy = { version = "1.6.3", default-features = false, features = ["signer-local
 async-trait = { workspace = true }
 chrono = { workspace = true }
 futures = { workspace = true }
-polymarket-client-sdk = { package = "polymarket_client_sdk_v2", version = "=0.6.0", features = ["clob", "ws", "data", "heartbeats"] }
+polymarket-client-sdk = { package = "polymarket_client_sdk_v2", version = "=0.10.0", features = ["clob", "ws", "heartbeats"] }
+reqwest = { workspace = true, features = ["json", "rustls-tls"] }
 rust_decimal = { workspace = true }
 secrecy = "0.10"
+serde = { workspace = true, features = ["derive"] }
+serde_json = { workspace = true }
 sha2 = { workspace = true }
 tokio = { workspace = true, features = ["macros", "rt-multi-thread", "sync", "time"] }
 url = "2"
 
 [dev-dependencies]
-serde_json = { workspace = true }
 tokio = { workspace = true, features = ["macros", "rt-multi-thread", "sync", "time"] }
 
 [lib]

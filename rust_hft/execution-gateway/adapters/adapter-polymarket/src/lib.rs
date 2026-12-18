@@ -33,9 +33,6 @@ use polymarket_client_sdk::clob::ws::types::response::{
 };
 use polymarket_client_sdk::clob::ws::{ChannelType, Client as WsClient};
 use polymarket_client_sdk::clob::{Client as ClobClient, Config as ClobConfig};
-use polymarket_client_sdk::data::types::request::PositionsRequest;
-use polymarket_client_sdk::data::types::response::Position as DataPosition;
-use polymarket_client_sdk::data::Client as DataClient;
 use polymarket_client_sdk::error::{Kind as SdkErrorKind, Status as SdkStatus};
 use polymarket_client_sdk::types::{Address, B256, U256};
 use polymarket_client_sdk::ws::config::Config as WsConfig;
@@ -46,13 +43,19 @@ use ports::{
 };
 use rust_decimal::Decimal;
 use secrecy::{ExposeSecret, SecretString};
+use serde::Deserialize;
 use sha2::{Digest, Sha256};
 use tokio::sync::{mpsc, Mutex, RwLock};
 use tokio::task::JoinHandle;
+use url::Url;
 
 const TERMINAL_CURSOR: &str = "LTE=";
 const USER_WS_CONNECT_TIMEOUT: Duration = Duration::from_secs(10);
 const USER_WS_HEALTH_INTERVAL: Duration = Duration::from_secs(1);
+const DATA_API_REQUEST_TIMEOUT: Duration = Duration::from_secs(10);
+const DATA_API_V2_PAGE_LIMIT: usize = 500;
+const DATA_API_V2_MAX_PAGES: usize = 100;
+const CONDITIONAL_V2_ASSET_TYPE: &str = "CONDITIONAL-V2";
 const PUSD_SCALE: u32 = 6;
 const RECONCILE_OVERLAP_US: u64 = 60_000_000;
 const TERMINAL_TOMBSTONE_TTL_US: u64 = 24 * 60 * 60 * 1_000_000;
@@ -66,6 +69,235 @@ static EVENT_OUTBOX_RESERVATION_LOCK: StdMutex<()> = StdMutex::new(());
 
 type AuthenticatedClient = ClobClient<Authenticated<Normal>>;
 type FeeScheduleCache = Arc<RwLock<HashMap<B256, FeeDetails>>>;
+type MarketVersionCache = Arc<RwLock<HashMap<B256, MarketProtocolVersion>>>;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum MarketProtocolVersion {
+    V1,
+    V2,
+}
+
+#[derive(Debug, Clone)]
+struct DataPosition {
+    asset: U256,
+    size: Decimal,
+    avg_price: Decimal,
+    current_value: Decimal,
+    cash_pnl: Decimal,
+    realized_pnl: Decimal,
+}
+
+#[derive(Clone)]
+struct DataApiV2Client {
+    base_url: Url,
+    http: reqwest::Client,
+}
+
+#[derive(Debug, Deserialize)]
+struct DataApiV2StatusEnvelope {
+    data: Option<DataApiV2ServiceStatus>,
+}
+
+#[derive(Debug, Deserialize)]
+struct DataApiV2ServiceStatus {
+    computed_at: String,
+}
+
+#[derive(Debug, Deserialize)]
+struct DataApiV2Pagination {
+    #[serde(default)]
+    has_more: bool,
+    #[serde(default)]
+    next_cursor: Option<String>,
+}
+
+#[derive(Debug, Deserialize)]
+struct DataApiV2PositionsPage {
+    #[serde(default)]
+    data: Option<Vec<DataApiV2PositionRow>>,
+    pagination: DataApiV2Pagination,
+}
+
+#[derive(Debug, Deserialize)]
+struct DataApiV2PositionRow {
+    token_id: String,
+    current_size: Decimal,
+    #[serde(default)]
+    avg_price: Decimal,
+    #[serde(default)]
+    current_value: Decimal,
+    #[serde(default)]
+    unrealized_pnl: Decimal,
+    #[serde(default)]
+    realized_pnl: Decimal,
+}
+
+impl DataApiV2Client {
+    fn new(host: &str) -> HftResult<Self> {
+        let base_url = Url::parse(host)
+            .map_err(|error| HftError::Config(format!("Polymarket Data API: {error}")))?;
+        let http = reqwest::Client::builder()
+            .timeout(DATA_API_REQUEST_TIMEOUT)
+            .build()
+            .map_err(|error| HftError::Config(format!("Polymarket Data API HTTP client: {error}")))?;
+        Ok(Self { base_url, http })
+    }
+
+    fn endpoint(&self, path: &str) -> HftResult<Url> {
+        let trimmed = self.base_url.as_str().trim_end_matches('/');
+        let base_prefix = trimmed.strip_suffix("/v2").unwrap_or(trimmed);
+        Url::parse(&format!("{base_prefix}/v2/{path}"))
+            .map_err(|error| HftError::Config(format!("Polymarket Data API URL: {error}")))
+    }
+
+    async fn health(&self) -> HftResult<()> {
+        let url = self.endpoint("status")?;
+        let response = self
+            .http
+            .get(url)
+            .send()
+            .await
+            .map_err(map_reqwest_error)?;
+        let status = response.status();
+        let body = response.text().await.map_err(map_reqwest_error)?;
+        if !status.is_success() {
+            return Err(map_http_status_error("Polymarket Data API v2 status", status, &body));
+        }
+        parse_data_api_v2_status(&body)
+    }
+
+    async fn positions(&self, user: Address) -> HftResult<Vec<DataPosition>> {
+        let url = self.endpoint("positions")?;
+        let user_param = format!("{user:#x}");
+        let limit_param = DATA_API_V2_PAGE_LIMIT.to_string();
+        let mut positions = Vec::new();
+        let mut cursor: Option<String> = None;
+        let mut seen_cursors = HashSet::new();
+
+        for _ in 0..DATA_API_V2_MAX_PAGES {
+            let mut request = self.http.get(url.clone()).query(&[
+                ("user", user_param.as_str()),
+                ("filter_type", "TOKENS"),
+                ("filter_amount", "0"),
+            ]);
+            if let Some(cursor_value) = cursor.as_deref() {
+                request = request.query(&[("cursor", cursor_value)]);
+            } else {
+                request = request.query(&[("limit", limit_param.as_str())]);
+            }
+            let response = request.send().await.map_err(map_reqwest_error)?;
+            let status = response.status();
+            let body = response.text().await.map_err(map_reqwest_error)?;
+            if !status.is_success() {
+                return Err(map_http_status_error(
+                    "Polymarket Data API v2 positions",
+                    status,
+                    &body,
+                ));
+            }
+            let (mut page_positions, next_cursor) = parse_data_api_v2_positions_page(&body)?;
+            positions.append(&mut page_positions);
+            let Some(next) = next_cursor else {
+                return Ok(positions);
+            };
+            if !seen_cursors.insert(next.clone()) {
+                return Err(HftError::Execution(
+                    "Polymarket Data API v2 position pagination repeated cursor".to_string(),
+                ));
+            }
+            cursor = Some(next);
+        }
+
+        Err(HftError::Execution(
+            "Polymarket Data API v2 position pagination exceeded page limit".to_string(),
+        ))
+    }
+}
+
+fn parse_data_api_v2_status(body: &str) -> HftResult<()> {
+    let parsed: DataApiV2StatusEnvelope = serde_json::from_str(body)
+        .map_err(|error| HftError::Parse(format!("Polymarket Data API v2 status: {error}")))?;
+    let Some(data) = parsed.data else {
+        return Err(HftError::Network(
+            "Polymarket Data API v2 status returned null data".to_string(),
+        ));
+    };
+    if data.computed_at.trim().is_empty() {
+        return Err(HftError::Network(
+            "Polymarket Data API v2 status omitted computed_at".to_string(),
+        ));
+    }
+    Ok(())
+}
+
+fn parse_data_api_v2_positions_page(body: &str) -> HftResult<(Vec<DataPosition>, Option<String>)> {
+    let page: DataApiV2PositionsPage = serde_json::from_str(body)
+        .map_err(|error| HftError::Parse(format!("Polymarket Data API v2 positions: {error}")))?;
+    let rows = page.data.unwrap_or_default();
+    let mut positions = Vec::with_capacity(rows.len());
+    for row in rows {
+        let raw_token = row.token_id.trim();
+        let asset = U256::from_str(raw_token).map_err(|error| {
+            HftError::Parse(format!(
+                "Polymarket Data API v2 position token_id '{raw_token}': {error}"
+            ))
+        })?;
+        if asset.to_string() != raw_token {
+            return Err(HftError::Parse(format!(
+                "Polymarket Data API v2 position token_id is non-canonical: {raw_token}"
+            )));
+        }
+        positions.push(DataPosition {
+            asset,
+            size: row.current_size,
+            avg_price: row.avg_price,
+            current_value: row.current_value,
+            cash_pnl: row.unrealized_pnl,
+            realized_pnl: row.realized_pnl,
+        });
+    }
+    let next_cursor = if page.pagination.has_more {
+        let cursor = page
+            .pagination
+            .next_cursor
+            .map(|value| value.trim().to_owned())
+            .filter(|value| !value.is_empty())
+            .ok_or_else(|| {
+                HftError::Parse(
+                    "Polymarket Data API v2 positions reported has_more without next_cursor"
+                        .to_string(),
+                )
+            })?;
+        Some(cursor)
+    } else {
+        None
+    };
+    Ok((positions, next_cursor))
+}
+
+fn map_reqwest_error(error: reqwest::Error) -> HftError {
+    if error.is_timeout() {
+        HftError::Timeout(error.to_string())
+    } else {
+        HftError::Network(error.to_string())
+    }
+}
+
+fn map_http_status_error(context: &str, status: reqwest::StatusCode, body: &str) -> HftError {
+    let snippet = body.trim();
+    let message = if snippet.is_empty() {
+        format!("{context} returned HTTP {}", status.as_u16())
+    } else {
+        format!("{context} returned HTTP {}: {snippet}", status.as_u16())
+    };
+    match status.as_u16() {
+        401 | 403 => HftError::Authentication(message),
+        404 => HftError::OrderNotFound(message),
+        429 => HftError::RateLimit(message),
+        _ if status.is_server_error() => HftError::Network(message),
+        _ => HftError::Exchange(message),
+    }
+}
 
 #[derive(Clone, Copy)]
 struct PendingPrivateTrade {
@@ -73,12 +305,36 @@ struct PendingPrivateTrade {
     confirmed_seen: bool,
 }
 
-type PendingPrivateTrades = Arc<StdMutex<HashMap<String, PendingPrivateTrade>>>;
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct PendingPrivateOrderFill {
+    market: B256,
+    min_matched: Decimal,
+}
+
+#[derive(Default, Clone)]
+struct PendingPrivateRecovery {
+    trades: HashMap<String, PendingPrivateTrade>,
+    order_fills: HashMap<String, PendingPrivateOrderFill>,
+}
+
+impl PendingPrivateRecovery {
+    fn is_empty(&self) -> bool {
+        self.trades.is_empty() && self.order_fills.is_empty()
+    }
+}
+
+#[derive(Default, Clone, Debug, PartialEq, Eq)]
+struct FinalizedPendingRecovery {
+    trades: HashSet<String>,
+    order_fills: HashSet<String>,
+}
+
+type PendingPrivateTrades = Arc<StdMutex<PendingPrivateRecovery>>;
 type ExecutionEventBatch = Vec<ExecutionEvent>;
 
 fn lock_pending_private_trades(
     pending: &PendingPrivateTrades,
-) -> HftResult<std::sync::MutexGuard<'_, HashMap<String, PendingPrivateTrade>>> {
+) -> HftResult<std::sync::MutexGuard<'_, PendingPrivateRecovery>> {
     pending.lock().map_err(|_| {
         HftError::Execution("Polymarket pending-private-trade lock was poisoned".to_string())
     })
@@ -772,11 +1028,21 @@ impl Drop for ReliableExecutionEventStream {
 
 struct PreparedOrder {
     token_id: U256,
+    market_version: MarketProtocolVersion,
     side: PolymarketSide,
     quantity: Decimal,
     price: Decimal,
     order_type: PolymarketOrderType,
     immediate: bool,
+}
+
+struct OrderBalanceCheck {
+    token_id: U256,
+    market_version: MarketProtocolVersion,
+    side: PolymarketSide,
+    quantity: Decimal,
+    price: Decimal,
+    neg_risk: bool,
 }
 
 #[derive(Default)]
@@ -803,11 +1069,13 @@ pub struct PolymarketExecutionClient {
     config: PolymarketExecutionConfig,
     signer: PrivateKeySigner,
     principal: Address,
-    data_client: DataClient,
+    data_client: DataApiV2Client,
+    clob_http: reqwest::Client,
     client: Option<AuthenticatedClient>,
     tracked: Arc<RwLock<TrackingBook>>,
     seen_fills: Arc<Mutex<FillDeduper>>,
     fee_schedules: FeeScheduleCache,
+    market_versions: MarketVersionCache,
     pending_private_trades: PendingPrivateTrades,
     event_tx: mpsc::Sender<ExecutionEventBatch>,
     event_queue: Arc<StdMutex<ExecutionEventQueue>>,
@@ -839,9 +1107,42 @@ impl Drop for PolymarketExecutionClient {
     }
 }
 
+fn exchange_contract_for_market(
+    market_version: MarketProtocolVersion,
+    neg_risk: bool,
+) -> HftResult<Address> {
+    let config = contract_config(POLYGON, neg_risk).ok_or_else(|| {
+        HftError::Config("missing Polymarket Polygon contract configuration".to_string())
+    })?;
+    match market_version {
+        MarketProtocolVersion::V1 => config.exchange_v2.ok_or_else(|| {
+            HftError::Config("missing Polymarket V2 exchange contract".to_string())
+        }),
+        MarketProtocolVersion::V2 => config.exchange_v3.ok_or_else(|| {
+            HftError::Config("missing Polymarket Protocol V2 ExchangeV3 contract".to_string())
+        }),
+    }
+}
+
+fn conditional_asset_type_for_version(market_version: MarketProtocolVersion) -> AssetType {
+    match market_version {
+        MarketProtocolVersion::V1 => AssetType::Conditional,
+        MarketProtocolVersion::V2 => AssetType::Unknown(CONDITIONAL_V2_ASSET_TYPE.to_string()),
+    }
+}
+
+fn validate_max_pusd_allowance(label: &str, allowance: U256, required_raw: U256) -> HftResult<()> {
+    if allowance < required_raw || allowance != U256::MAX {
+        return Err(HftError::InsufficientBalance(format!(
+            "Polymarket {label} pUSD allowance must be maximum (U256::MAX); got {allowance}"
+        )));
+    }
+    Ok(())
+}
+
 async fn validate_account_trade_readiness(
     client: &AuthenticatedClient,
-    data_client: &DataClient,
+    data_client: &DataApiV2Client,
     minimum_collateral: Decimal,
 ) -> HftResult<()> {
     let closed_only = client.closed_only_mode().await.map_err(map_sdk_error)?;
@@ -850,13 +1151,7 @@ async fn validate_account_trade_readiness(
             "Polymarket account is in closed-only mode".to_string(),
         ));
     }
-    let health = data_client.health().await.map_err(map_sdk_error)?;
-    if !health.data.eq_ignore_ascii_case("ok") {
-        return Err(HftError::Network(format!(
-            "Polymarket Data API is unhealthy: {}",
-            health.data
-        )));
-    }
+    data_client.health().await?;
     let balance = client
         .balance_allowance(
             BalanceAllowanceRequest::builder()
@@ -872,12 +1167,12 @@ async fn validate_account_trade_readiness(
         )));
     }
     let required_raw = units_to_raw(minimum_collateral)?;
-    for (label, neg_risk) in [("standard V2", false), ("negative-risk V2", true)] {
-        let exchange = contract_config(POLYGON, neg_risk)
-            .and_then(|config| config.exchange_v2)
-            .ok_or_else(|| {
-                HftError::Config(format!("missing Polymarket {label} exchange contract"))
-            })?;
+    for (label, market_version, neg_risk) in [
+        ("standard V2", MarketProtocolVersion::V1, false),
+        ("negative-risk V2", MarketProtocolVersion::V1, true),
+        ("Protocol V2 (ExchangeV3)", MarketProtocolVersion::V2, false),
+    ] {
+        let exchange = exchange_contract_for_market(market_version, neg_risk)?;
         let allowance = balance
             .allowances
             .get(&exchange)
@@ -885,11 +1180,7 @@ async fn validate_account_trade_readiness(
             .unwrap_or("0")
             .parse::<U256>()
             .map_err(|error| HftError::Parse(format!("Polymarket allowance: {error}")))?;
-        if allowance < required_raw {
-            return Err(HftError::InsufficientBalance(format!(
-                "Polymarket {label} allowance is below minimum_collateral"
-            )));
-        }
+        validate_max_pusd_allowance(label, allowance, required_raw)?;
     }
     Ok(())
 }
@@ -913,19 +1204,24 @@ impl PolymarketExecutionClient {
             })?
             .with_chain_id(Some(POLYGON));
         let principal = execution_principal(&config, signer.address())?;
-        let data_client = DataClient::new(&config.data_api_host)
-            .map_err(|error| HftError::Config(format!("Polymarket Data API: {error}")))?;
+        let data_client = DataApiV2Client::new(&config.data_api_host)?;
+        let clob_http = reqwest::Client::builder()
+            .timeout(FEE_SCHEDULE_REQUEST_TIMEOUT)
+            .build()
+            .map_err(|error| HftError::Config(format!("Polymarket CLOB HTTP client: {error}")))?;
         let (event_tx, event_receiver) = mpsc::channel(PRE_SUBSCRIPTION_EVENT_CAPACITY);
         Ok(Self {
             config,
             signer,
             principal,
             data_client,
+            clob_http,
             client: None,
             tracked: Arc::new(RwLock::new(TrackingBook::default())),
             seen_fills: Arc::new(Mutex::new(FillDeduper::default())),
             fee_schedules: Arc::new(RwLock::new(HashMap::new())),
-            pending_private_trades: Arc::new(StdMutex::new(HashMap::new())),
+            market_versions: Arc::new(RwLock::new(HashMap::new())),
+            pending_private_trades: Arc::new(StdMutex::new(PendingPrivateRecovery::default())),
             event_tx,
             event_queue: Arc::new(StdMutex::new(ExecutionEventQueue {
                 receiver: event_receiver,
@@ -1176,9 +1472,11 @@ impl PolymarketExecutionClient {
             .map_err(submission_not_attempted)?;
         let metadata = envelope_metadata(&envelope.client_order_id);
         let signable = if prepared.immediate {
-            client
-                .market_order()
-                .token_id(prepared.token_id)
+            let builder = match prepared.market_version {
+                MarketProtocolVersion::V1 => client.market_order().token_id(prepared.token_id),
+                MarketProtocolVersion::V2 => client.market_order().position_id(prepared.token_id),
+            };
+            builder
                 .side(prepared.side)
                 .amount(
                     Amount::shares(prepared.quantity)
@@ -1192,9 +1490,11 @@ impl PolymarketExecutionClient {
                 .map_err(|error| HftError::InvalidOrder(error.to_string()))?
         } else {
             let post_only = is_post_only_order_type(&prepared.order_type);
-            client
-                .limit_order()
-                .token_id(prepared.token_id)
+            let builder = match prepared.market_version {
+                MarketProtocolVersion::V1 => client.limit_order().token_id(prepared.token_id),
+                MarketProtocolVersion::V2 => client.limit_order().position_id(prepared.token_id),
+            };
+            builder
                 .side(prepared.side)
                 .size(prepared.quantity)
                 .price(prepared.price)
@@ -1325,14 +1625,11 @@ impl PolymarketExecutionClient {
             .order_book(&book_request)
             .await
             .map_err(map_sdk_error)?;
-        load_fee_schedules_for_markets(
-            client,
-            HashSet::from([initial_book.market]),
-            &self.fee_schedules,
-        )
-        .await?;
-        // Fee metadata can take several seconds on a cache miss. Refresh the complete book so
-        // price, tick, minimum size, and balance routing come from one current venue snapshot.
+        let market_version = self
+            .load_market_protocol_version(initial_book.market)
+            .await?;
+        // Fee and protocol metadata can take several seconds on a cache miss. Refresh the complete
+        // book so price, tick, minimum size, and balance routing come from one current venue snapshot.
         let book = client
             .order_book(&book_request)
             .await
@@ -1357,10 +1654,21 @@ impl PolymarketExecutionClient {
             )));
         }
         validate_final_order_notional(envelope, quantity, price)?;
-        self.ensure_order_balance(client, token_id, side, quantity, price, book.neg_risk)
-            .await?;
+        self.ensure_order_balance(
+            client,
+            OrderBalanceCheck {
+                token_id,
+                market_version,
+                side,
+                quantity,
+                price,
+                neg_risk: book.neg_risk,
+            },
+        )
+        .await?;
         Ok(PreparedOrder {
             token_id,
+            market_version,
             side,
             quantity,
             price,
@@ -1369,15 +1677,46 @@ impl PolymarketExecutionClient {
         })
     }
 
+    async fn load_market_protocol_version(&self, market: B256) -> HftResult<MarketProtocolVersion> {
+        let cached_version = self.market_versions.read().await.get(&market).copied();
+        let cached_fee = self.fee_schedules.read().await.contains_key(&market);
+        if let (Some(version), true) = (cached_version, cached_fee) {
+            return Ok(version);
+        }
+        let meta = tokio::time::timeout(
+            FEE_SCHEDULE_REQUEST_TIMEOUT,
+            fetch_clob_market_protocol_meta(&self.clob_http, &self.config.host, market),
+        )
+        .await
+        .map_err(|_| {
+            HftError::Timeout(format!(
+                "Polymarket market metadata request timed out for {market}"
+            ))
+        })??;
+        self.fee_schedules
+            .write()
+            .await
+            .insert(market, meta.fee_details);
+        self.market_versions
+            .write()
+            .await
+            .insert(market, meta.version);
+        Ok(meta.version)
+    }
+
     async fn ensure_order_balance(
         &self,
         client: &AuthenticatedClient,
-        token_id: U256,
-        side: PolymarketSide,
-        quantity: Decimal,
-        price: Decimal,
-        neg_risk: bool,
+        check: OrderBalanceCheck,
     ) -> HftResult<()> {
+        let OrderBalanceCheck {
+            token_id,
+            market_version,
+            side,
+            quantity,
+            price,
+            neg_risk,
+        } = check;
         let (request, required_units, label) = match side {
             PolymarketSide::Buy => (
                 BalanceAllowanceRequest::builder()
@@ -1388,7 +1727,7 @@ impl PolymarketExecutionClient {
             ),
             PolymarketSide::Sell => (
                 BalanceAllowanceRequest::builder()
-                    .asset_type(AssetType::Conditional)
+                    .asset_type(conditional_asset_type_for_version(market_version))
                     .token_id(token_id)
                     .build(),
                 quantity,
@@ -1425,11 +1764,7 @@ impl PolymarketExecutionClient {
                 "Polymarket {label}: required={required_units}, available={available}"
             )));
         }
-        let exchange = contract_config(POLYGON, neg_risk)
-            .and_then(|config| config.exchange_v2)
-            .ok_or_else(|| {
-                HftError::Config("missing Polymarket V2 exchange contract".to_string())
-            })?;
+        let exchange = exchange_contract_for_market(market_version, neg_risk)?;
         let required_raw = units_to_raw(required_units)?;
         let allowance = balance
             .allowances
@@ -1438,45 +1773,22 @@ impl PolymarketExecutionClient {
             .unwrap_or("0")
             .parse::<U256>()
             .map_err(|error| HftError::Parse(format!("Polymarket allowance: {error}")))?;
-        if allowance < required_raw {
-            return Err(HftError::InsufficientBalance(format!(
-                "Polymarket {label} allowance is below the order amount"
-            )));
+        match side {
+            PolymarketSide::Buy => validate_max_pusd_allowance(label, allowance, required_raw)?,
+            PolymarketSide::Sell => {
+                if allowance < required_raw {
+                    return Err(HftError::InsufficientBalance(format!(
+                        "Polymarket {label} allowance is below the order amount"
+                    )));
+                }
+            }
+            _ => unreachable!("side was validated above"),
         }
         Ok(())
     }
 
     async fn load_positions(&self) -> HftResult<Vec<DataPosition>> {
-        let mut positions = Vec::new();
-        let mut offset = 0;
-        loop {
-            let builder = PositionsRequest::builder()
-                .user(self.principal)
-                .size_threshold(Decimal::ZERO)
-                .limit(500)
-                .map_err(|error| HftError::Config(error.to_string()))?;
-            let request = builder
-                .offset(offset)
-                .map_err(|error| HftError::Config(error.to_string()))?
-                .build();
-            let mut page = self
-                .data_client
-                .positions(&request)
-                .await
-                .map_err(map_sdk_error)?;
-            let count = page.len();
-            positions.append(&mut page);
-            if count < 500 {
-                break;
-            }
-            offset += 500;
-            if offset > 10_000 {
-                return Err(HftError::Execution(
-                    "Polymarket position pagination exceeded API limit".to_string(),
-                ));
-            }
-        }
-        Ok(positions)
+        self.data_client.positions(self.principal).await
     }
 }
 
@@ -2084,6 +2396,75 @@ fn market_fee_details_or_default(details: Option<FeeDetails>) -> HftResult<FeeDe
     Ok(details)
 }
 
+#[derive(Debug, Clone)]
+struct ClobMarketProtocolMeta {
+    version: MarketProtocolVersion,
+    fee_details: FeeDetails,
+}
+
+#[derive(Debug, Deserialize)]
+struct ClobMarketWireInfo {
+    #[serde(rename = "c")]
+    condition_id: B256,
+    #[serde(rename = "v", default)]
+    version: Option<String>,
+    #[serde(rename = "fd", default)]
+    fee_details: Option<FeeDetails>,
+}
+
+fn parse_clob_market_protocol_meta(
+    body: &str,
+    expected_market: B256,
+) -> HftResult<ClobMarketProtocolMeta> {
+    let parsed: ClobMarketWireInfo = serde_json::from_str(body)
+        .map_err(|error| HftError::Parse(format!("Polymarket clob-markets metadata: {error}")))?;
+    if parsed.condition_id != expected_market {
+        return Err(HftError::Execution(format!(
+            "Polymarket market metadata identity mismatch: requested {expected_market}, received {}",
+            parsed.condition_id
+        )));
+    }
+    let version = match parsed.version.as_deref() {
+        Some("v1") => MarketProtocolVersion::V1,
+        Some("v2") => MarketProtocolVersion::V2,
+        Some(other) => {
+            return Err(HftError::Execution(format!(
+                "unsupported Polymarket market protocol version '{other}' for {expected_market}"
+            )))
+        }
+        None => {
+            return Err(HftError::Execution(format!(
+                "Polymarket market metadata omitted protocol version 'v' for {expected_market}"
+            )))
+        }
+    };
+    let fee_details = market_fee_details_or_default(parsed.fee_details)?;
+    Ok(ClobMarketProtocolMeta {
+        version,
+        fee_details,
+    })
+}
+
+async fn fetch_clob_market_protocol_meta(
+    http: &reqwest::Client,
+    host: &str,
+    market: B256,
+) -> HftResult<ClobMarketProtocolMeta> {
+    let base = host.trim_end_matches('/');
+    let url = format!("{base}/clob-markets/{market}");
+    let response = http.get(url).send().await.map_err(map_reqwest_error)?;
+    let status = response.status();
+    let body = response.text().await.map_err(map_reqwest_error)?;
+    if !status.is_success() {
+        return Err(map_http_status_error(
+            "Polymarket clob-markets metadata",
+            status,
+            &body,
+        ));
+    }
+    parse_clob_market_protocol_meta(&body, market)
+}
+
 async fn load_market_fee_details(
     client: &AuthenticatedClient,
     market: B256,
@@ -2308,45 +2689,55 @@ fn latch_private_order_fill_before_await(
     let associated = order.associate_trades.as_ref().filter(|trades| {
         !trades.is_empty() && trades.iter().all(|trade_id| !trade_id.trim().is_empty())
     });
-    let Some(associated) = associated else {
-        let sentinel = format!("missing-associated-trade:{}", order.id);
-        lock_pending_private_trades(pending_private_trades)?.insert(
-            sentinel,
-            PendingPrivateTrade {
-                market: order.market,
-                confirmed_seen: false,
-            },
-        );
-        let error = HftError::Execution(format!(
-            "Polymarket private order {} reported matched quantity without associated trade IDs",
-            order.id
-        ));
-        reliably_dispatch_events(
-            event_tx,
-            &[ExecutionEvent::ReconciliationRequired {
-                reason: error.to_string(),
-                timestamp: now_micros(),
-            }],
-        )?;
-        return Err(error);
-    };
     let mut pending = lock_pending_private_trades(pending_private_trades)?;
-    for trade_id in associated {
-        match pending.entry(trade_id.clone()) {
-            std::collections::hash_map::Entry::Occupied(existing)
-                if existing.get().market != order.market =>
-            {
-                return Err(HftError::Execution(format!(
-                    "Polymarket associated trade {trade_id} changed market from {} to {}",
-                    existing.get().market,
-                    order.market
-                )))
+    if let Some(associated) = associated {
+        for trade_id in associated {
+            match pending.trades.entry(trade_id.clone()) {
+                std::collections::hash_map::Entry::Occupied(existing)
+                    if existing.get().market != order.market =>
+                {
+                    return Err(HftError::Execution(format!(
+                        "Polymarket associated trade {trade_id} changed market from {} to {}",
+                        existing.get().market,
+                        order.market
+                    )))
+                }
+                std::collections::hash_map::Entry::Occupied(_) => {}
+                std::collections::hash_map::Entry::Vacant(entry) => {
+                    entry.insert(PendingPrivateTrade {
+                        market: order.market,
+                        confirmed_seen: false,
+                    });
+                }
             }
-            std::collections::hash_map::Entry::Occupied(_) => {}
+        }
+    } else {
+        // NEX deprecated `associate_trades` on CLOB order events. Track the filled order by venue
+        // order ID so strict REST catch-up keeps intake latched until terminal account trade(s)
+        // matching this order ID cover the reported matched quantity or settle as FAILED.
+        let reported_matched = order.size_matched.unwrap_or(Decimal::ZERO);
+        if reported_matched < Decimal::ZERO {
+            return Err(HftError::Execution(format!(
+                "Polymarket private order {} reported negative matched quantity {reported_matched}",
+                order.id
+            )));
+        }
+        match pending.order_fills.entry(order.id.clone()) {
+            std::collections::hash_map::Entry::Occupied(mut existing) => {
+                if existing.get().market != order.market {
+                    return Err(HftError::Execution(format!(
+                        "Polymarket pending order fill {} changed market from {} to {}",
+                        order.id,
+                        existing.get().market,
+                        order.market
+                    )));
+                }
+                existing.get_mut().min_matched = existing.get().min_matched.max(reported_matched);
+            }
             std::collections::hash_map::Entry::Vacant(entry) => {
-                entry.insert(PendingPrivateTrade {
+                entry.insert(PendingPrivateOrderFill {
                     market: order.market,
-                    confirmed_seen: false,
+                    min_matched: reported_matched,
                 });
             }
         }
@@ -2384,8 +2775,8 @@ fn latch_private_trade_before_await(
     latch_private_fault_unlocked(private_healthy, private_fault_epoch);
     let confirmed = matches!(trade.status, TradeMessageStatus::Confirmed);
     let mut pending = lock_pending_private_trades(pending_private_trades)?;
-    let existed_before_message = pending.contains_key(&trade.id);
-    match pending.entry(trade.id.clone()) {
+    let existed_before_message = pending.trades.contains_key(&trade.id);
+    match pending.trades.entry(trade.id.clone()) {
         std::collections::hash_map::Entry::Occupied(mut existing) => {
             if existing.get().market != trade.market {
                 return Err(HftError::Execution(format!(
@@ -2431,7 +2822,7 @@ fn finish_private_trade_latch(
         return Ok(());
     }
     let mut pending = lock_pending_private_trades(pending_private_trades)?;
-    pending.remove(trade_id);
+    pending.trades.remove(trade_id);
     // Do not restore health here: another concurrent fault may have latched the same gate. The
     // periodic strict REST catch-up is the only path that may publish ready and reopen intake.
     Ok(())
@@ -2766,16 +3157,48 @@ fn account_activity_events(
     })
 }
 
-fn finalized_pending_private_trade_ids(
+fn trade_matched_quantity_for_order(
+    trade: &TradeResponse,
+    venue_order_id: &str,
+    api_key: polymarket_client_sdk::auth::ApiKey,
+) -> HftResult<Option<Decimal>> {
+    match &trade.trader_side {
+        TraderSide::Taker => Ok((trade.taker_order_id == venue_order_id).then_some(trade.size)),
+        TraderSide::Maker => {
+            let mut matched = Decimal::ZERO;
+            let mut found = false;
+            for maker in trade
+                .maker_orders
+                .iter()
+                .filter(|maker| maker.owner == api_key && maker.order_id == venue_order_id)
+            {
+                matched += maker.matched_amount;
+                found = true;
+            }
+            Ok(found.then_some(matched))
+        }
+        TraderSide::Unknown(value) => Err(HftError::Parse(format!(
+            "unknown Polymarket trader side for trade {}: {value}",
+            trade.id
+        ))),
+        _ => Err(HftError::Parse(format!(
+            "unsupported Polymarket trader side for trade {}",
+            trade.id
+        ))),
+    }
+}
+
+fn finalized_pending_private_recovery(
     trades: &[TradeResponse],
-    pending: &HashMap<String, PendingPrivateTrade>,
-) -> HftResult<HashSet<String>> {
+    pending: &PendingPrivateRecovery,
+    api_key: polymarket_client_sdk::auth::ApiKey,
+) -> HftResult<FinalizedPendingRecovery> {
     let by_id = trades
         .iter()
         .map(|trade| (trade.id.as_str(), trade))
         .collect::<HashMap<_, _>>();
-    let mut finalized = HashSet::with_capacity(pending.len());
-    for (trade_id, expected) in pending {
+    let mut finalized_trades = HashSet::with_capacity(pending.trades.len());
+    for (trade_id, expected) in &pending.trades {
         let Some(trade) = by_id.get(trade_id.as_str()) else {
             return Err(HftError::Execution(format!(
                 "Polymarket REST catch-up has not observed pending private trade {trade_id}"
@@ -2801,18 +3224,67 @@ fn finalized_pending_private_trade_ids(
                 trade.status
             )));
         }
-        finalized.insert(trade_id.clone());
+        finalized_trades.insert(trade_id.clone());
     }
-    Ok(finalized)
+
+    let mut finalized_orders = HashSet::with_capacity(pending.order_fills.len());
+    for (venue_order_id, expected) in &pending.order_fills {
+        let mut observed_terminal_trade = false;
+        let mut confirmed_qty = Decimal::ZERO;
+        let mut has_failed_trade = false;
+        for trade in trades {
+            let Some(matched_qty) = trade_matched_quantity_for_order(trade, venue_order_id, api_key)?
+            else {
+                continue;
+            };
+            if trade.market != expected.market {
+                return Err(HftError::Execution(format!(
+                    "Polymarket pending filled order {venue_order_id} changed market from {} to {}",
+                    expected.market, trade.market
+                )));
+            }
+            match trade.status {
+                TradeStatusType::Confirmed => {
+                    observed_terminal_trade = true;
+                    confirmed_qty += matched_qty;
+                }
+                TradeStatusType::Failed => {
+                    observed_terminal_trade = true;
+                    has_failed_trade = true;
+                }
+                _ => {
+                    return Err(HftError::Execution(format!(
+                        "Polymarket pending filled order {venue_order_id} trade {} has not reached a final REST state; status={}",
+                        trade.id, trade.status
+                    )));
+                }
+            }
+        }
+        let quantity_covered = expected.min_matched.is_zero()
+            || confirmed_qty >= expected.min_matched
+            || has_failed_trade;
+        if !observed_terminal_trade || !quantity_covered {
+            return Err(HftError::Execution(format!(
+                "Polymarket REST catch-up has not observed terminal trades covering pending filled order {venue_order_id} (observed_confirmed={confirmed_qty}, required_min_matched={})",
+                expected.min_matched
+            )));
+        }
+        finalized_orders.insert(venue_order_id.clone());
+    }
+
+    Ok(FinalizedPendingRecovery {
+        trades: finalized_trades,
+        order_fills: finalized_orders,
+    })
 }
 
 #[cfg(test)]
 fn note_confirmed_pending_private_trade(
-    pending: &mut HashMap<String, PendingPrivateTrade>,
+    pending: &mut PendingPrivateRecovery,
     trade_id: &str,
     market: B256,
 ) -> HftResult<()> {
-    let Some(existing) = pending.get_mut(trade_id) else {
+    let Some(existing) = pending.trades.get_mut(trade_id) else {
         return Ok(());
     };
     if existing.market != market {
@@ -2864,8 +3336,8 @@ struct ReconciliationCommit<'a> {
     new_fill_ids: Vec<String>,
     tracking: &'a mut TrackingBook,
     prospective_tracking: TrackingBook,
-    pending_private_trades: &'a mut HashMap<String, PendingPrivateTrade>,
-    finalized_pending: &'a HashSet<String>,
+    pending_private_trades: &'a mut PendingPrivateRecovery,
+    finalized_pending: &'a FinalizedPendingRecovery,
 }
 
 fn dispatch_and_commit_reconciliation(
@@ -2882,8 +3354,11 @@ fn dispatch_and_commit_reconciliation(
         debug_assert!(inserted);
     }
     *commit.tracking = commit.prospective_tracking;
-    for trade_id in commit.finalized_pending {
-        commit.pending_private_trades.remove(trade_id);
+    for trade_id in &commit.finalized_pending.trades {
+        commit.pending_private_trades.trades.remove(trade_id);
+    }
+    for order_id in &commit.finalized_pending.order_fills {
+        commit.pending_private_trades.order_fills.remove(order_id);
     }
     for (permit, batch) in reservations {
         permit.send(batch);
@@ -2919,11 +3394,23 @@ async fn rest_catch_up(
         .filter(|trade| matches!(trade.status, TradeStatusType::Confirmed))
         .map(|trade| trade.market)
         .chain(open_orders.iter().map(|order| order.market))
-        .chain(pending_snapshot.values().map(|pending| pending.market))
+        .chain(
+            pending_snapshot
+                .trades
+                .values()
+                .map(|pending| pending.market),
+        )
+        .chain(
+            pending_snapshot
+                .order_fills
+                .values()
+                .map(|pending| pending.market),
+        )
         .collect::<HashSet<_>>();
     let fee_schedules =
         load_fee_schedules_for_markets(client, schedule_markets, fee_schedule_cache).await?;
-    let finalized_pending = finalized_pending_private_trade_ids(&trades, &pending_snapshot)?;
+    let finalized_pending =
+        finalized_pending_private_recovery(&trades, &pending_snapshot, api_key)?;
     let mut activity = account_activity_events(
         &open_orders,
         &trades,
@@ -3056,7 +3543,7 @@ fn recovery_orders_have_unaccounted_fill(open_orders: &[OpenOrderResponse]) -> b
 /// A recovery latch can clear only after the normal strict account-wide catch-up succeeds and a
 /// second complete open-order snapshot confirms that no order appeared during that catch-up.
 struct AccountRecoveryContext<'a> {
-    data_client: &'a DataClient,
+    data_client: &'a DataApiV2Client,
     minimum_collateral: Decimal,
     tracked: &'a Arc<RwLock<TrackingBook>>,
     seen_fills: &'a Arc<Mutex<FillDeduper>>,
@@ -5263,24 +5750,30 @@ mod tests {
 
     #[test]
     fn pending_private_trade_requires_final_rest_observation_before_recovery() {
-        let pending = HashMap::from([(
-            "trade-1".to_string(),
-            PendingPrivateTrade {
-                market: B256::ZERO,
-                confirmed_seen: true,
-            },
-        )]);
-        assert!(finalized_pending_private_trade_ids(&[], &pending).is_err());
+        let pending = PendingPrivateRecovery {
+            trades: HashMap::from([(
+                "trade-1".to_string(),
+                PendingPrivateTrade {
+                    market: B256::ZERO,
+                    confirmed_seen: true,
+                },
+            )]),
+            order_fills: HashMap::new(),
+        };
+        assert!(finalized_pending_private_recovery(&[], &pending, api_key()).is_err());
 
         let mut trade = rest_trade("venue-1");
         trade.id = "trade-1".to_string();
         trade.status = TradeStatusType::Matched;
-        assert!(finalized_pending_private_trade_ids(&[trade.clone()], &pending).is_err());
+        assert!(finalized_pending_private_recovery(&[trade.clone()], &pending, api_key()).is_err());
 
         trade.status = TradeStatusType::Confirmed;
         assert_eq!(
-            finalized_pending_private_trade_ids(&[trade], &pending).unwrap(),
-            HashSet::from(["trade-1".to_string()])
+            finalized_pending_private_recovery(&[trade], &pending, api_key()).unwrap(),
+            FinalizedPendingRecovery {
+                trades: HashSet::from(["trade-1".to_string()]),
+                order_fills: HashSet::new(),
+            }
         );
     }
 
@@ -5288,7 +5781,7 @@ mod tests {
     fn private_order_fill_latches_associated_trade_before_async_processing() {
         let mut order = private_order_with_progress("MATCHED", "1");
         order.associate_trades = Some(vec!["trade-associated-1".to_string()]);
-        let pending = Arc::new(StdMutex::new(HashMap::new()));
+        let pending = Arc::new(StdMutex::new(PendingPrivateRecovery::default()));
         let healthy = AtomicBool::new(true);
         let fault_epoch = AtomicU64::new(7);
         let transition = StdMutex::new(());
@@ -5309,8 +5802,8 @@ mod tests {
         let snapshot = lock_pending_private_trades(&pending)
             .expect("pending lock")
             .clone();
-        assert!(snapshot.contains_key("trade-associated-1"));
-        assert!(finalized_pending_private_trade_ids(&[], &snapshot).is_err());
+        assert!(snapshot.trades.contains_key("trade-associated-1"));
+        assert!(finalized_pending_private_recovery(&[], &snapshot, api_key()).is_err());
         assert!(matches!(
             event_rx.try_recv().expect("intake-close signal").as_slice(),
             [ExecutionEvent::ReconciliationRequired { .. }]
@@ -5318,9 +5811,9 @@ mod tests {
     }
 
     #[test]
-    fn private_order_fill_without_associated_trade_stays_fail_closed() {
-        let order = private_order_with_progress("MATCHED", "1");
-        let pending = Arc::new(StdMutex::new(HashMap::new()));
+    fn nex_private_order_fill_without_associated_trade_latches_and_recovers_via_rest_trades() {
+        let order = private_order_with_progress("MATCHED", "2");
+        let pending = Arc::new(StdMutex::new(PendingPrivateRecovery::default()));
         let healthy = AtomicBool::new(true);
         let fault_epoch = AtomicU64::new(0);
         let transition = StdMutex::new(());
@@ -5334,23 +5827,99 @@ mod tests {
             &fault_epoch,
             &transition,
         )
-        .is_err());
+        .expect("NEX order fill without associate_trades must latch without deadlocking"));
 
+        assert!(!healthy.load(Ordering::Acquire));
+        assert_eq!(fault_epoch.load(Ordering::Acquire), 1);
         let snapshot = lock_pending_private_trades(&pending)
             .expect("pending lock")
             .clone();
-        assert!(snapshot.contains_key("missing-associated-trade:venue-1"));
-        assert!(finalized_pending_private_trade_ids(&[], &snapshot).is_err());
+        assert_eq!(
+            snapshot.order_fills.get("venue-1"),
+            Some(&PendingPrivateOrderFill {
+                market: B256::ZERO,
+                min_matched: Decimal::from(2),
+            })
+        );
         assert!(matches!(
             event_rx.try_recv().expect("intake-close signal").as_slice(),
             [ExecutionEvent::ReconciliationRequired { .. }]
         ));
+
+        // Fail closed while REST trades have not caught up yet.
+        assert!(finalized_pending_private_recovery(&[], &snapshot, api_key()).is_err());
+
+        // Fail closed while trade is still settlement-pending or only partially covers min_matched.
+        let mut partial = rest_trade("venue-1");
+        partial.id = "t-1".to_string();
+        partial.size = Decimal::ONE;
+        partial.status = TradeStatusType::Matched;
+        assert!(finalized_pending_private_recovery(&[partial.clone()], &snapshot, api_key()).is_err());
+
+        partial.status = TradeStatusType::Confirmed;
+        assert!(finalized_pending_private_recovery(&[partial.clone()], &snapshot, api_key()).is_err());
+
+        // Recovers cleanly once confirmed REST trades cover the reported matched quantity.
+        let mut second = rest_trade("venue-1");
+        second.id = "t-2".to_string();
+        second.size = Decimal::ONE;
+        second.status = TradeStatusType::Confirmed;
+        assert_eq!(
+            finalized_pending_private_recovery(&[partial, second], &snapshot, api_key()).unwrap(),
+            FinalizedPendingRecovery {
+                trades: HashSet::new(),
+                order_fills: HashSet::from(["venue-1".to_string()]),
+            }
+        );
+
+        // Also recovers cleanly if the matched trade settles as FAILED.
+        let mut failed = rest_trade("venue-1");
+        failed.id = "t-failed".to_string();
+        failed.status = TradeStatusType::Failed;
+        assert_eq!(
+            finalized_pending_private_recovery(&[failed], &snapshot, api_key()).unwrap(),
+            FinalizedPendingRecovery {
+                trades: HashSet::new(),
+                order_fills: HashSet::from(["venue-1".to_string()]),
+            }
+        );
+
+        // Maker fills also match by maker_orders[].order_id + owner API key.
+        let mut maker_order = private_order_with_progress("MATCHED", "3");
+        maker_order.id = "maker-order-1".to_string();
+        let maker_pending = PendingPrivateRecovery {
+            trades: HashMap::new(),
+            order_fills: HashMap::from([(
+                maker_order.id,
+                PendingPrivateOrderFill {
+                    market: B256::ZERO,
+                    min_matched: Decimal::from(3),
+                },
+            )]),
+        };
+        let mut maker_trade = rest_maker_trade();
+        maker_trade.status = TradeStatusType::Confirmed;
+        // Mismatched maker order_id must still fail closed.
+        assert!(finalized_pending_private_recovery(
+            std::slice::from_ref(&maker_trade),
+            &maker_pending,
+            api_key()
+        )
+        .is_err());
+        maker_trade.maker_orders[0].order_id = "maker-order-1".to_string();
+        assert_eq!(
+            finalized_pending_private_recovery(&[maker_trade], &maker_pending, api_key()).unwrap(),
+            FinalizedPendingRecovery {
+                trades: HashSet::new(),
+                order_fills: HashSet::from(["maker-order-1".to_string()]),
+            }
+        );
     }
 
     #[test]
     fn private_trade_is_provisionally_pending_before_any_await() {
         let trade = private_trade("CONFIRMED", "123", "venue-1");
-        let pending = Arc::new(StdMutex::new(HashMap::new()));
+        let pending = Arc::new(StdMutex::new(PendingPrivateRecovery::default()));
         let healthy = AtomicBool::new(true);
         let fault_epoch = AtomicU64::new(0);
         let transition = StdMutex::new(());
@@ -5374,8 +5943,8 @@ mod tests {
             .clone();
         assert!(!healthy.load(Ordering::Acquire));
         assert_eq!(fault_epoch.load(Ordering::Acquire), 1);
-        assert!(snapshot.contains_key("trade-1"));
-        assert!(finalized_pending_private_trade_ids(&[], &snapshot).is_err());
+        assert!(snapshot.trades.contains_key("trade-1"));
+        assert!(finalized_pending_private_recovery(&[], &snapshot, api_key()).is_err());
         assert!(matches!(
             event_rx.try_recv().expect("intake-close signal").as_slice(),
             [ExecutionEvent::ReconciliationRequired { .. }]
@@ -5389,7 +5958,7 @@ mod tests {
         let heartbeat = AtomicU64::new(0);
         let fault_epoch = AtomicU64::new(3);
         let ready_epoch = AtomicU64::new(2);
-        let pending = Arc::new(StdMutex::new(HashMap::new()));
+        let pending = Arc::new(StdMutex::new(PendingPrivateRecovery::default()));
         let transition = StdMutex::new(());
         let engine_application_pending = AtomicU64::new(0);
 
@@ -5456,7 +6025,7 @@ mod tests {
         let fault_epoch = AtomicU64::new(3);
         let ready_epoch = AtomicU64::new(2);
         let engine_application_pending = AtomicU64::new(0);
-        let pending = Arc::new(StdMutex::new(HashMap::new()));
+        let pending = Arc::new(StdMutex::new(PendingPrivateRecovery::default()));
         let transition = StdMutex::new(());
 
         assert!(mark_recovery_healthy(
@@ -5506,7 +6075,7 @@ mod tests {
         let fault_epoch = AtomicU64::new(3);
         let ready_epoch = AtomicU64::new(2);
         let engine_application_pending = AtomicU64::new(4);
-        let pending = Arc::new(StdMutex::new(HashMap::new()));
+        let pending = Arc::new(StdMutex::new(PendingPrivateRecovery::default()));
         let transition = StdMutex::new(());
 
         assert!(mark_recovery_healthy(
@@ -5531,22 +6100,25 @@ mod tests {
 
     #[test]
     fn matched_then_private_confirmed_trade_cannot_recover_from_rest_failed() {
-        let mut pending = HashMap::from([(
-            "trade-1".to_string(),
-            PendingPrivateTrade {
-                market: B256::ZERO,
-                confirmed_seen: false,
-            },
-        )]);
+        let mut pending = PendingPrivateRecovery {
+            trades: HashMap::from([(
+                "trade-1".to_string(),
+                PendingPrivateTrade {
+                    market: B256::ZERO,
+                    confirmed_seen: false,
+                },
+            )]),
+            order_fills: HashMap::new(),
+        };
         note_confirmed_pending_private_trade(&mut pending, "trade-1", B256::ZERO).unwrap();
 
         let mut trade = rest_trade("venue-1");
         trade.id = "trade-1".to_string();
         trade.status = TradeStatusType::Failed;
-        assert!(finalized_pending_private_trade_ids(&[trade.clone()], &pending).is_err());
+        assert!(finalized_pending_private_recovery(&[trade.clone()], &pending, api_key()).is_err());
 
         trade.status = TradeStatusType::Confirmed;
-        assert!(finalized_pending_private_trade_ids(&[trade], &pending).is_ok());
+        assert!(finalized_pending_private_recovery(&[trade], &pending, api_key()).is_ok());
     }
 
     #[tokio::test]
@@ -6223,14 +6795,20 @@ mod tests {
         prospective_tracking
             .apply_confirmed_fill("venue-1", Decimal::ONE, 2)
             .expect("valid prospective fill");
-        let mut pending_trades = HashMap::from([(
-            "recovery-trade".to_string(),
-            PendingPrivateTrade {
-                market: B256::ZERO,
-                confirmed_seen: true,
-            },
-        )]);
-        let finalized = HashSet::from(["recovery-trade".to_string()]);
+        let mut pending_trades = PendingPrivateRecovery {
+            trades: HashMap::from([(
+                "recovery-trade".to_string(),
+                PendingPrivateTrade {
+                    market: B256::ZERO,
+                    confirmed_seen: true,
+                },
+            )]),
+            order_fills: HashMap::new(),
+        };
+        let finalized = FinalizedPendingRecovery {
+            trades: HashSet::from(["recovery-trade".to_string()]),
+            order_fills: HashSet::new(),
+        };
         let events = vec![ExecutionEvent::ConnectionStatus {
             connected: true,
             timestamp: 2,
@@ -6259,7 +6837,7 @@ mod tests {
                 .remaining_quantity,
             Decimal::from(4)
         );
-        assert!(!pending_trades.contains_key("recovery-trade"));
+        assert!(!pending_trades.trades.contains_key("recovery-trade"));
     }
 
     #[test]
@@ -6277,14 +6855,20 @@ mod tests {
         prospective_tracking
             .apply_confirmed_fill("venue-1", Decimal::ONE, 2)
             .expect("valid prospective fill");
-        let mut pending_trades = HashMap::from([(
-            "still-pending".to_string(),
-            PendingPrivateTrade {
-                market: B256::ZERO,
-                confirmed_seen: true,
-            },
-        )]);
-        let finalized = HashSet::from(["still-pending".to_string()]);
+        let mut pending_trades = PendingPrivateRecovery {
+            trades: HashMap::from([(
+                "still-pending".to_string(),
+                PendingPrivateTrade {
+                    market: B256::ZERO,
+                    confirmed_seen: true,
+                },
+            )]),
+            order_fills: HashMap::new(),
+        };
+        let finalized = FinalizedPendingRecovery {
+            trades: HashSet::from(["still-pending".to_string()]),
+            order_fills: HashSet::new(),
+        };
         let events = vec![ExecutionEvent::ConnectionStatus {
             connected: true,
             timestamp: 2,
@@ -6313,7 +6897,7 @@ mod tests {
                 .remaining_quantity,
             Decimal::from(5)
         );
-        assert!(pending_trades.contains_key("still-pending"));
+        assert!(pending_trades.trades.contains_key("still-pending"));
     }
 
     #[test]
@@ -6344,9 +6928,9 @@ mod tests {
         let mut seen_fills = FillDeduper::with_capacity(4);
         let mut tracking = TrackingBook::default();
         let prospective_tracking = tracking.clone();
-        let mut pending = HashMap::new();
+        let mut pending = PendingPrivateRecovery::default();
 
-        let empty_finalized = HashSet::new();
+        let empty_finalized = FinalizedPendingRecovery::default();
         dispatch_and_commit_reconciliation(
             &event_tx,
             &events,
@@ -6390,9 +6974,9 @@ mod tests {
         let mut seen_fills = FillDeduper::with_capacity(4);
         let mut tracking = TrackingBook::default();
         let prospective_tracking = tracking.clone();
-        let mut pending = HashMap::new();
+        let mut pending = PendingPrivateRecovery::default();
 
-        let empty_finalized = HashSet::new();
+        let empty_finalized = FinalizedPendingRecovery::default();
         assert!(dispatch_and_commit_reconciliation(
             &event_tx,
             &events,
@@ -6861,5 +7445,99 @@ mod tests {
             [ExecutionEvent::Fill { order_id, .. }, ExecutionEvent::FeeCharged { .. }]
                 if order_id.0 == "logical-1"
         ));
+    }
+
+    #[test]
+    fn data_api_v2_status_and_positions_parse_snake_case_and_cursors() {
+        assert!(parse_data_api_v2_status(r#"{"data":{"computed_at":"2026-12-18T02:06:53Z"}}"#).is_ok());
+        assert!(parse_data_api_v2_status(r#"{"data":null}"#).is_err());
+        assert!(parse_data_api_v2_status(r#"{"data":{"computed_at":"   "}}"#).is_err());
+
+        let page1 = r#"{
+            "data": [{
+                "token_id": "744061289384939774515099498303906275046845724944994156828799239646382915585",
+                "current_size": 5.25,
+                "avg_price": 0.42,
+                "current_value": 2.50,
+                "unrealized_pnl": 0.295,
+                "realized_pnl": -0.05,
+                "metadata": {"module": "binary", "module_id": 1}
+            }],
+            "pagination": {
+                "limit": 500,
+                "offset": 0,
+                "has_more": true,
+                "next_cursor": "cursor-page-2"
+            }
+        }"#;
+        let (rows, next) = parse_data_api_v2_positions_page(page1).expect("valid v2 page");
+        assert_eq!(rows.len(), 1);
+        assert_eq!(
+            rows[0].asset.to_string(),
+            "744061289384939774515099498303906275046845724944994156828799239646382915585"
+        );
+        assert_eq!(rows[0].size, Decimal::new(525, 2));
+        assert_eq!(rows[0].cash_pnl, Decimal::new(295, 3));
+        assert_eq!(next.as_deref(), Some("cursor-page-2"));
+
+        let missing_cursor = r#"{"data":[],"pagination":{"has_more":true,"next_cursor":null}}"#;
+        assert!(parse_data_api_v2_positions_page(missing_cursor).is_err());
+
+        let noncanonical_token = r#"{"data":[{"token_id":"00123","current_size":1}],"pagination":{"has_more":false}}"#;
+        assert!(parse_data_api_v2_positions_page(noncanonical_token).is_err());
+
+        let client = DataApiV2Client::new("https://data-api.polymarket.com").expect("client");
+        assert_eq!(
+            client.endpoint("positions").unwrap().as_str(),
+            "https://data-api.polymarket.com/v2/positions"
+        );
+        let client_with_v2 =
+            DataApiV2Client::new("https://data-api.polymarket.com/v2/").expect("v2 client");
+        assert_eq!(
+            client_with_v2.endpoint("status").unwrap().as_str(),
+            "https://data-api.polymarket.com/v2/status"
+        );
+    }
+
+    #[test]
+    fn protocol_v2_metadata_exchange_routing_and_max_pusd_allowance_are_fail_closed() {
+        let market = B256::ZERO;
+        let v1_json = format!(
+            r#"{{"c":"{market}","v":"v1","fd":{{"r":0.01,"e":1,"to":true}}}}"#
+        );
+        let v1 = parse_clob_market_protocol_meta(&v1_json, market).expect("v1 meta");
+        assert_eq!(v1.version, MarketProtocolVersion::V1);
+        assert_eq!(v1.fee_details.rate, Decimal::new(1, 2));
+
+        let v2_json = format!(
+            r#"{{"c":"{market}","v":"v2","fd":{{"r":0.05,"e":2,"to":true}}}}"#
+        );
+        let v2 = parse_clob_market_protocol_meta(&v2_json, market).expect("v2 meta");
+        assert_eq!(v2.version, MarketProtocolVersion::V2);
+        assert_eq!(v2.fee_details.exponent, 2);
+
+        let missing_version = format!(r#"{{"c":"{market}"}}"#);
+        assert!(parse_clob_market_protocol_meta(&missing_version, market).is_err());
+
+        let unknown_version = format!(r#"{{"c":"{market}","v":"v3"}}"#);
+        assert!(parse_clob_market_protocol_meta(&unknown_version, market).is_err());
+
+        let v1_exchange = exchange_contract_for_market(MarketProtocolVersion::V1, false).unwrap();
+        let v2_exchange = exchange_contract_for_market(MarketProtocolVersion::V2, false).unwrap();
+        assert_ne!(v1_exchange, v2_exchange);
+        assert_eq!(
+            v2_exchange.to_string().to_ascii_lowercase(),
+            "0xe3333700ca9d93003f00f0f71f8515005f6c00aa"
+        );
+
+        let v2_conditional = conditional_asset_type_for_version(MarketProtocolVersion::V2);
+        assert_eq!(
+            serde_json::to_string(&v2_conditional).unwrap(),
+            r#""CONDITIONAL-V2""#
+        );
+
+        // Dec 29, 2026 policy: partial pUSD allowance must fail closed even when >= required_raw.
+        assert!(validate_max_pusd_allowance("Protocol V2", U256::from(1_000_000_u64), U256::from(100_u64)).is_err());
+        assert!(validate_max_pusd_allowance("Protocol V2", U256::MAX, U256::from(100_u64)).is_ok());
     }
 }
