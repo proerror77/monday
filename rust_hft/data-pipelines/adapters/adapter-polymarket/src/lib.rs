@@ -906,11 +906,10 @@ fn convert_message(
                     if incoming.epoch == current.epoch && incoming.seq < current.seq {
                         return Ok(Vec::new());
                     }
-                } else if book_sequence.is_none()
-                    && state
-                        .timestamps
-                        .get(&token)
-                        .is_some_and(|last_timestamp| book.timestamp < *last_timestamp)
+                } else if state
+                    .timestamps
+                    .get(&token)
+                    .is_some_and(|last_timestamp| book.timestamp < *last_timestamp)
                 {
                     return Ok(Vec::new());
                 }
@@ -2772,6 +2771,20 @@ mod tests {
             convert_message(snapshot, &symbols(), &mut state).unwrap().as_slice(),
             [MarketEvent::Snapshot(_)]
         ));
+
+        // Before a sequence baseline exists, an older-timestamp numbered snapshot must be ignored.
+        let older_numbered_snapshot = parse_one(
+            r#"{"event_type":"book","asset_id":"123","market":"$MARKET","timestamp":"1000","hash":"","epoch":"epoch-1","seq":8,"bids":[{"price":"0.40","size":"1"}],"asks":[{"price":"0.60","size":"3"}]}"#,
+        );
+        assert!(
+            convert_message(older_numbered_snapshot, &symbols(), &mut state)
+                .unwrap()
+                .is_empty()
+        );
+        assert!(
+            !state.provider_sequences.contains_key("123"),
+            "ignored stale numbered snapshot must not install a provider sequence baseline"
+        );
 
         // Before a sequence baseline exists, an older-timestamp numbered delta must not roll back the snapshot.
         let older_numbered = parse_one(
