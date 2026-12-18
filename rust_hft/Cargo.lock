@@ -2718,8 +2718,10 @@ dependencies = [
  "hft-execution",
  "hft-ports",
  "polymarket_client_sdk_v2",
+ "reqwest 0.12.28",
  "rust_decimal",
  "secrecy",
+ "serde",
  "serde_json",
  "sha2 0.10.9",
  "tokio",
@@ -4228,9 +4230,9 @@ dependencies = [
 
 [[package]]
 name = "polymarket_client_sdk_v2"
-version = "0.6.0"
+version = "0.10.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "e0ed9ca91088808232ee7e6b48f8f4eaa846882f799c40f8190b0a0e3d28ed5e"
+checksum = "d2936861fb4b7d559518cff7640293bbc9d29adce88714c90ff13422dee86e90"
 dependencies = [
  "alloy",
  "async-stream",
@@ -5810,7 +5812,7 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "32497e9a4c7b38532efcdebeef879707aa9f794296a4f0244f6f69e9bc8574bd"
 dependencies = [
  "fastrand",
- "getrandom 0.3.4",
+ "getrandom 0.4.2",
  "once_cell",
  "rustix",
  "windows-sys 0.61.2",

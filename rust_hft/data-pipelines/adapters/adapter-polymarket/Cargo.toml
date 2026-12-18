@@ -12,7 +12,7 @@ ports = { package = "hft-ports", path = "../../../market-core/ports" }
 
 async-trait = "0.1"
 futures = { workspace = true }
-polymarket-client-sdk = { package = "polymarket_client_sdk_v2", version = "=0.6.0", features = ["clob", "ws"] }
+polymarket-client-sdk = { package = "polymarket_client_sdk_v2", version = "=0.10.0", features = ["clob", "ws"] }
 rust_decimal = { workspace = true }
 rustls = { version = "0.23", default-features = false, features = ["ring", "std"] }
 serde_json = { workspace = true }

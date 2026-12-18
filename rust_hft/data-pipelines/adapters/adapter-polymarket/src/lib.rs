@@ -88,10 +88,24 @@ impl PolymarketMarketStream {
     }
 }
 
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct ProviderBookSequence {
+    epoch: String,
+    seq: u64,
+}
+
+#[derive(Debug)]
+struct ParsedWsMessage {
+    message: WsMessage,
+    book_sequence: Option<ProviderBookSequence>,
+    price_change_sequences: Vec<Option<ProviderBookSequence>>,
+}
+
 #[derive(Default)]
 struct BookState {
     ready: HashSet<String>,
     sequences: HashMap<String, u64>,
+    provider_sequences: HashMap<String, ProviderBookSequence>,
     timestamps: HashMap<String, i64>,
     books: HashMap<String, PolymarketBook>,
 }
@@ -100,6 +114,7 @@ impl BookState {
     fn reset(&mut self) {
         self.ready.clear();
         self.sequences.clear();
+        self.provider_sequences.clear();
         self.timestamps.clear();
         self.books.clear();
     }
@@ -601,9 +616,44 @@ fn side(side: PolymarketSide) -> HftResult<Side> {
     }
 }
 
+fn parse_provider_sequence(
+    object: &serde_json::Map<String, Value>,
+    context: &str,
+) -> HftResult<Option<ProviderBookSequence>> {
+    let epoch = object.get("epoch").filter(|value| !value.is_null());
+    let seq = object.get("seq").filter(|value| !value.is_null());
+    match (epoch, seq) {
+        (None, None) => Ok(None),
+        (Some(epoch_value), Some(seq_value)) => {
+            let epoch = epoch_value
+                .as_str()
+                .filter(|value| !value.is_empty() && value.trim() == *value)
+                .ok_or_else(|| {
+                    HftError::Parse(format!("Polymarket {context} has an invalid epoch"))
+                })?;
+            let seq = seq_value.as_u64().ok_or_else(|| {
+                HftError::Parse(format!("Polymarket {context} has an invalid seq"))
+            })?;
+            Ok(Some(ProviderBookSequence {
+                epoch: epoch.to_owned(),
+                seq,
+            }))
+        }
+        _ => Err(HftError::Parse(format!(
+            "Polymarket {context} must provide both epoch and seq together"
+        ))),
+    }
+}
+
+fn normalize_book_hash(hash: Option<&str>) -> Option<String> {
+    hash.map(str::trim)
+        .filter(|value| !value.is_empty())
+        .map(ToOwned::to_owned)
+}
+
 /// Strictly parses the three market messages Monday consumes. Invalid book/delta/trade frames are
 /// surfaced instead of being silently skipped; unrelated CLOB event types are ignored.
-fn parse_messages(text: &str) -> HftResult<Vec<WsMessage>> {
+fn parse_messages(text: &str) -> HftResult<Vec<ParsedWsMessage>> {
     let value: Value = serde_json::from_str(text)
         .map_err(|error| HftError::Parse(format!("Polymarket WS JSON: {error}")))?;
     let values: Vec<Value> = match value {
@@ -616,11 +666,44 @@ fn parse_messages(text: &str) -> HftResult<Vec<WsMessage>> {
         .into_iter()
         .filter_map(|value| {
             let event_type = value.get("event_type").and_then(Value::as_str)?;
-            matches!(event_type, "book" | "price_change" | "last_trade_price").then_some(value)
+            matches!(event_type, "book" | "price_change" | "last_trade_price")
+                .then_some((event_type.to_owned(), value))
         })
-        .map(|value| {
-            serde_json::from_value(value)
-                .map_err(|error| HftError::Parse(format!("Polymarket WS market message: {error}")))
+        .map(|(event_type, value)| {
+            let object = value.as_object().ok_or_else(|| {
+                HftError::Parse("Polymarket WS market message must be an object".to_string())
+            })?;
+            let book_sequence = if event_type == "book" {
+                parse_provider_sequence(object, "book snapshot")?
+            } else {
+                None
+            };
+            let price_change_sequences = if event_type == "price_change" {
+                match object.get("price_changes") {
+                    Some(Value::Array(entries)) => entries
+                        .iter()
+                        .map(|entry| {
+                            let entry_obj = entry.as_object().ok_or_else(|| {
+                                HftError::Parse(
+                                    "Polymarket price_change entry must be an object".to_string(),
+                                )
+                            })?;
+                            parse_provider_sequence(entry_obj, "price_change entry")
+                        })
+                        .collect::<HftResult<Vec<_>>>()?,
+                    _ => Vec::new(),
+                }
+            } else {
+                Vec::new()
+            };
+            let message = serde_json::from_value(value).map_err(|error| {
+                HftError::Parse(format!("Polymarket WS market message: {error}"))
+            })?;
+            Ok(ParsedWsMessage {
+                message,
+                book_sequence,
+                price_change_sequences,
+            })
         })
         .collect()
 }
@@ -781,6 +864,7 @@ struct PriceChangeBatch {
     asks: Vec<BookLevel>,
     best_bid: Option<rust_decimal::Decimal>,
     best_ask: Option<rust_decimal::Decimal>,
+    provider_sequence: Option<ProviderBookSequence>,
 }
 
 struct StagedPriceChangeBatch {
@@ -791,10 +875,15 @@ struct StagedPriceChangeBatch {
 }
 
 fn convert_message(
-    message: WsMessage,
+    parsed: ParsedWsMessage,
     symbols: &HashMap<String, Symbol>,
     state: &mut BookState,
 ) -> HftResult<Vec<MarketEvent>> {
+    let ParsedWsMessage {
+        message,
+        book_sequence,
+        price_change_sequences,
+    } = parsed;
     match message {
         WsMessage::Book(book) => {
             let token = book.asset_id.to_string();
@@ -804,19 +893,26 @@ fn convert_message(
             let timestamp = timestamp_micros(book.timestamp)?;
             let provider_identity = Some(ProviderBookIdentity {
                 market: book.market.to_string(),
-                book_hash: book.hash.clone(),
+                book_hash: normalize_book_hash(book.hash.as_deref()),
             });
             let healthy = state
                 .books
                 .get(&token)
                 .is_some_and(|current| current.is_ready() && !current.is_dirty());
-            if healthy
-                && state
+            if healthy {
+                if let (Some(incoming), Some(current)) =
+                    (book_sequence.as_ref(), state.provider_sequences.get(&token))
+                {
+                    if incoming.epoch == current.epoch && incoming.seq < current.seq {
+                        return Ok(Vec::new());
+                    }
+                } else if state
                     .timestamps
                     .get(&token)
                     .is_some_and(|last_timestamp| book.timestamp < *last_timestamp)
-            {
-                return Ok(Vec::new());
+                {
+                    return Ok(Vec::new());
+                }
             }
             let mut bids = book
                 .bids
@@ -849,10 +945,22 @@ fn convert_message(
                 .apply(&event)?;
             state.ready.insert(token.clone());
             state.timestamps.insert(token.clone(), book.timestamp);
+            if let Some(provider_sequence) = book_sequence {
+                state
+                    .provider_sequences
+                    .insert(token.clone(), provider_sequence);
+            } else {
+                state.provider_sequences.remove(&token);
+            }
             state.commit_sequence(&token, sequence);
             Ok(vec![event])
         }
         WsMessage::PriceChange(change) => {
+            if price_change_sequences.len() != change.price_changes.len() {
+                return Err(HftError::Parse(
+                    "Polymarket price_change sequence metadata count mismatch".to_string(),
+                ));
+            }
             let timestamp_ms = change.timestamp;
             let timestamp = timestamp_micros(timestamp_ms)?;
             let provider_market = change.market.to_string();
@@ -883,7 +991,12 @@ fn convert_message(
 
             let mut batches = Vec::new();
             let mut batch_indices = HashMap::new();
-            for entry in change.price_changes {
+            let mut frame_sequences: HashMap<String, (ProviderBookSequence, bool)> = HashMap::new();
+            for (entry, incoming_sequence) in change
+                .price_changes
+                .into_iter()
+                .zip(price_change_sequences)
+            {
                 let token = entry.asset_id.to_string();
                 let Some(symbol) = symbols.get(&token).cloned() else {
                     continue;
@@ -898,10 +1011,62 @@ fn convert_message(
                         "Polymarket delta arrived before snapshot for {token}"
                     ))]);
                 }
-                if state
-                    .timestamps
-                    .get(&token)
-                    .is_some_and(|last| timestamp_ms < *last)
+
+                let existing_sequence = frame_sequences.get(&token).cloned().or_else(|| {
+                    state
+                        .provider_sequences
+                        .get(&token)
+                        .cloned()
+                        .map(|seq| (seq, false))
+                });
+                let has_baseline_sequence = existing_sequence.is_some();
+                let (next_provider_sequence, seed_frame_sequence) =
+                    match (existing_sequence, incoming_sequence) {
+                        (Some((current, advanced_in_frame)), Some(incoming)) => {
+                            if incoming.epoch != current.epoch {
+                                return Ok(vec![venue_disconnect(format!(
+                                    "Polymarket NEX epoch changed for {token}: expected {}, received {}",
+                                    current.epoch, incoming.epoch
+                                ))]);
+                            }
+                            if incoming.seq <= current.seq {
+                                if !advanced_in_frame {
+                                    // Already covered by the current snapshot or prior update in the same epoch.
+                                    continue;
+                                }
+                                if incoming.seq == current.seq {
+                                    (Some(current), false)
+                                } else {
+                                    return Ok(vec![venue_disconnect(format!(
+                                        "Polymarket NEX sequence regressed within frame for {token}: current {}, received {}",
+                                        current.seq, incoming.seq
+                                    ))]);
+                                }
+                            } else if incoming.seq == current.seq.saturating_add(1) {
+                                frame_sequences.insert(token.clone(), (incoming.clone(), true));
+                                (Some(incoming), false)
+                            } else {
+                                return Ok(vec![venue_disconnect(format!(
+                                    "Polymarket NEX sequence gap for {token}: expected {}, received {}",
+                                    current.seq.saturating_add(1),
+                                    incoming.seq
+                                ))]);
+                            }
+                        }
+                        (Some(_), None) => {
+                            return Ok(vec![venue_disconnect(format!(
+                                "Polymarket price change stopped carrying NEX epoch/seq for {token}"
+                            ))]);
+                        }
+                        (None, Some(incoming)) => (Some(incoming), true),
+                        (None, None) => (None, false),
+                    };
+
+                if (!has_baseline_sequence || next_provider_sequence.is_none())
+                    && state
+                        .timestamps
+                        .get(&token)
+                        .is_some_and(|last| timestamp_ms < *last)
                 {
                     if book.repeats_current_level_and_bba(&entry) {
                         // Preserve the snapshot watermark, sequence and hash;
@@ -911,6 +1076,11 @@ fn convert_message(
                     return Err(HftError::Parse(format!(
                         "Polymarket price-change source time moved backwards for {token}"
                     )));
+                }
+                if seed_frame_sequence {
+                    if let Some(incoming) = next_provider_sequence.clone() {
+                        frame_sequences.insert(token.clone(), (incoming, true));
+                    }
                 }
                 let size = entry
                     .size
@@ -928,11 +1098,15 @@ fn convert_message(
                             asks: Vec::new(),
                             best_bid: None,
                             best_ask: None,
+                            provider_sequence: next_provider_sequence.clone(),
                         });
                         index
                     }
                 };
                 let batch = &mut batches[index];
+                if next_provider_sequence.is_some() {
+                    batch.provider_sequence = next_provider_sequence;
+                }
                 match side(entry.side)? {
                     Side::Buy => batch.bids.push(changed_level),
                     Side::Sell => batch.asks.push(changed_level),
@@ -987,6 +1161,7 @@ fn convert_message(
                 } = staged_batch;
                 if staged.is_dirty() || !staged.is_ready() {
                     state.ready.remove(&batch.token);
+                    state.provider_sequences.remove(&batch.token);
                     state.books.insert(batch.token, staged);
                     events.push(token_disconnect(
                         batch.symbol,
@@ -998,7 +1173,19 @@ fn convert_message(
                 state.ready.insert(batch.token.clone());
                 state.books.insert(batch.token.clone(), staged);
                 state.commit_sequence(&batch.token, sequence);
-                state.timestamps.insert(batch.token.clone(), timestamp_ms);
+                if let Some(provider_sequence) = batch.provider_sequence {
+                    state
+                        .provider_sequences
+                        .insert(batch.token.clone(), provider_sequence);
+                }
+                let effective_timestamp = state
+                    .timestamps
+                    .get(&batch.token)
+                    .copied()
+                    .map_or(timestamp_ms, |last| last.max(timestamp_ms));
+                state
+                    .timestamps
+                    .insert(batch.token.clone(), effective_timestamp);
                 events.push(MarketEvent::Update(BookUpdate {
                     symbol: batch.symbol,
                     timestamp,
@@ -1447,7 +1634,7 @@ mod tests {
         ])
     }
 
-    fn parse_one(json: &str) -> WsMessage {
+    fn parse_one(json: &str) -> ParsedWsMessage {
         parse_messages(&json.replace(
             "$MARKET",
             &polymarket_client_sdk::types::B256::ZERO.to_string(),
@@ -2504,6 +2691,128 @@ mod tests {
             .process_text_for_generation(gen2, &snap2, Some(2_000_777))
             .expect("fresh snapshot resumes");
         assert!(matches!(resumed.as_slice(), [MarketEvent::Snapshot(_)]));
+    }
+
+    #[test]
+    fn nex_empty_book_hash_and_epoch_seq_enforce_strict_continuity() {
+        let mut state = BookState::default();
+        let snapshot = parse_one(
+            r#"{"event_type":"book","asset_id":"123","market":"$MARKET","timestamp":"1000","hash":"","epoch":"epoch-a","seq":41,"bids":[{"price":"0.40","size":"2"}],"asks":[{"price":"0.60","size":"3"}]}"#,
+        );
+        let events = convert_message(snapshot, &symbols(), &mut state).unwrap();
+        let MarketEvent::Snapshot(snap) = &events[0] else {
+            panic!("expected snapshot");
+        };
+        assert_eq!(
+            snap.provider_identity
+                .as_ref()
+                .and_then(|identity| identity.book_hash.as_deref()),
+            None,
+            "empty NEX book hash must normalize to None"
+        );
+
+        // Stale update <= snapshot seq in same epoch is skipped cleanly.
+        let stale = parse_one(
+            r#"{"event_type":"price_change","market":"$MARKET","timestamp":"999","price_changes":[{"asset_id":"123","price":"0.41","size":"5","side":"BUY","hash":"","epoch":"epoch-a","seq":41,"best_bid":"0.41","best_ask":"0.60"}]}"#,
+        );
+        assert!(convert_message(stale, &symbols(), &mut state)
+            .unwrap()
+            .is_empty());
+
+        // Consecutive seq 42 applies cleanly.
+        let next = parse_one(
+            r#"{"event_type":"price_change","market":"$MARKET","timestamp":"1001","price_changes":[{"asset_id":"123","price":"0.45","size":"4","side":"BUY","hash":"","epoch":"epoch-a","seq":42,"best_bid":"0.45","best_ask":"0.60"}]}"#,
+        );
+        let applied = convert_message(next, &symbols(), &mut state).unwrap();
+        assert!(matches!(applied.as_slice(), [MarketEvent::Update(_)]));
+
+        // Gap from 42 to 44 fails closed with a disconnect.
+        let gap = parse_one(
+            r#"{"event_type":"price_change","market":"$MARKET","timestamp":"1002","price_changes":[{"asset_id":"123","price":"0.46","size":"1","side":"BUY","hash":"","epoch":"epoch-a","seq":44,"best_bid":"0.46","best_ask":"0.60"}]}"#,
+        );
+        let gap_events = convert_message(gap, &symbols(), &mut state).unwrap();
+        assert!(matches!(
+            gap_events.as_slice(),
+            [MarketEvent::Disconnect { reason, .. }] if reason.contains("sequence gap")
+        ));
+
+        // Publisher epoch restart triggers fail-closed disconnect.
+        let epoch_change = parse_one(
+            r#"{"event_type":"price_change","market":"$MARKET","timestamp":"1003","price_changes":[{"asset_id":"123","price":"0.46","size":"1","side":"BUY","hash":"","epoch":"epoch-b","seq":1,"best_bid":"0.46","best_ask":"0.60"}]}"#,
+        );
+        let epoch_events = convert_message(epoch_change, &symbols(), &mut state).unwrap();
+        assert!(matches!(
+            epoch_events.as_slice(),
+            [MarketEvent::Disconnect { reason, .. }] if reason.contains("epoch changed")
+        ));
+
+        // Missing seq after numbered stream triggers fail-closed disconnect.
+        let dropped_seq = parse_one(
+            r#"{"event_type":"price_change","market":"$MARKET","timestamp":"1004","price_changes":[{"asset_id":"123","price":"0.46","size":"1","side":"BUY","hash":"","best_bid":"0.46","best_ask":"0.60"}]}"#,
+        );
+        let dropped_events = convert_message(dropped_seq, &symbols(), &mut state).unwrap();
+        assert!(matches!(
+            dropped_events.as_slice(),
+            [MarketEvent::Disconnect { reason, .. }] if reason.contains("stopped carrying NEX")
+        ));
+
+        // Partial epoch without seq fails closed as a parse error.
+        let malformed = r#"{"event_type":"price_change","market":"0x0000000000000000000000000000000000000000000000000000000000000000","timestamp":"1005","price_changes":[{"asset_id":"123","price":"0.46","size":"1","side":"BUY","epoch":"epoch-a"}]}"#;
+        assert!(parse_messages(malformed).is_err());
+    }
+
+    #[test]
+    fn nex_unsequenced_snapshot_seeds_tracking_from_first_numbered_delta() {
+        let mut state = BookState::default();
+        let snapshot = parse_one(
+            r#"{"event_type":"book","asset_id":"123","market":"$MARKET","timestamp":"2000","hash":"","bids":[{"price":"0.40","size":"2"}],"asks":[{"price":"0.60","size":"3"}]}"#,
+        );
+        assert!(matches!(
+            convert_message(snapshot, &symbols(), &mut state).unwrap().as_slice(),
+            [MarketEvent::Snapshot(_)]
+        ));
+
+        // Before a sequence baseline exists, an older-timestamp numbered snapshot must be ignored.
+        let older_numbered_snapshot = parse_one(
+            r#"{"event_type":"book","asset_id":"123","market":"$MARKET","timestamp":"1000","hash":"","epoch":"epoch-1","seq":8,"bids":[{"price":"0.40","size":"1"}],"asks":[{"price":"0.60","size":"3"}]}"#,
+        );
+        assert!(
+            convert_message(older_numbered_snapshot, &symbols(), &mut state)
+                .unwrap()
+                .is_empty()
+        );
+        assert!(
+            !state.provider_sequences.contains_key("123"),
+            "ignored stale numbered snapshot must not install a provider sequence baseline"
+        );
+
+        // Before a sequence baseline exists, an older-timestamp numbered delta must not roll back the snapshot.
+        let older_numbered = parse_one(
+            r#"{"event_type":"price_change","market":"$MARKET","timestamp":"1000","price_changes":[{"asset_id":"123","price":"0.40","size":"1","side":"BUY","hash":"","epoch":"epoch-1","seq":9,"best_bid":"0.40","best_ask":"0.60"}]}"#,
+        );
+        assert!(convert_message(older_numbered, &symbols(), &mut state).is_err());
+        assert!(
+            !state.provider_sequences.contains_key("123"),
+            "rejected stale delta must not install a provider sequence baseline"
+        );
+
+        let first_numbered = parse_one(
+            r#"{"event_type":"price_change","market":"$MARKET","timestamp":"2001","price_changes":[{"asset_id":"123","price":"0.45","size":"4","side":"BUY","hash":"","epoch":"epoch-1","seq":10,"best_bid":"0.45","best_ask":"0.60"}]}"#,
+        );
+        assert!(matches!(
+            convert_message(first_numbered, &symbols(), &mut state)
+                .unwrap()
+                .as_slice(),
+            [MarketEvent::Update(_)]
+        ));
+
+        let next_gap = parse_one(
+            r#"{"event_type":"price_change","market":"$MARKET","timestamp":"2002","price_changes":[{"asset_id":"123","price":"0.46","size":"4","side":"BUY","hash":"","epoch":"epoch-1","seq":12,"best_bid":"0.46","best_ask":"0.60"}]}"#,
+        );
+        assert!(matches!(
+            convert_message(next_gap, &symbols(), &mut state).unwrap().as_slice(),
+            [MarketEvent::Disconnect { reason, .. }] if reason.contains("sequence gap")
+        ));
     }
 
     #[tokio::test]
