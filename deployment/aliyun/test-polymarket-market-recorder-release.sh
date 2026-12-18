@@ -29,6 +29,7 @@ fi
 grep -Fq 'option_env!("MONDAY_SOURCE_REVISION")' "$RUNNER"
 grep -Fq 'name = "polymarket-market-recorder"' "$RUNNER"
 grep -Fq 'version = BUILD_SOURCE_REVISION' "$RUNNER"
+grep -Fq 'EnvironmentFile=/etc/monday/polymarket-market-tape.env' "$SERVICE"
 
 grep -Fq 'Extract bare-metal Polymarket market recorder' "$WORKFLOW"
 grep -Fq 'polymarket-market-recorder-release-artifact.sh create' "$WORKFLOW"
@@ -115,6 +116,7 @@ archive="$fixture/polymarket-market-recorder-linux-amd64.tar"
 baseline_binary="$fixture/opt/monday/bin/polymarket-market-recorder"
 unit="$fixture/etc/systemd/system/polymarket-market-tape.service"
 config="$fixture/etc/monday/polymarket-market-tape.toml"
+env_file="$fixture/etc/monday/polymarket-market-tape.env"
 output="$fixture/data/monday/spool/polymarket/market-updates.ndjson"
 mkdir -p "$fake_bin" "$release_dir" "${baseline_binary%/*}" "${unit%/*}" \
   "${config%/*}" \
@@ -165,6 +167,16 @@ sed "s|/opt/monday/releases/polymarket-market-recorder/@POLYMARKET_MARKET_RECORD
 chmod 0644 "$unit"
 cp "$CONFIG" "$config"
 chmod 0640 "$config"
+write_valid_env() {
+  cat >"$env_file" <<'ENV_FIXTURE'
+POLYMARKET_API_KEY=example_clob_key
+POLYMARKET_API_SECRET=example_clob_secret
+POLYMARKET_API_PASSPHRASE=example_clob_passphrase
+POLYMARKET_CHAINLINK_API_KEY=example_chainlink_key
+ENV_FIXTURE
+  chmod 0640 "$env_file"
+}
+write_valid_env
 ln -s "$baseline_binary" "$fixture/proc/4101/exe"
 printf '{"fixture":"fresh"}\n' >"$output"
 
@@ -307,6 +319,15 @@ chmod 0755 "${ARTIFACT_HELPER%/*}"
 run_deploy preflight "$archive" "$source_revision" "$image_digest"
 [[ ! -s $mutation_log ]]
 [[ ! -e $fixture/opt/monday/releases/polymarket-market-recorder/$candidate_sha ]]
+chmod 0644 "$env_file"
+run_deploy preflight "$archive" "$source_revision" "$image_digest" >/dev/null 2>&1 && exit 1
+write_valid_env
+grep -v '^POLYMARKET_CHAINLINK_API_KEY=' "$env_file" >"$env_file.tmp" && mv "$env_file.tmp" "$env_file"
+chmod 0640 "$env_file"
+run_deploy preflight "$archive" "$source_revision" "$image_digest" >/dev/null 2>&1 && exit 1
+rm -f -- "$env_file"
+run_deploy preflight "$archive" "$source_revision" "$image_digest" >/dev/null 2>&1 && exit 1
+write_valid_env
 bad_archive="$fixture/unexpected.tar"
 cp "$archive" "$bad_archive"
 printf 'unexpected\n' >"$fixture/unexpected"
@@ -344,7 +365,22 @@ grep -Fq 'candidate matches current runtime; no distinct rollback target' \
   "$fixture/same-sha-preflight.out"
 [[ -z $(find "$fixture/opt/monday/releases/polymarket-market-recorder" -mindepth 1 -maxdepth 1 -print -quit) && ! -s $mutation_log ]]
 write_runner "$baseline_binary" "$baseline_source"
+# Verify controlled upgrade from the exact pre-PolyBolt parent-commit unit
+# (identical to the new unit template minus EnvironmentFile=...), while still
+# rejecting arbitrary unit drift and requiring EnvironmentFile= post-install.
+sed "s|/opt/monday/releases/polymarket-market-recorder/@POLYMARKET_MARKET_RECORDER_SHA256@/polymarket-market-recorder|$baseline_binary|" \
+  "$SERVICE" | grep -Fvxe 'EnvironmentFile=/etc/monday/polymarket-market-tape.env' >"$unit"
+chmod 0644 "$unit"
+run_deploy preflight "$archive" "$source_revision" "$image_digest"
+[[ ! -s $mutation_log ]]
+printf '# arbitrary drift\n' >>"$unit"
+run_deploy preflight "$archive" "$source_revision" "$image_digest" >/dev/null 2>&1 && exit 1
+sed "s|/opt/monday/releases/polymarket-market-recorder/@POLYMARKET_MARKET_RECORDER_SHA256@/polymarket-market-recorder|$baseline_binary|" \
+  "$SERVICE" | grep -Fvxe 'EnvironmentFile=/etc/monday/polymarket-market-tape.env' >"$unit"
+chmod 0644 "$unit"
+
 run_deploy install "$archive" "$source_revision" "$image_digest"
+grep -Fqx 'EnvironmentFile=/etc/monday/polymarket-market-tape.env' "$unit"
 baseline_release="$fixture/opt/monday/releases/polymarket-market-recorder/$baseline_sha"
 state_file="$fixture/opt/monday/state/polymarket-market-recorder-deploy.json"
 [[ -x $candidate_binary && ! -L $candidate_binary ]]
@@ -436,9 +472,14 @@ run_deploy preflight "$archive" "$source_revision" "$image_digest" \
   >"$fixture/inactive-config-group.out" 2>&1 && exit 1
 chgrp "$(id -g)" "$config"
 
+# Inactive pre-PolyBolt baseline unit also upgrades cleanly once the env file is provisioned.
+sed "s|/opt/monday/releases/polymarket-market-recorder/@POLYMARKET_MARKET_RECORDER_SHA256@/polymarket-market-recorder|$baseline_release_binary|" \
+  "$SERVICE" | grep -Fvxe 'EnvironmentFile=/etc/monday/polymarket-market-tape.env' >"$unit"
+chmod 0644 "$unit"
 run_deploy preflight "$archive" "$source_revision" "$image_digest"
 [[ ! -s $mutation_log && ! -s $output ]]
 run_deploy install "$archive" "$source_revision" "$image_digest"
+grep -Fqx 'EnvironmentFile=/etc/monday/polymarket-market-tape.env' "$unit"
 jq -e '.active == true and .substate == "running" and .enabled == "enabled" and .pid != "0"' "$state" >/dev/null
 pid=$(jq -r .pid "$state")
 [[ $(readlink -f "$fixture/proc/$pid/exe") == "$candidate_binary" ]]

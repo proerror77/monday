@@ -28,7 +28,7 @@ pub const ACTIVE_TAPE: &str = "market-updates.ndjson";
 const REFERENCE_SPOOL_LOCK: &str = ".polymarket-reference.lock";
 const GAMMA_MARKETS_URL: &str = "https://gamma-api.polymarket.com/markets/keyset";
 const GAMMA_MARKET_URL: &str = "https://gamma-api.polymarket.com/markets";
-const DATA_TRADES_URL: &str = "https://data-api.polymarket.com/trades";
+const DATA_TRADES_URL: &str = "https://data-api.polymarket.com/v2/trades";
 const USER_AGENT: &str = "monday-polymarket-reference-collector/2.0";
 const TRADE_ID_VERSION: &str = "v2";
 const TRADE_COMPLETION_VERSION: &str = "v1";
@@ -49,10 +49,13 @@ const HTTP_GET_ATTEMPTS: usize = 3;
 const HTTP_RETRY_BASE_DELAY: Duration = Duration::from_millis(250);
 const HTTP_RETRY_MAX_DELAY: Duration = Duration::from_secs(2);
 const MAX_TRADE_ROWS_PER_SNAPSHOT: usize = 20_000;
-// data-api /trades rejects offsets beyond this hard limit, so a market with
-// more trades than one page at this offset can only be partially fetched in a
-// cycle. That is an upstream bound, not local data corruption.
-const TRADE_PAGINATION_MAX_OFFSET: u64 = 10_000;
+const DATA_API_V2_TRADES_PAGE_LIMIT: usize = 1_000;
+// Data API v2 /v2/trades caps each page at 1,000 rows and uses opaque cursor
+// pagination. Bound one cycle's snapshot to MAX_TRADE_ROWS_PER_SNAPSHOT rows
+// (20 cursor pages) so very active markets defer cleanly instead of growing
+// memory without bound.
+const MAX_TRADE_PAGES_PER_SNAPSHOT: usize =
+    MAX_TRADE_ROWS_PER_SNAPSHOT / DATA_API_V2_TRADES_PAGE_LIMIT;
 pub const DEFAULT_MAX_MARKETS_PER_LANE: usize = 10_000;
 pub const DEFAULT_MAX_TRADE_POLLS_PER_CYCLE: usize = 112;
 pub const DEFAULT_MAX_CONCURRENT_TRADE_POLLS: usize = 4;
@@ -667,17 +670,29 @@ fn canonical_decimal(value: Option<&Value>) -> String {
 
 fn stable_trade_id(trade: &Value) -> String {
     let parts = [
-        value_text(trade.get("transactionHash")),
-        value_text(trade.get("conditionId")),
-        value_text(trade.get("asset")),
+        value_text(trade.get("transaction_hash")),
+        value_text(trade.get("condition_id")),
+        value_text(trade.get("token_id")),
         value_text(trade.get("side")),
         value_text(trade.get("timestamp")),
-        value_text(trade.get("proxyWallet")),
+        value_text(trade.get("proxy_wallet")),
         canonical_decimal(trade.get("size")),
         canonical_decimal(trade.get("price")),
-        value_text(trade.get("outcomeIndex")),
+        value_text(trade.get("outcome_index")),
     ];
     hex::encode(Sha256::digest(parts.join("|").as_bytes()))
+}
+
+fn market_token_ids(market: &Value) -> Vec<Value> {
+    if market
+        .get("version")
+        .and_then(Value::as_str)
+        .is_some_and(|version| version.eq_ignore_ascii_case("v2"))
+    {
+        parse_json_array(market.get("positionIds"))
+    } else {
+        parse_json_array(market.get("clobTokenIds"))
+    }
 }
 
 fn stable_payload_hash(payload: &Value) -> Result<String> {
@@ -754,7 +769,7 @@ fn target_market(market: &Value, symbols: &BTreeSet<String>) -> Option<TargetMar
     let symbol = infer_symbol(market.get("question"))?;
     let window_secs = infer_window_seconds(market)?;
     let condition = market.get("conditionId")?.as_str()?;
-    let token_ids = parse_json_array(market.get("clobTokenIds"));
+    let token_ids = market_token_ids(market);
     if !symbols.contains(symbol)
         || !matches!(window_secs, 300 | 900)
         || condition.is_empty()
@@ -1700,7 +1715,7 @@ fn settlement_from_market(
         return Ok(None);
     }
     let outcomes = parse_json_array(market.get("outcomes"));
-    let token_ids = parse_json_array(market.get("clobTokenIds"));
+    let token_ids = market_token_ids(market);
     let raw_prices = parse_json_array(market.get("outcomePrices"));
     if outcomes.len() != 2 || token_ids.len() != 2 || raw_prices.len() != 2 {
         return Err(completeness_error(
@@ -2029,12 +2044,12 @@ fn parse_trade_snapshot(
             reject(&mut malformed, "invalid_timestamp");
             continue;
         };
-        if trade.get("conditionId").and_then(Value::as_str) != Some(condition_id) {
+        if trade.get("condition_id").and_then(Value::as_str) != Some(condition_id) {
             reject(&mut malformed, "condition_mismatch");
             continue;
         }
         if trade
-            .get("transactionHash")
+            .get("transaction_hash")
             .and_then(Value::as_str)
             .is_none_or(str::is_empty)
         {
@@ -2042,7 +2057,7 @@ fn parse_trade_snapshot(
             continue;
         }
         if trade
-            .get("asset")
+            .get("token_id")
             .and_then(Value::as_str)
             .is_none_or(str::is_empty)
         {
@@ -2057,7 +2072,7 @@ fn parse_trade_snapshot(
             continue;
         }
         if trade
-            .get("proxyWallet")
+            .get("proxy_wallet")
             .and_then(Value::as_str)
             .is_none_or(str::is_empty)
         {
@@ -2073,7 +2088,7 @@ fn parse_trade_snapshot(
             continue;
         }
         if !matches!(
-            trade.get("outcomeIndex").and_then(Value::as_i64),
+            trade.get("outcome_index").and_then(Value::as_i64),
             Some(0 | 1)
         ) {
             reject(&mut malformed, "invalid_outcome_index");
@@ -2162,7 +2177,7 @@ fn trade_updates(
             "record_id_version": TRADE_ID_VERSION,
             "market_id": market_id,
             "condition_id": condition_id,
-            "token_id": trade.get("asset").and_then(Value::as_str).unwrap_or_default(),
+            "token_id": trade.get("token_id").and_then(Value::as_str).unwrap_or_default(),
             "symbol": symbol,
             "market_window_secs": window_secs,
             "side": trade.get("side"),
@@ -2170,10 +2185,10 @@ fn trade_updates(
             "price": trade.get("price"),
             "trade_ts": iso_z(DateTime::from_timestamp(timestamp, 0).unwrap_or(DateTime::<Utc>::MIN_UTC)),
             "trade_ts_unix": timestamp,
-            "transaction_hash": trade.get("transactionHash"),
-            "proxy_wallet": trade.get("proxyWallet"),
+            "transaction_hash": trade.get("transaction_hash"),
+            "proxy_wallet": trade.get("proxy_wallet"),
             "outcome": trade.get("outcome"),
-            "outcome_index": trade.get("outcomeIndex"),
+            "outcome_index": trade.get("outcome_index"),
             "source": "polymarket_data_api",
             "received_at": iso_z(received_at),
             "trade": null,
@@ -2773,31 +2788,62 @@ impl ReferenceCollector {
         let mut trades = Vec::new();
         let mut truncated = false;
         let mut non_object_rows = 0_u64;
-        for offset in [0_u64, TRADE_PAGINATION_MAX_OFFSET] {
+        let mut cursor: Option<String> = None;
+        let mut seen_cursors = BTreeSet::new();
+        let page_limit = DATA_API_V2_TRADES_PAGE_LIMIT.to_string();
+
+        for page_index in 0..MAX_TRADE_PAGES_PER_SNAPSHOT {
+            let mut query = vec![
+                ("condition".to_owned(), condition_id.to_owned()),
+                ("taker_only".to_owned(), "false".to_owned()),
+            ];
+            if let Some(next_cursor) = cursor.as_deref() {
+                query.push(("cursor".to_owned(), next_cursor.to_owned()));
+            } else {
+                query.push(("limit".to_owned(), page_limit.clone()));
+            }
             let payload = self
-                .get_json_rate_limited(
-                    &self.endpoints.data_trades,
-                    &[
-                        ("market".to_owned(), condition_id.to_owned()),
-                        ("limit".to_owned(), "10000".to_owned()),
-                        ("offset".to_owned(), offset.to_string()),
-                        ("takerOnly".to_owned(), "false".to_owned()),
-                    ],
-                )
+                .get_json_rate_limited(&self.endpoints.data_trades, &query)
                 .await?;
-            let Value::Array(page) = payload else {
-                bail!("Data API trades response is not an array");
+            let Value::Object(mut envelope) = payload else {
+                bail!("Data API v2 trades response is not an object");
             };
-            let page_len = page.len();
+            let Some(Value::Array(page)) = envelope.remove("data") else {
+                bail!("Data API v2 trades response is missing a data array");
+            };
+            let Some(Value::Object(pagination)) = envelope.remove("pagination") else {
+                bail!("Data API v2 trades response is missing a pagination object");
+            };
+            let Some(has_more) = pagination.get("has_more").and_then(Value::as_bool) else {
+                bail!("Data API v2 trades pagination is missing boolean has_more");
+            };
+            let next_cursor = match pagination.get("next_cursor") {
+                None | Some(Value::Null) => None,
+                Some(Value::String(value)) => Some(value.clone()),
+                Some(_) => bail!("Data API v2 trades pagination next_cursor must be a string"),
+            };
+
             let (objects, rejected) = object_rows(page);
             trades.extend(objects);
             non_object_rows = non_object_rows.saturating_add(rejected);
-            if page_len < 10_000 {
+            if !has_more {
                 break;
             }
-            if offset == TRADE_PAGINATION_MAX_OFFSET {
-                truncated = true;
+            let next = next_cursor
+                .filter(|value| !value.trim().is_empty())
+                .ok_or_else(|| {
+                    anyhow!("Data API v2 trades response set has_more=true without next_cursor")
+                })?;
+            if !seen_cursors.insert(next.clone()) {
+                bail!("Data API v2 trades pagination repeated cursor: {next}");
             }
+            if page_index + 1 >= MAX_TRADE_PAGES_PER_SNAPSHOT
+                || trades.len() >= MAX_TRADE_ROWS_PER_SNAPSHOT
+            {
+                truncated = true;
+                break;
+            }
+            cursor = Some(next);
         }
         Ok((trades, truncated, non_object_rows))
     }
@@ -3071,14 +3117,14 @@ impl ReferenceCollector {
                                 tracked.trade_last_error = Some(detail);
                             }
                             if truncated {
-                                // The offset limit is a hard data-api bound, not
-                                // local corruption: this market is deferred to
-                                // the next cycle (its snapshot and finalization
-                                // stay untouched below) while the rest of the
-                                // cycle keeps running.
+                                // The per-snapshot cursor/row bound is a local
+                                // safety cap, not corruption: defer this market
+                                // to the next cycle (its snapshot and
+                                // finalization stay untouched below) while the
+                                // rest of the cycle keeps running.
                                 truncated_markets.push(condition_id.clone());
                                 errors.push(format!(
-                                    "trades {condition_id}: trade pagination exceeded API offset limit; deferred market after {fetched_trade_rows} rows fetched through offset {TRADE_PAGINATION_MAX_OFFSET}"
+                                    "trades {condition_id}: trade pagination exceeded API snapshot limit; deferred market after {fetched_trade_rows} rows across {MAX_TRADE_PAGES_PER_SNAPSHOT} cursor pages"
                                 ));
                             }
                             let snapshot_changed = tracked.trade_snapshot_count != snapshot.count()
@@ -3484,9 +3530,14 @@ mod tests {
                     .unwrap();
                     connection.write_all(&market).unwrap();
                 } else if request_index == 1 {
-                    connection
-                        .write_all(b"HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: 2\r\nConnection: close\r\n\r\n[]")
-                        .unwrap();
+                    let empty_trades = br#"{"data":[],"pagination":{"limit":1000,"offset":0,"has_more":false,"next_cursor":null}}"#;
+                    write!(
+                        connection,
+                        "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                        empty_trades.len()
+                    )
+                    .unwrap();
+                    connection.write_all(empty_trades).unwrap();
                 } else {
                     if request_index == 2 {
                         successful_cycle_tx.take().unwrap().send(()).unwrap();
@@ -3772,17 +3823,29 @@ mod tests {
 
     fn valid_trade(timestamp: i64) -> Value {
         json!({
-            "transactionHash": "0xtx",
-            "conditionId": "condition-1",
-            "asset": "up-token",
+            "transaction_hash": "0xtx",
+            "condition_id": "condition-1",
+            "token_id": "up-token",
             "side": "BUY",
             "timestamp": timestamp,
-            "proxyWallet": "0xwallet",
+            "proxy_wallet": "0xwallet",
             "size": "10.0",
             "price": "0.780",
             "outcome": "Up",
-            "outcomeIndex": 0,
+            "outcome_index": 0,
             "sourceOnlyField": {"preserved": true},
+        })
+    }
+
+    fn trades_v2_page(rows: Vec<Value>, has_more: bool, next_cursor: Option<&str>) -> Value {
+        json!({
+            "data": rows,
+            "pagination": {
+                "limit": DATA_API_V2_TRADES_PAGE_LIMIT,
+                "offset": 0,
+                "has_more": has_more,
+                "next_cursor": next_cursor,
+            }
         })
     }
 
@@ -3847,10 +3910,14 @@ mod tests {
             "next_cursor": "",
         }))
         .unwrap();
-        let trades = serde_json::to_vec(&json!([
-            valid_trade(retention_edge_at.timestamp()),
-            valid_trade(trade_source_at.timestamp()),
-        ]))
+        let trades = serde_json::to_vec(&trades_v2_page(
+            vec![
+                valid_trade(retention_edge_at.timestamp()),
+                valid_trade(trade_source_at.timestamp()),
+            ],
+            false,
+            None,
+        ))
         .unwrap();
         let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
         listener.set_nonblocking(true).unwrap();
@@ -3957,7 +4024,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn trade_pagination_offset_limit_defers_market_without_failing_cycle() {
+    async fn trade_pagination_cursor_limit_defers_market_without_failing_cycle() {
         let now = fixed_time("2026-07-21T03:00:00Z");
         let discovery = serde_json::to_vec(&json!({
             "markets": [market(
@@ -3968,25 +4035,20 @@ mod tests {
             "next_cursor": "",
         }))
         .unwrap();
-        // Both offset pages return a full page, which is exactly how the data
-        // API signals that more trades exist beyond its hard offset limit.
-        let full_page = serde_json::to_vec(
-            &(0..10_000_i64)
-                .map(|index| {
-                    let mut trade = valid_trade(now.timestamp() - 600 + index);
-                    trade["transactionHash"] = json!(format!("0xtx{index}"));
-                    trade
-                })
-                .collect::<Vec<_>>(),
-        )
-        .unwrap();
+        let page_rows = (0..DATA_API_V2_TRADES_PAGE_LIMIT as i64)
+            .map(|index| {
+                let mut trade = valid_trade(now.timestamp() - 600 + index);
+                trade["transaction_hash"] = json!(format!("0xtx{index}"));
+                trade
+            })
+            .collect::<Vec<_>>();
         let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
         listener.set_nonblocking(true).unwrap();
         let address = listener.local_addr().unwrap();
         let (finished_tx, finished_rx) = std::sync::mpsc::channel::<()>();
         let server = std::thread::spawn(move || {
             let started = Instant::now();
-            let mut trade_requests = 0_u64;
+            let mut trade_paths = Vec::new();
             while started.elapsed() < Duration::from_secs(30) {
                 match finished_rx.try_recv() {
                     Ok(()) | Err(std::sync::mpsc::TryRecvError::Disconnected) => break,
@@ -4002,10 +4064,16 @@ mod tests {
                 };
                 let path = read_http_request_path(&mut connection);
                 let body = if path.starts_with("/trades?") {
-                    trade_requests += 1;
-                    &full_page
+                    trade_paths.push(path);
+                    let next_cursor = format!("cursor-{}", trade_paths.len());
+                    serde_json::to_vec(&trades_v2_page(
+                        page_rows.clone(),
+                        true,
+                        Some(&next_cursor),
+                    ))
+                    .unwrap()
                 } else if path.starts_with("/markets/keyset?") {
-                    &discovery
+                    discovery.clone()
                 } else {
                     panic!("unexpected test request: {path}");
                 };
@@ -4015,19 +4083,17 @@ mod tests {
                     body.len()
                 )
                 .unwrap();
-                connection.write_all(body).unwrap();
+                connection.write_all(&body).unwrap();
                 connection.flush().unwrap();
             }
-            trade_requests
+            trade_paths
         });
 
         let temp = TestDir::new();
         let config = ReferenceConfig {
             spool_dir: temp.path().to_owned(),
             symbols: vec!["BTCUSDT".to_owned()],
-            // Keep a legitimate request gap longer than the old 500ms
-            // mock-server idle cutoff, even on an otherwise idle worker.
-            per_market_delay: Duration::from_millis(750),
+            per_market_delay: MIN_TRADE_REQUEST_SPACING,
             ..ReferenceConfig::default()
         };
         let mut collector = ReferenceCollector::new(config).unwrap();
@@ -4042,12 +4108,30 @@ mod tests {
         let result = collector.collect_once().await;
         // Client completion, rather than JSON parsing speed, ends the server.
         let _ = finished_tx.send(());
-        let trade_requests = server.join().unwrap();
-        let health = result.expect("API offset limit must defer the market, not fail the cycle");
+        let trade_paths = server.join().unwrap();
+        let health = result.expect("API snapshot page limit must defer the market, not fail the cycle");
 
         assert_eq!(
-            trade_requests, 2,
-            "both offset pages are fetched before the market defers"
+            trade_paths.len(),
+            MAX_TRADE_PAGES_PER_SNAPSHOT,
+            "all snapshot cursor pages are fetched before the market defers"
+        );
+        assert!(
+            trade_paths[0].contains("condition=condition-1")
+                && trade_paths[0].contains("taker_only=false")
+                && trade_paths[0].contains("limit=1000")
+                && !trade_paths[0].contains("offset=")
+                && !trade_paths[0].contains("market="),
+            "first Data API v2 trades request must use condition, taker_only, and limit: {}",
+            trade_paths[0]
+        );
+        assert!(
+            trade_paths[1].contains("condition=condition-1")
+                && trade_paths[1].contains("taker_only=false")
+                && trade_paths[1].contains("cursor=cursor-1")
+                && !trade_paths[1].contains("limit="),
+            "subsequent Data API v2 trades requests must use cursor without limit: {}",
+            trade_paths[1]
         );
         assert_eq!(
             health["truncated_trade_markets"],
@@ -4059,11 +4143,100 @@ mod tests {
             api_errors.iter().any(|entry| {
                 let entry = entry.as_str().unwrap_or_default();
                 entry.contains("condition-1")
-                    && entry.contains("offset")
-                    && entry.contains("10000")
+                    && entry.contains("cursor pages")
+                    && entry.contains(&MAX_TRADE_ROWS_PER_SNAPSHOT.to_string())
             }),
-            "deferral must log condition id, offset, and fetched rows: {api_errors:?}"
+            "deferral must log condition id, page cap, and fetched rows: {api_errors:?}"
         );
+    }
+
+    #[tokio::test]
+    async fn fetch_trades_fails_closed_on_repeated_or_missing_v2_cursor() {
+        for (name, pages, expected_err) in [
+            (
+                "missing_cursor",
+                vec![trades_v2_page(vec![valid_trade(1_784_084_995)], true, None)],
+                "without next_cursor",
+            ),
+            (
+                "repeated_cursor",
+                vec![
+                    trades_v2_page(vec![valid_trade(1_784_084_995)], true, Some("dup-cursor")),
+                    trades_v2_page(vec![valid_trade(1_784_084_996)], true, Some("dup-cursor")),
+                ],
+                "repeated cursor",
+            ),
+        ] {
+            let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+            let address = listener.local_addr().unwrap();
+            let server = std::thread::spawn(move || {
+                for page in pages {
+                    let (mut connection, _) = listener.accept().unwrap();
+                    let _ = read_http_request_path(&mut connection);
+                    let body = serde_json::to_vec(&page).unwrap();
+                    write!(
+                        connection,
+                        "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                        body.len()
+                    )
+                    .unwrap();
+                    connection.write_all(&body).unwrap();
+                }
+            });
+            let temp = TestDir::new();
+            let config = ReferenceConfig {
+                spool_dir: temp.path().to_owned(),
+                symbols: vec!["BTCUSDT".to_owned()],
+                ..ReferenceConfig::default()
+            };
+            let mut collector = ReferenceCollector::new(config).unwrap();
+            collector.endpoints.data_trades = format!("http://{address}/v2/trades");
+            let error = collector
+                .fetch_trades("condition-1")
+                .await
+                .expect_err(name);
+            server.join().unwrap();
+            assert!(
+                error.to_string().contains(expected_err),
+                "{name}: unexpected error {error:#}"
+            );
+        }
+    }
+
+    #[test]
+    fn gamma_v2_market_selects_position_ids_and_rejects_unlabeled_trade_sentinel() {
+        let symbols = BTreeSet::from(["BTCUSDT".to_owned()]);
+        let v2_market = json!({
+            "id": "market-v2",
+            "conditionId": "condition-v2",
+            "version": "v2",
+            "question": "Bitcoin Up or Down - 5 minutes",
+            "startDate": "2026-12-18T00:00:00Z",
+            "endDate": "2026-12-18T00:05:00Z",
+            "outcomes": ["Up", "Down"],
+            "positionIds": ["pos-up", "pos-down"],
+            "closed": true,
+            "outcomePrices": ["1", "0"],
+        });
+        assert!(target_market(&v2_market, &symbols).is_some());
+        let settlement = settlement_from_market(&v2_market, "BTCUSDT", 300, "2026-12-18T00:06:00Z")
+            .unwrap()
+            .expect("v2 settlement");
+        assert_eq!(settlement["winning_token_id"], "pos-up");
+
+        let mut missing_positions = v2_market;
+        missing_positions.as_object_mut().unwrap().remove("positionIds");
+        missing_positions["clobTokenIds"] = json!(["legacy-up", "legacy-down"]);
+        assert!(
+            target_market(&missing_positions, &symbols).is_none(),
+            "explicit version=v2 markets must require positionIds"
+        );
+
+        let mut unlabeled = valid_trade(1_784_084_995);
+        unlabeled["outcome_index"] = json!(999);
+        let (snapshot, malformed) = parse_trade_snapshot("condition-1", vec![unlabeled]);
+        assert_eq!(snapshot.count(), 0);
+        assert_eq!(malformed.get("invalid_outcome_index"), Some(&1));
     }
 
     #[tokio::test]
@@ -6214,7 +6387,7 @@ mod tests {
     #[test]
     fn trade_id_matches_v2_golden_vector() {
         let mut trade = valid_trade(1_784_084_995);
-        trade["conditionId"] = json!("0xcondition");
+        trade["condition_id"] = json!("0xcondition");
         assert_eq!(
             stable_trade_id(&trade),
             "6a476c3be58fcb8d789224feba3e079f372bc933e838cd0dbb76435d4fad9cbe"
@@ -6227,7 +6400,7 @@ mod tests {
         let mut malformed = valid_trade(now.timestamp());
         malformed["price"] = json!("1.01");
         let mut formerly_colliding = valid_trade(now.timestamp());
-        formerly_colliding["proxyWallet"] = json!("0xother");
+        formerly_colliding["proxy_wallet"] = json!("0xother");
         formerly_colliding["size"] = json!("11");
         formerly_colliding["price"] = json!("0.79");
         let (snapshot, reasons) = parse_trade_snapshot(
@@ -6276,7 +6449,7 @@ mod tests {
     fn stable_full_snapshot_emits_once_and_completion_binds_snapshot_identity() {
         let now = fixed_time("2026-07-15T02:00:00Z");
         let mut second_trade = valid_trade(now.timestamp());
-        second_trade["proxyWallet"] = json!("0xother");
+        second_trade["proxy_wallet"] = json!("0xother");
         let (snapshot, malformed) = parse_trade_snapshot(
             "condition-1",
             vec![valid_trade(now.timestamp()), second_trade],

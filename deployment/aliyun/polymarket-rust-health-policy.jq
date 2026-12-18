@@ -1,7 +1,7 @@
-# Bounded pagination-defer adjudication (#933/#934): the Polymarket data-api
-# enforces a hard pagination offset ceiling (10000) on the trades endpoint, so
-# a market whose trade history grows past it can no longer be fully fetched.
-# The collector defers such a market to the next cycle instead of crashing the
+# Bounded pagination-defer adjudication (#933/#934): Data API v2 /v2/trades
+# caps pages at 1,000 rows with cursor pagination, and the collector bounds one
+# cycle's snapshot to MAX_TRADE_ROWS_PER_SNAPSHOT rows (20 cursor pages) so a
+# hyperactive market defers cleanly to the next cycle instead of crashing the
 # process; the defer is designed behavior, not data corruption. api_errors is
 # admissible only when every entry is a pagination-defer notice and their
 # count stays within the same bound as the legacy bounded HTTP 429 tolerance;
@@ -15,7 +15,7 @@ def pagination_defer_limit:
     | ((. + 99) / 100 | floor)
     | if . < 3 then 3 elif . > 32 then 32 else . end) // 0;
 def pagination_defer_pattern:
-  "^trades 0x[0-9a-f]{64}: trade pagination exceeded API offset limit; deferred market after [0-9]+ rows fetched through offset [0-9]+\\z";
+  "^trades 0x[0-9a-f]{64}: trade pagination exceeded API snapshot limit; deferred market after [0-9]+ rows across [0-9]+ cursor pages\\z";
 def pagination_deferred_markets:
   [.api_errors[]?
     | select(type == "string")

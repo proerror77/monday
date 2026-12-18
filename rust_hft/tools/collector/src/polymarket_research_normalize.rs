@@ -5,7 +5,8 @@ use crate::polymarket_research_select::{
     ResearchSelectionConfig, SelectedContract, WINDOW_SECS,
 };
 use crate::polymarket_upload::{
-    trade_record_ids_sha256, validate_canonical_trade, validate_market_settlement,
+    market_token_field, trade_record_ids_sha256, validate_canonical_trade,
+    validate_market_settlement,
 };
 use anyhow::{anyhow, bail, Result};
 use chrono::{DateTime, Utc};
@@ -390,7 +391,8 @@ fn settlement_rows(
         let market = pending.update["market"]
             .as_object()
             .expect("settlement validator checked market");
-        let tokens = json_strings(market.get("clobTokenIds"), "clobTokenIds")?;
+        let token_field = market_token_field(market);
+        let tokens = json_strings(market.get(token_field), token_field)?;
         let outcomes = json_strings(market.get("outcomes"), "outcomes")?;
         if required(&pending.update, "condition_id")? != metadata.condition_id
             || tokens != metadata.tokens
@@ -1711,5 +1713,123 @@ mod tests {
             &trades,
             &settlements
         ));
+    }
+
+    #[test]
+    fn settlement_and_trade_rows_support_gamma_v2_position_ids_and_data_api_v2_trades() {
+        let start = timestamp("2026-12-18T05:30:00Z", "start").unwrap();
+        let end = timestamp("2026-12-18T05:35:00Z", "end").unwrap();
+        let contract = SelectedContract {
+            market_id: "market-v2".to_owned(),
+            symbol: "BTCUSDT".to_owned(),
+            event_start: start,
+            event_end: end,
+            up_token: "pos-up".to_owned(),
+            down_token: "pos-down".to_owned(),
+            price_to_beat: "90000".to_owned(),
+            discovery_recorded_at: "2026-12-18T05:30:00Z".to_owned(),
+            discovery_sequence: 0,
+            metadata: Some(crate::polymarket_research_select::SelectedMetadata {
+                condition_id: "0xcondition-v2".to_owned(),
+                resolution_source: "https://data.chain.link/streams/btc-usd".to_owned(),
+                retrieved_at: "2026-12-18T05:30:01Z".to_owned(),
+                recorded_at: "2026-12-18T05:30:01Z".to_owned(),
+                sequence: 1,
+                tokens: ["pos-up".to_owned(), "pos-down".to_owned()],
+                outcomes: ["Up".to_owned(), "Down".to_owned()],
+                raw_market: json!({"id": "market-v2", "version": "v2"}),
+            }),
+        };
+        let contracts = BTreeMap::from([("market-v2".to_owned(), contract)]);
+
+        let raw_v2_trade = json!({
+            "transaction_hash": "0xtx-v2",
+            "condition_id": "0xcondition-v2",
+            "token_id": "pos-up",
+            "side": "BUY",
+            "timestamp": start.timestamp() + 10,
+            "proxy_wallet": "0xwallet",
+            "size": "5",
+            "price": "0.55",
+            "outcome": "Up",
+            "outcome_index": 0
+        });
+        let trade_id = crate::polymarket_upload::derived_trade_record_id(
+            raw_v2_trade.as_object().unwrap(),
+        );
+        let trade_pending = Pending {
+            line: 2,
+            sequence: 2,
+            recorded_at: "2026-12-18T05:30:12Z".to_owned(),
+            update: json!({
+                "kind": "polymarket_trade",
+                "record_id": trade_id,
+                "record_id_version": "v2",
+                "market_id": "market-v2",
+                "condition_id": "0xcondition-v2",
+                "token_id": "pos-up",
+                "symbol": "BTCUSDT",
+                "market_window_secs": 300,
+                "side": "BUY",
+                "size": "5",
+                "price": "0.55",
+                "trade_ts": "2026-12-18T05:30:10Z",
+                "trade_ts_unix": start.timestamp() + 10,
+                "transaction_hash": "0xtx-v2",
+                "proxy_wallet": "0xwallet",
+                "outcome": "Up",
+                "outcome_index": 0,
+                "source": "polymarket_data_api",
+                "received_at": "2026-12-18T05:30:11Z",
+                "trade": raw_v2_trade
+            })
+            .as_object()
+            .unwrap()
+            .clone(),
+        };
+        let mut rows = Vec::new();
+        let mut trade_ids = BTreeMap::new();
+        trade_rows(vec![trade_pending], &contracts, &mut rows, &mut trade_ids)
+            .expect("v2 trade normalization must pass");
+        assert_eq!(rows.len(), 1);
+        assert_eq!(trade_ids["market-v2"].len(), 1);
+
+        let settlement_pending = Pending {
+            line: 3,
+            sequence: 3,
+            recorded_at: "2026-12-18T05:36:00Z".to_owned(),
+            update: json!({
+                "kind": "market_settlement",
+                "market_id": "market-v2",
+                "condition_id": "0xcondition-v2",
+                "symbol": "BTCUSDT",
+                "market_window_secs": 300,
+                "winning_token_id": "pos-up",
+                "winning_outcome": "Up",
+                "resolved_up_won": true,
+                "resolution_source": "gamma_api_closed_market",
+                "retrieved_at": "2026-12-18T05:35:55Z",
+                "market": {
+                    "id": "market-v2",
+                    "conditionId": "0xcondition-v2",
+                    "version": "v2",
+                    "question": "Bitcoin Up or Down - 5 minutes",
+                    "startDate": "2026-12-18T05:30:00Z",
+                    "endDate": "2026-12-18T05:35:00Z",
+                    "outcomes": ["Up", "Down"],
+                    "positionIds": ["pos-up", "pos-down"],
+                    "closed": true,
+                    "outcomePrices": ["1", "0"]
+                }
+            })
+            .as_object()
+            .unwrap()
+            .clone(),
+        };
+        let mut settled = BTreeMap::new();
+        settlement_rows(vec![settlement_pending], &contracts, &mut rows, &mut settled)
+            .expect("v2 settlement normalization must pass without clobTokenIds");
+        assert_eq!(rows.len(), 2);
+        assert!(settled.contains_key("market-v2"));
     }
 }

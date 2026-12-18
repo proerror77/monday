@@ -13,6 +13,7 @@ readonly UNIT_BINARY_MARKER=/opt/monday/releases/polymarket-market-recorder/@POL
 readonly RELEASE_SUBDIR=/opt/monday/releases/polymarket-market-recorder
 readonly UNIT_SUBPATH="/etc/systemd/system/$UNIT_NAME"
 readonly CONFIG_SUBPATH=/etc/monday/polymarket-market-tape.toml
+readonly ENV_SUBPATH=/etc/monday/polymarket-market-tape.env
 readonly OUTPUT_SUBDIR=/data/monday/spool/polymarket
 readonly LOCK_SUBPATH=/run/lock/monday-polymarket-market-recorder-deploy.lock
 readonly STATE_SUBPATH=/opt/monday/state/polymarket-market-recorder-deploy.json
@@ -40,6 +41,7 @@ readonly test_root expected_uid expected_config_gid verify_user PATH
 readonly RELEASE_ROOT="$test_root$RELEASE_SUBDIR"
 readonly UNIT_PATH="$test_root$UNIT_SUBPATH"
 readonly CONFIG_PATH="$test_root$CONFIG_SUBPATH"
+readonly ENV_PATH="$test_root$ENV_SUBPATH"
 readonly PROC_ROOT="$test_root/proc"
 readonly OUTPUT_DIR="$test_root$OUTPUT_SUBDIR"
 readonly LOCK_PATH="$test_root$LOCK_SUBPATH"
@@ -57,10 +59,12 @@ readonly verify_attempts verify_sleep_seconds
 
 candidate_extract=
 rendered_unit=
+rendered_legacy_unit=
 release_staging=
 cleanup() {
   [[ -z $candidate_extract ]] || { chmod u+w "$candidate_extract"; rm -rf -- "$candidate_extract"; }
   [[ -z $rendered_unit ]] || rm -f -- "$rendered_unit"
+  [[ -z $rendered_legacy_unit ]] || rm -f -- "$rendered_legacy_unit"
   [[ -z $release_staging ]] || rm -rf -- "$release_staging"
 }
 trap cleanup EXIT
@@ -123,7 +127,8 @@ render_unit() {
   sed "s|$UNIT_BINARY_MARKER|$binary|" "$UNIT_TEMPLATE" >"$destination"
 }
 verify_unit() {
-  local binary=$1 fragment drop_ins exec_argv
+  local binary=$1 allow_legacy_baseline_unit=${2:-0}
+  local fragment drop_ins exec_argv matched=0
   secure_regular_file "$UNIT_PATH" 644 || return 1
   fragment=$(systemctl_value "$UNIT_NAME" FragmentPath) || return 1
   [[ $fragment == "$UNIT_PATH" ]] || return 1
@@ -133,14 +138,36 @@ verify_unit() {
   [[ $exec_argv == "$binary $EXPECTED_ARGS" ]] || return 1
   rendered_unit=$(mktemp "${TMPDIR:-/tmp}/polymarket-market-tape.service.XXXXXX")
   render_unit "$binary" "$rendered_unit" || return 1
-  cmp -s "$rendered_unit" "$UNIT_PATH" || return 1
+  if cmp -s "$rendered_unit" "$UNIT_PATH"; then
+    matched=1
+  elif [[ $allow_legacy_baseline_unit == 1 ]] \
+    && [[ $(grep -Fxc "EnvironmentFile=$ENV_SUBPATH" "$rendered_unit") == 1 ]]; then
+    rendered_legacy_unit=$(mktemp "${TMPDIR:-/tmp}/polymarket-market-tape.legacy.service.XXXXXX")
+    grep -Fvxe "EnvironmentFile=$ENV_SUBPATH" "$rendered_unit" >"$rendered_legacy_unit"
+    if cmp -s "$rendered_legacy_unit" "$UNIT_PATH"; then
+      matched=1
+    fi
+    rm -f -- "$rendered_legacy_unit"
+    rendered_legacy_unit=
+  fi
   rm -f -- "$rendered_unit"
   rendered_unit=
+  [[ $matched == 1 ]]
 }
 verify_config() {
   secure_regular_file "$CONFIG_PATH" 640 || return 1
   [[ $(stat_gid "$CONFIG_PATH") == "$expected_config_gid" ]] || return 1
   cmp -s "$CONFIG_TEMPLATE" "$CONFIG_PATH"
+}
+verify_env_file() {
+  local key value
+  secure_regular_file "$ENV_PATH" 640 || return 1
+  [[ $(stat_gid "$ENV_PATH") == "$expected_config_gid" ]] || return 1
+  for key in POLYMARKET_API_KEY POLYMARKET_API_SECRET POLYMARKET_API_PASSPHRASE \
+    POLYMARKET_CHAINLINK_API_KEY; do
+    value=$(awk -v k="$key" 'index($0, k "=") == 1 { v = substr($0, length(k) + 2) } END { print v }' "$ENV_PATH")
+    [[ -n $value && $value != [[:space:]]* && $value != REPLACE_WITH_* ]] || return 1
+  done
 }
 verify_fresh_output() {
   local not_before=$1 file mtime latest=0 now
@@ -155,13 +182,14 @@ verify_fresh_output() {
   ((latest > 0 && latest >= not_before && latest <= now))
 }
 capture_runtime() {
-  local configured_exec actual_exe
+  local allow_legacy_baseline_unit=${1:-0} configured_exec actual_exe
   systemctl is-active --quiet "$UNIT_NAME" || return 1
   [[ $(unit_file_state) == enabled ]] || return 1
   configured_exec=$(effective_exec_argv "$UNIT_NAME") || return 1
   runtime_binary=${configured_exec%% *}
   [[ $configured_exec == "$runtime_binary $EXPECTED_ARGS" ]] || return 1
-  verify_unit "$runtime_binary" || return 1
+  verify_unit "$runtime_binary" "$allow_legacy_baseline_unit" || return 1
+  verify_env_file || return 1
   secure_regular_file "$runtime_binary" || return 1
   runtime_pid=$(systemctl_value "$UNIT_NAME" MainPID) || return 1
   [[ $runtime_pid =~ ^[1-9][0-9]*$ ]] || return 1
@@ -217,7 +245,7 @@ verify_installed_release() {
   fi
 }
 capture_inactive_runtime() {
-  local expected_unit_state=$1 configured_exec source_readback
+  local expected_unit_state=$1 allow_legacy_baseline_unit=${2:-0} configured_exec source_readback
   [[ $(systemctl_value "$UNIT_NAME" ActiveState) == inactive ]] || return 1
   [[ $(systemctl_value "$UNIT_NAME" SubState) == dead ]] || return 1
   runtime_pid=$(systemctl_value "$UNIT_NAME" MainPID) || return 1
@@ -226,8 +254,9 @@ capture_inactive_runtime() {
   configured_exec=$(effective_exec_argv "$UNIT_NAME") || return 1
   runtime_binary=${configured_exec%% *}
   [[ $configured_exec == "$runtime_binary $EXPECTED_ARGS" ]] || return 1
-  verify_unit "$runtime_binary" || return 1
+  verify_unit "$runtime_binary" "$allow_legacy_baseline_unit" || return 1
   verify_config || return 1
+  verify_env_file || return 1
   secure_regular_file "$runtime_binary" 555 || return 1
   runtime_sha=$(sha256sum "$runtime_binary" | awk '{print $1}') || return 1
   [[ $runtime_sha =~ ^[0-9a-f]{64}$ ]] || return 1
@@ -245,7 +274,7 @@ capture_inactive_runtime() {
     && $(sha256sum "$runtime_binary" | awk '{print $1}') == "$runtime_sha" \
     && $source_readback == "polymarket-market-recorder $runtime_source" ]]
 }
-capture_contained_inactive_runtime() { capture_inactive_runtime disabled; }
+capture_contained_inactive_runtime() { capture_inactive_runtime disabled "${1:-0}"; }
 publish_runtime_snapshot() {
   local sha=$1 source_revision=$2 proc_exe=$3 destination
   destination="$RELEASE_ROOT/$sha"
@@ -446,14 +475,16 @@ pre_mutation_feasibility() {
     || die 'immutable release root is not owned by root'
   (( (8#$(stat_mode "$RELEASE_ROOT") & 8#022) == 0 )) \
     || die 'immutable release root is writable outside its owner'
+  verify_env_file \
+    || die 'market-recorder PolyBolt credentials env file is missing, insecure, or incomplete'
   if systemctl is-active --quiet "$UNIT_NAME"; then
-    capture_runtime || die 'current active market-recorder runtime identity is not exact'
+    capture_runtime 1 || die 'current active market-recorder runtime identity is not exact'
     runtime_activity=active
     now=$(date +%s)
     verify_fresh_output "$((now - MAX_OUTPUT_AGE_SECONDS))" \
       || die 'current market-tape output is stale or missing'
   else
-    capture_contained_inactive_runtime \
+    capture_contained_inactive_runtime 1 \
       || die 'current stopped market-recorder baseline is not exact and contained'
     runtime_activity=inactive
   fi

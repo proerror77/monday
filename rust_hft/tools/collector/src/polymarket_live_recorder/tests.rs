@@ -18,10 +18,15 @@ use super::binance::{market_updates_from_canonical_book, market_updates_from_can
 use super::config::{MarketDataSource, RecorderConfig};
 use super::reference_prices::{
     infer_pyth_asset_class, market_symbol_to_binance_symbol, market_symbol_to_chainlink_symbol,
-    new_reference_price_registry, parse_chainlink_twap_price, upsert_reference_price,
+    market_symbol_to_polybolt_crypto_symbol, new_reference_price_registry,
+    parse_chainlink_twap_price, polybolt_crypto_symbol_to_chainlink_symbol, upsert_reference_price,
     ReferenceAssetClass, ReferencePriceKey, ReferencePriceSnapshot, ReferencePriceSource,
 };
-use super::rtds::{equity_price_subscription, parse_equity_price_payload, parse_rtds_messages};
+use super::rtds::{
+    crypto_twap_subscription, equity_price_subscription, parse_crypto_twap_envelope,
+    parse_equity_price_envelope, parse_polybolt_frames, polybolt_auth_payload, PolyBoltCredentials,
+    PolyBoltFrame,
+};
 use super::scanner::{discover_crypto_markets, infer_crypto_strategy_symbol, GammaMarket};
 use super::tape::{
     LagPolicy, LiveFeed, RecordedFeed, RecordedFeedError, RecordedGap, RecordedTapeRecord,
@@ -594,6 +599,11 @@ async fn cancelled_lagged_poll_persists_gap_marker_on_graceful_shutdown_and_drop
 fn reference_price_and_token_normalization_contracts_hold() {
     assert_eq!(market_symbol_to_binance_symbol("BTCUSDT"), "btcusdt");
     assert_eq!(market_symbol_to_chainlink_symbol("BTCUSDT"), "btc/usd");
+    assert_eq!(market_symbol_to_polybolt_crypto_symbol("BTCUSDT"), "btcusd");
+    assert_eq!(
+        polybolt_crypto_symbol_to_chainlink_symbol("btcusd"),
+        "btc/usd"
+    );
     assert_eq!(infer_pyth_asset_class("SPY"), ReferenceAssetClass::Etf);
     assert_eq!(infer_pyth_asset_class("EURUSD"), ReferenceAssetClass::Forex);
     assert_eq!(
@@ -607,15 +617,17 @@ fn reference_price_and_token_normalization_contracts_hold() {
     assert_eq!(infer_pyth_asset_class("AAPL"), ReferenceAssetClass::Equity);
 
     let payload = json!({
-        "symbol": "btc/usd",
+        "symbol": "btcusd",
         "timestamp": 1_786_868_400_000_i64,
         "value": 65000.5,
-        "full_accuracy_value": "65000500000000000000000",
-        "window_s": 60
+        "full_accuracy_value": "65000.501234",
+        "window_seconds": 60,
+        "source": "chainlink"
     });
-    assert!(parse_chainlink_twap_price(&payload).is_some());
+    let parsed = parse_chainlink_twap_price(&payload).expect("valid PolyBolt TWAP point");
+    assert_eq!(parsed.value, dec("65000.501234"));
     let mut wrong_window = payload;
-    wrong_window["window_s"] = json!(30);
+    wrong_window["window_seconds"] = json!(30);
     assert!(parse_chainlink_twap_price(&wrong_window).is_none());
 
     let raw_hex = "\"0x3c38c18444ab803acea0d4de7bcdecae7f0f8ddbcd0466e3323d1cb9e04b6f5d\"";
@@ -630,33 +642,71 @@ fn reference_price_and_token_normalization_contracts_hold() {
 }
 
 #[test]
-fn rtds_equity_subscription_and_payload_parsing_hold() {
-    let serialized = serde_json::to_value(equity_price_subscription("AAPL")).unwrap();
-    assert_eq!(serialized["topic"], "equity_prices");
-    assert_eq!(serialized["type"], "*");
-    assert_eq!(serialized["filters"], r#"{"symbol":"AAPL"}"#);
-
-    let update = parse_equity_price_payload(&json!({
-        "topic": "equity_prices",
-        "type": "update",
-        "timestamp": 1711382400000_i64,
-        "payload": {
-            "symbol": "aapl",
-            "value": 198.45,
-            "full_accuracy_value": "198.4523",
-            "timestamp": 1711382400000_i64,
-            "received_at": 1711382400005_i64
-        }
-    }))
-    .expect("update payload");
-    assert_eq!(update.len(), 1);
-    assert_eq!(update[0].symbol, "aapl");
-
-    let msgs = parse_rtds_messages(
-        r#"[{"topic":"crypto_prices_twap_sixty","type":"update","timestamp":1753314064237,"payload":{"symbol":"btc/usd"}}]"#,
+fn polybolt_auth_subscriptions_and_envelope_parsing_hold() {
+    let creds = PolyBoltCredentials {
+        api_key: "key-123".to_owned(),
+        secret: "secret-xyz".to_owned(),
+        passphrase: "pass-abc".to_owned(),
+        chainlink_api_key: Some("11111111-2222-3333-4444-555555555555".to_owned()),
+    };
+    let debug = format!("{creds:?}");
+    assert!(!debug.contains("secret-xyz") && !debug.contains("key-123"));
+    let auth_json: Value =
+        serde_json::from_str(&polybolt_auth_payload(&creds, "auth-1").unwrap()).unwrap();
+    assert_eq!(auth_json["op"], "auth");
+    assert_eq!(auth_json["auth"]["apiKey"], "key-123");
+    assert_eq!(
+        auth_json["chainlink_api_key"],
+        "11111111-2222-3333-4444-555555555555"
     );
-    assert_eq!(msgs.len(), 1);
-    assert_eq!(msgs[0].topic, "crypto_prices_twap_sixty");
+
+    let twap_sub = serde_json::to_value(crypto_twap_subscription("BTCUSDT")).unwrap();
+    assert_eq!(twap_sub["channel"], "price.crypto.twap");
+    assert_eq!(twap_sub["filter"]["symbol"], "btcusd");
+    assert_eq!(twap_sub["filter"]["window_seconds"], 60);
+    assert_eq!(twap_sub["filter"]["provider"], "chainlink");
+
+    let equity_sub = serde_json::to_value(equity_price_subscription("AAPL")).unwrap();
+    assert_eq!(equity_sub["channel"], "price.equity");
+    assert_eq!(equity_sub["filter"]["symbol"], "aapl");
+    assert_eq!(equity_sub["filter"]["provider"], "pyth");
+
+    let twap_snapshot_frames = parse_polybolt_frames(
+        r#"{"v":1,"channel":"price.crypto.twap","seq":1,"ts":1786868400000,"snapshot":true,"payload":{"symbol":"btcusd","source":"chainlink","window_seconds":60,"data":[{"value":65000.5,"full_accuracy_value":"65000.5001","timestamp":1786868400000}]}}"#,
+    );
+    assert_eq!(twap_snapshot_frames.len(), 1);
+    let PolyBoltFrame::Data(twap_env) = &twap_snapshot_frames[0] else {
+        panic!("expected PolyBolt data envelope");
+    };
+    let twap_points = parse_crypto_twap_envelope(twap_env).expect("twap snapshot");
+    assert_eq!(twap_points.len(), 1);
+    assert_eq!(twap_points[0].symbol, "btcusd");
+    assert_eq!(twap_points[0].value, dec("65000.5001"));
+
+    let equity_frames = parse_polybolt_frames(
+        r#"{"v":1,"channel":"price.equity","seq":2,"ts":1711382400000,"payload":{"symbol":"aapl","value":198.45,"full_accuracy_value":"198.4523","timestamp":1711382400000,"received_at":1711382400005,"source":"pyth","market_status":"open","is_carried_forward":false}}"#,
+    );
+    assert_eq!(equity_frames.len(), 1);
+    let PolyBoltFrame::Data(equity_env) = &equity_frames[0] else {
+        panic!("expected PolyBolt equity envelope");
+    };
+    let equity_ticks = parse_equity_price_envelope(equity_env).expect("equity live point");
+    assert_eq!(equity_ticks.len(), 1);
+    assert_eq!(equity_ticks[0].symbol, "aapl");
+    assert_eq!(equity_ticks[0].value, dec("198.4523"));
+    assert_eq!(equity_ticks[0].market_status.as_deref(), Some("open"));
+
+    let error_frames = parse_polybolt_frames(
+        r#"{"op":"error","code":"chainlink_key_required","status":4010,"channel":"price.crypto.twap","rid":"sub-1"}"#,
+    );
+    assert_eq!(error_frames.len(), 1);
+    assert!(matches!(
+        &error_frames[0],
+        PolyBoltFrame::Control(control)
+            if control.op == "error"
+                && control.code.as_deref() == Some("chainlink_key_required")
+                && control.status == Some(4010)
+    ));
 }
 
 #[tokio::test]
@@ -713,6 +763,39 @@ async fn crypto_market_discovery_maps_outcomes_and_requires_opening_reference() 
     assert_eq!(discovered[0].up_token, "222");
     assert_eq!(discovered[0].down_token, "111");
     assert_eq!(discovered[0].price_to_beat, Some(dec("67234.50")));
+
+    // Protocol V2 markets select positionIds and fail closed if positionIds is absent.
+    let v2_market: GammaMarket = serde_json::from_value(json!({
+        "id": "market-v2",
+        "version": "v2",
+        "question": "Will Bitcoin be up or down in 5 minutes?",
+        "endDate": "2026-04-06T00:05:00Z",
+        "startDate": "2026-04-06T00:00:00Z",
+        "outcomes": ["Up", "Down"],
+        "positionIds": ["333", "444"]
+    }))
+    .unwrap();
+    let v2_missing_positions: GammaMarket = serde_json::from_value(json!({
+        "id": "market-v2-missing",
+        "version": "v2",
+        "question": "Will Bitcoin be up or down in 5 minutes?",
+        "endDate": "2026-04-06T00:05:00Z",
+        "startDate": "2026-04-06T00:00:00Z",
+        "outcomes": ["Up", "Down"],
+        "clobTokenIds": ["555", "666"]
+    }))
+    .unwrap();
+    let discovered_v2 = discover_crypto_markets(
+        &[v2_market, v2_missing_positions],
+        &["BTCUSDT".to_owned()],
+        &registry,
+        Utc.with_ymd_and_hms(2026, 4, 6, 0, 0, 30).unwrap(),
+    )
+    .await;
+    assert_eq!(discovered_v2.len(), 1);
+    assert_eq!(discovered_v2[0].compatibility_event_id, "market-v2");
+    assert_eq!(discovered_v2[0].up_token, "333");
+    assert_eq!(discovered_v2[0].down_token, "444");
 }
 
 #[test]

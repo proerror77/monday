@@ -10,6 +10,7 @@ User=hftcollector
 Group=hftcollector
 WorkingDirectory=/opt/monday
 Environment=RUST_LOG=info
+EnvironmentFile=/etc/monday/polymarket-market-tape.env
 ExecStart=/opt/monday/releases/polymarket-market-recorder/@POLYMARKET_MARKET_RECORDER_SHA256@/polymarket-market-recorder \
     --config /etc/monday/polymarket-market-tape.toml \
     --deployment-id polymarket-market-data-ecs \
