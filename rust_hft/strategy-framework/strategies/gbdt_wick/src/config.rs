@@ -2,6 +2,7 @@ use std::collections::{HashMap, HashSet};
 
 use serde::{Deserialize, Serialize};
 
+use crate::features::MarketSyncRegime;
 use crate::GbdtWickError;
 
 pub const EXPECTED_SYMBOL_COUNT: usize = 36;
@@ -102,6 +103,77 @@ impl SymbolPrecision {
     }
 }
 
+/// Continuous regime-conditioned slot-sizing multipliers (RSI-R31 `P2`/`P4`).
+/// Multipliers are strictly bounded in `(0.0, 1.0]` and monotonic (`isolated <= partial_sync <= broad_sync`)
+/// so risk budgets never expand beyond base slot size and falsified hard-drop `0.0` policies fail closed.
+#[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct RegimeSizingPolicy {
+    pub isolated_mult: f64,
+    pub partial_sync_mult: f64,
+    pub broad_sync_mult: f64,
+}
+
+impl RegimeSizingPolicy {
+    /// Sealed-holdout winner `P2`: continuous soft sizing (`0.25x / 0.50x / 1.00x`).
+    pub const fn p2_soft() -> Self {
+        Self {
+            isolated_mult: 0.25,
+            partial_sync_mult: 0.50,
+            broad_sync_mult: 1.00,
+        }
+    }
+
+    /// 200bp / small-equity friendly winner `P4`: (`0.50x / 0.50x / 1.00x`).
+    pub const fn p4_200bp() -> Self {
+        Self {
+            isolated_mult: 0.50,
+            partial_sync_mult: 0.50,
+            broad_sync_mult: 1.00,
+        }
+    }
+
+    pub const fn uniform() -> Self {
+        Self {
+            isolated_mult: 1.00,
+            partial_sync_mult: 1.00,
+            broad_sync_mult: 1.00,
+        }
+    }
+
+    #[inline]
+    pub const fn multiplier_for(self, regime: MarketSyncRegime) -> f64 {
+        match regime {
+            MarketSyncRegime::Isolated => self.isolated_mult,
+            MarketSyncRegime::PartialSync => self.partial_sync_mult,
+            MarketSyncRegime::BroadSync => self.broad_sync_mult,
+        }
+    }
+
+    pub fn validate(&self) -> Result<(), GbdtWickError> {
+        for (name, val) in [
+            ("regime_sizing.isolated_mult", self.isolated_mult),
+            ("regime_sizing.partial_sync_mult", self.partial_sync_mult),
+            ("regime_sizing.broad_sync_mult", self.broad_sync_mult),
+        ] {
+            if !val.is_finite() || val <= 0.0 || val > 1.0 {
+                return Err(GbdtWickError::InvalidConfig(format!(
+                    "{name}={val} must be finite within (0.0, 1.0]"
+                )));
+            }
+        }
+        if self.isolated_mult > self.partial_sync_mult
+            || self.partial_sync_mult > self.broad_sync_mult
+        {
+            return Err(GbdtWickError::InvalidConfig(format!(
+                "regime_sizing multipliers must be monotonic (isolated={} <= partial_sync={} <= broad_sync={})",
+                self.isolated_mult, self.partial_sync_mult, self.broad_sync_mult
+            )));
+        }
+        Ok(())
+    }
+}
+
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct GbdtWickConfig {
@@ -127,6 +199,8 @@ pub struct GbdtWickConfig {
     pub under_alloc_warn_ratio: f64,
     pub maker_fee_bps: f64,
     pub taker_fee_bps: f64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub regime_sizing: Option<RegimeSizingPolicy>,
 }
 
 impl GbdtWickConfig {
@@ -160,6 +234,7 @@ impl GbdtWickConfig {
             under_alloc_warn_ratio: FROZEN_UNDER_ALLOC_WARN_RATIO,
             maker_fee_bps: FROZEN_MAKER_FEE_BPS,
             taker_fee_bps: FROZEN_TAKER_FEE_BPS,
+            regime_sizing: None,
         }
     }
 
@@ -307,6 +382,10 @@ impl GbdtWickConfig {
             )));
         }
 
+        if let Some(policy) = self.regime_sizing {
+            policy.validate()?;
+        }
+
         Ok(())
     }
 
@@ -399,5 +478,53 @@ mod tests {
         let mut bad = cfg;
         bad.taker_fee_bps = 4.0;
         assert!(bad.validate().is_err());
+    }
+
+    #[test]
+    fn regime_sizing_policy_validates_presets_and_rejects_invalid_or_inverted_multipliers() {
+        for preset in [
+            RegimeSizingPolicy::p2_soft(),
+            RegimeSizingPolicy::p4_200bp(),
+            RegimeSizingPolicy::uniform(),
+        ] {
+            let mut cfg = GbdtWickConfig::strategy_b_v2_default(test_precisions(), 1000.0);
+            cfg.regime_sizing = Some(preset);
+            assert!(cfg.validate().is_ok());
+        }
+
+        for bad_policy in [
+            RegimeSizingPolicy {
+                isolated_mult: 0.0,
+                partial_sync_mult: 0.5,
+                broad_sync_mult: 1.0,
+            },
+            RegimeSizingPolicy {
+                isolated_mult: -0.25,
+                partial_sync_mult: 0.5,
+                broad_sync_mult: 1.0,
+            },
+            RegimeSizingPolicy {
+                isolated_mult: 0.25,
+                partial_sync_mult: 0.5,
+                broad_sync_mult: 1.25,
+            },
+            RegimeSizingPolicy {
+                isolated_mult: 0.75,
+                partial_sync_mult: 0.5,
+                broad_sync_mult: 1.0,
+            },
+            RegimeSizingPolicy {
+                isolated_mult: f64::NAN,
+                partial_sync_mult: 0.5,
+                broad_sync_mult: 1.0,
+            },
+        ] {
+            let mut cfg = GbdtWickConfig::strategy_b_v2_default(test_precisions(), 1000.0);
+            cfg.regime_sizing = Some(bad_policy);
+            assert!(
+                cfg.validate().is_err(),
+                "must reject invalid regime_sizing {bad_policy:?}"
+            );
+        }
     }
 }

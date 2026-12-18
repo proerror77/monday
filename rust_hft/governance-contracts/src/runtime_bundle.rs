@@ -309,6 +309,32 @@ impl RuntimeMicroToxicityGuard {
     }
 }
 
+/// Optional continuous regime-conditioned slot-sizing multipliers (RSI-R31 `P2`/`P4`).
+/// Strictly bounded within `(0.0, 1.0]` and monotonic (`isolated <= partial_sync <= broad_sync`).
+#[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct RuntimeRegimeSizingPolicy {
+    pub isolated_mult: f64,
+    pub partial_sync_mult: f64,
+    pub broad_sync_mult: f64,
+}
+
+impl RuntimeRegimeSizingPolicy {
+    pub fn validate(&self) -> Result<(), RuntimeBundleError> {
+        for val in [
+            self.isolated_mult,
+            self.partial_sync_mult,
+            self.broad_sync_mult,
+        ] {
+            require(val.is_finite() && val > 0.0 && val <= 1.0)?;
+        }
+        require(
+            self.isolated_mult <= self.partial_sync_mult
+                && self.partial_sync_mult <= self.broad_sync_mult,
+        )
+    }
+}
+
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct RuntimeGbdtWickStrategy {
@@ -347,6 +373,8 @@ pub struct RuntimeGbdtWickStrategy {
     pub state_path: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub micro_toxicity_guard: Option<RuntimeMicroToxicityGuard>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub regime_sizing: Option<RuntimeRegimeSizingPolicy>,
 }
 
 impl RuntimeGbdtWickStrategy {
@@ -460,6 +488,9 @@ impl RuntimeGbdtWickStrategy {
 
         if let Some(guard) = self.micro_toxicity_guard.as_ref() {
             guard.validate(&self.symbols)?;
+        }
+        if let Some(policy) = self.regime_sizing.as_ref() {
+            policy.validate()?;
         }
 
         Ok(())
@@ -754,6 +785,7 @@ mod tests {
             cancel_delay_ms: 250,
             state_path: Some("/app/state/strategy_b_v2_state.json".to_string()),
             micro_toxicity_guard: None,
+            regime_sizing: None,
         }
     }
 
@@ -950,5 +982,72 @@ mod tests {
             .symbols
             .swap(1, 2);
         assert_eq!(swapped_symbols.validate(), Err(RuntimeBundleError::Invalid));
+    }
+
+    #[test]
+    fn gbdt_wick_regime_sizing_is_backward_compatible_and_fail_closed() {
+        let base = gbdt_wick_strategy_fixture();
+        let base_json = serde_json::to_string(&base).expect("serialize base strategy");
+        assert!(
+            !base_json.contains("regime_sizing"),
+            "omitting regime_sizing when None preserves bit-identical canonical hashes"
+        );
+
+        let mut with_p2 = base.clone();
+        with_p2.regime_sizing = Some(RuntimeRegimeSizingPolicy {
+            isolated_mult: 0.25,
+            partial_sync_mult: 0.50,
+            broad_sync_mult: 1.00,
+        });
+        with_p2.validate().expect("P2 soft sizing validates");
+
+        let mut bundle = fixture();
+        bundle.bundle_id = "bundle-gbdt-wick-v2-r31-p2".to_string();
+        bundle.candidate_id = "sv:strategy-b-gbdt-v2-r31-p2".to_string();
+        bundle.artifact = RuntimeArtifact::GbdtWick {
+            strategy: Box::new(with_p2.clone()),
+        };
+        let sealed = bundle.finalize().expect("finalize with regime sizing");
+        sealed
+            .validate()
+            .expect("validate sealed with regime sizing");
+        let reparsed: RuntimeBundle =
+            serde_json::from_str(&serde_json::to_string(&sealed).expect("serialize"))
+                .expect("deserialize");
+        assert_eq!(reparsed, sealed);
+        reparsed.validate().expect("reparsed validates");
+
+        let mut tampered = sealed;
+        if let RuntimeArtifact::GbdtWick { strategy } = &mut tampered.artifact {
+            strategy.regime_sizing.as_mut().unwrap().isolated_mult = 0.50;
+        }
+        assert_eq!(tampered.validate(), Err(RuntimeBundleError::HashMismatch));
+
+        for bad in [
+            RuntimeRegimeSizingPolicy {
+                isolated_mult: 0.0,
+                partial_sync_mult: 0.50,
+                broad_sync_mult: 1.00,
+            },
+            RuntimeRegimeSizingPolicy {
+                isolated_mult: 0.25,
+                partial_sync_mult: 0.50,
+                broad_sync_mult: 1.25,
+            },
+            RuntimeRegimeSizingPolicy {
+                isolated_mult: 0.75,
+                partial_sync_mult: 0.50,
+                broad_sync_mult: 1.00,
+            },
+            RuntimeRegimeSizingPolicy {
+                isolated_mult: f64::NAN,
+                partial_sync_mult: 0.50,
+                broad_sync_mult: 1.00,
+            },
+        ] {
+            let mut s = base.clone();
+            s.regime_sizing = Some(bad);
+            assert_eq!(s.validate(), Err(RuntimeBundleError::Invalid));
+        }
     }
 }

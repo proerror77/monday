@@ -5,7 +5,9 @@ use crate::config::{GbdtWickConfig, SymbolPrecision, EXPECTED_SYMBOL_COUNT, FEAT
 use crate::dual_liq_shadow::{
     DualLiqShadowSnapshot, DualLiqShadowTracker, LiquidationVenue, RawLiquidationSide,
 };
-use crate::features::{compute_features_and_breaker, CircuitBreakerSnapshot};
+use crate::features::{
+    compute_features_breaker_and_regime, CircuitBreakerSnapshot, MarketRegimeSnapshot,
+};
 use crate::micro_toxicity::{
     MicroLiqInput, MicroTickerMetaInput, MicroToxicityGuard, MicroToxicityMode,
     MicroToxicityTelemetry, MicroTradeInput, PrimaryBboInput,
@@ -220,6 +222,7 @@ pub struct GbdtWickCore {
     daily_kill_halted: bool,
     emergency_max_dd_halted: bool,
     last_cb_snapshot: Option<CircuitBreakerSnapshot>,
+    last_regime_snapshot: Option<MarketRegimeSnapshot>,
     dual_liq_shadow: DualLiqShadowTracker,
     last_shadow_dual_liq: Option<DualLiqShadowSnapshot>,
     micro_toxicity: Option<MicroToxicityGuard>,
@@ -293,6 +296,7 @@ impl GbdtWickCore {
             canceling_bids: vec![Vec::new(); n],
             open_positions: vec![None; n],
             last_cb_snapshot: None,
+            last_regime_snapshot: None,
             dual_liq_shadow: DualLiqShadowTracker::default(),
             last_shadow_dual_liq: None,
             micro_toxicity: None,
@@ -300,6 +304,10 @@ impl GbdtWickCore {
             risk_dirty: false,
             rolling_dirty: false,
         })
+    }
+
+    pub fn config(&self) -> &GbdtWickConfig {
+        &self.config
     }
 
     pub fn ring(&self) -> &MultiSymbolBarRing {
@@ -340,6 +348,10 @@ impl GbdtWickCore {
 
     pub fn last_cb_snapshot(&self) -> Option<CircuitBreakerSnapshot> {
         self.last_cb_snapshot
+    }
+
+    pub fn last_regime_snapshot(&self) -> Option<MarketRegimeSnapshot> {
+        self.last_regime_snapshot
     }
 
     pub fn last_shadow_dual_liq_snapshot(&self) -> Option<DualLiqShadowSnapshot> {
@@ -568,8 +580,8 @@ impl GbdtWickCore {
         self.check_utc_rollover_and_halts(now_ms);
         let mut actions = Vec::new();
 
-        let Some((mut features, cb_snap)) =
-            compute_features_and_breaker(&self.ring, self.config.depth_bps, bar_close_ms)
+        let Some((mut features, cb_snap, regime_snap)) =
+            compute_features_breaker_and_regime(&self.ring, self.config.depth_bps, bar_close_ms)
         else {
             if self.daily_kill_halted || self.emergency_max_dd_halted {
                 self.cancel_all_armed_bids(CancelReason::RiskHalt, &mut actions);
@@ -578,6 +590,7 @@ impl GbdtWickCore {
         };
 
         self.last_cb_snapshot = Some(cb_snap);
+        self.last_regime_snapshot = Some(regime_snap);
         if cb_snap.triggered {
             let next_until = bar_close_ms + self.config.cb_cooldown_ms;
             if next_until > self.cb_blocked_until_ms {
@@ -616,7 +629,12 @@ impl GbdtWickCore {
 
         let threshold = self.rolling_q50.threshold();
         let depth_frac = self.config.depth_bps * 1e-4;
-        let slot_notional_usd = self.equity_usd / (self.config.max_concurrent as f64);
+        let regime_mult = self
+            .config
+            .regime_sizing
+            .map_or(1.0, |policy| policy.multiplier_for(regime_snap.regime));
+        let slot_notional_usd =
+            (self.equity_usd / (self.config.max_concurrent as f64)) * regime_mult;
 
         // The feature frame is owned. Compact eligible rows in place, preserving
         // registration order and skipping every copy when all symbols are eligible.
@@ -3087,5 +3105,115 @@ mod tests {
         assert!(snap.native_cb_active);
         assert!(!snap.shadow_led_native_cb);
         assert_eq!(snap.shadow_lead_count, 0);
+    }
+
+    #[test]
+    fn regime_sizing_scales_slot_notional_across_isolated_partial_and_broad_sync() {
+        use crate::config::RegimeSizingPolicy;
+        use crate::features::MarketSyncRegime;
+        use crate::ring_buffer::{OhlcvBar, MINUTE_MS, WARMUP_BARS_REQUIRED};
+
+        let run_case = |btc_ret_bp: f64,
+                        alt_ret_bp: f64,
+                        policy: Option<RegimeSizingPolicy>|
+         -> (
+            MarketSyncRegime,
+            Vec<(usize, f64)>,
+            StrategyBV2PersistedState,
+        ) {
+            let t0 = 1_765_152_000_000_i64;
+            let mut precisions = test_precisions();
+            // Simulate realistic BTC min clip (~$90 at $90k) vs alt ($5 min notional) to verify
+            // graceful skip at 0.25x ($62.5) without panic.
+            precisions[0].tick_size = 0.1;
+            precisions[0].qty_step = 0.001;
+            precisions[0].min_order_qty = 0.001;
+            let mut cfg = GbdtWickConfig::strategy_b_v2_default(precisions, 1000.0);
+            cfg.regime_sizing = policy;
+            let mut core = GbdtWickCore::new(cfg, test_ensemble(2.0), t0, None).expect("core");
+            let start = t0 - (WARMUP_BARS_REQUIRED as i64) * MINUTE_MS;
+            let btc_scale = (btc_ret_bp * 1e-4).exp();
+            let alt_scale = (alt_ret_bp * 1e-4).exp();
+            for m in 0..WARMUP_BARS_REQUIRED {
+                let open_ms = start + (m as i64) * MINUTE_MS;
+                let is_last = m + 1 == WARMUP_BARS_REQUIRED;
+                for s in 0..EXPECTED_SYMBOL_COUNT {
+                    let base = if s == 0 { 90_000.0 } else { 100.0 };
+                    let close = if is_last {
+                        base * if s == 0 { btc_scale } else { alt_scale }
+                    } else {
+                        base
+                    };
+                    core.ring_mut()
+                        .ingest_closed_bar(
+                            s,
+                            OhlcvBar {
+                                bar_open_ms: open_ms,
+                                open: base,
+                                high: base.max(close),
+                                low: base.min(close),
+                                close,
+                                turnover: 5_000.0,
+                            },
+                        )
+                        .expect("bar");
+                }
+            }
+            for s in 0..EXPECTED_SYMBOL_COUNT {
+                let px = if s == 0 { 90_000.0 } else { 100.0 };
+                core.on_quote(s, px - 0.05, px + 0.05);
+            }
+            let actions = core.on_minute_close(t0, t0 + 100).expect("minute close");
+            let regime = core.last_regime_snapshot().expect("regime snapshot").regime;
+            let bids = actions
+                .into_iter()
+                .filter_map(|a| match a {
+                    WickAction::PlacePostOnlyBid {
+                        sym_idx,
+                        notional_usd,
+                        ..
+                    } => Some((sym_idx, notional_usd)),
+                    _ => None,
+                })
+                .collect();
+            (regime, bids, core.persisted_state())
+        };
+
+        let p2 = Some(RegimeSizingPolicy::p2_soft());
+        let (iso_reg, iso_bids, iso_state) = run_case(20.0, 0.0, p2);
+        assert_eq!(iso_reg, MarketSyncRegime::Isolated);
+        // BTC ($90k * 0.001 = $90) exceeds $62.5 slot and is skipped fail-closed; alts quantize to ~$62.5.
+        assert!(!iso_bids.iter().any(|(s, _)| *s == 0));
+        let alt_iso = iso_bids.iter().find(|(s, _)| *s == 1).expect("alt bid").1;
+        assert!(
+            (alt_iso - 62.5).abs() < 1.0,
+            "isolated 0.25x slot expected ~$62.5, got {alt_iso}"
+        );
+
+        let (part_reg, part_bids, _) = run_case(-15.0, -10.0, p2);
+        assert_eq!(part_reg, MarketSyncRegime::PartialSync);
+        let alt_part = part_bids.iter().find(|(s, _)| *s == 1).expect("alt bid").1;
+        assert!(
+            (alt_part - 125.0).abs() < 1.0,
+            "partial_sync 0.50x slot expected ~$125, got {alt_part}"
+        );
+
+        let (sync_reg, sync_bids, _) = run_case(-70.0, -65.0, p2);
+        assert_eq!(sync_reg, MarketSyncRegime::BroadSync);
+        let alt_sync = sync_bids.iter().find(|(s, _)| *s == 1).expect("alt bid").1;
+        assert!(
+            (alt_sync - 250.0).abs() < 1.0,
+            "broad_sync 1.00x slot expected ~$250, got {alt_sync}"
+        );
+
+        // None policy matches uniform 1.00x across all regimes and preserves state schema v1.
+        let (_, base_iso_bids, base_state) = run_case(20.0, 0.0, None);
+        let alt_base = base_iso_bids
+            .iter()
+            .find(|(s, _)| *s == 1)
+            .expect("alt base bid")
+            .1;
+        assert!((alt_base - 250.0).abs() < 1.0);
+        assert_eq!(iso_state, base_state);
     }
 }

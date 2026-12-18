@@ -68,6 +68,60 @@ pub const CB_CS_FRAC_DOWN_15M_THRESHOLD: f64 = 0.90;
 pub const CB_CS_MED_R15M_THRESHOLD_BPS: f64 = -80.0;
 pub const WICK_RANGE_THRESHOLD: f64 = 0.012;
 
+/// Strictly causal (<= t-1) RSI-R31 3-regime market-synchronization thresholds.
+pub const REGIME_ISO_BTC_R60M_GT_BPS: f64 = 0.0;
+pub const REGIME_ISO_CS_MED_R60M_GT_BPS: f64 = -20.0;
+pub const REGIME_ISO_CS_NDOWN_100BP_MAX: u32 = 2;
+pub const REGIME_SYNC_CS_FRAC_DOWN_50BP_MIN: f64 = 0.50;
+pub const REGIME_SYNC_BTC_R60M_LE_BPS: f64 = -50.0;
+pub const REGIME_SYNC_CS_MED_R60M_LE_BPS: f64 = -60.0;
+pub const REGIME_SYNC_CS_NDOWN_100BP_MIN: u32 = 8;
+pub const REGIME_DOWN_50BP_THRESHOLD_BPS: f64 = -50.0;
+pub const REGIME_DOWN_100BP_THRESHOLD_BPS: f64 = -100.0;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+pub enum MarketSyncRegime {
+    Isolated,
+    PartialSync,
+    BroadSync,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
+pub struct MarketRegimeSnapshot {
+    pub regime: MarketSyncRegime,
+    pub btc_r60m: f64,
+    pub cs_med_r60m: f64,
+    pub cs_frac_down_60m_50bp: f64,
+    pub cs_n_down_60m_100bp: u32,
+}
+
+#[inline]
+pub fn classify_market_sync_regime(
+    btc_r60m: f64,
+    cs_med_r60m: f64,
+    cs_frac_down_60m_50bp: f64,
+    cs_n_down_60m_100bp: u32,
+) -> MarketSyncRegime {
+    let pre_isolated = btc_r60m.is_finite()
+        && cs_med_r60m.is_finite()
+        && btc_r60m > REGIME_ISO_BTC_R60M_GT_BPS
+        && cs_med_r60m > REGIME_ISO_CS_MED_R60M_GT_BPS
+        && cs_n_down_60m_100bp <= REGIME_ISO_CS_NDOWN_100BP_MAX;
+    if pre_isolated {
+        return MarketSyncRegime::Isolated;
+    }
+    let pre_broad_sync = (cs_frac_down_60m_50bp.is_finite()
+        && cs_frac_down_60m_50bp >= REGIME_SYNC_CS_FRAC_DOWN_50BP_MIN)
+        || (btc_r60m.is_finite() && btc_r60m <= REGIME_SYNC_BTC_R60M_LE_BPS)
+        || (cs_med_r60m.is_finite() && cs_med_r60m <= REGIME_SYNC_CS_MED_R60M_LE_BPS)
+        || cs_n_down_60m_100bp >= REGIME_SYNC_CS_NDOWN_100BP_MIN;
+    if pre_broad_sync {
+        MarketSyncRegime::BroadSync
+    } else {
+        MarketSyncRegime::PartialSync
+    }
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
 pub struct CircuitBreakerSnapshot {
     pub triggered: bool,
@@ -89,6 +143,19 @@ pub fn compute_features_and_breaker(
 ) -> Option<(
     [[f32; FEATURE_COUNT]; EXPECTED_SYMBOL_COUNT],
     CircuitBreakerSnapshot,
+)> {
+    compute_features_breaker_and_regime(ring, depth_bps, bar_close_ms)
+        .map(|(features, cb, _)| (features, cb))
+}
+
+pub fn compute_features_breaker_and_regime(
+    ring: &MultiSymbolBarRing,
+    depth_bps: f64,
+    bar_close_ms: i64,
+) -> Option<(
+    [[f32; FEATURE_COUNT]; EXPECTED_SYMBOL_COUNT],
+    CircuitBreakerSnapshot,
+    MarketRegimeSnapshot,
 )> {
     if ring.symbol_count() != EXPECTED_SYMBOL_COUNT || !ring.is_ready() {
         return None;
@@ -143,7 +210,27 @@ pub fn compute_features_and_breaker(
     let cs_fd15_v = frac_negative(&r15m);
     let cs_fd60_v = frac_negative(&r60m);
     let cs_med15_v = nanmedian_36(&r15m);
+    let cs_med60_v = nanmedian_36(&r60m);
     let cs_disp15_v = nanstd_ddof0(&r15m, nanmean(&r15m));
+
+    let mut n_down60_50bp = 0_u32;
+    let mut n_down60_100bp = 0_u32;
+    for &ret in &r60m {
+        if ret <= REGIME_DOWN_50BP_THRESHOLD_BPS {
+            n_down60_50bp += 1;
+            if ret <= REGIME_DOWN_100BP_THRESHOLD_BPS {
+                n_down60_100bp += 1;
+            }
+        }
+    }
+    let cs_fdown60_50_v = f64::from(n_down60_50bp) / (NS as f64);
+    let regime_snapshot = MarketRegimeSnapshot {
+        regime: classify_market_sync_regime(btc_r60_v, cs_med60_v, cs_fdown60_50_v, n_down60_100bp),
+        btc_r60m: btc_r60_v,
+        cs_med_r60m: cs_med60_v,
+        cs_frac_down_60m_50bp: cs_fdown60_50_v,
+        cs_n_down_60m_100bp: n_down60_100bp,
+    };
 
     let rw5_v = f64::from(rw5_total);
     let rw15_v = f64::from(rw15_total);
@@ -248,7 +335,7 @@ pub fn compute_features_and_breaker(
         row
     });
 
-    Some((features, cb_snapshot))
+    Some((features, cb_snapshot, regime_snapshot))
 }
 
 #[inline]
@@ -886,5 +973,46 @@ mod tests {
                 }
             }
         }
+    }
+
+    #[test]
+    fn classify_market_sync_regime_matches_r31_contract_and_handles_non_finite() {
+        assert_eq!(
+            classify_market_sync_regime(25.0, -5.0, 0.10, 1),
+            MarketSyncRegime::Isolated
+        );
+        assert_eq!(
+            classify_market_sync_regime(0.1, -19.9, 0.05, 2),
+            MarketSyncRegime::Isolated
+        );
+        assert_eq!(
+            classify_market_sync_regime(5.0, -10.0, 0.20, 3),
+            MarketSyncRegime::PartialSync
+        );
+        assert_eq!(
+            classify_market_sync_regime(-10.0, -35.0, 0.30, 4),
+            MarketSyncRegime::PartialSync
+        );
+        assert_eq!(
+            classify_market_sync_regime(-50.0, -10.0, 0.10, 1),
+            MarketSyncRegime::BroadSync
+        );
+        assert_eq!(
+            classify_market_sync_regime(-10.0, -60.0, 0.10, 1),
+            MarketSyncRegime::BroadSync
+        );
+        assert_eq!(
+            classify_market_sync_regime(-10.0, -10.0, 0.50, 1),
+            MarketSyncRegime::BroadSync
+        );
+        assert_eq!(
+            classify_market_sync_regime(-10.0, -10.0, 0.10, 8),
+            MarketSyncRegime::BroadSync
+        );
+        // Defensive non-finite handling never spuriously classifies as Isolated or BroadSync.
+        assert_eq!(
+            classify_market_sync_regime(f64::NAN, f64::NAN, f64::NAN, 0),
+            MarketSyncRegime::PartialSync
+        );
     }
 }
