@@ -5,6 +5,7 @@
 pub mod client;
 mod readback;
 pub mod types;
+pub mod v3_mandate;
 
 pub use self::client::{load_intent_file, resolve_bearer_token, FoundryHttpClient};
 pub use self::types::{
@@ -13,6 +14,11 @@ pub use self::types::{
     ExecuteOptions, FoundryTargetConfig, PersistedExecutionReceipt, PortfolioSnapshotRecord,
     ReceiptEvidence, RecordExecutionReceiptInput, RiskApprovalRecord, RiskAssessmentRecord,
     StrategyDeploymentRecord, StrategyVersionRecord,
+};
+pub use self::v3_mandate::{
+    execute_v3_mandate, fetch_v3_mandate_intent, poll_v3_actionable_mandates,
+    verify_v3_mandate_before_execution, MandateIntentKind, V3ExecuteMandateReport,
+    V3ExecuteOptions, V3MandateIntent,
 };
 
 use self::readback::submit_persisted_receipt;
