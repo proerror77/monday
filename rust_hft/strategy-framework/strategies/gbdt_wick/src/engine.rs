@@ -419,7 +419,9 @@ impl GbdtWickCore {
     }
 
     pub fn shadow_dual_liq_snapshot(&self, now_ms: i64) -> DualLiqShadowSnapshot {
-        self.dual_liq_shadow.snapshot(now_ms)
+        let mut snap = self.dual_liq_shadow.snapshot(now_ms);
+        snap.native_cb_active = self.is_cb_active(now_ms);
+        snap
     }
 
     pub fn shadow_symbol_would_suppress(&self, sym_idx: usize, now_ms: i64) -> bool {

@@ -4157,6 +4157,7 @@ mod tests {
             .last_logged_shadow_telemetry()
             .expect("completed-second sampler must capture intra-minute Hawkes onset");
         assert!(!logged.cond_dual_liq_60s);
+        assert!(!logged.native_cb_active);
         assert!(logged.market_hawkes_fast_1s_usd >= crate::HAWKES_TELEMETRY_LOG_USD_FLOOR);
         assert!(logged.hawkes_onset_ratio() > 1.25);
 
@@ -4165,5 +4166,56 @@ mod tests {
             .core()
             .shadow_dual_liq_snapshot(base_open_ms + MINUTE_MS);
         assert!(!at_minute_end.should_log_shadow_telemetry());
+
+        // When native CB cooldown is active, per-second shadow telemetry must report
+        // `native_cb_active == true` (matching `core.is_cb_active(now_ms)`).
+        let mut persisted_cb = strat.core().persisted_state();
+        persisted_cb.cb_blocked_until_ms = base_open_ms + 300_000;
+        let tmp_state = std::env::temp_dir().join(format!(
+            "gbdt_wick_hawkes_cb_state_{}.json",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_file(&tmp_state);
+        persisted_cb
+            .save_atomic(&tmp_state)
+            .expect("persist cb state");
+        let precisions_cb: Vec<SymbolPrecision> = ESTABLISHED_ALL_36
+            .iter()
+            .map(|sym| SymbolPrecision {
+                symbol: (*sym).to_string(),
+                tick_size: 0.01,
+                qty_step: 0.01,
+                min_order_qty: 0.01,
+                min_notional_value: 5.0,
+            })
+            .collect();
+        let mut strat_cb = GbdtWickStrategy::new(GbdtWickStrategyConfig {
+            name: "hawkes-intraminute-cb-sampler".to_string(),
+            core_config: GbdtWickConfig::strategy_b_v2_default(precisions_cb, 1_000.0),
+            ensemble: test_ensemble(2.0),
+            target_venue: VenueId::BYBIT_LINEAR,
+            clock_interval_micros: DEFAULT_CLOCK_INTERVAL_MICROS,
+            state_path: Some(tmp_state.clone()),
+            init_timestamp_ms: base_open_ms,
+            micro_toxicity: None,
+        })
+        .expect("cb strategy");
+        let _ = std::fs::remove_file(&tmp_state);
+        assert!(strat_cb
+            .on_market_event_with_context(&liq_ev, &ledger.context())
+            .is_empty());
+        assert!(strat_cb
+            .on_clock_with_ledger(((base_open_ms + 11_100) as u64) * 1_000, &ledger)
+            .is_empty());
+        let logged_cb = strat_cb
+            .last_logged_shadow_telemetry()
+            .expect("cb-active per-second telemetry must be captured");
+        assert!(logged_cb.native_cb_active);
+        assert!(
+            !strat_cb
+                .core()
+                .shadow_dual_liq_snapshot(base_open_ms + 300_000)
+                .native_cb_active
+        );
     }
 }
