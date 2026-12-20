@@ -288,6 +288,10 @@ pub struct GbdtWickStrategy {
     /// cooldown clock domain, never contaminated by exchange-clock skew on trade/bar timestamps.
     entry_cooldown_clock_ms: i64,
     in_warmup: bool,
+    /// Observational-only completed-second cursor for sub-minute Hawkes shadow telemetry logging.
+    last_shadow_hawkes_sampled_sec: Option<i64>,
+    /// Observational-only most recent shadow telemetry snapshot emitted via structured logs.
+    last_logged_shadow_telemetry: Option<DualLiqShadowSnapshot>,
 }
 
 impl GbdtWickStrategy {
@@ -364,6 +368,8 @@ impl GbdtWickStrategy {
             last_known_now_ms: config.init_timestamp_ms,
             entry_cooldown_clock_ms: config.init_timestamp_ms,
             in_warmup: false,
+            last_shadow_hawkes_sampled_sec: None,
+            last_logged_shadow_telemetry: None,
         })
     }
 
@@ -422,6 +428,60 @@ impl GbdtWickStrategy {
 
     pub fn last_shadow_dual_liq_snapshot(&self) -> Option<DualLiqShadowSnapshot> {
         self.core.last_shadow_dual_liq_snapshot()
+    }
+
+    pub fn last_logged_shadow_telemetry(&self) -> Option<DualLiqShadowSnapshot> {
+        self.last_logged_shadow_telemetry
+    }
+
+    fn emit_shadow_telemetry_if_active(
+        &mut self,
+        shadow: DualLiqShadowSnapshot,
+        trigger_source: &'static str,
+        bar_close_ms: Option<i64>,
+    ) {
+        if shadow.should_log_shadow_telemetry() {
+            self.last_logged_shadow_telemetry = Some(shadow);
+            info!(
+                strategy = %self.name,
+                trigger_source,
+                evaluated_at_ms = shadow.evaluated_at_ms,
+                bar_close_ms = ?bar_close_ms,
+                cond_dual_liq_60s = shadow.cond_dual_liq_60s,
+                market_long_liq_60s_usd = shadow.market_long_liq_60s_usd,
+                max_symbol_long_liq_60s_usd = shadow.max_symbol_long_liq_60s_usd,
+                suppressed_symbol_count = shadow.suppressed_symbol_count,
+                native_cb_active = shadow.native_cb_active,
+                shadow_led_native_cb = shadow.shadow_led_native_cb,
+                shadow_lead_count = shadow.shadow_lead_count,
+                market_hawkes_fast_1s_usd = shadow.market_hawkes_fast_1s_usd,
+                market_hawkes_usd_15s = shadow.market_hawkes_usd_15s,
+                market_hawkes_usd_30s = shadow.market_hawkes_usd_30s,
+                market_hawkes_log_15s = shadow.market_hawkes_log_15s,
+                max_symbol_hawkes_usd_15s = shadow.max_symbol_hawkes_usd_15s,
+                max_symbol_hawkes_idx = ?shadow.max_symbol_hawkes_idx,
+                hawkes_onset_ratio = shadow.hawkes_onset_ratio(),
+                "shadow dual-venue long-liquidation and Hawkes telemetry active (observational only; zero order impact)"
+            );
+        }
+    }
+
+    /// Strictly observational per-completed-second sampler for fast Hawkes onset bursts that
+    /// occur and decay between 1-minute bar closes. Never mutates core trading or risk state.
+    fn sample_completed_second_shadow_telemetry(&mut self, now_ms: i64) {
+        if self.in_warmup || now_ms < 1_000 {
+            return;
+        }
+        let completed_sec = now_ms.div_euclid(1_000) - 1;
+        if self
+            .last_shadow_hawkes_sampled_sec
+            .is_some_and(|prev| completed_sec <= prev)
+        {
+            return;
+        }
+        self.last_shadow_hawkes_sampled_sec = Some(completed_sec);
+        let shadow = self.core.shadow_dual_liq_snapshot(now_ms);
+        self.emit_shadow_telemetry_if_active(shadow, "completed_second", None);
     }
 
     pub fn last_regime_snapshot(&self) -> Option<MarketRegimeSnapshot> {
@@ -1014,20 +1074,11 @@ impl GbdtWickStrategy {
         match self.core.on_minute_close(committed_close_ms, now_ms) {
             Ok(actions) => {
                 if let Some(shadow) = self.core.last_shadow_dual_liq_snapshot() {
-                    if shadow.cond_dual_liq_60s {
-                        info!(
-                            strategy = %self.name,
-                            trigger_source,
-                            bar_close_ms = committed_close_ms,
-                            market_long_liq_60s_usd = shadow.market_long_liq_60s_usd,
-                            max_symbol_long_liq_60s_usd = shadow.max_symbol_long_liq_60s_usd,
-                            suppressed_symbol_count = shadow.suppressed_symbol_count,
-                            native_cb_active = shadow.native_cb_active,
-                            shadow_led_native_cb = shadow.shadow_led_native_cb,
-                            shadow_lead_count = shadow.shadow_lead_count,
-                            "shadow dual-venue long-liquidation CB condition active (observational only; zero order impact)"
-                        );
-                    }
+                    self.emit_shadow_telemetry_if_active(
+                        shadow,
+                        trigger_source,
+                        Some(committed_close_ms),
+                    );
                 }
                 self.translate_actions(actions, emitted, ledger, account);
             }
@@ -1097,6 +1148,7 @@ impl GbdtWickStrategy {
                         notional_usd,
                         ts_ms,
                     );
+                    self.sample_completed_second_shadow_telemetry(ts_ms);
                     if self.core.has_micro_toxicity()
                         && liq
                             .source_venue
@@ -1568,6 +1620,7 @@ impl GbdtWickStrategy {
         let now_ms = (timestamp / 1000) as i64;
         self.advance_clock_ms(now_ms);
         self.advance_cooldown_clock_ms(now_ms);
+        self.sample_completed_second_shadow_telemetry(now_ms);
         let mut emitted = Vec::new();
         if !self.in_warmup {
             if let Some(committed_close_ms) = self.core.ring_mut().flush_if_grace_elapsed(now_ms) {
@@ -4039,5 +4092,126 @@ mod tests {
             |intent| intent.symbol.as_str() != "BTCUSDT" && intent.symbol.as_str() != "ETHUSDT"
         ));
         assert!(strat.deferred_entry_bids.is_empty());
+    }
+
+    #[test]
+    fn completed_second_clock_sampler_captures_intraminute_hawkes_onset_without_order_impact() {
+        let base_open_ms: i64 = 1_797_000_000_000 - (1_797_000_000_000 % MINUTE_MS);
+        let precisions: Vec<SymbolPrecision> = ESTABLISHED_ALL_36
+            .iter()
+            .map(|sym| SymbolPrecision {
+                symbol: (*sym).to_string(),
+                tick_size: 0.01,
+                qty_step: 0.01,
+                min_order_qty: 0.01,
+                min_notional_value: 5.0,
+            })
+            .collect();
+        let mut strat = GbdtWickStrategy::new(GbdtWickStrategyConfig {
+            name: "hawkes-intraminute-sampler".to_string(),
+            core_config: GbdtWickConfig::strategy_b_v2_default(precisions, 1_000.0),
+            ensemble: test_ensemble(2.0),
+            target_venue: VenueId::BYBIT_LINEAR,
+            clock_interval_micros: DEFAULT_CLOCK_INTERVAL_MICROS,
+            state_path: None,
+            init_timestamp_ms: base_open_ms,
+            micro_toxicity: None,
+        })
+        .expect("strategy");
+        let ledger = TestLedger::with_cash(Decimal::from(1_000));
+
+        // Single intra-minute $25k forced LONG liquidation burst at +10.2s (well below $3M 60s boxcar).
+        let burst_ms = base_open_ms + 10_200;
+        let liq_ev = MarketEvent::Liquidation(ports::LiquidationEvent {
+            symbol: Symbol::new("BTCUSDT"),
+            raw_side: Side::Sell,
+            is_long_liquidation: true,
+            price: Price(Decimal::new(50_000, 0)),
+            quantity: Quantity(Decimal::new(5, 1)), // $25,000
+            timestamp: (burst_ms as u64) * 1_000,
+            timestamps: hft_core::MarketDataTimestamps {
+                exchange_event: Some(hft_core::ExchangeEventTimestamp::new(
+                    (burst_ms as u64) * 1_000,
+                )),
+                exchange_trade: None,
+                exchange_publish: Some(hft_core::ExchangeEventTimestamp::new(
+                    (burst_ms as u64) * 1_000,
+                )),
+                local_receive: Some(hft_core::LocalReceiveTimestamp::new(
+                    (burst_ms as u64) * 1_000,
+                )),
+            },
+            source_venue: Some(VenueId::BINANCE_FUTURES),
+        });
+        assert!(strat
+            .on_market_event_with_context(&liq_ev, &ledger.context())
+            .is_empty());
+        // In-progress second (+10.2s) has not completed yet -> zero lookahead, not logged yet.
+        assert!(strat.last_logged_shadow_telemetry().is_none());
+
+        // Clock advances to +11.1s (completed_sec = +10s) with NO further liquidations:
+        // completed-second sampler captures the fast onset spike while emitting zero orders.
+        let intents = strat.on_clock_with_ledger(((base_open_ms + 11_100) as u64) * 1_000, &ledger);
+        assert!(intents.is_empty());
+        let logged = strat
+            .last_logged_shadow_telemetry()
+            .expect("completed-second sampler must capture intra-minute Hawkes onset");
+        assert!(!logged.cond_dual_liq_60s);
+        assert!(!logged.native_cb_active);
+        assert!(logged.market_hawkes_fast_1s_usd >= crate::HAWKES_TELEMETRY_LOG_USD_FLOOR);
+        assert!(logged.hawkes_onset_ratio() > 1.25);
+
+        // Contrast with minute-close (+60s): fast 0.8s intensity has already decayed near zero.
+        let at_minute_end = strat
+            .core()
+            .shadow_dual_liq_snapshot(base_open_ms + MINUTE_MS);
+        assert!(!at_minute_end.should_log_shadow_telemetry());
+
+        // When native CB cooldown is active, per-second shadow telemetry must report
+        // `native_cb_active == true` (matching `core.is_cb_active(now_ms)`).
+        let mut persisted_cb = strat.core().persisted_state();
+        persisted_cb.cb_blocked_until_ms = base_open_ms + 300_000;
+        let dir = tempfile::tempdir().expect("tempdir");
+        let tmp_state = dir.path().join("hawkes_cb_state.json");
+        persisted_cb
+            .save_atomic(&tmp_state)
+            .expect("persist cb state");
+        let precisions_cb: Vec<SymbolPrecision> = ESTABLISHED_ALL_36
+            .iter()
+            .map(|sym| SymbolPrecision {
+                symbol: (*sym).to_string(),
+                tick_size: 0.01,
+                qty_step: 0.01,
+                min_order_qty: 0.01,
+                min_notional_value: 5.0,
+            })
+            .collect();
+        let mut strat_cb = GbdtWickStrategy::new(GbdtWickStrategyConfig {
+            name: "hawkes-intraminute-cb-sampler".to_string(),
+            core_config: GbdtWickConfig::strategy_b_v2_default(precisions_cb, 1_000.0),
+            ensemble: test_ensemble(2.0),
+            target_venue: VenueId::BYBIT_LINEAR,
+            clock_interval_micros: DEFAULT_CLOCK_INTERVAL_MICROS,
+            state_path: Some(tmp_state),
+            init_timestamp_ms: base_open_ms,
+            micro_toxicity: None,
+        })
+        .expect("cb strategy");
+        assert!(strat_cb
+            .on_market_event_with_context(&liq_ev, &ledger.context())
+            .is_empty());
+        assert!(strat_cb
+            .on_clock_with_ledger(((base_open_ms + 11_100) as u64) * 1_000, &ledger)
+            .is_empty());
+        let logged_cb = strat_cb
+            .last_logged_shadow_telemetry()
+            .expect("cb-active per-second telemetry must be captured");
+        assert!(logged_cb.native_cb_active);
+        assert!(
+            !strat_cb
+                .core()
+                .shadow_dual_liq_snapshot(base_open_ms + 300_000)
+                .native_cb_active
+        );
     }
 }

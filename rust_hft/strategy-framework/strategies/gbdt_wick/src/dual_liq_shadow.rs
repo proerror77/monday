@@ -19,6 +19,58 @@ pub const SHADOW_DUAL_LIQ_MARKET_60S_THRESHOLD_USD: f64 = 3_000_000.0;
 /// (Track A candidate `A2a`: `$100k / 60s`).
 pub const SHADOW_DUAL_LIQ_SYMBOL_60S_THRESHOLD_USD: f64 = 100_000.0;
 
+/// Fast micro-domino Hawkes decay half-life (seconds) empirically fitted in RSI-R32
+/// (`τ_fast ≈ 0.76s–0.94s` on millisecond dual-venue USD-M forced long liquidations).
+pub const HAWKES_FAST_1S_HALFLIFE_SECS: f64 = 0.8;
+
+/// Primary cascade-wave Hawkes decay half-life (seconds) empirically fitted in RSI-R32
+/// (`τ_slow ≈ 13.5s–20.2s`; `+28%..+65%` OOS PR-AUC over 60s boxcar).
+pub const HAWKES_USD_15S_HALFLIFE_SECS: f64 = 15.0;
+
+/// Slower Hawkes decay half-life (seconds) for 5m drawdown / CB early-warning telemetry.
+pub const HAWKES_USD_30S_HALFLIFE_SECS: f64 = 30.0;
+
+/// Reference USD notional scale for the whale-resistant marked Hawkes weight `log1p(usd / $10k)`.
+pub const HAWKES_LOG_MARK_SCALE_USD: f64 = 10_000.0;
+
+/// Floor USD denominator used for `hawkes_onset_ratio()` to avoid division noise in quiet markets.
+const HAWKES_ONSET_DENOM_FLOOR_USD: f64 = 50_000.0;
+
+/// Maximum silence gap (seconds) for tail exponentiation before clamping decayed tail to zero
+/// (`exp(-ln2 * 3600 / 30) < 1e-36`).
+const HAWKES_MAX_TAIL_DECAY_SECS: i64 = 3_600;
+
+/// Observational log floors for Hawkes shadow telemetry so pre-boxcar onset bursts
+/// (`I_fast(0.8s) >= $500k`, `I_15s >= $500k`, or `I_log15 >= 25.0`) emit structured
+/// runtime logs even before the legacy 60s boxcar crosses `$3.0M`, while staying quiet
+/// during normal calm flow. Strictly observational; never gates trading.
+pub const HAWKES_TELEMETRY_LOG_USD_FLOOR: f64 = 500_000.0;
+pub const HAWKES_TELEMETRY_LOG_LOG15_FLOOR: f64 = 25.0;
+
+/// Per-second decay factors `exp(-ln(2) / τ)` and 60s-equivalent steady-rate multipliers
+/// `60 * (1 - d)` so every half-life maps a steady `$R/s` flow to `$60R / 60s`.
+#[inline]
+fn hawkes_decay_and_norm(halflife_secs: f64) -> (f64, f64) {
+    let dec = (-std::f64::consts::LN_2 / halflife_secs).exp();
+    (dec, 60.0 * (1.0 - dec))
+}
+
+#[inline]
+fn decay_tail_by_secs(tail: f64, dec: f64, gap_secs: i64) -> f64 {
+    if tail <= 0.0 || gap_secs <= 0 {
+        return tail.max(0.0);
+    }
+    if gap_secs >= HAWKES_MAX_TAIL_DECAY_SECS {
+        return 0.0;
+    }
+    let scaled = tail * dec.powi(gap_secs as i32);
+    if scaled.is_finite() && scaled > 0.0 {
+        scaled
+    } else {
+        0.0
+    }
+}
+
 /// Supported perpetual venues for dual-venue forced liquidation normalization.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 pub enum LiquidationVenue {
@@ -88,18 +140,73 @@ pub struct DualLiqShadowSnapshot {
     pub ignored_stale_events: u64,
     pub ignored_invalid_events: u64,
     pub shadow_lead_count: u64,
+    /// RSI-R32 O(1) fast micro-domino Hawkes intensity (`τ = 0.8s`, 60s-equivalent USD rate).
+    #[serde(default)]
+    pub market_hawkes_fast_1s_usd: f64,
+    /// RSI-R32 O(1) cascade-wave Hawkes intensity (`τ = 15s`, 60s-equivalent USD rate).
+    #[serde(default)]
+    pub market_hawkes_usd_15s: f64,
+    /// RSI-R32 O(1) slower Hawkes intensity (`τ = 30s`, 60s-equivalent USD rate).
+    #[serde(default)]
+    pub market_hawkes_usd_30s: f64,
+    /// RSI-R32 O(1) whale-resistant marked Hawkes intensity (`τ = 15s`, `log1p(usd/$10k)` 60s-equiv).
+    #[serde(default)]
+    pub market_hawkes_log_15s: f64,
+    /// RSI-R32 O(1) hottest universe symbol Hawkes intensity (`τ = 15s`, 60s-equivalent USD rate).
+    #[serde(default)]
+    pub max_symbol_hawkes_usd_15s: f64,
+    /// Universe symbol index achieving `max_symbol_hawkes_usd_15s` (`None` when zero).
+    #[serde(default)]
+    pub max_symbol_hawkes_idx: Option<usize>,
 }
 
-/// Zero-allocation, L1-resident 60-second rolling bucket tracker for aligned dual-venue
-/// forced long liquidations.
+impl DualLiqShadowSnapshot {
+    /// Dimensionless cascade onset-vs-exhaustion ratio `I_fast(0.8s) / max(I_slow(30s), $50k)`.
+    /// Values `> 1.25` indicate accelerating cascade onset; values `< 0.75` indicate post-burst decay.
+    #[inline]
+    pub fn hawkes_onset_ratio(&self) -> f64 {
+        let denom = self.market_hawkes_usd_30s.max(HAWKES_ONSET_DENOM_FLOOR_USD);
+        let ratio = self.market_hawkes_fast_1s_usd / denom;
+        if ratio.is_finite() && ratio > 0.0 {
+            ratio
+        } else {
+            0.0
+        }
+    }
+
+    /// Returns `true` when this snapshot warrants emitting an observational shadow telemetry log
+    /// (either the legacy 60s boxcar threshold is active OR Hawkes fast/15s intensity observes
+    /// elevated onset/cascade flow prior to boxcar crossing). Strictly observational.
+    #[inline]
+    pub fn should_log_shadow_telemetry(&self) -> bool {
+        self.cond_dual_liq_60s
+            || self.market_hawkes_fast_1s_usd >= HAWKES_TELEMETRY_LOG_USD_FLOOR
+            || self.market_hawkes_usd_15s >= HAWKES_TELEMETRY_LOG_USD_FLOOR
+            || self.market_hawkes_log_15s >= HAWKES_TELEMETRY_LOG_LOG15_FLOOR
+    }
+}
+
+/// Zero-allocation, L1-resident 60-second rolling bucket + O(1) infinite-history Hawkes
+/// exponential-decay tracker for aligned dual-venue forced long liquidations.
 ///
-/// Memory footprint is fixed (~19.0 KiB) with zero heap allocations on hot-path updates.
+/// Memory footprint is fixed (~20 KiB) with zero heap allocations on hot-path updates.
+/// The 64-second ring buffer preserves exact point-in-time isolation during minute-close
+/// grace windows, while evicted seconds fold into O(1) exponential tails so Hawkes
+/// intensities retain full continuous history without a 60s truncation cliff.
 #[derive(Debug, Clone)]
 pub struct DualLiqShadowTracker {
     config: DualLiqShadowConfig,
     latest_sec: Option<i64>,
     market_buckets: [f64; SHADOW_RING_SLOTS],
+    market_log_buckets: [f64; SHADOW_RING_SLOTS],
     symbol_buckets: [[f64; SHADOW_RING_SLOTS]; EXPECTED_SYMBOL_COUNT],
+    /// O(1) evicted-tail accumulators strictly holding completed seconds `< latest_sec - 63`,
+    /// anchored at second `latest_sec - 64` (raw unnormalized exponential sums).
+    market_tail_fast_1s: f64,
+    market_tail_usd_15s: f64,
+    market_tail_usd_30s: f64,
+    market_tail_log_15s: f64,
+    symbol_tail_usd_15s: [f64; EXPECTED_SYMBOL_COUNT],
     shadow_blocked_until_ms: i64,
     long_events_recorded: u64,
     ignored_non_long_events: u64,
@@ -120,7 +227,13 @@ impl DualLiqShadowTracker {
             config,
             latest_sec: None,
             market_buckets: [0.0; SHADOW_RING_SLOTS],
+            market_log_buckets: [0.0; SHADOW_RING_SLOTS],
             symbol_buckets: [[0.0; SHADOW_RING_SLOTS]; EXPECTED_SYMBOL_COUNT],
+            market_tail_fast_1s: 0.0,
+            market_tail_usd_15s: 0.0,
+            market_tail_usd_30s: 0.0,
+            market_tail_log_15s: 0.0,
+            symbol_tail_usd_15s: [0.0; EXPECTED_SYMBOL_COUNT],
             shadow_blocked_until_ms: 0,
             long_events_recorded: 0,
             ignored_non_long_events: 0,
@@ -140,6 +253,26 @@ impl DualLiqShadowTracker {
         self.shadow_blocked_until_ms
     }
 
+    #[inline]
+    fn fold_evicted_slot(&mut self, slot: usize, dec_fast: f64, dec_15: f64, dec_30: f64) {
+        let mkt_usd = self.market_buckets[slot];
+        let mkt_log = self.market_log_buckets[slot];
+        self.market_tail_fast_1s = self.market_tail_fast_1s * dec_fast + mkt_usd;
+        self.market_tail_usd_15s = self.market_tail_usd_15s * dec_15 + mkt_usd;
+        self.market_tail_usd_30s = self.market_tail_usd_30s * dec_30 + mkt_usd;
+        self.market_tail_log_15s = self.market_tail_log_15s * dec_15 + mkt_log;
+        self.market_buckets[slot] = 0.0;
+        self.market_log_buckets[slot] = 0.0;
+        for (sym_tail, sym_row) in self
+            .symbol_tail_usd_15s
+            .iter_mut()
+            .zip(self.symbol_buckets.iter_mut())
+        {
+            *sym_tail = *sym_tail * dec_15 + sym_row[slot];
+            sym_row[slot] = 0.0;
+        }
+    }
+
     fn advance_to_sec(&mut self, target_sec: i64) {
         let Some(prev) = self.latest_sec else {
             self.latest_sec = Some(target_sec);
@@ -148,19 +281,38 @@ impl DualLiqShadowTracker {
         if target_sec <= prev {
             return;
         }
+        let (dec_fast, _) = hawkes_decay_and_norm(HAWKES_FAST_1S_HALFLIFE_SECS);
+        let (dec_15, _) = hawkes_decay_and_norm(HAWKES_USD_15S_HALFLIFE_SECS);
+        let (dec_30, _) = hawkes_decay_and_norm(HAWKES_USD_30S_HALFLIFE_SECS);
+
         let delta = target_sec.saturating_sub(prev);
-        if delta >= SHADOW_RING_SLOTS as i64 {
-            self.market_buckets.fill(0.0);
-            for sym_row in &mut self.symbol_buckets {
-                sym_row.fill(0.0);
+        let ring_slots = SHADOW_RING_SLOTS as i64;
+        if delta >= ring_slots {
+            // Fold all 64 currently-in-ring seconds [prev - 63 ..= prev] into tails anchored at
+            // `prev`, then decay smoothly across the remaining `(delta - 64)` silent seconds so
+            // tails remain anchored at `target_sec - 64`.
+            for step in 1..=ring_slots {
+                let slot = (prev.wrapping_add(step) & SHADOW_RING_MASK) as usize;
+                self.fold_evicted_slot(slot, dec_fast, dec_15, dec_30);
+            }
+            let silent_gap = delta.saturating_sub(ring_slots);
+            if silent_gap > 0 {
+                self.market_tail_fast_1s =
+                    decay_tail_by_secs(self.market_tail_fast_1s, dec_fast, silent_gap);
+                self.market_tail_usd_15s =
+                    decay_tail_by_secs(self.market_tail_usd_15s, dec_15, silent_gap);
+                self.market_tail_usd_30s =
+                    decay_tail_by_secs(self.market_tail_usd_30s, dec_30, silent_gap);
+                self.market_tail_log_15s =
+                    decay_tail_by_secs(self.market_tail_log_15s, dec_15, silent_gap);
+                for sym_tail in &mut self.symbol_tail_usd_15s {
+                    *sym_tail = decay_tail_by_secs(*sym_tail, dec_15, silent_gap);
+                }
             }
         } else {
             for step in 1..=delta {
                 let slot = (prev.wrapping_add(step) & SHADOW_RING_MASK) as usize;
-                self.market_buckets[slot] = 0.0;
-                for sym_row in &mut self.symbol_buckets {
-                    sym_row[slot] = 0.0;
-                }
+                self.fold_evicted_slot(slot, dec_fast, dec_15, dec_30);
             }
         }
         self.latest_sec = Some(target_sec);
@@ -200,6 +352,7 @@ impl DualLiqShadowTracker {
 
         let slot = (sec & SHADOW_RING_MASK) as usize;
         self.market_buckets[slot] += notional_usd;
+        self.market_log_buckets[slot] += (notional_usd / HAWKES_LOG_MARK_SCALE_USD).ln_1p();
         if let Some(idx) = sym_idx {
             if idx < EXPECTED_SYMBOL_COUNT {
                 self.symbol_buckets[idx][slot] += notional_usd;
@@ -255,6 +408,59 @@ impl DualLiqShadowTracker {
         self.symbol_long_liq_60s_usd(sym_idx, now_ms) >= self.config.symbol_60s_threshold_usd
     }
 
+    /// Evaluates a single exponential Hawkes kernel (`60s`-equivalent rate) strictly over
+    /// completed seconds `<= floor(now_ms / 1_000) - 1` by combining the O(1) evicted tail
+    /// (seconds `< latest_sec - 63`) with all eligible in-ring seconds.
+    fn eval_hawkes_series(
+        &self,
+        tail_val: f64,
+        ring_slice: &[f64; SHADOW_RING_SLOTS],
+        end_sec: i64,
+        dec: f64,
+        norm_60s: f64,
+    ) -> f64 {
+        let Some(latest) = self.latest_sec else {
+            return 0.0;
+        };
+        let ring_oldest = latest.saturating_sub((SHADOW_RING_SLOTS as i64) - 1);
+        let tail_sec = ring_oldest.saturating_sub(1);
+        if end_sec < tail_sec {
+            return 0.0;
+        }
+        let hi = latest.min(end_sec);
+        let mut acc = tail_val;
+        for sec in ring_oldest..=hi {
+            let slot = (sec & SHADOW_RING_MASK) as usize;
+            acc = acc * dec + ring_slice[slot];
+        }
+        if end_sec > hi {
+            acc = decay_tail_by_secs(acc, dec, end_sec.saturating_sub(hi));
+        }
+        let scaled = acc * norm_60s;
+        if scaled.is_finite() && scaled > 0.0 {
+            scaled
+        } else {
+            0.0
+        }
+    }
+
+    /// Point-in-time O(1) Hawkes (`τ = 15s`, 60s-equivalent USD rate) intensity for one symbol
+    /// strictly over completed seconds `< floor(now_ms / 1_000) * 1_000`.
+    pub fn symbol_hawkes_15s_usd(&self, sym_idx: usize, now_ms: i64) -> f64 {
+        if sym_idx >= EXPECTED_SYMBOL_COUNT {
+            return 0.0;
+        }
+        let end_sec = now_ms.div_euclid(1_000).saturating_sub(1);
+        let (dec_15, norm_15) = hawkes_decay_and_norm(HAWKES_USD_15S_HALFLIFE_SECS);
+        self.eval_hawkes_series(
+            self.symbol_tail_usd_15s[sym_idx],
+            &self.symbol_buckets[sym_idx],
+            end_sec,
+            dec_15,
+            norm_15,
+        )
+    }
+
     /// Non-mutating point-in-time shadow snapshot evaluated strictly over completed 1-second
     /// buckets `< floor(now_ms / 1_000) * 1_000`.
     pub fn snapshot(&self, now_ms: i64) -> DualLiqShadowSnapshot {
@@ -284,6 +490,56 @@ impl DualLiqShadowTracker {
             }
         }
 
+        let end_sec = now_ms.div_euclid(1_000).saturating_sub(1);
+        let (dec_fast, norm_fast) = hawkes_decay_and_norm(HAWKES_FAST_1S_HALFLIFE_SECS);
+        let (dec_15, norm_15) = hawkes_decay_and_norm(HAWKES_USD_15S_HALFLIFE_SECS);
+        let (dec_30, norm_30) = hawkes_decay_and_norm(HAWKES_USD_30S_HALFLIFE_SECS);
+
+        let market_hawkes_fast_1s_usd = self.eval_hawkes_series(
+            self.market_tail_fast_1s,
+            &self.market_buckets,
+            end_sec,
+            dec_fast,
+            norm_fast,
+        );
+        let market_hawkes_usd_15s = self.eval_hawkes_series(
+            self.market_tail_usd_15s,
+            &self.market_buckets,
+            end_sec,
+            dec_15,
+            norm_15,
+        );
+        let market_hawkes_usd_30s = self.eval_hawkes_series(
+            self.market_tail_usd_30s,
+            &self.market_buckets,
+            end_sec,
+            dec_30,
+            norm_30,
+        );
+        let market_hawkes_log_15s = self.eval_hawkes_series(
+            self.market_tail_log_15s,
+            &self.market_log_buckets,
+            end_sec,
+            dec_15,
+            norm_15,
+        );
+
+        let mut max_sym_hk15 = 0.0;
+        let mut max_sym_hk_idx = None;
+        for sym_idx in 0..EXPECTED_SYMBOL_COUNT {
+            let hk = self.eval_hawkes_series(
+                self.symbol_tail_usd_15s[sym_idx],
+                &self.symbol_buckets[sym_idx],
+                end_sec,
+                dec_15,
+                norm_15,
+            );
+            if hk > max_sym_hk15 {
+                max_sym_hk15 = hk;
+                max_sym_hk_idx = Some(sym_idx);
+            }
+        }
+
         let cond_dual_liq_60s = market_sum >= self.config.market_60s_threshold_usd;
         let shadow_would_block = cond_dual_liq_60s || now_ms < self.shadow_blocked_until_ms;
 
@@ -303,6 +559,12 @@ impl DualLiqShadowTracker {
             ignored_stale_events: self.ignored_stale_events,
             ignored_invalid_events: self.ignored_invalid_events,
             shadow_lead_count: self.shadow_lead_count,
+            market_hawkes_fast_1s_usd,
+            market_hawkes_usd_15s,
+            market_hawkes_usd_30s,
+            market_hawkes_log_15s,
+            max_symbol_hawkes_usd_15s: max_sym_hk15,
+            max_symbol_hawkes_idx: max_sym_hk_idx,
         }
     }
 
@@ -615,5 +877,186 @@ mod tests {
         // After 60-minute cooldown expires, shadow_would_block clears.
         let s3 = tracker.evaluate_minute_close(later_close_ms + cooldown_ms, cooldown_ms, false);
         assert!(!s3.shadow_would_block);
+    }
+
+    #[test]
+    fn hawkes_exponential_kernels_match_reference_across_ring_eviction_and_silence_gaps() {
+        let mut tracker = DualLiqShadowTracker::default();
+        let t0_ms = 1_797_000_000_000_i64;
+        // Include multi-event same-second bursts, normal spacing, ring-boundary crossing (>64s),
+        // and a long silence gap (>64s) to exercise every path in `advance_to_sec`.
+        let events: &[(i64, usize, f64)] = &[
+            (0, 0, 100_000.0),
+            (0, 0, 50_000.0), // separate event in same second -> tests per-event log1p additivity
+            (12, 1, 400_000.0),
+            (45, 0, 250_000.0),
+            (80, 2, 1_200_000.0), // evicts t=0..16 into O(1) tail
+            (205, 0, 600_000.0),  // delta = 125 >= 64 -> exercises full ring fold + silent gap
+            (218, 1, 300_000.0),
+        ];
+
+        for &(sec, sym, usd) in events {
+            assert!(tracker.record_liquidation(
+                Some(sym),
+                LiquidationVenue::BinanceUsdm,
+                RawLiquidationSide::Sell,
+                usd,
+                t0_ms + sec * 1_000 + 250,
+            ));
+        }
+
+        let ref_hawkes = |eval_sec: i64, hl: f64, log_marked: bool, filter_sym: Option<usize>| {
+            let (dec, norm) = hawkes_decay_and_norm(hl);
+            let mut sum = 0.0;
+            for &(sec, sym, usd) in events {
+                if sec <= eval_sec && filter_sym.is_none_or(|target| target == sym) {
+                    let w = if log_marked {
+                        (usd / HAWKES_LOG_MARK_SCALE_USD).ln_1p()
+                    } else {
+                        usd
+                    };
+                    sum += w * dec.powi((eval_sec - sec) as i32);
+                }
+            }
+            sum * norm
+        };
+
+        // Check both active-burst time (`219_000` -> end_sec=218) and post-silence decay (`249_000` -> end_sec=248).
+        for query_sec in [219_i64, 234_i64, 249_i64] {
+            let snap = tracker.snapshot(t0_ms + query_sec * 1_000);
+            let end_sec = query_sec - 1;
+            let exp_fast = ref_hawkes(end_sec, HAWKES_FAST_1S_HALFLIFE_SECS, false, None);
+            let exp_15 = ref_hawkes(end_sec, HAWKES_USD_15S_HALFLIFE_SECS, false, None);
+            let exp_30 = ref_hawkes(end_sec, HAWKES_USD_30S_HALFLIFE_SECS, false, None);
+            let exp_log15 = ref_hawkes(end_sec, HAWKES_USD_15S_HALFLIFE_SECS, true, None);
+            let exp_sym0 = ref_hawkes(end_sec, HAWKES_USD_15S_HALFLIFE_SECS, false, Some(0));
+            let exp_sym1 = ref_hawkes(end_sec, HAWKES_USD_15S_HALFLIFE_SECS, false, Some(1));
+
+            assert!(
+                (snap.market_hawkes_fast_1s_usd - exp_fast).abs() <= 1e-6 * exp_fast.max(1.0),
+                "fast_1s mismatch at q={query_sec}: got={} exp={}",
+                snap.market_hawkes_fast_1s_usd,
+                exp_fast
+            );
+            assert!(
+                (snap.market_hawkes_usd_15s - exp_15).abs() <= 1e-9 * exp_15.max(1.0),
+                "usd_15s mismatch at q={query_sec}: got={} exp={}",
+                snap.market_hawkes_usd_15s,
+                exp_15
+            );
+            assert!(
+                (snap.market_hawkes_usd_30s - exp_30).abs() <= 1e-9 * exp_30.max(1.0),
+                "usd_30s mismatch at q={query_sec}: got={} exp={}",
+                snap.market_hawkes_usd_30s,
+                exp_30
+            );
+            assert!(
+                (snap.market_hawkes_log_15s - exp_log15).abs() <= 1e-9 * exp_log15.max(1.0),
+                "log_15s mismatch at q={query_sec}: got={} exp={}",
+                snap.market_hawkes_log_15s,
+                exp_log15
+            );
+            assert!(
+                (tracker.symbol_hawkes_15s_usd(0, t0_ms + query_sec * 1_000) - exp_sym0).abs()
+                    <= 1e-9 * exp_sym0.max(1.0)
+            );
+            assert!(
+                (tracker.symbol_hawkes_15s_usd(1, t0_ms + query_sec * 1_000) - exp_sym1).abs()
+                    <= 1e-9 * exp_sym1.max(1.0)
+            );
+            // Sym 0 ($600k at t=205 -> ~$329k decayed at t=218) stays hotter than sym 1 ($300k at t=218).
+            assert_eq!(snap.max_symbol_hawkes_idx, Some(0));
+        }
+
+        // Exact half-life property: 15s of silence cuts `market_hawkes_usd_15s` in half.
+        let s_t0 = tracker.snapshot(t0_ms + 219_000);
+        let s_t15 = tracker.snapshot(t0_ms + 234_000);
+        assert!(((s_t15.market_hawkes_usd_15s / s_t0.market_hawkes_usd_15s) - 0.5).abs() < 1e-12);
+        // Onset ratio drops sharply as fast 0.8s burst decays faster than 30s wave.
+        assert!(s_t0.hawkes_onset_ratio() > s_t15.hawkes_onset_ratio() * 100.0);
+    }
+
+    #[test]
+    fn hawkes_snapshot_preserves_strict_pit_isolation_during_grace_window_and_steady_rate() {
+        let mut tracker = DualLiqShadowTracker::default();
+        let t0_ms = 1_797_000_000_000_i64;
+        // Steady $50k/s for 600s -> 60s-equivalent steady rate converges to $3.0M across all kernels.
+        for sec in 0..600_i64 {
+            assert!(tracker.record_liquidation(
+                Some(0),
+                LiquidationVenue::BybitLinear,
+                RawLiquidationSide::Buy,
+                50_000.0,
+                t0_ms + sec * 1_000,
+            ));
+        }
+        let bar_close_ms = t0_ms + 600_000;
+        let before_grace = tracker.snapshot(bar_close_ms);
+        assert!((before_grace.market_hawkes_fast_1s_usd - 3_000_000.0).abs() < 1.0);
+        assert!((before_grace.market_hawkes_usd_15s - 3_000_000.0).abs() < 1.0);
+        assert!((before_grace.market_hawkes_usd_30s - 3_000_000.0).abs() < 10.0);
+
+        // Inject a $50M post-close liquidation during the 1.5s grace window (`bar_close_ms + 200ms`).
+        assert!(tracker.record_liquidation(
+            Some(0),
+            LiquidationVenue::BinanceUsdm,
+            RawLiquidationSide::Sell,
+            50_000_000.0,
+            bar_close_ms + 200,
+        ));
+        let with_grace = tracker.snapshot(bar_close_ms);
+        assert_eq!(
+            with_grace.market_hawkes_fast_1s_usd,
+            before_grace.market_hawkes_fast_1s_usd
+        );
+        assert_eq!(
+            with_grace.market_hawkes_usd_15s,
+            before_grace.market_hawkes_usd_15s
+        );
+        assert_eq!(
+            with_grace.market_hawkes_usd_30s,
+            before_grace.market_hawkes_usd_30s
+        );
+        assert_eq!(
+            with_grace.market_hawkes_log_15s,
+            before_grace.market_hawkes_log_15s
+        );
+        assert_eq!(
+            with_grace.max_symbol_hawkes_usd_15s,
+            before_grace.max_symbol_hawkes_usd_15s
+        );
+    }
+
+    #[test]
+    fn should_log_shadow_telemetry_triggers_on_pre_boxcar_hawkes_onset_and_stays_quiet_when_calm() {
+        let mut tracker = DualLiqShadowTracker::default();
+        let t0_ms = 1_797_000_000_000_i64;
+
+        // Calm tick: small $1k liquidation stays well below both boxcar and Hawkes log floors.
+        assert!(tracker.record_liquidation(
+            Some(0),
+            LiquidationVenue::BinanceUsdm,
+            RawLiquidationSide::Sell,
+            1_000.0,
+            t0_ms,
+        ));
+        let calm = tracker.snapshot(t0_ms + 1_000);
+        assert!(!calm.cond_dual_liq_60s);
+        assert!(!calm.should_log_shadow_telemetry());
+
+        // Sub-boxcar fast onset burst ($25k in 1s -> 60s-equiv fast_1s_usd ≈ $869k >= $500k,
+        // while 60s boxcar is only $26k << $3M): must trigger observational telemetry logging!
+        assert!(tracker.record_liquidation(
+            Some(0),
+            LiquidationVenue::BinanceUsdm,
+            RawLiquidationSide::Sell,
+            25_000.0,
+            t0_ms + 10_000,
+        ));
+        let onset = tracker.snapshot(t0_ms + 11_000);
+        assert!(!onset.cond_dual_liq_60s);
+        assert!(onset.market_hawkes_fast_1s_usd >= HAWKES_TELEMETRY_LOG_USD_FLOOR);
+        assert!(onset.hawkes_onset_ratio() > 1.25);
+        assert!(onset.should_log_shadow_telemetry());
     }
 }
