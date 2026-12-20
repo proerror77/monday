@@ -17,7 +17,10 @@ use crate::redact::{assert_no_secrets, redact_text};
 use crate::seam_schema::{is_sha256_hex, is_valid_ontology_key, sanitize_key_fragment};
 use crate::SeamError;
 use chrono::{DateTime, Utc};
-use hft_fs_safety::{ensure_real_directory, sha256_bytes, write_json_atomic, WritePolicy};
+use hft_fs_safety::{
+    ensure_real_directory, read_bound_regular, sha256_bytes, write_atomic_noclobber,
+    write_json_atomic, WritePolicy,
+};
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 use std::collections::HashSet;
@@ -25,7 +28,9 @@ use std::path::{Path, PathBuf};
 use std::process::Command;
 
 const V3_RECEIPT_SCHEMA: &str = "monday-v3-mandate-receipt/v1";
+const V3_HEARTBEAT_EVIDENCE_SCHEMA: &str = "monday-v3-mandate-heartbeat-evidence/v1";
 const V3_HEARTBEAT_OPERATION_ID: &str = "monday-executor:HeartbeatMandate";
+const MAX_HEARTBEAT_EVIDENCE_BYTES: u64 = 256 * 1024;
 
 pub fn is_source_mirror_key(id: &str) -> bool {
     let lower = id.to_ascii_lowercase();
@@ -194,6 +199,7 @@ pub struct V3HeartbeatReport {
     pub observed_digest: Option<String>,
     pub observed_at: String,
     pub evidence_digest: String,
+    pub evidence_path: PathBuf,
     pub submitted: bool,
 }
 
@@ -244,6 +250,11 @@ fn v3_receipt_id(mandate_id: &str, revision: &str, kind: MandateIntentKind) -> S
 fn v3_external_id(mandate_id: &str, revision: &str) -> String {
     let digest = sha256_bytes(format!("{mandate_id}\0{revision}").as_bytes());
     format!("monday:v3:{}", &digest[..24])
+}
+
+fn v3_heartbeat_idempotency_key(mandate_id: &str, now: DateTime<Utc>) -> String {
+    let digest = sha256_bytes(mandate_id.as_bytes());
+    format!("exec:v3:hb:{}:{}", &digest[..24], now.timestamp())
 }
 
 /// Independently verifies every MondayV3 governance, compiler compatibility, digest,
@@ -445,9 +456,12 @@ pub async fn poll_v3_active_governed_mandates(
     Ok(out)
 }
 
-/// Performs a strictly read-only host readback on an active governed TradingMandate and submits
-/// `RecordMandateHeartbeat` to refresh `observedState`, `observedAt`, `observedDigest`, and `syncDriftStatus`.
-/// Never invokes `activate`, `suspend`, or `retire`, and never mutates host files.
+/// Performs a strictly read-only host readback on an active governed TradingMandate,
+/// persists the redacted readback evidence content-addressed under
+/// `<receipt_dir>/heartbeats/<evidence_digest>.json` before submitting, and posts
+/// `RecordMandateHeartbeat` to refresh `observedState`, `observedAt`, `observedDigest`,
+/// and `syncDriftStatus`. Never invokes `activate`, `suspend`, or `retire`, and never
+/// mutates runtime strategy bundles or creates extra `ExecutionReceipt` rows.
 pub async fn heartbeat_v3_mandate(
     client: &FoundryHttpClient,
     mandate: &TradingMandateRecord,
@@ -481,11 +495,7 @@ pub async fn heartbeat_v3_mandate(
         sanitize_key_fragment(&mandate.mandate_id)
     ));
     let external_id = v3_external_id(&mandate.mandate_id, &mandate.revision);
-    let idempotency_key = format!(
-        "exec:v3:hb:{}:{}",
-        sanitize_key_fragment(&mandate.mandate_id),
-        opts.now.timestamp()
-    );
+    let idempotency_key = v3_heartbeat_idempotency_key(&mandate.mandate_id, opts.now);
 
     let (rb_code, rb_stdout, rb_stderr) = run_v3_allowlisted(
         &opts.allowlist.readback,
@@ -526,8 +536,11 @@ pub async fn heartbeat_v3_mandate(
 
     let observed_at = opts.now.to_rfc3339();
     let evidence_doc = json!({
+        "schemaVersion": V3_HEARTBEAT_EVIDENCE_SCHEMA,
         "mandateId": mandate.mandate_id,
         "revision": mandate.revision,
+        "operationId": V3_HEARTBEAT_OPERATION_ID,
+        "idempotencyKey": idempotency_key,
         "readbackExitCode": rb_code,
         "readbackStdout": redact_text(&rb_stdout),
         "readbackStderr": redact_text(&rb_stderr),
@@ -536,7 +549,11 @@ pub async fn heartbeat_v3_mandate(
         "observedAt": observed_at,
     });
     assert_no_secrets(&evidence_doc, "V3 RecordMandateHeartbeat evidence")?;
-    let evidence_digest = sha256_bytes(&serde_json::to_vec(&evidence_doc)?);
+    let mut evidence_bytes = serde_json::to_vec(&evidence_doc)?;
+    evidence_bytes.push(b'\n');
+    let evidence_digest = sha256_bytes(&evidence_bytes);
+    let evidence_dir = opts.receipt_dir.join("heartbeats");
+    let evidence_path = evidence_dir.join(format!("{evidence_digest}.json"));
 
     let verified_source = format!(
         "monday-executor:{}",
@@ -558,6 +575,25 @@ pub async fn heartbeat_v3_mandate(
     let submitted = if opts.dry_run {
         false
     } else {
+        ensure_real_directory(&opts.receipt_dir)?;
+        ensure_real_directory(&evidence_dir)?;
+        let evidence_write = WritePolicy::default()
+            .with_mode(0o600)
+            .with_create_parent(true)
+            .with_sync_parent(true);
+        match write_atomic_noclobber(&evidence_path, &evidence_bytes, evidence_write) {
+            Ok(()) => {}
+            Err(err) if err.is_already_exists() => {
+                let existing = read_bound_regular(&evidence_path, MAX_HEARTBEAT_EVIDENCE_BYTES)?;
+                if sha256_bytes(&existing) != evidence_digest {
+                    return Err(SeamError::Validation(format!(
+                        "content-addressed heartbeat evidence digest mismatch at '{}'",
+                        evidence_path.display()
+                    )));
+                }
+            }
+            Err(err) => return Err(err.into()),
+        }
         client
             .apply_action("RecordMandateHeartbeat", action_input, &idempotency_key)
             .await?;
@@ -572,6 +608,7 @@ pub async fn heartbeat_v3_mandate(
         observed_digest,
         observed_at,
         evidence_digest,
+        evidence_path,
         submitted,
     })
 }
@@ -1140,5 +1177,142 @@ mod tests {
         assert!(heartbeat_v3_mandate(&client, &retired_m, &opts)
             .await
             .is_err());
+
+        // Distinct unsanitized mandate IDs that share sanitized filenames must produce distinct idempotency keys
+        assert_ne!(
+            v3_heartbeat_idempotency_key("gov:mandate:a:b", opts.now),
+            v3_heartbeat_idempotency_key("gov:mandate:a-b", opts.now)
+        );
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn heartbeat_v3_mandate_persists_content_addressed_evidence_before_submission() {
+        use axum::{extract::State, routing::post, Json, Router};
+        use std::os::unix::fs::PermissionsExt;
+        use std::sync::{Arc, Mutex};
+
+        let dir = tempfile::tempdir().unwrap();
+        let script = dir.path().join("hostctl.sh");
+        let digest = "b".repeat(64);
+        std::fs::write(
+            &script,
+            format!(
+                "#!/bin/sh\necho '{{\"observedState\":\"active\",\"mandateId\":\"gov:mandate:shadow-funding-1\",\"configDigest\":\"{digest}\"}}'\n"
+            ),
+        )
+        .unwrap();
+        std::fs::set_permissions(&script, std::fs::Permissions::from_mode(0o755)).unwrap();
+
+        type SeenRequests = Arc<Mutex<Vec<(Value, bool)>>>;
+        let receipt_dir = dir.path().join("receipts");
+        let seen: SeenRequests = Arc::new(Mutex::new(Vec::new()));
+        let seen_clone = Arc::clone(&seen);
+        let receipt_dir_clone = receipt_dir.clone();
+
+        let app = Router::new()
+            .route(
+                "/ontology/actions",
+                post(
+                    move |State((seen_state, rdir)): State<(SeenRequests, PathBuf)>,
+                          Json(body): Json<Value>| async move {
+                        let ev_digest =
+                            body["input"]["evidenceDigest"].as_str().unwrap_or_default();
+                        let ev_path = rdir.join("heartbeats").join(format!("{ev_digest}.json"));
+                        let existed_before_submit = ev_path.is_file();
+                        seen_state
+                            .lock()
+                            .unwrap()
+                            .push((body, existed_before_submit));
+                        Json(json!({ "ok": true }))
+                    },
+                ),
+            )
+            .with_state((seen_clone, receipt_dir_clone));
+
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let server = tokio::spawn(async move {
+            let _ = axum::serve(listener, app).await;
+        });
+
+        let allowlist = CommandAllowlist {
+            activate: CommandTemplate {
+                program: script.to_string_lossy().to_string(),
+                args: vec![],
+            },
+            suspend: CommandTemplate {
+                program: script.to_string_lossy().to_string(),
+                args: vec![],
+            },
+            retire: CommandTemplate {
+                program: script.to_string_lossy().to_string(),
+                args: vec![],
+            },
+            readback: CommandTemplate {
+                program: script.to_string_lossy().to_string(),
+                args: vec!["readback".into(), "{mandate_id}".into()],
+            },
+        };
+        let foundry = FoundryTargetConfig::new(
+            &format!("http://{addr}"),
+            Some("monday".into()),
+            Some("MondayV3".into()),
+            "test-token".into(),
+            true,
+        )
+        .unwrap();
+        let client = FoundryHttpClient::new(foundry.clone()).unwrap();
+        let now = DateTime::parse_from_rfc3339("2026-12-20T16:30:00Z")
+            .unwrap()
+            .with_timezone(&Utc);
+        let opts = V3ExecuteOptions {
+            receipt_dir: receipt_dir.clone(),
+            bundle_dir: dir.path().join("bundles"),
+            executor_id: "gcp-rust-v3-executor".into(),
+            provider_ref: "gcp-monday-control-plane".into(),
+            allowlist,
+            foundry,
+            allow_live: false,
+            dry_run: false,
+            now,
+        };
+        let mut m = sample_intent("shadow", false, true).mandate;
+        m.state = "ShadowProbing".into();
+
+        let rep = heartbeat_v3_mandate(&client, &m, &opts).await.unwrap();
+        assert!(rep.submitted);
+        assert!(rep.evidence_path.is_file());
+        let persisted_bytes = std::fs::read(&rep.evidence_path).unwrap();
+        assert_eq!(sha256_bytes(&persisted_bytes), rep.evidence_digest);
+        let persisted_json: Value = serde_json::from_slice(&persisted_bytes).unwrap();
+        assert_eq!(persisted_json["readbackExitCode"], 0);
+        assert_eq!(persisted_json["observedState"], "active");
+        assert_eq!(persisted_json["observedDigest"], digest);
+
+        {
+            let recorded = seen.lock().unwrap();
+            assert_eq!(recorded.len(), 1);
+            assert!(
+                recorded[0].1,
+                "content-addressed evidence file must be persisted BEFORE submitting RecordMandateHeartbeat"
+            );
+            assert_eq!(recorded[0].0["action"], "RecordMandateHeartbeat");
+            assert_eq!(
+                recorded[0].0["input"]["evidenceDigest"],
+                rep.evidence_digest
+            );
+            assert_eq!(
+                recorded[0].0["requestId"],
+                v3_heartbeat_idempotency_key(&m.mandate_id, now)
+            );
+        }
+
+        // Re-running with identical timestamp/evidence succeeds idempotently via digest match
+        let rep2 = heartbeat_v3_mandate(&client, &m, &opts).await.unwrap();
+        assert_eq!(rep2.evidence_digest, rep.evidence_digest);
+        assert_eq!(rep2.evidence_path, rep.evidence_path);
+
+        server.abort();
     }
 }
