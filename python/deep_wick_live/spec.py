@@ -65,6 +65,8 @@ class StrategyProfile(str, Enum):
     DEEP_WICK_200_MICRO = "deep_wick_200_micro"
     # Stepped 3x scale (~$300 capital, $135 clip, -$15/day halt)
     DEEP_WICK_180_3X = "deep_wick_180_3x"
+    # Leveraged 3x clip on ~$100 capital ($135 clip, max 2 concurrent = $270 / ~2.7x lev, -$10/day halt)
+    DEEP_WICK_180_3X_LEV = "deep_wick_180_3x_lev"
     # Stepped 5x scale (~$500 capital, $225 clip, -$25/day halt)
     DEEP_WICK_180_5X = "deep_wick_180_5x"
 
@@ -188,6 +190,38 @@ _SPECS: Dict[StrategyProfile, DeepWickSpec] = {
         max_slippage_bps=35.0,
         max_entry_spread_bps=60.0,
         min_nav_usd=200.0,
+        max_nav_usd=2000.0,
+        ws_stale_ms=15_000,
+        ticker_stale_ms=30_000,
+        anchor_max_age_ms=180_000,
+        cb_btc_r15m_bps=-150.0,
+        cb_btc_r60m_bps=-250.0,
+        cb_cs_frac_down_15m=0.90,
+        cb_cs_med_r15m_bps=-80.0,
+        cb_wick_drop_bps=-120.0,
+        cb_wick_count_15m=8,
+        cb_cooldown_seconds=3600,
+        min_warmup_bars=65,
+        min_ready_universe_symbols=24,
+    ),
+    StrategyProfile.DEEP_WICK_180_3X_LEV: DeepWickSpec(
+        profile=StrategyProfile.DEEP_WICK_180_3X_LEV.value,
+        depth_bps=180.0,
+        trigger_arm_bps=105.0,
+        tp_bps=180.0,
+        catastrophic_sl_bps=800.0,
+        ttl_seconds=3600,
+        quote_ttl_seconds=60,
+        symbol_cooldown_seconds=3600,
+        clip_usd=135.0,
+        max_concurrent=2,
+        daily_new_entry_halt_usd=10.0,
+        emergency_daily_loss_usd=20.0,
+        emergency_account_dd_pct=0.25,
+        max_order_usd_cap=165.0,
+        max_slippage_bps=35.0,
+        max_entry_spread_bps=60.0,
+        min_nav_usd=60.0,
         max_nav_usd=2000.0,
         ws_stale_ms=15_000,
         ticker_stale_ms=30_000,

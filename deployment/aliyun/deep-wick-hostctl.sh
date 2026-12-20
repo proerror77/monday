@@ -2,7 +2,7 @@
 # Fail-closed host controller for isolated Aliyun Tokyo deep_wick_live LiveSmall deployment.
 #
 # Invariants:
-#   - `stage` accepts `--profile <deep_wick_180_micro|deep_wick_200_micro|deep_wick_180_3x|deep_wick_180_5x>` (default `deep_wick_180_micro`),
+#   - `stage` accepts `--profile <deep_wick_180_micro|deep_wick_200_micro|deep_wick_180_3x|deep_wick_180_3x_lev|deep_wick_180_5x>` (default `deep_wick_180_micro`),
 #     verifies service is stopped AND disabled BEFORE any filesystem mutation, runs the full Python
 #     unit test suite inside the extracted tarball, renders the service unit, and NEVER enables live trading.
 #   - `preflight` resolves staged profile from RELEASE_INFO.json, verifies installed systemd service matches
@@ -90,9 +90,9 @@ should_use_systemctl() {
 validate_profile_name() {
   local prof=${1:-}
   case "$prof" in
-    deep_wick_180_micro|deep_wick_200_micro|deep_wick_180_3x|deep_wick_180_5x) return 0 ;;
+    deep_wick_180_micro|deep_wick_200_micro|deep_wick_180_3x|deep_wick_180_3x_lev|deep_wick_180_5x) return 0 ;;
     *)
-      echo "ERROR: unsupported profile '$prof' (allowed: deep_wick_180_micro, deep_wick_200_micro, deep_wick_180_3x, deep_wick_180_5x)" >&2
+      echo "ERROR: unsupported profile '$prof' (allowed: deep_wick_180_micro, deep_wick_200_micro, deep_wick_180_3x, deep_wick_180_3x_lev, deep_wick_180_5x)" >&2
       exit 2
       ;;
   esac
@@ -186,7 +186,7 @@ try:
     with os.fdopen(fd, "r", encoding="utf-8") as fp:
         d = json.load(fp)
     p = str(d.get("profile") or "").strip()
-    if p not in ("deep_wick_180_micro", "deep_wick_200_micro", "deep_wick_180_3x", "deep_wick_180_5x"):
+    if p not in ("deep_wick_180_micro", "deep_wick_200_micro", "deep_wick_180_3x", "deep_wick_180_3x_lev", "deep_wick_180_5x"):
         raise ValueError(f"unsupported profile: {p!r}")
     print(p)
 except Exception as exc:
@@ -358,7 +358,7 @@ cmd_stage() {
   local expected_sha=${2:-}
   local git_commit=${3:-}
   if [[ -z $tarball || -z $expected_sha || -z $git_commit ]]; then
-    echo "Usage: $0 stage [--profile deep_wick_180_micro|deep_wick_200_micro|deep_wick_180_3x|deep_wick_180_5x] <release-tarball> <expected-sha256> <git-commit-40hex>" >&2
+    echo "Usage: $0 stage [--profile deep_wick_180_micro|deep_wick_200_micro|deep_wick_180_3x|deep_wick_180_3x_lev|deep_wick_180_5x] <release-tarball> <expected-sha256> <git-commit-40hex>" >&2
     exit 2
   fi
   if [[ ! $expected_sha =~ ^[a-f0-9]{64}$ ]]; then

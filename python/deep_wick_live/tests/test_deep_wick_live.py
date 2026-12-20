@@ -807,10 +807,59 @@ class TestReconciliationAndExecution(unittest.TestCase):
             "c9d50bdaaa963269ef9c981665a0e9352d71b16d6f36cc49c37e7c0fc158b0b9",
         )
         s3 = spec_for_profile(StrategyProfile.DEEP_WICK_180_3X)
+        s3l = spec_for_profile(StrategyProfile.DEEP_WICK_180_3X_LEV)
         s5 = spec_for_profile(StrategyProfile.DEEP_WICK_180_5X)
         self.assertEqual((s3.clip_usd, s3.max_order_usd_cap, s3.daily_new_entry_halt_usd, s3.min_nav_usd), (135.0, 165.0, 15.0, 200.0))
+        self.assertEqual(
+            (s3l.clip_usd, s3l.max_concurrent, s3l.max_order_usd_cap, s3l.daily_new_entry_halt_usd, s3l.emergency_daily_loss_usd, s3l.min_nav_usd),
+            (135.0, 2, 165.0, 10.0, 20.0, 60.0),
+        )
         self.assertEqual((s5.clip_usd, s5.max_order_usd_cap, s5.daily_new_entry_halt_usd, s5.min_nav_usd), (225.0, 275.0, 25.0, 350.0))
-        self.assertNotEqual(spec_sha256(StrategyProfile.DEEP_WICK_180_3X), spec_sha256(StrategyProfile.DEEP_WICK_180_5X))
+        self.assertEqual(len({
+            spec_sha256(StrategyProfile.DEEP_WICK_180_MICRO),
+            spec_sha256(StrategyProfile.DEEP_WICK_180_3X),
+            spec_sha256(StrategyProfile.DEEP_WICK_180_3X_LEV),
+            spec_sha256(StrategyProfile.DEEP_WICK_180_5X),
+        }), 4)
+
+        env3l = sign_envelope(
+            account_id="226708813",
+            profile=StrategyProfile.DEEP_WICK_180_3X_LEV,
+            max_nav_usd=500.0,
+            max_order_usd=165.0,
+            max_concurrent=2,
+            daily_new_entry_halt_usd=10.0,
+            max_slippage_bps=35.0,
+            valid_days=30,
+            hmac_secret=TEST_HMAC,
+        )
+        verify_envelope(
+            env3l,
+            expected_profile=StrategyProfile.DEEP_WICK_180_3X_LEV,
+            hmac_secret=TEST_HMAC,
+            authenticated_account_id="226708813",
+            nav_usd=99.41,
+        )
+        with self.assertRaises(EnvelopeError):
+            verify_envelope(
+                env3l,
+                expected_profile=StrategyProfile.DEEP_WICK_180_3X_LEV,
+                hmac_secret=TEST_HMAC,
+                authenticated_account_id="226708813",
+                nav_usd=55.0,
+            )
+        with self.assertRaises(EnvelopeError):
+            sign_envelope(
+                account_id="226708813",
+                profile=StrategyProfile.DEEP_WICK_180_3X_LEV,
+                max_nav_usd=500.0,
+                max_order_usd=165.0,
+                max_concurrent=3,
+                daily_new_entry_halt_usd=10.0,
+                max_slippage_bps=35.0,
+                valid_days=30,
+                hmac_secret=TEST_HMAC,
+            )
 
         env5 = sign_envelope(
             account_id="226708813",
