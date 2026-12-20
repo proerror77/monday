@@ -4171,11 +4171,8 @@ mod tests {
         // `native_cb_active == true` (matching `core.is_cb_active(now_ms)`).
         let mut persisted_cb = strat.core().persisted_state();
         persisted_cb.cb_blocked_until_ms = base_open_ms + 300_000;
-        let tmp_state = std::env::temp_dir().join(format!(
-            "gbdt_wick_hawkes_cb_state_{}.json",
-            std::process::id()
-        ));
-        let _ = std::fs::remove_file(&tmp_state);
+        let dir = tempfile::tempdir().expect("tempdir");
+        let tmp_state = dir.path().join("hawkes_cb_state.json");
         persisted_cb
             .save_atomic(&tmp_state)
             .expect("persist cb state");
@@ -4195,12 +4192,11 @@ mod tests {
             ensemble: test_ensemble(2.0),
             target_venue: VenueId::BYBIT_LINEAR,
             clock_interval_micros: DEFAULT_CLOCK_INTERVAL_MICROS,
-            state_path: Some(tmp_state.clone()),
+            state_path: Some(tmp_state),
             init_timestamp_ms: base_open_ms,
             micro_toxicity: None,
         })
         .expect("cb strategy");
-        let _ = std::fs::remove_file(&tmp_state);
         assert!(strat_cb
             .on_market_event_with_context(&liq_ev, &ledger.context())
             .is_empty());
