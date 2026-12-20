@@ -181,4 +181,12 @@ if [[ -e "${NR_VICTIM}/90-monday-deep-wick-live-small.conf" ]]; then
   exit 1
 fi
 
+# 13. stage supports stepped scaling profiles deep_wick_180_3x and deep_wick_180_5x
+out_stage3x=$("$HOSTCTL" --test-root "$ROOT1" stage --profile deep_wick_180_3x "$TAR" "$TAR_SHA" "$COMMIT_SHA")
+echo "$out_stage3x" | grep -q '"profile": "deep_wick_180_3x"'
+grep -q -- '--profile deep_wick_180_3x --state-dir /var/lib/monday-deep-wick-live-small/deep_wick_180_3x' "${ROOT1}/etc/systemd/system/deep-wick-live-small.service"
+out_stage5x=$("$HOSTCTL" --test-root "$ROOT1" stage --profile deep_wick_180_5x "$TAR" "$TAR_SHA" "$COMMIT_SHA")
+echo "$out_stage5x" | grep -q '"profile": "deep_wick_180_5x"'
+grep -q -- '--profile deep_wick_180_5x --state-dir /var/lib/monday-deep-wick-live-small/deep_wick_180_5x' "${ROOT1}/etc/systemd/system/deep-wick-live-small.service"
+
 echo "PASS: all deep-wick-hostctl contract tests passed"
