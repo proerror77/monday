@@ -315,6 +315,10 @@ jobs:
             [[ ",${{ needs.scope.outputs.loop_packages }}," == *",$package,"* ]] || clippy_args+=(-p "$package")
           done
           if (( ${#clippy_args[@]} )); then "$GITHUB_WORKSPACE/rust_hft/scripts/cargo-scoped.sh" clippy "${clippy_args[@]}" --all-targets --locked --no-deps -- -D warnings; fi
+          if [[ ",$package_list," == *",hft-deep-wick-live,"* ]]; then
+            "$GITHUB_WORKSPACE/rust_hft/scripts/cargo-scoped.sh" build -p hft-deep-wick-live --bin monday-deep-wick-live --locked
+            bash "$GITHUB_WORKSPACE/deployment/aliyun/test-deep-wick-hostctl.sh"
+          fi
 
       - name: Verify signed runtime handoff
         id: handoff
@@ -797,8 +801,6 @@ jobs:
           PYTHONDONTWRITEBYTECODE=1 python3 -m compileall -q python/
           PYTHONDONTWRITEBYTECODE=1 python3 -m unittest discover -s python/xs_multi_alpha/tests -v
           bash deployment/aliyun/test-xs-multi-alpha-hostctl.sh
-          PYTHONDONTWRITEBYTECODE=1 python3 -m unittest discover -s python/deep_wick_live/tests -v
-          bash deployment/aliyun/test-deep-wick-hostctl.sh
 
   ci-gate:
     name: Monorepo CI gate

@@ -3,8 +3,8 @@
 #
 # Invariants:
 #   - `stage` accepts `--profile <deep_wick_180_micro|deep_wick_200_micro|deep_wick_180_3x|deep_wick_180_3x_lev|deep_wick_180_5x>` (default `deep_wick_180_micro`),
-#     verifies service is stopped AND disabled BEFORE any filesystem mutation, runs the full Python
-#     unit test suite inside the extracted tarball, renders the service unit, and NEVER enables live trading.
+#     verifies service is stopped AND disabled BEFORE any filesystem mutation, validates the staged native Rust
+#     `bin/monday-deep-wick-live` binary via `verify-spec`, renders the service unit, and NEVER enables live trading.
 #   - `preflight` resolves staged profile from RELEASE_INFO.json, verifies installed systemd service matches
 #     that profile, enforces strict ownership/permissions (root:root 0400 secrets.env, root:mondaydw 0440/0640
 #     envelope.json, 0750 etc_dir), parses secrets.env in Python without shell eval, and runs read-only
@@ -215,8 +215,8 @@ verify_installed_service_matches_profile() {
 run_with_validated_secrets() {
   local subcmd=$1
   shift
-  PYTHONDONTWRITEBYTECODE=1 PYTHONPATH="${APP_DIR}" python3 - \
-    "$ETC_DIR" "$SECRETS_FILE" "$ENVELOPE_FILE" "$STATE_DIR" "${TEST_ROOT:-}" "$SERVICE_PROFILE" "$SERVICE_USER" "$subcmd" "$@" <<'PY'
+  PYTHONDONTWRITEBYTECODE=1 python3 - \
+    "$APP_DIR" "$ETC_DIR" "$SECRETS_FILE" "$ENVELOPE_FILE" "$STATE_DIR" "${TEST_ROOT:-}" "$SERVICE_PROFILE" "$SERVICE_USER" "$subcmd" "$@" <<'PY'
 import grp
 import json
 import os
@@ -225,8 +225,8 @@ import stat
 import subprocess
 import sys
 
-etc_dir, secrets_file, envelope_file, state_dir, test_root, svc_profile, svc_user, subcmd = sys.argv[1:9]
-extra_args = sys.argv[9:]
+app_dir, etc_dir, secrets_file, envelope_file, state_dir, test_root, svc_profile, svc_user, subcmd = sys.argv[1:10]
+extra_args = sys.argv[10:]
 in_prod = (test_root == "")
 
 def fail(msg: str) -> None:
@@ -303,14 +303,13 @@ if missing:
 
 env = {
     "PATH": os.environ.get("PATH", "/usr/bin:/bin"),
-    "PYTHONDONTWRITEBYTECODE": "1",
-    "PYTHONPATH": os.environ["PYTHONPATH"],
     **parsed,
 }
+bin_path = os.path.join(app_dir, "bin", "monday-deep-wick-live")
+if os.path.islink(bin_path) or not os.path.isfile(bin_path):
+    fail(f"missing or unsafe runtime binary: {bin_path}")
 cmd = [
-    sys.executable,
-    "-m",
-    "python.deep_wick_live.runner",
+    bin_path,
     subcmd,
     "--profile",
     svc_profile,
@@ -442,16 +441,22 @@ os.unlink(copy_path)
 print(digest)
 PY
 )
-  if [[ ! -f "$TMP_STAGE/python/deep_wick_live/runner.py" || ! -f "$TMP_STAGE/python/deep_wick_live/envelope.py" ]]; then
-    echo "ERROR: archive missing required python/deep_wick_live runtime files" >&2
+  if [[ -L "$TMP_STAGE/bin/monday-deep-wick-live" || ! -f "$TMP_STAGE/bin/monday-deep-wick-live" ]]; then
+    echo "ERROR: archive missing required regular binary bin/monday-deep-wick-live" >&2
     exit 2
   fi
+  chmod 0750 "$TMP_STAGE/bin/monday-deep-wick-live"
 
-  # Verify full Python unit test suite BEFORE promoting into APP_DIR.
-  (cd "$TMP_STAGE" && PYTHONDONTWRITEBYTECODE=1 python3 -m unittest discover -s python/deep_wick_live/tests >&2)
+  local binary_sha
+  binary_sha=$(sha256_file "$TMP_STAGE/bin/monday-deep-wick-live")
 
+  # Verify the native Rust binary executes cleanly and matches the requested profile BEFORE promoting.
   local spec_sha
-  spec_sha=$(cd "$TMP_STAGE" && PYTHONDONTWRITEBYTECODE=1 python3 -m python.deep_wick_live.runner verify-spec --profile "$SERVICE_PROFILE" | python3 -c 'import json,sys; print(json.load(sys.stdin)["spec_sha256"])')
+  spec_sha=$("$TMP_STAGE/bin/monday-deep-wick-live" verify-spec --profile "$SERVICE_PROFILE" | python3 -c 'import json,sys; print(json.load(sys.stdin)["spec_sha256"])')
+  if [[ ! $spec_sha =~ ^[a-f0-9]{64}$ ]]; then
+    echo "ERROR: monday-deep-wick-live verify-spec returned invalid spec_sha256: $spec_sha" >&2
+    exit 2
+  fi
 
   assert_service_stopped_and_disabled
 
@@ -534,25 +539,28 @@ except OSError as exc:
     raise SystemExit(2)
 PY
 
-  for chk_path in "${APP_DIR}/python" "${APP_DIR}/RELEASE_INFO.json"; do
+  for chk_path in "${APP_DIR}/bin" "${APP_DIR}/python" "${APP_DIR}/RELEASE_INFO.json"; do
     if [[ -L $chk_path ]]; then
       echo "ERROR: refusing to operate on symlink path: $chk_path" >&2
       exit 2
     fi
   done
 
-  rm -rf "${APP_DIR}/python"
-  cp -R "$TMP_STAGE/python" "${APP_DIR}/python"
+  rm -rf "${APP_DIR}/python" "${APP_DIR}/bin"
+  mkdir -p "${APP_DIR}/bin"
+  install -m 0750 "$TMP_STAGE/bin/monday-deep-wick-live" "${APP_DIR}/bin/monday-deep-wick-live"
 
   local staged_at
   staged_at=$(date -u +%Y-%m-%dT%H:%M:%SZ)
   cat > "${APP_DIR}/RELEASE_INFO.json" <<EOF
 {
+  "binary_sha256": "${binary_sha}",
   "code_archive_sha256": "${actual_sha}",
   "git_commit": "${git_commit}",
   "mode": "live_small",
   "profile": "${SERVICE_PROFILE}",
   "repo": "proerror77/monday",
+  "runtime": "rust",
   "spec_sha256": "${spec_sha}",
   "staged_at_utc": "${staged_at}"
 }
@@ -677,7 +685,8 @@ def harden_tree(dfd: int) -> None:
             ffd = os.open(entry.name, os.O_RDONLY | O_NOFOLLOW, dir_fd=dfd)
             try:
                 os.fchown(ffd, 0, svc_gid)
-                os.fchmod(ffd, 0o640)
+                mode = 0o750 if entry.name == "monday-deep-wick-live" else 0o640
+                os.fchmod(ffd, mode)
             finally:
                 os.close(ffd)
 
@@ -700,6 +709,8 @@ PY
   "state_dir": "${STATE_DIR}",
   "profile": "${SERVICE_PROFILE}",
   "git_commit": "${git_commit}",
+  "runtime": "rust",
+  "binary_sha256": "${binary_sha}",
   "code_archive_sha256": "${actual_sha}",
   "spec_sha256": "${spec_sha}",
   "live_service_enabled": false,
@@ -717,8 +728,8 @@ cmd_preflight() {
       *) echo "ERROR: unknown preflight option: $1" >&2; exit 2 ;;
     esac
   done
-  if [[ ! -f "${APP_DIR}/python/deep_wick_live/runner.py" ]]; then
-    echo "ERROR: deep_wick_live not staged at ${APP_DIR}; run stage first" >&2
+  if [[ -L "${APP_DIR}/bin/monday-deep-wick-live" || ! -x "${APP_DIR}/bin/monday-deep-wick-live" ]]; then
+    echo "ERROR: monday-deep-wick-live binary not staged at ${APP_DIR}/bin/monday-deep-wick-live; run stage first" >&2
     exit 2
   fi
   resolve_staged_profile

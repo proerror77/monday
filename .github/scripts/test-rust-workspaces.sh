@@ -248,6 +248,15 @@ cargo tree --manifest-path "$manifest" -p hft-mev-searcher \
 if grep -E '^(alloy-(provider|consensus|contract|network|rpc-client) |hft-(live|engine|runtime|execution|foundry-seam|execution-adapter-[a-z-]+) |clickhouse |redis |duckdb |libduckdb-sys |sqlx-|prometheus |parquet |arrow-[a-z0-9-]+ )' "$work/mev-searcher.tree"; then
   echo 'hft-mev-searcher imports forbidden live, execution, foundry-seam, alloy-provider, or DB crates' >&2; exit 1
 fi
+# Standalone Rust Deep Wick LiveSmall runtime must remain leaf-only and exclude foundry-seam, DB, and research stacks.
+if jq -e '.packages[] | select(.dependencies[]?.name == "hft-deep-wick-live")' "$work/metadata.json" >/dev/null; then
+  echo 'hft-deep-wick-live must remain strictly leaf-only with zero workspace dependents' >&2; exit 1
+fi
+cargo tree --manifest-path "$manifest" -p hft-deep-wick-live \
+  --locked --edges normal --prefix none >"$work/deep-wick-live.tree"
+if grep -E '^(hft-(foundry-seam|live|collector|research-[a-z-]+) |alpha-(domain|engine|harness|store|onnx-evaluator) |burn(-[a-z-]+)? |clickhouse |redis |duckdb |libduckdb-sys |sqlx-|prometheus |parquet |arrow-[a-z0-9-]+ )' "$work/deep-wick-live.tree"; then
+  echo 'hft-deep-wick-live imports forbidden foundry-seam, DB, parquet, or research crates' >&2; exit 1
+fi
 # Live edge acquisition must not compile the order-loop engine, execution adapters, or retired depth/research crates.
 if jq -e '.packages[] | select(.name == "hft-collector") | .dependencies[]? | select(.name == "hft-binance-depth" or .name == "hft-research-manifest" or .name == "hft-cex-research-input" or .name == "hft-data")' "$work/metadata.json" >/dev/null; then
   echo 'hft-collector must not declare direct dependencies on hft-binance-depth, hft-research-manifest, hft-cex-research-input, or hft-data' >&2; exit 1
