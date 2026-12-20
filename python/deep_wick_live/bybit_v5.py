@@ -20,6 +20,8 @@ from .strategy import Bar1m, InstrumentMeta, format_quantized, quantize_down, qu
 ALLOWED_BYBIT_REST_HOSTS = frozenset({"api.bybit.com"})
 ALLOWED_BYBIT_WS_HOSTS = frozenset({"stream.bybit.com"})
 BYBIT_PUBLIC_LINEAR_WS_URL = "wss://stream.bybit.com/v5/public/linear"
+DEFAULT_RECV_WINDOW_MS = 10_000
+BYBIT_RET_TIMESTAMP_ERR = 10002
 ENTRY_LINK_PREFIX = "dw-ent-"
 TP_LINK_PREFIX = "dw-tp-"
 EXIT_LINK_PREFIX = "dw-ex-"
@@ -178,7 +180,7 @@ class BybitV5PrivateClient:
         spec: DeepWickSpec,
         confirm_live_small: bool,
         base_url: str = "https://api.bybit.com",
-        recv_window_ms: int = 5000,
+        recv_window_ms: int = DEFAULT_RECV_WINDOW_MS,
         timeout: float = 15.0,
     ) -> None:
         self._base_url = _validate_rest_url(base_url)
@@ -198,19 +200,9 @@ class BybitV5PrivateClient:
         self._verified_account_id: Optional[str] = None
 
     def _signed_request(self, method: str, path: str, body_or_query: str) -> dict:
-        ts_ms = str(int(datetime.datetime.now(tz=datetime.timezone.utc).timestamp() * 1000))
-        payload = f"{ts_ms}{self._api_key}{self.recv_window_ms}{body_or_query}"
-        sig = hmac.new(
-            self._api_secret.encode("utf-8"), payload.encode("utf-8"), hashlib.sha256
-        ).hexdigest()
-        headers = {
-            "X-BAPI-API-KEY": self._api_key,
-            "X-BAPI-SIGN": sig,
-            "X-BAPI-TIMESTAMP": ts_ms,
-            "X-BAPI-RECV-WINDOW": str(self.recv_window_ms),
-            "Content-Type": "application/json",
-            "User-Agent": "monday-deep-wick-live/1.0",
-        }
+        # Retry strictly on explicit Bybit V5 retCode=10002 (auth-layer timestamp/recv_window reject before
+        # order routing) with freshly recomputed signature; NEVER retry on network/timeout/non-10002 errors.
+        max_10002_retries = 2 if method == "GET" else 1
         url = f"{self._base_url}{path}"
         if method == "GET" and body_or_query:
             url = f"{url}?{body_or_query}"
@@ -218,13 +210,31 @@ class BybitV5PrivateClient:
         else:
             data = body_or_query.encode("utf-8") if body_or_query else b""
 
-        req = urllib.request.Request(url, data=data, headers=headers, method=method)
-        with _HTTPS_OPENER.open(req, timeout=self.timeout) as resp:
-            raw = resp.read().decode("utf-8")
-            out = json.loads(raw)
-        if out.get("retCode") != 0:
-            raise RuntimeError(f"Bybit V5 private error {out.get('retCode')}: {out.get('retMsg')}")
-        return out
+        for attempt in range(max_10002_retries + 1):
+            ts_ms = str(int(datetime.datetime.now(tz=datetime.timezone.utc).timestamp() * 1000))
+            payload = f"{ts_ms}{self._api_key}{self.recv_window_ms}{body_or_query}"
+            sig = hmac.new(
+                self._api_secret.encode("utf-8"), payload.encode("utf-8"), hashlib.sha256
+            ).hexdigest()
+            headers = {
+                "X-BAPI-API-KEY": self._api_key,
+                "X-BAPI-SIGN": sig,
+                "X-BAPI-TIMESTAMP": ts_ms,
+                "X-BAPI-RECV-WINDOW": str(self.recv_window_ms),
+                "Content-Type": "application/json",
+                "User-Agent": "monday-deep-wick-live/1.0",
+            }
+            req = urllib.request.Request(url, data=data, headers=headers, method=method)
+            with _HTTPS_OPENER.open(req, timeout=self.timeout) as resp:
+                raw = resp.read().decode("utf-8")
+                out = json.loads(raw)
+            ret_code = out.get("retCode")
+            if ret_code == 0:
+                return out
+            if ret_code == BYBIT_RET_TIMESTAMP_ERR and attempt < max_10002_retries:
+                continue
+            raise RuntimeError(f"Bybit V5 private error {ret_code}: {out.get('retMsg')}")
+        raise RuntimeError("Bybit V5 private request exhausted retries")
 
     def _require_envelope_valid(
         self,

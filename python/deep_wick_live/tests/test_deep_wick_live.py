@@ -8,10 +8,13 @@ import json
 import os
 import tempfile
 import unittest
+from unittest import mock
 from pathlib import Path
 from typing import Dict, List, Optional, Tuple
 
+import python.deep_wick_live.bybit_v5 as bybit_v5_mod
 from python.deep_wick_live.bybit_v5 import (
+    DEFAULT_RECV_WINDOW_MS,
     ENTRY_LINK_PREFIX,
     TP_LINK_PREFIX,
     BybitV5PrivateClient,
@@ -694,6 +697,149 @@ class TestReconciliationAndExecution(unittest.TestCase):
                     os.environ.pop(k, None)
                 else:
                     os.environ[k] = v
+
+    def test_private_client_retries_10002_with_fresh_signature_and_no_retry_on_other_errors(self):
+        env = sign_envelope(
+            account_id="226708813",
+            profile=StrategyProfile.DEEP_WICK_180_MICRO,
+            max_nav_usd=200.0,
+            max_order_usd=55.0,
+            max_concurrent=3,
+            daily_new_entry_halt_usd=5.0,
+            max_slippage_bps=35.0,
+            valid_days=30,
+            hmac_secret=TEST_HMAC,
+        )
+        spec = spec_for_profile(StrategyProfile.DEEP_WICK_180_MICRO)
+        old_env = {k: os.environ.get(k) for k in ("BYBIT_API_KEY", "BYBIT_API_SECRET", "MONDAY_ENVELOPE_HMAC_KEY")}
+        os.environ["BYBIT_API_KEY"] = "test-key"
+        os.environ["BYBIT_API_SECRET"] = "test-secret"
+        os.environ["MONDAY_ENVELOPE_HMAC_KEY"] = TEST_HMAC
+        try:
+            client = BybitV5PrivateClient(
+                envelope=env,
+                profile=StrategyProfile.DEEP_WICK_180_MICRO,
+                spec=spec,
+                confirm_live_small=True,
+            )
+            self.assertEqual(client.recv_window_ms, DEFAULT_RECV_WINDOW_MS)
+            self.assertEqual(client.recv_window_ms, 10_000)
+
+            class _FakeResp:
+                def __init__(self, payload: dict) -> None:
+                    self._body = json.dumps(payload).encode("utf-8")
+
+                def read(self) -> bytes:
+                    return self._body
+
+                def __enter__(self):
+                    return self
+
+                def __exit__(self, *args):
+                    return False
+
+            # 1. GET retries up to 2x on explicit retCode=10002 with fresh recv_window=10000 headers
+            seen_reqs: List[dict] = []
+            seq = [
+                {"retCode": 10002, "retMsg": "timestamp skew 1"},
+                {"retCode": 10002, "retMsg": "timestamp skew 2"},
+                {"retCode": 0, "result": {"ok": True}},
+            ]
+
+            def fake_open(req, timeout=15.0):
+                seen_reqs.append(dict(req.header_items()))
+                return _FakeResp(seq.pop(0))
+
+            with mock.patch.object(bybit_v5_mod._HTTPS_OPENER, "open", side_effect=fake_open):
+                out = client._signed_request("GET", "/v5/account/wallet-balance", "accountType=UNIFIED")
+            self.assertEqual(out["result"]["ok"], True)
+            self.assertEqual(len(seen_reqs), 3)
+            self.assertEqual(seen_reqs[-1]["X-bapi-recv-window"], "10000")
+
+            # 2. POST retries at most 1x on retCode=10002, then raises on repeated 10002
+            post_calls = 0
+
+            def always_10002(req, timeout=15.0):
+                nonlocal post_calls
+                post_calls += 1
+                return _FakeResp({"retCode": 10002, "retMsg": "timestamp skew"})
+
+            with mock.patch.object(bybit_v5_mod._HTTPS_OPENER, "open", side_effect=always_10002):
+                with self.assertRaisesRegex(RuntimeError, "10002"):
+                    client._signed_request("POST", "/v5/order/create", '{"symbol":"SOLUSDT"}')
+            self.assertEqual(post_calls, 2)
+
+            # 3. Non-10002 error (e.g. 110007) or OSError MUST NEVER retry!
+            non_10002_calls = 0
+
+            def fail_110007(req, timeout=15.0):
+                nonlocal non_10002_calls
+                non_10002_calls += 1
+                return _FakeResp({"retCode": 110007, "retMsg": "ab not enough"})
+
+            with mock.patch.object(bybit_v5_mod._HTTPS_OPENER, "open", side_effect=fail_110007):
+                with self.assertRaisesRegex(RuntimeError, "110007"):
+                    client._signed_request("POST", "/v5/order/create", '{"symbol":"SOLUSDT"}')
+            self.assertEqual(non_10002_calls, 1)
+
+            net_calls = 0
+
+            def fail_net(req, timeout=15.0):
+                nonlocal net_calls
+                net_calls += 1
+                raise OSError("connection reset")
+
+            with mock.patch.object(bybit_v5_mod._HTTPS_OPENER, "open", side_effect=fail_net):
+                with self.assertRaises(OSError):
+                    client._signed_request("POST", "/v5/order/create", '{"symbol":"SOLUSDT"}')
+            self.assertEqual(net_calls, 1)
+        finally:
+            for k, v in old_env.items():
+                if v is None:
+                    os.environ.pop(k, None)
+                else:
+                    os.environ[k] = v
+
+    def test_stepped_3x_and_5x_profiles_preserve_micro_sha_and_enforce_min_nav(self):
+        # Existing 1x micro spec SHA MUST remain unchanged so live signed envelopes stay valid!
+        self.assertEqual(
+            spec_sha256(StrategyProfile.DEEP_WICK_180_MICRO),
+            "c9d50bdaaa963269ef9c981665a0e9352d71b16d6f36cc49c37e7c0fc158b0b9",
+        )
+        s3 = spec_for_profile(StrategyProfile.DEEP_WICK_180_3X)
+        s5 = spec_for_profile(StrategyProfile.DEEP_WICK_180_5X)
+        self.assertEqual((s3.clip_usd, s3.max_order_usd_cap, s3.daily_new_entry_halt_usd, s3.min_nav_usd), (135.0, 165.0, 15.0, 200.0))
+        self.assertEqual((s5.clip_usd, s5.max_order_usd_cap, s5.daily_new_entry_halt_usd, s5.min_nav_usd), (225.0, 275.0, 25.0, 350.0))
+        self.assertNotEqual(spec_sha256(StrategyProfile.DEEP_WICK_180_3X), spec_sha256(StrategyProfile.DEEP_WICK_180_5X))
+
+        env5 = sign_envelope(
+            account_id="226708813",
+            profile=StrategyProfile.DEEP_WICK_180_5X,
+            max_nav_usd=1000.0,
+            max_order_usd=275.0,
+            max_concurrent=3,
+            daily_new_entry_halt_usd=25.0,
+            max_slippage_bps=35.0,
+            valid_days=30,
+            hmac_secret=TEST_HMAC,
+        )
+        # Cannot activate 5x on a $99.41 balance (< min_nav_usd $350)!
+        with self.assertRaises(EnvelopeError):
+            verify_envelope(
+                env5,
+                expected_profile=StrategyProfile.DEEP_WICK_180_5X,
+                hmac_secret=TEST_HMAC,
+                authenticated_account_id="226708813",
+                nav_usd=99.41,
+            )
+        # Passes cleanly once funded to $500!
+        verify_envelope(
+            env5,
+            expected_profile=StrategyProfile.DEEP_WICK_180_5X,
+            hmac_secret=TEST_HMAC,
+            authenticated_account_id="226708813",
+            nav_usd=500.0,
+        )
 
     def test_stale_ticker_refreshes_from_rest_and_mark_px_triggers_sl(self):
         with tempfile.TemporaryDirectory() as td:
