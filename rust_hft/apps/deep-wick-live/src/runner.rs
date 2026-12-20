@@ -14,7 +14,9 @@ use crate::envelope::{load_envelope, parse_iso_utc, LiveSmallEnvelope};
 use crate::spec::{
     spec_for_profile, spec_sha256, DeepWickSpec, ExecutionMode, StrategyProfile, SPEC_VERSION,
 };
-use crate::storage::{acquire_state_lock, append_jsonl, atomic_write_json, safe_read_text};
+use crate::storage::{
+    acquire_state_lock, append_jsonl, atomic_write_json, safe_read_text, verify_jsonl_writable,
+};
 use crate::strategy::{
     account_exit_order_fill_on_pos, quantize_down, quantize_up, slice_qty_for_order_cap,
     ArmedEntryOrder, Bar1m, DeepWickEngine, EntryEvalOptions, ExitFillAccountParams,
@@ -77,14 +79,22 @@ pub fn load_or_init_state(
     ))
 }
 
-pub fn build_status_payload(
-    engine: &DeepWickEngine,
-    spec: &DeepWickSpec,
+struct StatusContext<'a> {
     now_ms: i64,
     cb_active: bool,
-    cb_reason: Option<&str>,
-    cb_metrics: &BTreeMap<String, f64>,
+    cb_reason: Option<&'a str>,
+    cb_metrics: &'a BTreeMap<String, f64>,
+    ledger_healthy: bool,
+    ledger_last_error: Option<&'a str>,
+    reconcile_healthy: bool,
+}
+
+fn build_status_payload(
+    engine: &DeepWickEngine,
+    spec: &DeepWickSpec,
+    ctx: &StatusContext<'_>,
 ) -> DwResult<Value> {
+    let now_ms = ctx.now_ms;
     let st = &engine.state;
     let day_pnl = if st.day_start_equity_usd > 0.0 {
         st.equity_usd - st.day_start_equity_usd
@@ -145,9 +155,9 @@ pub fn build_status_payload(
         "armed_entries": armed_entries,
         "armed_entries_count": st.armed_entries.len(),
         "available_balance_usd": round_n(st.available_balance_usd, 4),
-        "cb_active": cb_active,
-        "cb_metrics": cb_metrics,
-        "cb_reason": cb_reason,
+        "cb_active": ctx.cb_active,
+        "cb_metrics": ctx.cb_metrics,
+        "cb_reason": ctx.cb_reason,
         "cumulative_realized_pnl_usd": round_n(st.cumulative_realized_pnl_usd, 4),
         "cumulative_volume_usd": round_n(st.cumulative_volume_usd, 2),
         "day_halt_reason": st.day_halt_reason,
@@ -158,12 +168,15 @@ pub fn build_status_payload(
         "emergency_pause_reason": st.emergency_pause_reason,
         "emergency_paused": st.emergency_paused,
         "equity_usd": round_n(st.equity_usd, 4),
+        "ledger_healthy": ctx.ledger_healthy,
+        "ledger_last_error": ctx.ledger_last_error,
         "mode": st.mode,
         "open_notional_usd": round_n(open_notional, 2),
         "open_positions": Value::Object(open_pos_summary),
         "open_positions_count": st.open_positions.len(),
         "peak_equity_usd": round_n(st.peak_equity_usd, 4),
         "profile": spec.profile,
+        "reconcile_healthy": ctx.reconcile_healthy,
         "schema": SPEC_VERSION,
         "sl_hits": st.sl_hits,
         "spec_sha256": sha,
@@ -187,14 +200,11 @@ fn persist_all(
     state_dir: &Path,
     engine: &DeepWickEngine,
     spec: &DeepWickSpec,
-    now_ms: i64,
-    cb_active: bool,
-    cb_reason: Option<&str>,
-    cb_metrics: &BTreeMap<String, f64>,
+    ctx: &StatusContext<'_>,
 ) -> DwResult<Value> {
     let rounded = engine.state.rounded_for_persistence();
     atomic_write_json(&state_dir.join("state.json"), &rounded, 0o600)?;
-    let status = build_status_payload(engine, spec, now_ms, cb_active, cb_reason, cb_metrics)?;
+    let status = build_status_payload(engine, spec, ctx)?;
     atomic_write_json(&state_dir.join("status.json"), &status, 0o644)?;
     Ok(status)
 }
@@ -252,6 +262,8 @@ pub struct DeepWickRunner {
     clock: Arc<dyn Clock>,
     order_lock: Mutex<()>,
     core: Mutex<RunnerCore>,
+    ledger_healthy: AtomicBool,
+    ledger_last_error: std::sync::Mutex<Option<String>>,
     stop_flag: AtomicBool,
     stop_notify: Notify,
 }
@@ -297,9 +309,22 @@ impl DeepWickRunner {
                 last_backfill_attempt_ms: 0,
                 backfill_running: false,
             }),
+            ledger_healthy: AtomicBool::new(true),
+            ledger_last_error: std::sync::Mutex::new(None),
             stop_flag: AtomicBool::new(false),
             stop_notify: Notify::new(),
         })
+    }
+
+    pub fn is_ledger_healthy(&self) -> bool {
+        self.ledger_healthy.load(Ordering::SeqCst)
+    }
+
+    pub fn ledger_last_error(&self) -> Option<String> {
+        self.ledger_last_error
+            .lock()
+            .ok()
+            .and_then(|g| g.clone())
     }
 
     pub fn request_stop(&self) {
@@ -356,13 +381,81 @@ impl DeepWickRunner {
         )
     }
 
-    fn log_ledger(&self, record: &Value) {
-        let _ = append_jsonl(&self.ledger_path, record);
+    fn record_ledger_fault(&self, err: &DeepWickError, record: Option<&Value>, now_ms: i64) {
+        let msg = truncate_str(&err.to_string(), 300);
+        self.ledger_healthy.store(false, Ordering::SeqCst);
+        if let Ok(mut guard) = self.ledger_last_error.lock() {
+            *guard = Some(msg.clone());
+        }
+        eprintln!(
+            "{}",
+            json!({
+                "error": msg,
+                "event": "ledger_write_failed",
+                "failed_record": record,
+                "ledger_path": self.ledger_path.display().to_string(),
+                "timestamp_utc": utc_iso_str(now_ms),
+            })
+        );
+    }
+
+    fn log_ledger(&self, record: &Value) -> DwResult<()> {
+        match append_jsonl(&self.ledger_path, record) {
+            Ok(()) => Ok(()),
+            Err(err) => {
+                self.record_ledger_fault(&err, Some(record), self.clock.now_ms());
+                Err(err)
+            }
+        }
+    }
+
+    fn log_ledger_best_effort(&self, record: &Value) -> bool {
+        self.log_ledger(record).is_ok()
+    }
+
+    fn check_ledger_writable(&self, now_ms: i64) -> DwResult<()> {
+        if !self.ledger_healthy.load(Ordering::SeqCst) {
+            return Err(DeepWickError::Storage(
+                self.ledger_last_error()
+                    .unwrap_or_else(|| "ledger write previously failed".to_string()),
+            ));
+        }
+        match verify_jsonl_writable(&self.ledger_path) {
+            Ok(()) => Ok(()),
+            Err(err) => {
+                self.record_ledger_fault(&err, None, now_ms);
+                Err(err)
+            }
+        }
+    }
+
+    fn persist_core_all(&self, core: &RunnerCore, now_ms: i64) -> DwResult<Value> {
+        let ledger_healthy = self.ledger_healthy.load(Ordering::SeqCst);
+        let ledger_err = self.ledger_last_error();
+        let ctx = StatusContext {
+            now_ms,
+            cb_active: core.cb_active,
+            cb_reason: core.cb_reason.as_deref(),
+            cb_metrics: &core.cb_metrics,
+            ledger_healthy,
+            ledger_last_error: ledger_err.as_deref(),
+            reconcile_healthy: core.reconcile_healthy && ledger_healthy,
+        };
+        persist_all(&self.state_dir, &core.engine, &self.spec, &ctx)
     }
 
     fn persist_state_only(&self, state: &RuntimeState) {
         let rounded = state.rounded_for_persistence();
-        let _ = atomic_write_json(&self.state_dir.join("state.json"), &rounded, 0o600);
+        if let Err(err) = atomic_write_json(&self.state_dir.join("state.json"), &rounded, 0o600) {
+            eprintln!(
+                "{}",
+                json!({
+                    "error": truncate_str(&err.to_string(), 300),
+                    "event": "state_write_failed",
+                    "timestamp_utc": utc_iso_str(self.clock.now_ms()),
+                })
+            );
+        }
     }
 
     pub async fn warmup(&self) -> DwResult<Value> {
@@ -444,6 +537,8 @@ impl DeepWickRunner {
         core.cb_reason = cb.reason.clone();
         core.cb_metrics = cb.metrics.clone();
 
+        self.check_ledger_writable(now_ms)?;
+
         if self.mode == ExecutionMode::LiveSmall {
             core.engine.check_day_rollover_and_equity_halts(
                 eq,
@@ -460,7 +555,7 @@ impl DeepWickRunner {
                 "equity_usd": round_n(eq, 4),
                 "event": "startup_warmup_ok",
                 "timestamp_utc": utc_iso_str(now_ms),
-            }));
+            }))?;
         } else {
             if core.engine.state.shadow_cash_balance_usd <= 0.0 {
                 core.engine.state.shadow_cash_balance_usd = if core.engine.state.equity_usd > 0.0 {
@@ -480,16 +575,8 @@ impl DeepWickRunner {
             core.shadow_last_mtm_eq = core.engine.state.equity_usd;
         }
         core.engine.state.last_reconcile_ms = now_ms;
-        core.reconcile_healthy = true;
-        persist_all(
-            &self.state_dir,
-            &core.engine,
-            &self.spec,
-            now_ms,
-            core.cb_active,
-            core.cb_reason.as_deref(),
-            &core.cb_metrics,
-        )
+        core.reconcile_healthy = self.ledger_healthy.load(Ordering::SeqCst);
+        self.persist_core_all(&core, now_ms)
     }
 
     pub async fn backfill_klines(
@@ -508,32 +595,53 @@ impl DeepWickRunner {
         if targets.is_empty() {
             return Ok(0);
         }
-        let mut fetched = Vec::with_capacity(targets.len());
+        let mut total_added = 0_usize;
+        let mut failed_symbols = Vec::new();
+        let mut first_err: Option<DeepWickError> = None;
+
         for sym in &targets {
-            let bars = self
+            match self
                 .public_client
                 .fetch_closed_1m_klines(sym, ts_now, 90)
-                .await?;
-            fetched.push((sym.clone(), bars));
+                .await
+            {
+                Ok(bars) => {
+                    let mut core = self.core.lock().await;
+                    total_added += core.engine.merge_backfilled_bars(sym, &bars);
+                }
+                Err(err) => {
+                    failed_symbols.push(sym.clone());
+                    if first_err.is_none() {
+                        first_err = Some(err);
+                    }
+                }
+            }
         }
 
-        let mut core = self.core.lock().await;
-        let mut total_added = 0_usize;
-        for (sym, bars) in fetched {
-            total_added += core.engine.merge_backfilled_bars(&sym, &bars);
-        }
-        let cb = core.engine.evaluate_systemic_cb(ts_now);
-        core.cb_active = cb.active;
-        core.cb_reason = cb.reason.clone();
-        core.cb_metrics = cb.metrics.clone();
-        self.log_ledger(&json!({
+        let (cb_active, cb_reason) = {
+            let mut core = self.core.lock().await;
+            let cb = core.engine.evaluate_systemic_cb(ts_now);
+            core.cb_active = cb.active;
+            core.cb_reason = cb.reason.clone();
+            core.cb_metrics = cb.metrics.clone();
+            (cb.active, cb.reason)
+        };
+        if !self.log_ledger_best_effort(&json!({
             "bars_added": total_added,
-            "cb_active": cb.active,
-            "cb_reason": cb.reason,
+            "cb_active": cb_active,
+            "cb_reason": cb_reason,
             "event": "kline_backfill_completed",
+            "failed_symbols": failed_symbols,
             "symbols_count": targets.len(),
             "timestamp_utc": utc_iso_str(ts_now),
-        }));
+        })) {
+            let mut core = self.core.lock().await;
+            core.reconcile_healthy = false;
+            let _ = self.persist_core_all(&core, ts_now);
+        }
+        if let Some(err) = first_err {
+            return Err(err);
+        }
         Ok(total_added)
     }
 
@@ -550,11 +658,15 @@ impl DeepWickRunner {
             }
             if let Err(err) = this.backfill_klines(symbols, None).await {
                 let now_ms = this.clock.now_ms();
-                this.log_ledger(&json!({
+                if !this.log_ledger_best_effort(&json!({
                     "error": truncate_str(&err.to_string(), 200),
                     "event": "kline_backfill_error",
                     "timestamp_utc": utc_iso_str(now_ms),
-                }));
+                })) {
+                    let mut core = this.core.lock().await;
+                    core.reconcile_healthy = false;
+                    let _ = this.persist_core_all(&core, now_ms);
+                }
             }
             let mut core = this.core.lock().await;
             core.backfill_running = false;
@@ -647,7 +759,7 @@ impl DeepWickRunner {
             .open_positions
             .insert(sym.to_string(), pos);
         drop(core);
-        self.log_ledger(&log_rec);
+        let _ = self.log_ledger_best_effort(&log_rec);
         true
     }
 
@@ -837,7 +949,7 @@ impl DeepWickRunner {
                     core.engine.state.open_positions.remove(&sym);
                 }
 
-                self.log_ledger(&json!({
+                let _ = self.log_ledger_best_effort(&json!({
                     "entry_price": pos_copy.entry_price,
                     "est_net_usd": round_n(est_net, 4),
                     "event": "position_closed",
@@ -858,7 +970,7 @@ impl DeepWickRunner {
                 let mut core = self.core.lock().await;
                 core.reconcile_healthy = false;
                 drop(core);
-                self.log_ledger(&json!({
+                let _ = self.log_ledger_best_effort(&json!({
                     "error": truncate_str(&err.to_string(), 200),
                     "event": "symbol_reconcile_error",
                     "phase": "closed_position",
@@ -931,7 +1043,7 @@ impl DeepWickRunner {
             if let Some(cancelled) = req.log_cancelled_open_orders {
                 ev["cancelled_open_orders"] = json!(cancelled);
             }
-            self.log_ledger(&ev);
+            let _ = self.log_ledger_best_effort(&ev);
         }
         Ok(count)
     }
@@ -968,7 +1080,7 @@ impl DeepWickRunner {
                         let core = self.core.lock().await;
                         core.engine.state.emergency_paused
                     };
-                    self.log_ledger(&json!({
+                    let _ = self.log_ledger_best_effort(&json!({
                         "error": truncate_str(&wallet_exc.to_string(), 200),
                         "event": "wallet_equity_query_error",
                         "timestamp_utc": utc_iso_str(now_ms),
@@ -978,7 +1090,7 @@ impl DeepWickRunner {
             };
 
         let (env_block_entries, env_force_flatten) = self.envelope_expiry_state(now_ms);
-        let (cb_active, cb_reason, cb_metrics, ws_stale) = {
+        let (cb_active, cb_reason, _cb_metrics, ws_stale) = {
             let mut core = self.core.lock().await;
             let cb = core.engine.evaluate_systemic_cb(now_ms);
             core.cb_active = cb.active;
@@ -1104,7 +1216,7 @@ impl DeepWickRunner {
                     let mut core = self.core.lock().await;
                     core.reconcile_healthy = false;
                     drop(core);
-                    self.log_ledger(&json!({
+                    let _ = self.log_ledger_best_effort(&json!({
                         "error": truncate_str(&err.to_string(), 200),
                         "event": "symbol_reconcile_error",
                         "phase": "emergency_flatten",
@@ -1150,7 +1262,7 @@ impl DeepWickRunner {
                         let mut core = self.core.lock().await;
                         core.reconcile_healthy = false;
                         drop(core);
-                        self.log_ledger(&json!({
+                        let _ = self.log_ledger_best_effort(&json!({
                             "error": truncate_str(&err.to_string(), 200),
                             "event": "symbol_reconcile_error",
                             "phase": "emergency_poll_exit",
@@ -1167,26 +1279,23 @@ impl DeepWickRunner {
                     }
                 }
             }
+            let ledger_ok = self.check_ledger_writable(now_ms).is_ok();
             let mut core = self.core.lock().await;
-            if reconcile_clean {
+            if reconcile_clean && ledger_ok {
                 core.engine.state.last_reconcile_ms = now_ms;
                 core.reconcile_healthy = true;
+            } else if !ledger_ok {
+                core.reconcile_healthy = false;
             }
-            persist_all(
-                &self.state_dir,
-                &core.engine,
-                &self.spec,
-                now_ms,
-                cb_active,
-                cb_reason.as_deref(),
-                &cb_metrics,
-            )?;
+            self.persist_core_all(&core, now_ms)?;
             return Ok(());
         }
 
+        let ledger_ok = self.check_ledger_writable(now_ms).is_ok();
         let nav_out_of_bounds = eq < self.spec.min_nav_usd
             || self.envelope.as_ref().is_some_and(|e| eq > e.max_nav_usd);
-        if day_halted || cb_active || ws_stale || env_block_entries || nav_out_of_bounds {
+        if day_halted || cb_active || ws_stale || env_block_entries || nav_out_of_bounds || !ledger_ok
+        {
             let has_armed = {
                 let core = self.core.lock().await;
                 !core.engine.state.armed_entries.is_empty()
@@ -1269,7 +1378,7 @@ impl DeepWickRunner {
                         let mut core = self.core.lock().await;
                         core.reconcile_healthy = false;
                         drop(core);
-                        self.log_ledger(&json!({
+                        let _ = self.log_ledger_best_effort(&json!({
                             "error": truncate_str(&err.to_string(), 200),
                             "event": "symbol_reconcile_error",
                             "phase": "guard_entry",
@@ -1278,13 +1387,14 @@ impl DeepWickRunner {
                         }));
                     }
                 }
-                self.log_ledger(&json!({
+                let _ = self.log_ledger_best_effort(&json!({
                     "cancelled_count": cancelled,
                     "cb_active": cb_active,
                     "cb_reason": cb_reason,
                     "day_halted": day_halted,
                     "env_block_entries": env_block_entries,
                     "event": "entries_cancelled_guard",
+                    "ledger_healthy": ledger_ok,
                     "timestamp_utc": utc_iso_str(now_ms),
                     "ws_stale": ws_stale,
                 }));
@@ -1381,7 +1491,7 @@ impl DeepWickRunner {
                             core.engine.state.armed_entries.remove(&sym);
                         }
                         if expired {
-                            self.log_ledger(&json!({
+                            let _ = self.log_ledger_best_effort(&json!({
                                 "event": "entry_quote_expired",
                                 "limit_price": armed.limit_price,
                                 "order_id": armed.order_id,
@@ -1402,7 +1512,7 @@ impl DeepWickRunner {
                 let mut core = self.core.lock().await;
                 core.reconcile_healthy = false;
                 drop(core);
-                self.log_ledger(&json!({
+                let _ = self.log_ledger_best_effort(&json!({
                     "error": truncate_str(&err.to_string(), 200),
                     "event": "symbol_reconcile_error",
                     "phase": "armed_entry",
@@ -1420,7 +1530,7 @@ impl DeepWickRunner {
                     let mut core = self.core.lock().await;
                     core.reconcile_healthy = false;
                     drop(core);
-                    self.log_ledger(&json!({
+                    let _ = self.log_ledger_best_effort(&json!({
                         "error": truncate_str(&err.to_string(), 200),
                         "event": "symbol_reconcile_error",
                         "phase": "refresh_positions",
@@ -1493,7 +1603,7 @@ impl DeepWickRunner {
                     let mut core = self.core.lock().await;
                     core.reconcile_healthy = false;
                     drop(core);
-                    self.log_ledger(&json!({
+                    let _ = self.log_ledger_best_effort(&json!({
                         "error": truncate_str(&err.to_string(), 200),
                         "event": "symbol_reconcile_error",
                         "phase": "orphan_entry",
@@ -1802,7 +1912,7 @@ impl DeepWickRunner {
                             pos.tp_order_qty = target_tp_qty;
                         }
                     }
-                    self.log_ledger(&json!({
+                    let _ = self.log_ledger_best_effort(&json!({
                         "event": "tp_order_submitted",
                         "order_id": oid,
                         "price": eff_tp_px,
@@ -1821,7 +1931,7 @@ impl DeepWickRunner {
                 let mut core = self.core.lock().await;
                 core.reconcile_healthy = false;
                 drop(core);
-                self.log_ledger(&json!({
+                let _ = self.log_ledger_best_effort(&json!({
                     "error": truncate_str(&err.to_string(), 200),
                     "event": "symbol_reconcile_error",
                     "phase": "open_position",
@@ -1842,20 +1952,15 @@ impl DeepWickRunner {
             core.unsettled_short_symbols = rem_shorts;
         }
 
+        let ledger_healthy = self.ledger_healthy.load(Ordering::SeqCst);
         let mut core = self.core.lock().await;
-        if reconcile_clean {
+        if reconcile_clean && ledger_healthy {
             core.engine.state.last_reconcile_ms = now_ms;
             core.reconcile_healthy = true;
+        } else if !ledger_healthy {
+            core.reconcile_healthy = false;
         }
-        persist_all(
-            &self.state_dir,
-            &core.engine,
-            &self.spec,
-            now_ms,
-            cb_active,
-            cb_reason.as_deref(),
-            &cb_metrics,
-        )?;
+        self.persist_core_all(&core, now_ms)?;
         Ok(())
     }
 
@@ -1994,21 +2099,21 @@ impl DeepWickRunner {
             );
             core.shadow_last_mtm_eq = core.engine.state.equity_usd;
         }
-        core.engine.state.last_reconcile_ms = now_ms;
-        core.reconcile_healthy = true;
-        persist_all(
-            &self.state_dir,
-            &core.engine,
-            &self.spec,
-            now_ms,
-            core.cb_active,
-            core.cb_reason.as_deref(),
-            &core.cb_metrics,
-        )?;
         drop(core);
+        let _ = self.check_ledger_writable(now_ms);
         for rec in logs {
-            self.log_ledger(&rec);
+            let _ = self.log_ledger_best_effort(&rec);
         }
+        let ledger_healthy = self.ledger_healthy.load(Ordering::SeqCst);
+        let mut core = self.core.lock().await;
+        if ledger_healthy {
+            core.engine.state.last_reconcile_ms = now_ms;
+            core.reconcile_healthy = true;
+        } else {
+            core.engine.state.armed_entries.clear();
+            core.reconcile_healthy = false;
+        }
+        self.persist_core_all(&core, now_ms)?;
         Ok(())
     }
 
@@ -2026,10 +2131,17 @@ impl DeepWickRunner {
         if env_block {
             return;
         }
+        if self.check_ledger_writable(now_ms).is_err() {
+            let mut core = self.core.lock().await;
+            core.reconcile_healthy = false;
+            let _ = self.persist_core_all(&core, now_ms);
+            return;
+        }
 
         let (intent, inst_opt, eq_usd, link_id) = {
             let mut core = self.core.lock().await;
             let rec_fresh = core.reconcile_healthy
+                && self.ledger_healthy.load(Ordering::SeqCst)
                 && core.engine.state.last_reconcile_ms > 0
                 && (now_ms - core.engine.state.last_reconcile_ms) <= RECONCILE_STALE_MS;
             if !rec_fresh || !core.unsettled_short_symbols.is_empty() {
@@ -2099,14 +2211,22 @@ impl DeepWickRunner {
         };
 
         if self.mode != ExecutionMode::LiveSmall {
-            self.log_ledger(&json!({
-                "event": "shadow_entry_armed",
-                "limit_price": intent.limit_price,
-                "qty": intent.qty,
-                "symbol": sym,
-                "timestamp_utc": utc_iso_str(now_ms),
-                "trigger_drop_bps": intent.trigger_drop_bps,
-            }));
+            if self
+                .log_ledger(&json!({
+                    "event": "shadow_entry_armed",
+                    "limit_price": intent.limit_price,
+                    "qty": intent.qty,
+                    "symbol": sym,
+                    "timestamp_utc": utc_iso_str(now_ms),
+                    "trigger_drop_bps": intent.trigger_drop_bps,
+                }))
+                .is_err()
+            {
+                let mut core = self.core.lock().await;
+                core.engine.state.armed_entries.remove(sym);
+                core.reconcile_healthy = false;
+                let _ = self.persist_core_all(&core, now_ms);
+            }
             return;
         }
 
@@ -2135,13 +2255,16 @@ impl DeepWickRunner {
             Err(err) => {
                 core.reconcile_healthy = false;
                 drop(core);
-                self.log_ledger(&json!({
+                if !self.log_ledger_best_effort(&json!({
                     "error": truncate_str(&err.to_string(), 200),
                     "event": "entry_create_outcome_unknown",
                     "order_link_id": link_id,
                     "symbol": sym,
                     "timestamp_utc": utc_iso_str(now_ms),
-                }));
+                })) {
+                    let core = self.core.lock().await;
+                    let _ = self.persist_core_all(&core, now_ms);
+                }
             }
             Ok((oid, st_str)) => {
                 if matches!(st_str.as_str(), "Cancelled" | "Rejected") {
@@ -2150,7 +2273,7 @@ impl DeepWickRunner {
                     entry.order_id = oid.clone();
                 }
                 drop(core);
-                self.log_ledger(&json!({
+                if !self.log_ledger_best_effort(&json!({
                     "anchor_mid": intent.anchor_mid,
                     "event": "entry_quote_armed",
                     "limit_price": intent.limit_price,
@@ -2161,7 +2284,11 @@ impl DeepWickRunner {
                     "symbol": sym,
                     "timestamp_utc": utc_iso_str(now_ms),
                     "trigger_drop_bps": intent.trigger_drop_bps,
-                }));
+                })) {
+                    let mut core = self.core.lock().await;
+                    core.reconcile_healthy = false;
+                    let _ = self.persist_core_all(&core, now_ms);
+                }
             }
         }
     }
@@ -2252,7 +2379,7 @@ impl DeepWickRunner {
                         let payload = json!({"op": "subscribe", "args": chunk}).to_string();
                         if let Err(err) = ws.send_text(payload).await {
                             had_disconnect = true;
-                            self.log_ledger(&json!({
+                            let _ = self.log_ledger_best_effort(&json!({
                                 "error": truncate_str(&err.to_string(), 200),
                                 "event": "ws_disconnected",
                                 "timestamp_utc": utc_iso_str(self.clock.now_ms()),
@@ -2284,7 +2411,7 @@ impl DeepWickRunner {
                                 if let Err(err) = ws.send_text(r#"{"op":"ping"}"#.to_string()).await
                                 {
                                     had_disconnect = true;
-                                    self.log_ledger(&json!({
+                                    let _ = self.log_ledger_best_effort(&json!({
                                         "error": truncate_str(&err.to_string(), 200),
                                         "event": "ws_disconnected",
                                         "timestamp_utc": utc_iso_str(self.clock.now_ms()),
@@ -2298,7 +2425,7 @@ impl DeepWickRunner {
                                 Ok(None) => continue,
                                 Err(err) => {
                                     had_disconnect = true;
-                                    self.log_ledger(&json!({
+                                    let _ = self.log_ledger_best_effort(&json!({
                                         "error": truncate_str(&err.to_string(), 200),
                                         "event": "ws_disconnected",
                                         "timestamp_utc": utc_iso_str(self.clock.now_ms()),
@@ -2312,7 +2439,7 @@ impl DeepWickRunner {
                 }
                 Err(err) => {
                     had_disconnect = true;
-                    self.log_ledger(&json!({
+                    let _ = self.log_ledger_best_effort(&json!({
                         "error": truncate_str(&err.to_string(), 200),
                         "event": "ws_disconnected",
                         "timestamp_utc": utc_iso_str(self.clock.now_ms()),
@@ -2352,7 +2479,7 @@ impl DeepWickRunner {
                 let mut core = self.core.lock().await;
                 core.reconcile_healthy = false;
                 drop(core);
-                self.log_ledger(&json!({
+                let _ = self.log_ledger_best_effort(&json!({
                     "error": truncate_str(&err.to_string(), 300),
                     "event": "reconcile_error",
                     "timestamp_utc": utc_iso_str(self.clock.now_ms()),
@@ -2420,7 +2547,7 @@ impl DeepWickRunner {
                     };
                     task_failure = Some(msg.clone());
                     self.request_stop();
-                    self.log_ledger(&json!({
+                    let _ = self.log_ledger_best_effort(&json!({
                         "error": truncate_str(&msg, 300),
                         "event": "background_task_failed",
                         "task": "deep_wick_ws_loop",
@@ -2436,7 +2563,7 @@ impl DeepWickRunner {
                     };
                     task_failure = Some(msg.clone());
                     self.request_stop();
-                    self.log_ledger(&json!({
+                    let _ = self.log_ledger_best_effort(&json!({
                         "error": truncate_str(&msg, 300),
                         "event": "background_task_failed",
                         "task": "deep_wick_reconcile_loop",
@@ -2459,7 +2586,7 @@ impl DeepWickRunner {
                     core.engine.state.armed_entries.clear();
                     core.engine.state.open_positions.len()
                 };
-                self.log_ledger(&json!({
+                let _ = self.log_ledger_best_effort(&json!({
                     "cancelled_entry_orders": cancelled,
                     "event": "graceful_shutdown",
                     "open_positions_protected": protected,
@@ -2469,15 +2596,7 @@ impl DeepWickRunner {
         }
         let final_status = {
             let core = self.core.lock().await;
-            persist_all(
-                &self.state_dir,
-                &core.engine,
-                &self.spec,
-                now_ms,
-                core.cb_active,
-                core.cb_reason.as_deref(),
-                &core.cb_metrics,
-            )?
+            self.persist_core_all(&core, now_ms)?
         };
 
         if let Some(err_msg) = task_failure {
@@ -2715,6 +2834,8 @@ pub async fn run_flatten(req: &FlattenRequest<'_>) -> DwResult<Value> {
     st.armed_entries.clear();
 
     let mut submitted = 0_usize;
+    let mut ledger_err: Option<DeepWickError> = None;
+    let ledger_path = req.state_dir.join("ledger.jsonl");
     let mut last_insts: BTreeMap<String, InstrumentMeta> = BTreeMap::new();
     let mut last_tickers: BTreeMap<String, (f64, f64, f64)> = BTreeMap::new();
     for _attempt in 0..3 {
@@ -2789,20 +2910,32 @@ pub async fn run_flatten(req: &FlattenRequest<'_>) -> DwResult<Value> {
                         )?;
                     }
                 }
-                append_jsonl(
-                    &req.state_dir.join("ledger.jsonl"),
-                    &json!({
-                        "avg_price": snap.avg_price,
-                        "event": "operator_flatten_order",
-                        "exec_qty": snap.exec_qty,
-                        "order_id": snap.order_id,
-                        "reason": req.reason,
-                        "side": side,
-                        "status": snap.status,
-                        "symbol": sym,
-                        "timestamp_utc": utc_iso_str(req.clock.now_ms()),
-                    }),
-                )?;
+                let rec = json!({
+                    "avg_price": snap.avg_price,
+                    "event": "operator_flatten_order",
+                    "exec_qty": snap.exec_qty,
+                    "order_id": snap.order_id,
+                    "reason": req.reason,
+                    "side": side,
+                    "status": snap.status,
+                    "symbol": sym,
+                    "timestamp_utc": utc_iso_str(req.clock.now_ms()),
+                });
+                if let Err(err) = append_jsonl(&ledger_path, &rec) {
+                    eprintln!(
+                        "{}",
+                        json!({
+                            "error": truncate_str(&err.to_string(), 300),
+                            "event": "ledger_write_failed",
+                            "failed_record": rec,
+                            "ledger_path": ledger_path.display().to_string(),
+                            "timestamp_utc": utc_iso_str(req.clock.now_ms()),
+                        })
+                    );
+                    if ledger_err.is_none() {
+                        ledger_err = Some(err);
+                    }
+                }
             }
         }
         if !req.retry_delay.is_zero() {
@@ -2896,21 +3029,33 @@ pub async fn run_flatten(req: &FlattenRequest<'_>) -> DwResult<Value> {
             now_close_ms + spec.symbol_cooldown_seconds * 1000,
         );
         st.open_positions.remove(&sym);
-        append_jsonl(
-            &req.state_dir.join("ledger.jsonl"),
-            &json!({
-                "entry_price": pos.entry_price,
-                "est_net_usd": round_n(est_net, 4),
-                "event": "position_closed",
-                "exit_price": round_n(eff_exit_px, 8),
-                "hold_sec": ((now_close_ms - pos.opened_at_ms) / 1000).max(0),
-                "qty": total_closed_qty,
-                "reason": pos.pending_exit_reason.as_deref().unwrap_or(req.reason),
-                "symbol": sym,
-                "timestamp_utc": utc_iso_str(now_close_ms),
-                "volume_usd": round_n(total_vol, 4),
-            }),
-        )?;
+        let rec = json!({
+            "entry_price": pos.entry_price,
+            "est_net_usd": round_n(est_net, 4),
+            "event": "position_closed",
+            "exit_price": round_n(eff_exit_px, 8),
+            "hold_sec": ((now_close_ms - pos.opened_at_ms) / 1000).max(0),
+            "qty": total_closed_qty,
+            "reason": pos.pending_exit_reason.as_deref().unwrap_or(req.reason),
+            "symbol": sym,
+            "timestamp_utc": utc_iso_str(now_close_ms),
+            "volume_usd": round_n(total_vol, 4),
+        });
+        if let Err(err) = append_jsonl(&ledger_path, &rec) {
+            eprintln!(
+                "{}",
+                json!({
+                    "error": truncate_str(&err.to_string(), 300),
+                    "event": "ledger_write_failed",
+                    "failed_record": rec,
+                    "ledger_path": ledger_path.display().to_string(),
+                    "timestamp_utc": utc_iso_str(now_close_ms),
+                })
+            );
+            if ledger_err.is_none() {
+                ledger_err = Some(err);
+            }
+        }
     }
 
     st.equity_usd = eq_after;
@@ -2933,6 +3078,8 @@ pub async fn run_flatten(req: &FlattenRequest<'_>) -> DwResult<Value> {
         "equity_usd": round_n(eq_after, 4),
         "event": "deep_wick_live_small_flattened",
         "flatten_orders_submitted": submitted,
+        "ledger_healthy": ledger_err.is_none(),
+        "ledger_last_error": ledger_err.as_ref().map(|e| truncate_str(&e.to_string(), 300)),
         "profile": req.profile.as_str(),
         "reason": req.reason,
         "remaining_open_orders": rem_orders.len(),
@@ -2946,6 +3093,9 @@ pub async fn run_flatten(req: &FlattenRequest<'_>) -> DwResult<Value> {
             rem_orders.len(),
             rem_pos.len()
         )));
+    }
+    if let Some(err) = ledger_err {
+        return Err(err);
     }
     Ok(summary)
 }

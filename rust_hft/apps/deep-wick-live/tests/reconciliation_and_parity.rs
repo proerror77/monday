@@ -51,6 +51,7 @@ struct MockPublicApi {
     tickers: Mutex<BTreeMap<String, (f64, f64, f64)>>,
     bars: Mutex<BTreeMap<String, Vec<Bar1m>>>,
     fail_public: AtomicBool,
+    fail_kline_symbols: Mutex<BTreeSet<String>>,
 }
 
 impl MockPublicApi {
@@ -92,6 +93,7 @@ impl MockPublicApi {
             tickers: Mutex::new(tickers),
             bars: Mutex::new(bars),
             fail_public: AtomicBool::new(false),
+            fail_kline_symbols: Mutex::new(BTreeSet::new()),
         }
     }
 }
@@ -135,9 +137,11 @@ impl PublicMarketApi for MockPublicApi {
         now_ms: i64,
         _limit: usize,
     ) -> DwResult<Vec<Bar1m>> {
-        if self.fail_public.load(Ordering::SeqCst) {
+        if self.fail_public.load(Ordering::SeqCst)
+            || self.fail_kline_symbols.lock().unwrap().contains(symbol)
+        {
             return Err(DeepWickError::Transport(
-                "simulated public REST outage".to_string(),
+                format!("simulated public REST outage for {symbol}"),
             ));
         }
         let guard = self.bars.lock().unwrap();
@@ -951,4 +955,192 @@ fn incremental_ioc_fill_accounting_conserves_quantity_and_notional() {
         max_order_usd_cap: Some(165.0),
         in_flight_symbols: &empty,
     };
+}
+
+#[tokio::test]
+async fn ledger_write_failure_fails_warmup_and_runtime_blocks_new_entries_while_preserving_risk_reduction(
+) {
+    // Part 1: Unwritable ledger.jsonl fails warmup immediately (cannot start healthy).
+    let dir1 = tempdir().unwrap();
+    std::fs::create_dir(dir1.path().join("ledger.jsonl")).unwrap();
+    let base_ts = Utc
+        .with_ymd_and_hms(2026, 12, 20, 8, 0, 0)
+        .unwrap()
+        .timestamp_millis();
+    let now_ms = base_ts + 70 * 60_000 + 5_000;
+    let clock1 = Arc::new(FixedClock::new(now_ms));
+    let pub1 = Arc::new(MockPublicApi::new_healthy(base_ts));
+    let priv1 = Arc::new(MockPrivateApi::new(MockPrivateState::default()));
+    let env1 = signed_test_envelope(StrategyProfile::DeepWick1803xLev, now_ms, 30);
+
+    let runner1 = DeepWickRunner::new(RunnerConfig {
+        profile: StrategyProfile::DeepWick1803xLev,
+        mode: ExecutionMode::LiveSmall,
+        state_dir: dir1.path().to_path_buf(),
+        public_client: pub1,
+        private_client: Some(priv1),
+        envelope: Some(env1),
+        ws_url: "ws://127.0.0.1:9999/ws".to_string(),
+        ws_allowed_hosts: vec!["127.0.0.1".to_string()],
+        reconcile_interval: Duration::from_secs(2),
+        clock: clock1,
+    })
+    .unwrap();
+    assert!(runner1.warmup().await.is_err());
+    assert!(!runner1.is_ledger_healthy());
+
+    // Part 2: Mid-flight ledger failure cancels armed entries, blocks new entries,
+    // exposes fault in status.json, AND STILL executes reduce-only TTL exits!
+    let dir2 = tempdir().unwrap();
+    let clock2 = Arc::new(FixedClock::new(now_ms));
+    let pub2 = Arc::new(MockPublicApi::new_healthy(base_ts));
+    let priv2 = Arc::new(MockPrivateApi::new(MockPrivateState::default()));
+    let env2 = signed_test_envelope(StrategyProfile::DeepWick1803xLev, now_ms, 30);
+
+    let runner2 = DeepWickRunner::new(RunnerConfig {
+        profile: StrategyProfile::DeepWick1803xLev,
+        mode: ExecutionMode::LiveSmall,
+        state_dir: dir2.path().to_path_buf(),
+        public_client: pub2.clone(),
+        private_client: Some(priv2.clone()),
+        envelope: Some(env2),
+        ws_url: "ws://127.0.0.1:9999/ws".to_string(),
+        ws_allowed_hosts: vec!["127.0.0.1".to_string()],
+        reconcile_interval: Duration::from_secs(2),
+        clock: clock2.clone(),
+    })
+    .unwrap();
+    runner2.warmup().await.unwrap();
+    assert!(runner2.is_ledger_healthy());
+
+    // Track an open position on SOLUSDT plus an armed entry order on ETHUSDT.
+    {
+        let mut st = priv2.state.lock().unwrap();
+        st.positions.insert(
+            "SOLUSDT".to_string(),
+            ExchangePosition {
+                signed_qty: 1.35,
+                avg_entry_price: 100.0,
+                mark_price: 100.0,
+            },
+        );
+        st.open_orders.push(ExchangeOpenOrder {
+            symbol: "ETHUSDT".to_string(),
+            order_id: "ent-eth-1".to_string(),
+            order_link_id: format!("{ENTRY_LINK_PREFIX}ETH-1"),
+            side: "Buy".to_string(),
+            reduce_only: false,
+            qty: 1.0,
+            leaves_qty: 1.0,
+        });
+    }
+    runner2.reconcile_live_once(now_ms + 2_000).await.unwrap();
+
+    // Corrupt ledger.jsonl into a directory so every append/open fails (portable, root-proof).
+    let ledger_path = dir2.path().join("ledger.jsonl");
+    std::fs::remove_file(&ledger_path).unwrap();
+    std::fs::create_dir(&ledger_path).unwrap();
+
+    // Advance past 60m TTL: risk reduction MUST still close SOLUSDT while armed entry is cancelled.
+    let ttl_ms = now_ms + 2_000 + 3_605_000;
+    clock2.set(ttl_ms);
+    runner2.reconcile_live_once(ttl_ms).await.unwrap();
+
+    assert!(!runner2.is_ledger_healthy());
+    assert!(runner2.ledger_last_error().is_some());
+    {
+        let st = priv2.state.lock().unwrap();
+        assert_eq!(st.ioc_fills.len(), 1);
+        assert_eq!(st.ioc_fills[0].0, "SOLUSDT");
+        assert!(st.positions.is_empty());
+        assert!(st.open_orders.iter().all(|o| o.reduce_only));
+    }
+    let status_val: serde_json::Value =
+        serde_json::from_str(&safe_read_text(&dir2.path().join("status.json")).unwrap()).unwrap();
+    assert_eq!(status_val["ledger_healthy"], false);
+    assert_eq!(status_val["reconcile_healthy"], false);
+    assert!(status_val["ledger_last_error"].is_string());
+
+    // Attempting to arm a new deep-wick entry MUST be blocked (0 new non-reduce-only orders).
+    let before_entries = priv2
+        .state
+        .lock()
+        .unwrap()
+        .post_only_placed
+        .iter()
+        .filter(|(_, _, _, _, red)| !*red)
+        .count();
+    runner2.maybe_arm_entry("AVAXUSDT", ttl_ms + 1_000).await;
+    let after_entries = priv2
+        .state
+        .lock()
+        .unwrap()
+        .post_only_placed
+        .iter()
+        .filter(|(_, _, _, _, red)| !*red)
+        .count();
+    assert_eq!(before_entries, after_entries);
+}
+
+#[tokio::test]
+async fn backfill_klines_preserves_succeeded_symbols_when_one_symbol_fails() {
+    let dir = tempdir().unwrap();
+    let base_ts = Utc
+        .with_ymd_and_hms(2026, 12, 20, 8, 0, 0)
+        .unwrap()
+        .timestamp_millis();
+    let now_ms = base_ts + 70 * 60_000 + 5_000;
+    let clock = Arc::new(FixedClock::new(now_ms));
+    let pub_cli = Arc::new(MockPublicApi::new_healthy(base_ts));
+
+    let runner = DeepWickRunner::new(RunnerConfig {
+        profile: StrategyProfile::DeepWick1803xLev,
+        mode: ExecutionMode::Shadow,
+        state_dir: dir.path().to_path_buf(),
+        public_client: pub_cli.clone(),
+        private_client: None,
+        envelope: None,
+        ws_url: "ws://127.0.0.1:9999/ws".to_string(),
+        ws_allowed_hosts: vec!["127.0.0.1".to_string()],
+        reconcile_interval: Duration::from_secs(2),
+        clock: clock.clone(),
+    })
+    .unwrap();
+    runner.warmup().await.unwrap();
+
+    // Advance clock 10 minutes ahead (simulating a WS disconnect gap) and add fresh bars for all symbols.
+    let gap_now_ms = now_ms + 10 * 60_000;
+    clock.set(gap_now_ms);
+    {
+        let mut guard = pub_cli.bars.lock().unwrap();
+        for (sym, series) in guard.iter_mut() {
+            let px = if sym == "BTCUSDT" { 90_000.0 } else { 100.0 };
+            for i in 70..80_i64 {
+                series.push(Bar1m {
+                    ts_ms: base_ts + i * 60_000,
+                    open: px,
+                    high: px * 1.001,
+                    low: px * 0.999,
+                    close: px,
+                });
+            }
+        }
+    }
+    // Cause ONE non-BTC symbol to fail during backfill.
+    pub_cli
+        .fail_kline_symbols
+        .lock()
+        .unwrap()
+        .insert("ADAUSDT".to_string());
+
+    // Backfill returns Err for the failing symbol, yet BTC and all other 35 alts MUST be retained!
+    assert!(runner.backfill_klines(None, Some(gap_now_ms)).await.is_err());
+
+    runner.reconcile_shadow_once(gap_now_ms).await.unwrap();
+    let status_val: serde_json::Value =
+        serde_json::from_str(&safe_read_text(&dir.path().join("status.json")).unwrap()).unwrap();
+    assert_eq!(status_val["warmed_up"], true);
+    assert_eq!(status_val["warmup_counts"]["btc_contiguous"], 1);
+    assert!(status_val["warmup_counts"]["ready_alts"].as_u64().unwrap() >= 35);
+    assert_eq!(status_val["cb_active"], false);
 }

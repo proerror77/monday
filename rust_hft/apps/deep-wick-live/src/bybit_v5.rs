@@ -75,6 +75,27 @@ fn parse_i64_field(v: Option<&Value>) -> i64 {
     }
 }
 
+fn parse_required_i64_field(v: Option<&Value>, field: &str, context: &str) -> DwResult<i64> {
+    match v {
+        Some(Value::Number(n)) => n.as_i64().ok_or_else(|| {
+            DeepWickError::Transport(format!("{context}: non-integer {field} {n}"))
+        }),
+        Some(Value::String(s)) => s.trim().parse::<i64>().map_err(|_| {
+            DeepWickError::Transport(format!("{context}: invalid {field} string {s:?}"))
+        }),
+        Some(other) => Err(DeepWickError::Transport(format!(
+            "{context}: invalid {field} {other}"
+        ))),
+        None => Err(DeepWickError::Transport(format!(
+            "{context}: missing {field} in Bybit response"
+        ))),
+    }
+}
+
+fn truncate_chars(text: &str, max_chars: usize) -> String {
+    text.chars().take(max_chars).collect()
+}
+
 #[derive(Debug, Clone, PartialEq)]
 pub struct ExchangePosition {
     pub signed_qty: f64,
@@ -241,15 +262,20 @@ impl BybitV5PublicClient {
             return Err(DeepWickError::Transport(format!(
                 "Bybit public HTTP {} on {path}: {}",
                 status.as_u16(),
-                &text[..text.len().min(200)]
+                truncate_chars(&text, 200)
             )));
         }
         let out: Value = serde_json::from_str(&text)
             .map_err(|err| DeepWickError::Transport(format!("parse JSON {path}: {err}")))?;
-        if parse_i64_field(out.get("retCode")) != 0 {
+        let ret_code = parse_required_i64_field(
+            out.get("retCode"),
+            "retCode",
+            &format!("Bybit public {path}"),
+        )?;
+        if ret_code != 0 {
             return Err(DeepWickError::Transport(format!(
                 "Bybit public error on {path}: {} {}",
-                parse_i64_field(out.get("retCode")),
+                ret_code,
                 out.get("retMsg").and_then(Value::as_str).unwrap_or("")
             )));
         }
@@ -614,13 +640,17 @@ impl BybitV5PrivateClient {
                 return Err(DeepWickError::Transport(format!(
                     "Bybit private HTTP {} on {path}: {}",
                     status.as_u16(),
-                    &raw[..raw.len().min(200)]
+                    truncate_chars(&raw, 200)
                 )));
             }
             let out: Value = serde_json::from_str(&raw).map_err(|err| {
                 DeepWickError::Transport(format!("parse Bybit private JSON {path}: {err}"))
             })?;
-            let ret_code = parse_i64_field(out.get("retCode"));
+            let ret_code = parse_required_i64_field(
+                out.get("retCode"),
+                "retCode",
+                &format!("Bybit private {method} {path}"),
+            )?;
             if ret_code == 0 {
                 return Ok(out);
             }
@@ -677,8 +707,14 @@ impl BybitV5PrivateClient {
         }
         let idxs: Vec<i64> = rows
             .iter()
-            .map(|r| parse_i64_field(r.get("positionIdx")))
-            .collect();
+            .map(|r| {
+                parse_required_i64_field(
+                    r.get("positionIdx"),
+                    "positionIdx",
+                    "Bybit verify_one_way_mode",
+                )
+            })
+            .collect::<DwResult<Vec<i64>>>()?;
         if idxs != vec![0] {
             return Err(DeepWickError::Envelope(format!(
                 "Bybit account is not One-Way Mode (positionIdx={idxs:?})"
@@ -745,42 +781,52 @@ impl PrivateExecutionApi for BybitV5PrivateClient {
             }
             let res = self.signed_request("GET", "/v5/position/list", &q).await?;
             let result = res.get("result").and_then(Value::as_object);
-            if let Some(list) = result.and_then(|r| r.get("list")).and_then(Value::as_array) {
-                for row in list {
-                    let idx = parse_i64_field(row.get("positionIdx"));
-                    if idx != 0 {
-                        let sym = row.get("symbol").and_then(Value::as_str).unwrap_or("");
-                        return Err(DeepWickError::Envelope(format!(
-                            "non-One-Way positionIdx={idx} on {sym}"
-                        )));
-                    }
-                    let size = parse_f64_field(row.get("size"));
-                    if size <= 0.0 {
-                        continue;
-                    }
-                    let side = row.get("side").and_then(Value::as_str).unwrap_or("");
-                    let signed_qty = if side == "Buy" { size } else { -size };
-                    let sym = row
-                        .get("symbol")
-                        .and_then(Value::as_str)
-                        .unwrap_or("")
-                        .to_string();
-                    let avg_entry_price = parse_f64_field(row.get("avgPrice"));
-                    let mark_raw = parse_f64_field(row.get("markPrice"));
-                    let mark_price = if mark_raw > 0.0 {
-                        mark_raw
-                    } else {
-                        avg_entry_price
-                    };
-                    positions.insert(
-                        sym,
-                        ExchangePosition {
-                            signed_qty,
-                            avg_entry_price,
-                            mark_price,
-                        },
-                    );
+            let list = result
+                .and_then(|r| r.get("list"))
+                .and_then(Value::as_array)
+                .ok_or_else(|| {
+                    DeepWickError::Transport(
+                        "Bybit /v5/position/list missing result.list array".to_string(),
+                    )
+                })?;
+            for row in list {
+                let idx = parse_required_i64_field(
+                    row.get("positionIdx"),
+                    "positionIdx",
+                    "Bybit /v5/position/list",
+                )?;
+                if idx != 0 {
+                    let sym = row.get("symbol").and_then(Value::as_str).unwrap_or("");
+                    return Err(DeepWickError::Envelope(format!(
+                        "non-One-Way positionIdx={idx} on {sym}"
+                    )));
                 }
+                let size = parse_f64_field(row.get("size"));
+                if size <= 0.0 {
+                    continue;
+                }
+                let side = row.get("side").and_then(Value::as_str).unwrap_or("");
+                let signed_qty = if side == "Buy" { size } else { -size };
+                let sym = row
+                    .get("symbol")
+                    .and_then(Value::as_str)
+                    .unwrap_or("")
+                    .to_string();
+                let avg_entry_price = parse_f64_field(row.get("avgPrice"));
+                let mark_raw = parse_f64_field(row.get("markPrice"));
+                let mark_price = if mark_raw > 0.0 {
+                    mark_raw
+                } else {
+                    avg_entry_price
+                };
+                positions.insert(
+                    sym,
+                    ExchangePosition {
+                        signed_qty,
+                        avg_entry_price,
+                        mark_price,
+                    },
+                );
             }
             let nxt = result
                 .and_then(|r| r.get("nextPageCursor"))
@@ -811,39 +857,45 @@ impl PrivateExecutionApi for BybitV5PrivateClient {
             }
             let res = self.signed_request("GET", "/v5/order/realtime", &q).await?;
             let result = res.get("result").and_then(Value::as_object);
-            if let Some(list) = result.and_then(|r| r.get("list")).and_then(Value::as_array) {
-                for row in list {
-                    let qty = parse_f64_field(row.get("qty"));
-                    let leaves_raw = parse_f64_field(row.get("leavesQty"));
-                    orders.push(ExchangeOpenOrder {
-                        symbol: row
-                            .get("symbol")
-                            .and_then(Value::as_str)
-                            .unwrap_or("")
-                            .to_string(),
-                        order_id: row
-                            .get("orderId")
-                            .and_then(Value::as_str)
-                            .unwrap_or("")
-                            .to_string(),
-                        order_link_id: row
-                            .get("orderLinkId")
-                            .and_then(Value::as_str)
-                            .unwrap_or("")
-                            .to_string(),
-                        side: row
-                            .get("side")
-                            .and_then(Value::as_str)
-                            .unwrap_or("")
-                            .to_string(),
-                        reduce_only: row
-                            .get("reduceOnly")
-                            .and_then(Value::as_bool)
-                            .unwrap_or(false),
-                        qty,
-                        leaves_qty: if leaves_raw > 0.0 { leaves_raw } else { qty },
-                    });
-                }
+            let list = result
+                .and_then(|r| r.get("list"))
+                .and_then(Value::as_array)
+                .ok_or_else(|| {
+                    DeepWickError::Transport(
+                        "Bybit /v5/order/realtime missing result.list array".to_string(),
+                    )
+                })?;
+            for row in list {
+                let qty = parse_f64_field(row.get("qty"));
+                let leaves_raw = parse_f64_field(row.get("leavesQty"));
+                orders.push(ExchangeOpenOrder {
+                    symbol: row
+                        .get("symbol")
+                        .and_then(Value::as_str)
+                        .unwrap_or("")
+                        .to_string(),
+                    order_id: row
+                        .get("orderId")
+                        .and_then(Value::as_str)
+                        .unwrap_or("")
+                        .to_string(),
+                    order_link_id: row
+                        .get("orderLinkId")
+                        .and_then(Value::as_str)
+                        .unwrap_or("")
+                        .to_string(),
+                    side: row
+                        .get("side")
+                        .and_then(Value::as_str)
+                        .unwrap_or("")
+                        .to_string(),
+                    reduce_only: row
+                        .get("reduceOnly")
+                        .and_then(Value::as_bool)
+                        .unwrap_or(false),
+                    qty,
+                    leaves_qty: if leaves_raw > 0.0 { leaves_raw } else { qty },
+                });
             }
             let nxt = result
                 .and_then(|r| r.get("nextPageCursor"))
@@ -1344,5 +1396,127 @@ mod tests {
         assert!(validate_rest_url("https://evil.example.com", false).is_err());
         assert!(validate_rest_url("http://api.bybit.com", false).is_err());
         assert!(validate_rest_url("https://api.bybit.com", false).is_ok());
+    }
+
+    #[tokio::test]
+    async fn rejects_missing_or_invalid_ret_code_and_truncates_utf8_http_errors_safely() {
+        use axum::http::StatusCode;
+        use axum::routing::get;
+        use axum::{Json, Router};
+        use tokio::net::TcpListener;
+
+        let utf8_err_body = "错".repeat(100); // 300 bytes; byte 200 falls mid-character.
+        let utf8_pub = utf8_err_body.clone();
+        let utf8_priv = utf8_err_body.clone();
+
+        let app = Router::new()
+            .route(
+                "/v5/position/list",
+                get(|| async move { Json(json!({})) }),
+            )
+            .route(
+                "/v5/order/realtime",
+                get(|| async move { Json(json!({"retCode": null, "result": {"list": []}})) }),
+            )
+            .route(
+                "/v5/account/wallet-balance",
+                get(move || {
+                    let body = utf8_priv.clone();
+                    async move { (StatusCode::INTERNAL_SERVER_ERROR, body) }
+                }),
+            )
+            .route(
+                "/v5/market/tickers",
+                get(|| async move { Json(json!({})) }),
+            )
+            .route(
+                "/v5/market/kline",
+                get(|| async move { Json(json!({"retCode": "not-an-int"})) }),
+            )
+            .route(
+                "/v5/market/instruments-info",
+                get(move || {
+                    let body = utf8_pub.clone();
+                    async move { (StatusCode::INTERNAL_SERVER_ERROR, body) }
+                }),
+            );
+
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        tokio::spawn(async move {
+            let _ = axum::serve(listener, app).await;
+        });
+
+        let now = chrono::Utc
+            .with_ymd_and_hms(2026, 12, 20, 12, 0, 0)
+            .unwrap();
+        let env = sign_envelope(&SignEnvelopeRequest {
+            account_id: "226708813".to_string(),
+            profile: StrategyProfile::DeepWick1803xLev,
+            max_nav_usd: 500.0,
+            max_order_usd: 165.0,
+            max_concurrent: 2,
+            daily_new_entry_halt_usd: 10.0,
+            max_slippage_bps: 35.0,
+            valid_days: 30,
+            hmac_secret: "test-hmac-secret".to_string(),
+            now_utc: now,
+            envelope_id: None,
+        })
+        .unwrap();
+
+        let priv_cli = BybitV5PrivateClient::new_for_test(BybitPrivateClientConfig {
+            envelope: env,
+            profile: StrategyProfile::DeepWick1803xLev,
+            spec: spec_for_profile(StrategyProfile::DeepWick1803xLev),
+            confirm_live_small: true,
+            base_url: format!("http://{addr}"),
+            recv_window_ms: DEFAULT_RECV_WINDOW_MS,
+            timeout: Duration::from_secs(5),
+            credentials: BybitPrivateCredentials {
+                api_key: "key-1".to_string(),
+                api_secret: "secret-1".to_string(),
+                envelope_hmac_key: "test-hmac-secret".to_string(),
+            },
+            clock: Arc::new(SteppingClock {
+                now: AtomicI64::new(now.timestamp_millis()),
+            }),
+        })
+        .unwrap();
+
+        let pub_cli =
+            BybitV5PublicClient::new_for_test(&format!("http://{addr}"), Duration::from_secs(5))
+                .unwrap();
+
+        // Missing retCode on /v5/position/list MUST error (never masquerade as empty positions).
+        let pos_err = priv_cli.fetch_open_positions().await.unwrap_err();
+        assert!(pos_err.to_string().contains("missing retCode"));
+
+        // Null retCode on /v5/order/realtime MUST error.
+        let ord_err = priv_cli.fetch_open_orders(None).await.unwrap_err();
+        assert!(ord_err.to_string().contains("invalid retCode"));
+
+        // Multibyte UTF-8 HTTP 500 body on private API MUST NOT panic.
+        let priv_http_err = priv_cli.fetch_wallet_equity().await.unwrap_err();
+        assert!(priv_http_err.to_string().contains("HTTP 500"));
+
+        // Missing & non-integer retCode on public API MUST error.
+        let tick_err = pub_cli
+            .fetch_tickers(&["BTCUSDT".to_string()])
+            .await
+            .unwrap_err();
+        assert!(tick_err.to_string().contains("missing retCode"));
+        let kline_err = pub_cli
+            .fetch_closed_1m_klines("BTCUSDT", now.timestamp_millis(), 10)
+            .await
+            .unwrap_err();
+        assert!(kline_err.to_string().contains("invalid retCode"));
+
+        // Multibyte UTF-8 HTTP 500 body on public API MUST NOT panic.
+        let pub_http_err = pub_cli
+            .fetch_instruments_info(&["BTCUSDT".to_string()])
+            .await
+            .unwrap_err();
+        assert!(pub_http_err.to_string().contains("HTTP 500"));
     }
 }

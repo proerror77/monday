@@ -151,6 +151,40 @@ pub fn append_jsonl<T: Serialize>(path: &Path, record: &T) -> DwResult<()> {
         .map_err(|err| DeepWickError::Storage(format!("flush jsonl {}: {err}", path.display())))
 }
 
+pub fn verify_jsonl_writable(path: &Path) -> DwResult<()> {
+    let parent = path.parent().ok_or_else(|| {
+        DeepWickError::Storage(format!("jsonl path {} has no parent", path.display()))
+    })?;
+    let file_name = path.file_name().ok_or_else(|| {
+        DeepWickError::Storage(format!("jsonl path {} has no file name", path.display()))
+    })?;
+    let dir = open_dir_nofollow(parent)?;
+    let fd = rfs::openat(
+        &dir,
+        file_name,
+        OFlags::WRONLY | OFlags::CREATE | OFlags::APPEND | OFlags::NOFOLLOW | OFlags::CLOEXEC,
+        Mode::from_raw_mode(0o600),
+    )
+    .map_err(|errno| {
+        DeepWickError::Storage(format!(
+            "open jsonl {} failed: {}",
+            path.display(),
+            std::io::Error::from(errno)
+        ))
+    })?;
+    let file = File::from(fd);
+    let meta = file
+        .metadata()
+        .map_err(|err| DeepWickError::Storage(format!("fstat jsonl {}: {err}", path.display())))?;
+    if !meta.is_file() {
+        return Err(DeepWickError::Storage(format!(
+            "jsonl path {} is not a regular file",
+            path.display()
+        )));
+    }
+    Ok(())
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

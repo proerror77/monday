@@ -546,7 +546,7 @@ PY
     fi
   done
 
-  rm -rf "${APP_DIR}/python" "${APP_DIR}/bin"
+  rm -rf "${APP_DIR:?}/python" "${APP_DIR:?}/bin"
   mkdir -p "${APP_DIR}/bin"
   install -m 0750 "$TMP_STAGE/bin/monday-deep-wick-live" "${APP_DIR}/bin/monday-deep-wick-live"
 
