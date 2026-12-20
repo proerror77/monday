@@ -1,5 +1,5 @@
 [Unit]
-Description=Monday Deep Wick LiveSmall Passive Flash-Wick Engine (Gated by Signed Envelope)
+Description=Monday Deep Wick LiveSmall Passive Flash-Wick Engine (Native Rust, Gated by Signed Envelope)
 After=network-online.target
 Wants=network-online.target
 
@@ -8,10 +8,8 @@ Type=simple
 User=mondaydw
 Group=mondaydw
 WorkingDirectory=/opt/monday-deep-wick-live
-Environment=PYTHONDONTWRITEBYTECODE=1
-Environment=PYTHONPATH=/opt/monday-deep-wick-live
 EnvironmentFile=/etc/monday-deep-wick-live-small/secrets.env
-ExecStart=/usr/bin/python3 -u -m python.deep_wick_live.runner run --mode live_small --profile deep_wick_180_micro --state-dir /var/lib/monday-deep-wick-live-small/deep_wick_180_micro --envelope /etc/monday-deep-wick-live-small/envelope.json --confirm-live-small
+ExecStart=/opt/monday-deep-wick-live/bin/monday-deep-wick-live run --mode live_small --profile deep_wick_180_micro --state-dir /var/lib/monday-deep-wick-live-small/deep_wick_180_micro --envelope /etc/monday-deep-wick-live-small/envelope.json --confirm-live-small
 Restart=on-failure
 RestartSec=5s
 TimeoutStopSec=120s
@@ -22,7 +20,7 @@ ProtectSystem=strict
 ProtectHome=yes
 ReadWritePaths=/var/lib/monday-deep-wick-live-small/deep_wick_180_micro
 RestrictAddressFamilies=AF_INET AF_INET6 AF_UNIX
-MemoryMax=512M
+MemoryMax=256M
 CPUQuota=100%
 
 [Install]

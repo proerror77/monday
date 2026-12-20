@@ -4,6 +4,7 @@
 [workspace]
 resolver = "2"
 members = [
+  "apps/deep-wick-live",
   "apps/live",
   "data-pipelines/adapters-common",
   "data-pipelines/adapters/adapter-binance",

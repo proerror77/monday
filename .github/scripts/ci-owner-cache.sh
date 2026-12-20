@@ -128,7 +128,8 @@ begin
     "rust_hft/workspaces.json", ".github/scripts/ci-owner-cache.sh",
     ".github/scripts/test-rust-workspaces.sh", ".github/scripts/check-collector-test-presence.sh",
     ".github/workflows/ci.yml", ".github/scripts/select-rust-ci-scope.sh",
-    "deployment/aliyun/test-polymarket-raw-ops-control-plane.sh"]
+    "deployment/aliyun/test-polymarket-raw-ops-control-plane.sh",
+    "deployment/aliyun/test-deep-wick-hostctl.sh"]
   parser = Dir.glob("#{root}/.github/scripts/vendor/tomlrb/lib/**/*.rb").sort.to_h do |path|
     [path.delete_prefix("#{root}/"), file_digest(path)]
   end

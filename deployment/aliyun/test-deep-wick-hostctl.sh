@@ -10,9 +10,26 @@ trap 'rm -rf "$TEST_TMP"' EXIT
 
 chmod +x "$HOSTCTL"
 
-# Create release tarball from python/deep_wick_live
+# Locate or build the native Rust monday-deep-wick-live binary
+BIN_PATH="${DW_TEST_BINARY:-}"
+if [[ -z $BIN_PATH ]]; then
+  if [[ -x "${REPO_ROOT}/rust_hft/target/debug/monday-deep-wick-live" ]]; then
+    BIN_PATH="${REPO_ROOT}/rust_hft/target/debug/monday-deep-wick-live"
+  elif [[ -x "${REPO_ROOT}/rust_hft/target/release/monday-deep-wick-live" ]]; then
+    BIN_PATH="${REPO_ROOT}/rust_hft/target/release/monday-deep-wick-live"
+  else
+    cargo build --manifest-path "${REPO_ROOT}/rust_hft/Cargo.toml" -p hft-deep-wick-live --bin monday-deep-wick-live --locked >&2
+    BIN_PATH="${REPO_ROOT}/rust_hft/target/debug/monday-deep-wick-live"
+  fi
+fi
+
+# Create release tarball containing bin/monday-deep-wick-live
+TAR_SRC="${TEST_TMP}/rel-src"
+mkdir -p "${TAR_SRC}/bin"
+cp "$BIN_PATH" "${TAR_SRC}/bin/monday-deep-wick-live"
+chmod 0750 "${TAR_SRC}/bin/monday-deep-wick-live"
 TAR="${TEST_TMP}/deep-wick-rel.tar.gz"
-tar -C "$REPO_ROOT" -czf "$TAR" python/deep_wick_live
+tar -C "$TAR_SRC" -czf "$TAR" bin/monday-deep-wick-live
 if command -v sha256sum >/dev/null 2>&1; then
   TAR_SHA=$(sha256sum "$TAR" | awk '{print $1}')
 else
@@ -144,10 +161,10 @@ fi
 
 # 10. stage refuses tarballs containing symlink members
 BAD_TAR_DIR="${TEST_TMP}/bad-tar-src"
-mkdir -p "${BAD_TAR_DIR}/python/deep_wick_live"
-ln -s /etc/passwd "${BAD_TAR_DIR}/python/deep_wick_live/evil.py"
+mkdir -p "${BAD_TAR_DIR}/bin"
+ln -s /etc/passwd "${BAD_TAR_DIR}/bin/monday-deep-wick-live"
 BAD_TAR="${TEST_TMP}/bad-rel.tar.gz"
-tar -C "$BAD_TAR_DIR" -czf "$BAD_TAR" python/deep_wick_live
+tar -C "$BAD_TAR_DIR" -czf "$BAD_TAR" bin/monday-deep-wick-live
 if command -v sha256sum >/dev/null 2>&1; then
   BAD_SHA=$(sha256sum "$BAD_TAR" | awk '{print $1}')
 else
