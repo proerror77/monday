@@ -5,8 +5,9 @@
 use chrono::{DateTime, Utc};
 use clap::{Args, Parser, Subcommand};
 use hft_foundry_seam::executor::{
-    execute_intent, execute_v3_mandate, fetch_v3_mandate_intent, load_intent_file,
-    poll_v3_actionable_mandates, replay_receipt_file, resolve_bearer_token, CommandAllowlist,
+    execute_intent, execute_v3_mandate, fetch_v3_mandate_intent, heartbeat_v3_mandate,
+    load_intent_file, mandate_needs_heartbeat, poll_v3_actionable_mandates,
+    poll_v3_active_governed_mandates, replay_receipt_file, resolve_bearer_token, CommandAllowlist,
     ExecuteOptions, FoundryHttpClient, FoundryTargetConfig, V3ExecuteOptions,
 };
 use hft_foundry_seam::SeamError;
@@ -144,6 +145,9 @@ enum Commands {
         /// Poll interval in seconds when not using `--once`.
         #[arg(long, default_value_t = 15)]
         interval_secs: u64,
+        /// Interval in seconds between read-only host readback heartbeats for active gov:* mandates (0 disables).
+        #[arg(long, default_value_t = 60)]
+        heartbeat_interval_secs: u64,
         /// Optional maximum poll iterations before exiting.
         #[arg(long)]
         max_iterations: Option<u64>,
@@ -348,6 +352,7 @@ async fn run(cli: Cli) -> Result<serde_json::Value, SeamError> {
             provider_ref,
             once,
             interval_secs,
+            heartbeat_interval_secs,
             max_iterations,
             allow_live,
             dry_run,
@@ -407,6 +412,53 @@ async fn run(cli: Cli) -> Result<serde_json::Value, SeamError> {
                         eprintln!("[monday-executor:v3] poll error: {err}");
                     }
                     Err(err) => return Err(err),
+                }
+                if heartbeat_interval_secs > 0 {
+                    let hb_now = resolve_now(now);
+                    let hb_opts = V3ExecuteOptions {
+                        receipt_dir: receipt_dir.clone(),
+                        bundle_dir: bundle_dir.clone(),
+                        executor_id: executor_id.clone(),
+                        provider_ref: provider_ref.clone(),
+                        allowlist: allowlist.clone(),
+                        foundry: foundry.clone(),
+                        allow_live,
+                        dry_run,
+                        now: hb_now,
+                    };
+                    match poll_v3_active_governed_mandates(&client).await {
+                        Ok(active_mandates) => {
+                            for mandate in &active_mandates {
+                                if !mandate_needs_heartbeat(
+                                    mandate,
+                                    hb_now,
+                                    heartbeat_interval_secs,
+                                ) {
+                                    continue;
+                                }
+                                match heartbeat_v3_mandate(&client, mandate, &hb_opts).await {
+                                    Ok(hb_report) => {
+                                        if !once {
+                                            if let Ok(line) = serde_json::to_string(&hb_report) {
+                                                eprintln!("[monday-executor:v3] heartbeat: {line}");
+                                            }
+                                        }
+                                    }
+                                    Err(err) if !once => {
+                                        eprintln!(
+                                            "[monday-executor:v3] heartbeat '{}' failed: {err}",
+                                            mandate.mandate_id
+                                        );
+                                    }
+                                    Err(err) => return Err(err),
+                                }
+                            }
+                        }
+                        Err(err) if !once => {
+                            eprintln!("[monday-executor:v3] active heartbeat poll error: {err}");
+                        }
+                        Err(err) => return Err(err),
+                    }
                 }
                 if once || max_iterations.is_some_and(|max| iteration >= max) {
                     break;
