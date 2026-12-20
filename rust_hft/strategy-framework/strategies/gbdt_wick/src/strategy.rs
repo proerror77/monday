@@ -1014,18 +1014,26 @@ impl GbdtWickStrategy {
         match self.core.on_minute_close(committed_close_ms, now_ms) {
             Ok(actions) => {
                 if let Some(shadow) = self.core.last_shadow_dual_liq_snapshot() {
-                    if shadow.cond_dual_liq_60s {
+                    if shadow.should_log_shadow_telemetry() {
                         info!(
                             strategy = %self.name,
                             trigger_source,
                             bar_close_ms = committed_close_ms,
+                            cond_dual_liq_60s = shadow.cond_dual_liq_60s,
                             market_long_liq_60s_usd = shadow.market_long_liq_60s_usd,
                             max_symbol_long_liq_60s_usd = shadow.max_symbol_long_liq_60s_usd,
                             suppressed_symbol_count = shadow.suppressed_symbol_count,
                             native_cb_active = shadow.native_cb_active,
                             shadow_led_native_cb = shadow.shadow_led_native_cb,
                             shadow_lead_count = shadow.shadow_lead_count,
-                            "shadow dual-venue long-liquidation CB condition active (observational only; zero order impact)"
+                            market_hawkes_fast_1s_usd = shadow.market_hawkes_fast_1s_usd,
+                            market_hawkes_usd_15s = shadow.market_hawkes_usd_15s,
+                            market_hawkes_usd_30s = shadow.market_hawkes_usd_30s,
+                            market_hawkes_log_15s = shadow.market_hawkes_log_15s,
+                            max_symbol_hawkes_usd_15s = shadow.max_symbol_hawkes_usd_15s,
+                            max_symbol_hawkes_idx = ?shadow.max_symbol_hawkes_idx,
+                            hawkes_onset_ratio = shadow.hawkes_onset_ratio(),
+                            "shadow dual-venue long-liquidation and Hawkes telemetry active (observational only; zero order impact)"
                         );
                     }
                 }

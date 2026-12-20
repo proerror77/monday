@@ -40,6 +40,13 @@ const HAWKES_ONSET_DENOM_FLOOR_USD: f64 = 50_000.0;
 /// (`exp(-ln2 * 3600 / 30) < 1e-36`).
 const HAWKES_MAX_TAIL_DECAY_SECS: i64 = 3_600;
 
+/// Observational log floors for Hawkes shadow telemetry so pre-boxcar onset bursts
+/// (`I_fast(0.8s) >= $500k`, `I_15s >= $500k`, or `I_log15 >= 25.0`) emit structured
+/// runtime logs even before the legacy 60s boxcar crosses `$3.0M`, while staying quiet
+/// during normal calm flow. Strictly observational; never gates trading.
+pub const HAWKES_TELEMETRY_LOG_USD_FLOOR: f64 = 500_000.0;
+pub const HAWKES_TELEMETRY_LOG_LOG15_FLOOR: f64 = 25.0;
+
 /// Per-second decay factors `exp(-ln(2) / τ)` and 60s-equivalent steady-rate multipliers
 /// `60 * (1 - d)` so every half-life maps a steady `$R/s` flow to `$60R / 60s`.
 #[inline]
@@ -165,6 +172,17 @@ impl DualLiqShadowSnapshot {
         } else {
             0.0
         }
+    }
+
+    /// Returns `true` when this snapshot warrants emitting an observational shadow telemetry log
+    /// (either the legacy 60s boxcar threshold is active OR Hawkes fast/15s intensity observes
+    /// elevated onset/cascade flow prior to boxcar crossing). Strictly observational.
+    #[inline]
+    pub fn should_log_shadow_telemetry(&self) -> bool {
+        self.cond_dual_liq_60s
+            || self.market_hawkes_fast_1s_usd >= HAWKES_TELEMETRY_LOG_USD_FLOOR
+            || self.market_hawkes_usd_15s >= HAWKES_TELEMETRY_LOG_USD_FLOOR
+            || self.market_hawkes_log_15s >= HAWKES_TELEMETRY_LOG_LOG15_FLOOR
     }
 }
 
@@ -1007,5 +1025,38 @@ mod tests {
             with_grace.max_symbol_hawkes_usd_15s,
             before_grace.max_symbol_hawkes_usd_15s
         );
+    }
+
+    #[test]
+    fn should_log_shadow_telemetry_triggers_on_pre_boxcar_hawkes_onset_and_stays_quiet_when_calm() {
+        let mut tracker = DualLiqShadowTracker::default();
+        let t0_ms = 1_797_000_000_000_i64;
+
+        // Calm tick: small $1k liquidation stays well below both boxcar and Hawkes log floors.
+        assert!(tracker.record_liquidation(
+            Some(0),
+            LiquidationVenue::BinanceUsdm,
+            RawLiquidationSide::Sell,
+            1_000.0,
+            t0_ms,
+        ));
+        let calm = tracker.snapshot(t0_ms + 1_000);
+        assert!(!calm.cond_dual_liq_60s);
+        assert!(!calm.should_log_shadow_telemetry());
+
+        // Sub-boxcar fast onset burst ($25k in 1s -> 60s-equiv fast_1s_usd ≈ $869k >= $500k,
+        // while 60s boxcar is only $26k << $3M): must trigger observational telemetry logging!
+        assert!(tracker.record_liquidation(
+            Some(0),
+            LiquidationVenue::BinanceUsdm,
+            RawLiquidationSide::Sell,
+            25_000.0,
+            t0_ms + 10_000,
+        ));
+        let onset = tracker.snapshot(t0_ms + 11_000);
+        assert!(!onset.cond_dual_liq_60s);
+        assert!(onset.market_hawkes_fast_1s_usd >= HAWKES_TELEMETRY_LOG_USD_FLOOR);
+        assert!(onset.hawkes_onset_ratio() > 1.25);
+        assert!(onset.should_log_shadow_telemetry());
     }
 }
