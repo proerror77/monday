@@ -99,6 +99,12 @@ pub struct MandateReadiness {
     pub ledger_reconciled: bool,
     pub blocking_review_count: u64,
     #[serde(default)]
+    pub blocking_venue_api_notice_count: u64,
+    #[serde(default)]
+    pub drift_free: bool,
+    #[serde(default)]
+    pub heartbeat_stale: bool,
+    #[serde(default)]
     pub live_eligible: bool,
     pub governance_only: bool,
 }
@@ -256,15 +262,21 @@ pub fn verify_v3_mandate_before_execution(
         if !intent.readiness.risk_policy_valid
             || !intent.readiness.ledger_reconciled
             || intent.readiness.blocking_review_count > 0
+            || intent.readiness.blocking_venue_api_notice_count > 0
             || !intent.readiness.upstream_healthy
+            || !intent.readiness.drift_free
+            || intent.readiness.heartbeat_stale
         {
             return Err(SeamError::Validation(format!(
-                "Mandate '{}' blocked by readiness gate (risk={}, ledger={}, reviews={}, upstream={})",
+                "Mandate '{}' blocked by readiness gate (risk={}, ledger={}, reviews={}, venue_api={}, upstream={}, drift_free={}, heartbeat_stale={})",
                 redact_text(&m.mandate_id),
                 intent.readiness.risk_policy_valid,
                 intent.readiness.ledger_reconciled,
                 intent.readiness.blocking_review_count,
-                intent.readiness.upstream_healthy
+                intent.readiness.blocking_venue_api_notice_count,
+                intent.readiness.upstream_healthy,
+                intent.readiness.drift_free,
+                intent.readiness.heartbeat_stale
             )));
         }
         if !intent.compiled.compatible || !intent.compiled.compatibility_issues.is_empty() {
@@ -275,16 +287,23 @@ pub fn verify_v3_mandate_before_execution(
         }
         if intent.compiled.mandate_id != m.mandate_id
             || intent.compiled.config_digest != m.config_digest
+            || intent.compiled.environment != m.environment
         {
             return Err(SeamError::Validation(
-                "CompileMandateToRustBundle mandateId or configDigest mismatch".into(),
+                "CompileMandateToRustBundle mandateId, environment, or configDigest mismatch"
+                    .into(),
             ));
         }
-        let requests_live =
-            m.environment == "live" || intent.compiled.hard_risk_envelope.allow_live_execution;
+        let is_live_env = matches!(m.environment.as_str(), "live" | "live_small");
+        let requests_live = is_live_env || intent.compiled.hard_risk_envelope.allow_live_execution;
         if requests_live && (!allow_live || !intent.readiness.live_eligible) {
             return Err(SeamError::Validation(
-                "Fail-closed: live execution refused without explicit --allow-live and liveEligible=true".into(),
+                "Fail-closed: live/live_small execution refused without explicit --allow-live and liveEligible=true".into(),
+            ));
+        }
+        if is_live_env && !intent.compiled.hard_risk_envelope.allow_live_execution {
+            return Err(SeamError::Validation(
+                "Fail-closed: live/live_small mandate requires hardRiskEnvelope.allowLiveExecution=true".into(),
             ));
         }
     }
@@ -571,6 +590,7 @@ pub async fn execute_v3_mandate(
     let receipt_input = json!({
         "receiptId": receipt_id,
         "title": format!("{} {} ({})", operation_id, m.mandate_id, status),
+        "mandateRef": m.mandate_id,
         "operationId": operation_id,
         "externalId": final_external_id,
         "providerRef": opts.provider_ref,
@@ -669,6 +689,9 @@ mod tests {
                 risk_policy_valid: true,
                 ledger_reconciled: true,
                 blocking_review_count: 0,
+                blocking_venue_api_notice_count: 0,
+                drift_free: true,
+                heartbeat_stale: false,
                 live_eligible: false,
                 governance_only: true,
             },
@@ -711,5 +734,50 @@ mod tests {
 
         let live_envelope_blocked = sample_intent("shadow", true, true);
         assert!(verify_v3_mandate_before_execution(&live_envelope_blocked, false).is_err());
+
+        // live_small must fail closed without --allow-live, without live_eligible, or without allow_live_execution
+        let mut live_small_no_flag = sample_intent("live_small", false, true);
+        assert!(verify_v3_mandate_before_execution(&live_small_no_flag, false).is_err());
+
+        live_small_no_flag.readiness.live_eligible = true;
+        assert!(verify_v3_mandate_before_execution(&live_small_no_flag, true).is_err());
+
+        let mut live_small_ok = sample_intent("live_small", true, true);
+        assert!(verify_v3_mandate_before_execution(&live_small_ok, true).is_err());
+        live_small_ok.readiness.live_eligible = true;
+        assert!(verify_v3_mandate_before_execution(&live_small_ok, false).is_err());
+        assert_eq!(
+            verify_v3_mandate_before_execution(&live_small_ok, true).unwrap(),
+            MandateIntentKind::Activating
+        );
+
+        // Drift, stale heartbeat, blocking venue API notice, and environment mismatch must fail closed on Activating
+        let mut drifted = sample_intent("shadow", false, true);
+        drifted.readiness.drift_free = false;
+        assert!(verify_v3_mandate_before_execution(&drifted, false).is_err());
+
+        let mut stale = sample_intent("shadow", false, true);
+        stale.readiness.heartbeat_stale = true;
+        assert!(verify_v3_mandate_before_execution(&stale, false).is_err());
+
+        let mut venue_api_blocked = sample_intent("shadow", false, true);
+        venue_api_blocked.readiness.blocking_venue_api_notice_count = 1;
+        assert!(verify_v3_mandate_before_execution(&venue_api_blocked, false).is_err());
+
+        let mut env_mismatch = sample_intent("shadow", false, true);
+        env_mismatch.compiled.environment = "live_small".into();
+        assert!(verify_v3_mandate_before_execution(&env_mismatch, false).is_err());
+
+        // Suspend and retire intents must remain allowed even when drifted, stale, or blocked
+        let mut suspend_drifted = sample_intent("live_small", true, false);
+        suspend_drifted.mandate.state = "SuspensionRequested".into();
+        suspend_drifted.readiness.state = "SuspensionRequested".into();
+        suspend_drifted.readiness.drift_free = false;
+        suspend_drifted.readiness.heartbeat_stale = true;
+        suspend_drifted.readiness.blocking_review_count = 2;
+        assert_eq!(
+            verify_v3_mandate_before_execution(&suspend_drifted, false).unwrap(),
+            MandateIntentKind::SuspensionRequested
+        );
     }
 }
