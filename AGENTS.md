@@ -29,7 +29,7 @@
 - Separate `Code`, `CI`, `merge`, `release`, `runtime`, and `readback` evidence with exact identities (uncommitted Code cites base SHA and working-tree/untracked diff). Keep changes independently testable/rollbackable; never mix Research, Governance, and Runtime.
 - Never replace missing real data with fixtures, fabricate completeness, weaken fail-closed gates, or report preparation as terminal evidence. Read back requested identities/properties and terminal async outputs (not just submission).
 - Rust builds follow [ci.yml](.github/workflows/ci.yml), [test-rust-workspaces.sh](.github/scripts/test-rust-workspaces.sh), and `monday-remote-build` (no retired ACK receipt redirection; explicit executor/profile for remote builds; verified Builds only for compute; no toolchains/targets on `ack-system`).
-- ACK CEX compute defaults to CPU Spot `workload=backtest`; never provision GPU pools or add `nvidia.com/gpu` ad-hoc—GPU requires `ResearchAcceleratorV1::CudaGpu` ([ACK_RESEARCH_ACCELERATOR.md](docs/research/ACK_RESEARCH_ACCELERATOR.md)).
+- CEX research storage uses `gs://monday-oi-research-2026` ([ADR-0009](docs/architecture/ADR-0009-gcs-cex-research-storage-boundary.md)); keep `oss://eigos-tokyo-pg-backup-6weg94e` for Postgres backups only and never recreate Aliyun OSS research buckets. Any ACK CEX compute defaults to CPU Spot `workload=backtest` and requires `ResearchAcceleratorV1::CudaGpu` for GPU ([ACK_RESEARCH_ACCELERATOR.md](docs/research/ACK_RESEARCH_ACCELERATOR.md)).
 
 ## Research progression
 

@@ -1,6 +1,7 @@
 # ADR-0008: Dual-Cloud GCP Control Plane for MondayV3 and MDN Apollo
 
 - **Status:** Accepted on 2026-12-16 by the owner.
+- **Amended by:** [ADR-0009](ADR-0009-gcs-cex-research-storage-boundary.md) (2026-12-20: unifies CEX research storage on `gs://monday-oi-research-2026`, retires legacy Alibaba Cloud OSS research buckets, and keeps `oss://eigos-tokyo-pg-backup-6weg94e` for PostgreSQL backups only).
 - **Date:** 2026-12-16
 - **Scope:** Cloud placement and security boundaries for Monday's Ontology control plane (`MondayV3`) and release control plane (`MDN-Apollo`).
 - **Extends:** [ADR-0005](ADR-0005-foundry-ontology.md) (resolves `Cloud deployment: Not decided`) and [ADR-0007](ADR-0007-trading-ownership.md).
@@ -27,8 +28,8 @@ Adopt a dual-cloud control-plane separation (**Plan B**):
 2. **Alibaba Cloud retains execution, real-time CEX/Polymarket collection, and authoritative research compute and archive.**
    - CEX collection and Paper monitors stay in Alibaba Cloud Tokyo (`ap-northeast-1`, e.g., `bybit-100usd-paper-tokyo` `43.92.116.64`).
    - Polymarket collection and execution stay in non-geoblocked Alibaba Cloud Dubai (`me-east-1`).
-   - Authoritative CEX research preparation, training, verification, and WORM artifacts stay inside Alibaba Cloud ACK (`workload=backtest`) and OSS.
-   - GCP does **not** replace ACK or OSS as a CEX research execution boundary.
+   - Authoritative CEX research preparation, training, verification, and WORM artifacts stay inside Alibaba Cloud ACK (`workload=backtest`) and OSS. *(Amended by [ADR-0009](ADR-0009-gcs-cex-research-storage-boundary.md): CEX research storage is unified on `gs://monday-oi-research-2026`; legacy OSS research buckets and ACK cluster are retired.)*
+   - GCP does **not** replace ACK or OSS as a CEX research execution boundary. *(Amended by [ADR-0009](ADR-0009-gcs-cex-research-storage-boundary.md) for object storage only; `monday-control-plane-gcp` still excludes heavy batch research compute.)*
 3. **Hot-path air-gap and signing separation stay absolute.**
    - `hft-live` never calls GCP Foundry, PostgreSQL, or MDN-Apollo during order or risk decisions.
    - Publisher signing private keys stay offline on the operator workstation.
