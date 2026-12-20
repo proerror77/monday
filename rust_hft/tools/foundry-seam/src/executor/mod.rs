@@ -16,9 +16,10 @@ pub use self::types::{
     StrategyDeploymentRecord, StrategyVersionRecord,
 };
 pub use self::v3_mandate::{
-    execute_v3_mandate, fetch_v3_mandate_intent, poll_v3_actionable_mandates,
+    execute_v3_mandate, fetch_v3_mandate_intent, heartbeat_v3_mandate, mandate_needs_heartbeat,
+    poll_v3_actionable_mandates, poll_v3_active_governed_mandates,
     verify_v3_mandate_before_execution, MandateIntentKind, V3ExecuteMandateReport,
-    V3ExecuteOptions, V3MandateIntent,
+    V3ExecuteOptions, V3HeartbeatReport, V3MandateIntent,
 };
 
 use self::readback::submit_persisted_receipt;

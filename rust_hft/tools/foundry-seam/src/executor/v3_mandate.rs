@@ -25,6 +25,16 @@ use std::path::{Path, PathBuf};
 use std::process::Command;
 
 const V3_RECEIPT_SCHEMA: &str = "monday-v3-mandate-receipt/v1";
+const V3_HEARTBEAT_OPERATION_ID: &str = "monday-executor:HeartbeatMandate";
+
+pub fn is_source_mirror_key(id: &str) -> bool {
+    let lower = id.to_ascii_lowercase();
+    lower.starts_with("src:")
+        || lower.starts_with("sync:")
+        || lower.starts_with("ledger:")
+        || lower.starts_with("rollup:")
+        || lower.starts_with("mirror:")
+}
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 pub enum MandateIntentKind {
@@ -86,6 +96,8 @@ pub struct TradingMandateRecord {
     pub desired_state: Option<String>,
     #[serde(default)]
     pub observed_state: Option<String>,
+    #[serde(default)]
+    pub observed_at: Option<String>,
     pub config_digest: String,
 }
 
@@ -169,6 +181,19 @@ pub struct V3ExecuteMandateReport {
     pub status: String,
     pub observed_state: String,
     pub confirmation_action: String,
+    pub submitted: bool,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct V3HeartbeatReport {
+    pub mandate_id: String,
+    pub revision: String,
+    pub operation_id: String,
+    pub observed_state: String,
+    pub observed_digest: Option<String>,
+    pub observed_at: String,
+    pub evidence_digest: String,
     pub submitted: bool,
 }
 
@@ -353,6 +378,202 @@ pub async fn poll_v3_actionable_mandates(
         }
     }
     Ok(out)
+}
+
+/// Returns true when an active governed (`gov:`) TradingMandate needs a periodic read-only host readback heartbeat.
+pub fn mandate_needs_heartbeat(
+    mandate: &TradingMandateRecord,
+    now: DateTime<Utc>,
+    heartbeat_interval_secs: u64,
+) -> bool {
+    if heartbeat_interval_secs == 0 || is_source_mirror_key(&mandate.mandate_id) {
+        return false;
+    }
+    if mandate.desired_state.as_deref() != Some("active") {
+        return false;
+    }
+    if !matches!(
+        mandate.state.as_str(),
+        "ShadowProbing" | "PaperSimulating" | "LiveGuarded"
+    ) {
+        return false;
+    }
+    let Some(raw_obs) = mandate.observed_at.as_deref() else {
+        return true;
+    };
+    let Ok(parsed) = DateTime::parse_from_rfc3339(raw_obs) else {
+        return true;
+    };
+    let age_secs = now
+        .signed_duration_since(parsed.with_timezone(&Utc))
+        .num_seconds();
+    age_secs >= i64::try_from(heartbeat_interval_secs).unwrap_or(i64::MAX)
+}
+
+/// Polls Foundry for active governed (`gov:`) TradingMandates eligible for read-only readback heartbeats.
+/// Read-only source pipeline mandates (`src:/sync:/ledger:/rollup:/mirror:`) are strictly excluded.
+pub async fn poll_v3_active_governed_mandates(
+    client: &FoundryHttpClient,
+) -> Result<Vec<TradingMandateRecord>, SeamError> {
+    let mut out = Vec::new();
+    let mut seen = HashSet::new();
+    for state in ["ShadowProbing", "PaperSimulating", "LiveGuarded"] {
+        let items = client
+            .query_objects(json!({
+                "type": "TradingMandate",
+                "where": { "state": state, "desiredState": "active" }
+            }))
+            .await?;
+        for item in items {
+            let mandate = parse_mandate(item)?;
+            if mandate.state != state {
+                return Err(SeamError::Validation(
+                    "TradingMandate state differs from active heartbeat query".into(),
+                ));
+            }
+            if is_source_mirror_key(&mandate.mandate_id) {
+                continue;
+            }
+            if !seen.insert(mandate.mandate_id.clone()) {
+                return Err(SeamError::Validation(
+                    "duplicate mandateId in V3 active heartbeat poll".into(),
+                ));
+            }
+            out.push(mandate);
+        }
+    }
+    Ok(out)
+}
+
+/// Performs a strictly read-only host readback on an active governed TradingMandate and submits
+/// `RecordMandateHeartbeat` to refresh `observedState`, `observedAt`, `observedDigest`, and `syncDriftStatus`.
+/// Never invokes `activate`, `suspend`, or `retire`, and never mutates host files.
+pub async fn heartbeat_v3_mandate(
+    client: &FoundryHttpClient,
+    mandate: &TradingMandateRecord,
+    opts: &V3ExecuteOptions,
+) -> Result<V3HeartbeatReport, SeamError> {
+    if !is_valid_ontology_key(&mandate.mandate_id) || is_source_mirror_key(&mandate.mandate_id) {
+        return Err(SeamError::Validation(format!(
+            "cannot heartbeat non-governed or invalid mandateId '{}'",
+            redact_text(&mandate.mandate_id)
+        )));
+    }
+    if mandate.desired_state.as_deref() != Some("active")
+        || !matches!(
+            mandate.state.as_str(),
+            "ShadowProbing" | "PaperSimulating" | "LiveGuarded"
+        )
+    {
+        return Err(SeamError::Validation(format!(
+            "cannot heartbeat mandate '{}' in state '{}' with desiredState {:?}",
+            redact_text(&mandate.mandate_id),
+            redact_text(&mandate.state),
+            mandate.desired_state.as_deref()
+        )));
+    }
+    if opts.executor_id.trim().is_empty() {
+        return Err(SeamError::Validation("executor_id cannot be empty".into()));
+    }
+
+    let bundle_path = opts.bundle_dir.join(format!(
+        "{}.bundle.json",
+        sanitize_key_fragment(&mandate.mandate_id)
+    ));
+    let external_id = v3_external_id(&mandate.mandate_id, &mandate.revision);
+    let idempotency_key = format!(
+        "exec:v3:hb:{}:{}",
+        sanitize_key_fragment(&mandate.mandate_id),
+        opts.now.timestamp()
+    );
+
+    let (rb_code, rb_stdout, rb_stderr) = run_v3_allowlisted(
+        &opts.allowlist.readback,
+        mandate,
+        &bundle_path,
+        &external_id,
+        &idempotency_key,
+        "",
+    )?;
+
+    let parsed_rb = if rb_code == 0 {
+        serde_json::from_str::<HostReadbackObservation>(&rb_stdout)
+            .ok()
+            .filter(|o| o.mandate_id == mandate.mandate_id)
+    } else {
+        None
+    };
+
+    let observed_state = match parsed_rb
+        .as_ref()
+        .map(|o| o.observed_state.trim().to_ascii_lowercase())
+        .as_deref()
+    {
+        Some("active" | "running" | "ok") => "active".to_string(),
+        Some("suspended" | "paused" | "stopped") => "suspended".to_string(),
+        Some("retired" | "absent") => "retired".to_string(),
+        _ => "unknown".to_string(),
+    };
+    let observed_digest = if observed_state == "unknown" {
+        None
+    } else {
+        parsed_rb
+            .as_ref()
+            .and_then(|o| o.config_digest.as_deref())
+            .filter(|d| is_sha256_hex(d))
+            .map(str::to_string)
+    };
+
+    let observed_at = opts.now.to_rfc3339();
+    let evidence_doc = json!({
+        "mandateId": mandate.mandate_id,
+        "revision": mandate.revision,
+        "readbackExitCode": rb_code,
+        "readbackStdout": redact_text(&rb_stdout),
+        "readbackStderr": redact_text(&rb_stderr),
+        "observedState": observed_state,
+        "observedDigest": observed_digest,
+        "observedAt": observed_at,
+    });
+    assert_no_secrets(&evidence_doc, "V3 RecordMandateHeartbeat evidence")?;
+    let evidence_digest = sha256_bytes(&serde_json::to_vec(&evidence_doc)?);
+
+    let verified_source = format!(
+        "monday-executor:{}",
+        sanitize_key_fragment(&opts.executor_id)
+    );
+    let mut action_input = json!({
+        "mandate": { "type": "TradingMandate", "id": mandate.mandate_id },
+        "operationId": V3_HEARTBEAT_OPERATION_ID,
+        "observedState": observed_state,
+        "observedAt": observed_at,
+        "evidenceDigest": evidence_digest,
+        "verifiedSource": verified_source,
+    });
+    if let Some(ref digest) = observed_digest {
+        action_input["observedDigest"] = json!(digest);
+    }
+    assert_no_secrets(&action_input, "V3 RecordMandateHeartbeat input")?;
+
+    let submitted = if opts.dry_run {
+        false
+    } else {
+        client
+            .apply_action("RecordMandateHeartbeat", action_input, &idempotency_key)
+            .await?;
+        true
+    };
+
+    Ok(V3HeartbeatReport {
+        mandate_id: mandate.mandate_id.clone(),
+        revision: mandate.revision.clone(),
+        operation_id: V3_HEARTBEAT_OPERATION_ID.to_string(),
+        observed_state,
+        observed_digest,
+        observed_at,
+        evidence_digest,
+        submitted,
+    })
 }
 
 async fn hydrate_v3_mandate_intent(
@@ -680,6 +901,7 @@ mod tests {
                 environment: env.into(),
                 desired_state: Some("active".into()),
                 observed_state: Some("unknown".into()),
+                observed_at: None,
                 config_digest: digest.clone(),
             },
             readiness: MandateReadiness {
@@ -779,5 +1001,144 @@ mod tests {
             verify_v3_mandate_before_execution(&suspend_drifted, false).unwrap(),
             MandateIntentKind::SuspensionRequested
         );
+    }
+
+    #[test]
+    fn mandate_needs_heartbeat_respects_scope_state_interval_and_staleness() {
+        let now = DateTime::parse_from_rfc3339("2026-12-20T16:30:00Z")
+            .unwrap()
+            .with_timezone(&Utc);
+        let mut m = sample_intent("shadow", false, true).mandate;
+        m.state = "ShadowProbing".into();
+        m.desired_state = Some("active".into());
+        m.observed_at = None;
+
+        // Missing observedAt needs immediate heartbeat unless disabled (0)
+        assert!(mandate_needs_heartbeat(&m, now, 60));
+        assert!(!mandate_needs_heartbeat(&m, now, 0));
+
+        // Fresh observedAt (< 60s) does not trigger; stale (>= 60s) triggers
+        m.observed_at = Some("2026-12-20T16:29:30Z".into());
+        assert!(!mandate_needs_heartbeat(&m, now, 60));
+        m.observed_at = Some("2026-12-20T16:29:00Z".into());
+        assert!(mandate_needs_heartbeat(&m, now, 60));
+
+        // Non-governed src: mandate or non-active state must never heartbeat via executor
+        let mut src_m = m.clone();
+        src_m.mandate_id = "src:mandate:xs-multi-alpha-shadow-gcp".into();
+        assert!(!mandate_needs_heartbeat(&src_m, now, 60));
+
+        let mut retired = m.clone();
+        retired.state = "Retired".into();
+        assert!(!mandate_needs_heartbeat(&retired, now, 60));
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn heartbeat_v3_mandate_dry_run_reads_host_and_fails_closed_on_mismatch() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let dir = tempfile::tempdir().unwrap();
+        let script = dir.path().join("hostctl.sh");
+        let digest = "a".repeat(64);
+        std::fs::write(
+            &script,
+            format!(
+                "#!/bin/sh\necho '{{\"observedState\":\"active\",\"mandateId\":\"gov:mandate:shadow-funding-1\",\"configDigest\":\"{digest}\"}}'\n"
+            ),
+        )
+        .unwrap();
+        std::fs::set_permissions(&script, std::fs::Permissions::from_mode(0o755)).unwrap();
+
+        let fail_script = dir.path().join("fail_hostctl.sh");
+        std::fs::write(&fail_script, "#!/bin/sh\nexit 1\n").unwrap();
+        std::fs::set_permissions(&fail_script, std::fs::Permissions::from_mode(0o755)).unwrap();
+
+        let tampered_script = dir.path().join("tampered_hostctl.sh");
+        std::fs::write(
+            &tampered_script,
+            format!(
+                "#!/bin/sh\necho '{{\"observedState\":\"unknown\",\"mandateId\":\"gov:mandate:shadow-funding-1\",\"configDigest\":\"{digest}\"}}'\n"
+            ),
+        )
+        .unwrap();
+        std::fs::set_permissions(&tampered_script, std::fs::Permissions::from_mode(0o755)).unwrap();
+
+        let allowlist = CommandAllowlist {
+            activate: CommandTemplate {
+                program: fail_script.to_string_lossy().to_string(),
+                args: vec![],
+            },
+            suspend: CommandTemplate {
+                program: fail_script.to_string_lossy().to_string(),
+                args: vec![],
+            },
+            retire: CommandTemplate {
+                program: fail_script.to_string_lossy().to_string(),
+                args: vec![],
+            },
+            readback: CommandTemplate {
+                program: script.to_string_lossy().to_string(),
+                args: vec!["readback".into(), "{mandate_id}".into()],
+            },
+        };
+        let foundry = FoundryTargetConfig::new(
+            "http://127.0.0.1:4780",
+            Some("monday".into()),
+            Some("MondayV3".into()),
+            "test-token".into(),
+            true,
+        )
+        .unwrap();
+        let client = FoundryHttpClient::new(foundry.clone()).unwrap();
+        let opts = V3ExecuteOptions {
+            receipt_dir: dir.path().join("receipts"),
+            bundle_dir: dir.path().join("bundles"),
+            executor_id: "gcp-rust-v3-executor".into(),
+            provider_ref: "gcp-monday-control-plane".into(),
+            allowlist,
+            foundry,
+            allow_live: false,
+            dry_run: true,
+            now: DateTime::parse_from_rfc3339("2026-12-20T16:30:00Z")
+                .unwrap()
+                .with_timezone(&Utc),
+        };
+        let mut m = sample_intent("shadow", false, true).mandate;
+        m.state = "ShadowProbing".into();
+
+        let rep = heartbeat_v3_mandate(&client, &m, &opts).await.unwrap();
+        assert_eq!(rep.observed_state, "active");
+        assert_eq!(rep.observed_digest.as_deref(), Some(digest.as_str()));
+        assert_eq!(rep.operation_id, V3_HEARTBEAT_OPERATION_ID);
+        assert!(is_sha256_hex(&rep.evidence_digest));
+        assert!(!rep.submitted);
+
+        // Failing readback must fail closed to observed_state = "unknown" and observed_digest = None
+        let mut bad_opts = opts.clone();
+        bad_opts.allowlist.readback.program = fail_script.to_string_lossy().to_string();
+        let bad_rep = heartbeat_v3_mandate(&client, &m, &bad_opts).await.unwrap();
+        assert_eq!(bad_rep.observed_state, "unknown");
+        assert_eq!(bad_rep.observed_digest, None);
+
+        // Tampered host readback reporting unknown state must drop observed_digest even if printed
+        let mut tampered_opts = opts.clone();
+        tampered_opts.allowlist.readback.program = tampered_script.to_string_lossy().to_string();
+        let tampered_rep = heartbeat_v3_mandate(&client, &m, &tampered_opts)
+            .await
+            .unwrap();
+        assert_eq!(tampered_rep.observed_state, "unknown");
+        assert_eq!(tampered_rep.observed_digest, None);
+
+        // Source-owned src: mandate or non-active state must be rejected outright
+        let mut src_m = m.clone();
+        src_m.mandate_id = "src:mandate:tokyo-1".into();
+        assert!(heartbeat_v3_mandate(&client, &src_m, &opts).await.is_err());
+
+        let mut retired_m = m.clone();
+        retired_m.state = "Retired".into();
+        assert!(heartbeat_v3_mandate(&client, &retired_m, &opts)
+            .await
+            .is_err());
     }
 }
