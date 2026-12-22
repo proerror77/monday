@@ -445,7 +445,8 @@ def _compute_full_market_oi_mom_result(
     """Engine 3C XS16: Full-market dynamic XS OI + 30d Momentum + Premium + Funding L/S.
 
     Score = z_mad(r30) + 0.5*z_mad(coin_oi_7d) + 0.5*z_mad(coin_oi_1d) + z_mad(prem_1d) + z_mad(fr_3d).
-    Shorts strictly enforce 24h Bybit funding >= short_fr24_floor_bps (-10bp/24h default) to prevent squeeze bleed.
+    Shorts strictly enforce 24h Bybit funding >= short_fr24_floor_bps (-10bp/24h default)
+    and 7d coin-OI growth <= short_oi_7d_cap (+25% default) to prevent short-squeeze bleed.
     """
     fm = full_market_oi_mom_params(profile)
     symbols = list(series_by_symbol.keys())
@@ -549,20 +550,35 @@ def _compute_full_market_oi_mom_result(
 
     chosen_l = [s for s, _ in scored_desc[:top_k]]
     chosen_l_set = set(chosen_l)
+    short_oi_7d_log_cap = (
+        math.log1p(fm.short_oi_7d_cap) if fm.short_oi_7d_cap is not None else None
+    )
     short_cands = [
         s
         for s, _ in scored_asc
         if s not in chosen_l_set
         and fr1_map[s] is not None
         and float(fr1_map[s]) >= fr_short_floor  # type: ignore[arg-type]
+        and (
+            short_oi_7d_log_cap is None
+            or (
+                coi7_map[s] is not None
+                and float(coi7_map[s]) <= short_oi_7d_log_cap  # type: ignore[arg-type]
+            )
+        )
     ]
     chosen_s = short_cands[:top_k]
 
     n_side = min(len(chosen_l), len(chosen_s), top_k)
     if n_side < min_required_per_side:
+        oi_msg = (
+            f", coin_oi_7d <= +{fm.short_oi_7d_cap * 100.0:.0f}%"
+            if fm.short_oi_7d_cap is not None
+            else ""
+        )
         raise ValueError(
-            f"fail-closed: {profile.value} requires >= {min_required_per_side} balanced longs and funding-capped shorts "
-            f"(got {len(chosen_l)}L / {len(chosen_s)}S with short_fr24 >= {fm.short_fr24_floor_bps:.1f}bp)"
+            f"fail-closed: {profile.value} requires >= {min_required_per_side} balanced longs and squeeze-guarded shorts "
+            f"(got {len(chosen_l)}L / {len(chosen_s)}S with short_fr24 >= {fm.short_fr24_floor_bps:.1f}bp{oi_msg})"
         )
     chosen_l = chosen_l[:n_side]
     chosen_s = chosen_s[:n_side]

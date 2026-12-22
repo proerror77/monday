@@ -570,8 +570,10 @@ class RiskGuard:
                 missing_bbo_symbols=tuple(missing_bbo_syms),
             )
 
-        # 2) Evaluate Single-Coin Intraday Hard Squeeze Stops (25% adverse move from daily reference price
-        #    OR already latched in state.pending_coin_stops until confirmed flat on exchange!)
+        # 2) Evaluate Single-Coin Intraday Hard Squeeze Stops (adverse move from daily reference price
+        #    OR already latched in state.pending_coin_stops until confirmed flat on exchange!).
+        #    When single_coin_hard_stop_short_only=True (full-market momentum profiles), protect short legs
+        #    against unbounded squeeze risk without shaking out bounded long legs on intraday dips.
         stop_orders_by_sym: Dict[str, OrderIntent] = {}
         missing_stop_bbo_syms: List[str] = []
         pending_stop_set = set(state.pending_coin_stops)
@@ -579,6 +581,8 @@ class RiskGuard:
             if abs(pos.qty) <= 1e-12 or pos.stopped_today:
                 continue
             is_latched_stop = sym in pending_stop_set
+            if self.limits.single_coin_hard_stop_short_only and pos.qty > 0.0 and not is_latched_stop:
+                continue
             valid = _valid_bbo(sym)
             if valid is None:
                 if is_latched_stop:

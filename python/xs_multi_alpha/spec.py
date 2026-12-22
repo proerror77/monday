@@ -6,7 +6,7 @@ import hashlib
 import json
 from dataclasses import asdict, dataclass
 from enum import Enum
-from typing import Dict, Tuple
+from typing import Dict, Optional, Tuple
 
 SPEC_VERSION = "monday.xs_multi_alpha.v1"
 
@@ -123,6 +123,7 @@ class FullMarketOiMomParams:
     min_oi_usd: float
     short_fr24_floor_bps: float
     target_gross_leverage: float
+    short_oi_7d_cap: Optional[float] = 0.25
     lookback_days: int = 40
 
 
@@ -133,6 +134,7 @@ FULL_MARKET_OI_MOM_V1_PARAMS = FullMarketOiMomParams(
     min_oi_usd=1_000_000.0,
     short_fr24_floor_bps=-10.0,
     target_gross_leverage=1.0,
+    short_oi_7d_cap=0.25,
 )
 
 FULL_MARKET_OI_MOM_MICRO_100_PARAMS = FullMarketOiMomParams(
@@ -142,6 +144,7 @@ FULL_MARKET_OI_MOM_MICRO_100_PARAMS = FullMarketOiMomParams(
     min_oi_usd=1_000_000.0,
     short_fr24_floor_bps=-10.0,
     target_gross_leverage=0.94,
+    short_oi_7d_cap=0.25,
 )
 
 
@@ -197,6 +200,7 @@ class RiskLimits:
     deadband_min_delta_w: float = 0.01
     ema_smoothing: float = 0.50
     recommended_min_nav_usd: float = 2000.0
+    single_coin_hard_stop_short_only: bool = False
 
 
 DEFAULT_RISK_LIMITS = RiskLimits()
@@ -238,7 +242,7 @@ FULL_MARKET_OI_MOM_RISK_LIMITS = RiskLimits(
     max_single_coin_weight=0.10,
     cs_single_coin_cap=0.08,
     tsmom_single_coin_cap=0.0,
-    single_coin_intraday_hard_stop_pct=0.25,
+    single_coin_intraday_hard_stop_pct=0.35,
     portfolio_intraday_emergency_halve_dd_pct=0.06,
     portfolio_hard_kill_switch_dd_pct=0.15,
     max_slippage_bps=35.0,
@@ -247,6 +251,7 @@ FULL_MARKET_OI_MOM_RISK_LIMITS = RiskLimits(
     deadband_min_delta_w=0.008,
     ema_smoothing=1.0,
     recommended_min_nav_usd=1500.0,
+    single_coin_hard_stop_short_only=True,
 )
 
 FULL_MARKET_OI_MOM_MICRO_RISK_LIMITS = RiskLimits(
@@ -254,7 +259,7 @@ FULL_MARKET_OI_MOM_MICRO_RISK_LIMITS = RiskLimits(
     max_single_coin_weight=0.14,
     cs_single_coin_cap=0.12,
     tsmom_single_coin_cap=0.0,
-    single_coin_intraday_hard_stop_pct=0.25,
+    single_coin_intraday_hard_stop_pct=0.35,
     portfolio_intraday_emergency_halve_dd_pct=0.06,
     portfolio_hard_kill_switch_dd_pct=0.15,
     max_slippage_bps=35.0,
@@ -263,6 +268,7 @@ FULL_MARKET_OI_MOM_MICRO_RISK_LIMITS = RiskLimits(
     deadband_min_delta_w=0.015,
     ema_smoothing=1.0,
     recommended_min_nav_usd=70.0,
+    single_coin_hard_stop_short_only=True,
 )
 
 
@@ -306,6 +312,9 @@ def build_frozen_spec(profile: StrategyProfile = StrategyProfile.MAIN_B_ALLWEATH
             "full_market_oi_mom": asdict(fm),
             "risk_limits": asdict(risk_limits_for_profile(profile)),
         }
+    canon_limits = asdict(risk_limits_for_profile(profile))
+    if not canon_limits.get("single_coin_hard_stop_short_only", False):
+        canon_limits.pop("single_coin_hard_stop_short_only", None)
     spec = {
         "spec_version": SPEC_VERSION,
         "profile": profile.value,
@@ -326,7 +335,7 @@ def build_frozen_spec(profile: StrategyProfile = StrategyProfile.MAIN_B_ALLWEATH
                 "TSMOM_14_30_60d": 0.15,
             },
         },
-        "risk_limits": asdict(risk_limits_for_profile(profile)),
+        "risk_limits": canon_limits,
     }
     if is_micro_10c_profile(profile):
         spec["micro_10c"] = {
