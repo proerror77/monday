@@ -69,6 +69,95 @@ class StrategyProfile(str, Enum):
     MAIN_B_MICRO_10C = "main_b_micro_10c"
     MAIN_B_MICRO_10C_3X = "main_b_micro_10c_3x"
     SOLO_CARRY7D = "solo_carry7d"
+    FULL_MARKET_OI_MOM_V1 = "full_market_oi_mom_v1"
+    FULL_MARKET_OI_MOM_MICRO_100 = "full_market_oi_mom_micro_100"
+
+
+# Non-crypto perpetuals (stables, commodities, and Bybit equity perps) excluded from dynamic full-market scans.
+NON_CRYPTO_EXCLUDED_SYMBOLS: frozenset[str] = frozenset(
+    {
+        "USDCUSDT",
+        "USDEUSDT",
+        "FDUSDUSDT",
+        "USD1USDT",
+        "EURUSDT",
+        "PAXGUSDT",
+        "XAUTUSDT",
+        "TUSDUSDT",
+        "PYUSDUSDT",
+        "RLUSDUSDT",
+        "USDGUSDT",
+        "SKHYNIXUSDT",
+        "MSTRUSDT",
+        "NVDAUSDT",
+        "TSLAUSDT",
+        "AAPLUSDT",
+        "QQQUSDT",
+        "CRCLUSDT",
+        "GOOGLUSDT",
+        "SAMSUNGUSDT",
+        "TQQQUSDT",
+        "METAUSDT",
+        "AMZNUSDT",
+    }
+)
+
+
+def is_pure_crypto_symbol(symbol: str) -> bool:
+    """Return True if a Bybit USDT perpetual symbol represents a crypto asset."""
+    s = symbol.strip().upper()
+    if not s.endswith("USDT"):
+        return False
+    if s in NON_CRYPTO_EXCLUDED_SYMBOLS:
+        return False
+    if "STOCK" in s:
+        return False
+    return True
+
+
+@dataclass(frozen=True)
+class FullMarketOiMomParams:
+    top_k_per_side: int
+    rebalance_cadence_days: int
+    min_turn_24h_usd: float
+    min_oi_usd: float
+    short_fr24_floor_bps: float
+    target_gross_leverage: float
+    lookback_days: int = 40
+
+
+FULL_MARKET_OI_MOM_V1_PARAMS = FullMarketOiMomParams(
+    top_k_per_side=15,
+    rebalance_cadence_days=7,
+    min_turn_24h_usd=5_000_000.0,
+    min_oi_usd=1_000_000.0,
+    short_fr24_floor_bps=-10.0,
+    target_gross_leverage=1.0,
+)
+
+FULL_MARKET_OI_MOM_MICRO_100_PARAMS = FullMarketOiMomParams(
+    top_k_per_side=5,
+    rebalance_cadence_days=7,
+    min_turn_24h_usd=5_000_000.0,
+    min_oi_usd=1_000_000.0,
+    short_fr24_floor_bps=-10.0,
+    target_gross_leverage=0.94,
+)
+
+
+def is_full_market_oi_mom_profile(profile: StrategyProfile) -> bool:
+    """Return True for Engine 3C full-market survivorship-free OI + Momentum + Premium profiles."""
+    return profile in (
+        StrategyProfile.FULL_MARKET_OI_MOM_V1,
+        StrategyProfile.FULL_MARKET_OI_MOM_MICRO_100,
+    )
+
+
+def full_market_oi_mom_params(profile: StrategyProfile) -> FullMarketOiMomParams:
+    """Return frozen parameter contract for a full-market OI+Momentum+Premium profile."""
+    if profile == StrategyProfile.FULL_MARKET_OI_MOM_MICRO_100:
+        return FULL_MARKET_OI_MOM_MICRO_100_PARAMS
+    return FULL_MARKET_OI_MOM_V1_PARAMS
 
 
 # Micro-capital 10-coin concentrated parameters (excludes high first-valid-lot majors
@@ -144,6 +233,38 @@ MICRO_10C_3X_RISK_LIMITS = RiskLimits(
     recommended_min_nav_usd=50.0,
 )
 
+FULL_MARKET_OI_MOM_RISK_LIMITS = RiskLimits(
+    max_gross_leverage=1.0,
+    max_single_coin_weight=0.10,
+    cs_single_coin_cap=0.08,
+    tsmom_single_coin_cap=0.0,
+    single_coin_intraday_hard_stop_pct=0.25,
+    portfolio_intraday_emergency_halve_dd_pct=0.06,
+    portfolio_hard_kill_switch_dd_pct=0.15,
+    max_slippage_bps=35.0,
+    stale_data_max_age_sec=900,
+    min_valid_universe_symbols=40,
+    deadband_min_delta_w=0.008,
+    ema_smoothing=1.0,
+    recommended_min_nav_usd=1500.0,
+)
+
+FULL_MARKET_OI_MOM_MICRO_RISK_LIMITS = RiskLimits(
+    max_gross_leverage=1.0,
+    max_single_coin_weight=0.14,
+    cs_single_coin_cap=0.12,
+    tsmom_single_coin_cap=0.0,
+    single_coin_intraday_hard_stop_pct=0.25,
+    portfolio_intraday_emergency_halve_dd_pct=0.06,
+    portfolio_hard_kill_switch_dd_pct=0.15,
+    max_slippage_bps=35.0,
+    stale_data_max_age_sec=900,
+    min_valid_universe_symbols=40,
+    deadband_min_delta_w=0.015,
+    ema_smoothing=1.0,
+    recommended_min_nav_usd=70.0,
+)
+
 
 def risk_limits_for_profile(profile: StrategyProfile) -> RiskLimits:
     """Return canonical RiskLimits bound to the given strategy profile."""
@@ -151,11 +272,40 @@ def risk_limits_for_profile(profile: StrategyProfile) -> RiskLimits:
         return MICRO_10C_RISK_LIMITS
     if profile == StrategyProfile.MAIN_B_MICRO_10C_3X:
         return MICRO_10C_3X_RISK_LIMITS
+    if profile == StrategyProfile.FULL_MARKET_OI_MOM_V1:
+        return FULL_MARKET_OI_MOM_RISK_LIMITS
+    if profile == StrategyProfile.FULL_MARKET_OI_MOM_MICRO_100:
+        return FULL_MARKET_OI_MOM_MICRO_RISK_LIMITS
     return DEFAULT_RISK_LIMITS
 
 
 def build_frozen_spec(profile: StrategyProfile = StrategyProfile.MAIN_B_ALLWEATHER_4F) -> dict:
     """Return canonical deterministic spec dictionary for hashing and envelope binding."""
+    if is_full_market_oi_mom_profile(profile):
+        fm = full_market_oi_mom_params(profile)
+        return {
+            "spec_version": SPEC_VERSION,
+            "profile": profile.value,
+            "universe": {
+                "name": "Bybit-FullMarket-Dynamic-Crypto-LinearPerp",
+                "dynamic": True,
+                "excluded_non_crypto": sorted(NON_CRYPTO_EXCLUDED_SYMBOLS),
+                "min_turn_24h_usd": fm.min_turn_24h_usd,
+                "min_oi_usd": fm.min_oi_usd,
+                "min_listing_days": 31,
+            },
+            "alpha_weights": {
+                "full_market_xs16": {
+                    "Ret30d": 1.0,
+                    "CoinOI7d": 0.5,
+                    "CoinOI1d": 0.5,
+                    "Premium1d": 1.0,
+                    "Funding3d": 1.0,
+                }
+            },
+            "full_market_oi_mom": asdict(fm),
+            "risk_limits": asdict(risk_limits_for_profile(profile)),
+        }
     spec = {
         "spec_version": SPEC_VERSION,
         "profile": profile.value,

@@ -46,7 +46,9 @@ from .spec import (
     BYBIT_SYMBOL_MAP,
     SPEC_VERSION,
     StrategyProfile,
+    is_full_market_oi_mom_profile,
     is_micro_10c_profile,
+    is_pure_crypto_symbol,
     risk_limits_for_profile,
     spec_sha256,
 )
@@ -60,8 +62,10 @@ MAX_ENVELOPE_TTL_DAYS = 30.0
 
 def nav_bounds_for_profile(profile: StrategyProfile) -> tuple[float, float]:
     """Return canonical (min_clean_nav_usd, max_nav_usd) bounds for the given profile."""
-    if is_micro_10c_profile(profile):
+    if is_micro_10c_profile(profile) or profile == StrategyProfile.FULL_MARKET_OI_MOM_MICRO_100:
         return (risk_limits_for_profile(profile).recommended_min_nav_usd, MAX_MICRO_10C_NAV_USD)
+    if profile == StrategyProfile.FULL_MARKET_OI_MOM_V1:
+        return (risk_limits_for_profile(profile).recommended_min_nav_usd, MAX_LIVE_SMALL_NAV_USD)
     return (MIN_CLEAN_LIVE_SMALL_NAV_USD, MAX_LIVE_SMALL_NAV_USD)
 
 
@@ -347,8 +351,16 @@ def preflight_live_small_account(
 
     acct_id = broker.verify_account_identity(now, env.max_nav_usd, allow_nav_above_cap_for_reduce_only=True)
     broker.verify_one_way_mode("BTCUSDT")
-    canon_by_bb = {v: k for k, v in BYBIT_SYMBOL_MAP.items()}
-    live_eq, live_pos = broker.fetch_account_equity_and_positions(canon_by_bb, reject_unmanaged=True)
+    if is_full_market_oi_mom_profile(profile):
+        live_eq, live_pos = broker.fetch_account_equity_and_positions({}, reject_unmanaged=False)
+        non_crypto = sorted(s for s in live_pos if not is_pure_crypto_symbol(s))
+        if non_crypto:
+            raise RiskRejectionError(
+                f"unsupported non-crypto open position(s) on full-market account: {non_crypto}"
+            )
+    else:
+        canon_by_bb = {v: k for k, v in BYBIT_SYMBOL_MAP.items()}
+        live_eq, live_pos = broker.fetch_account_equity_and_positions(canon_by_bb, reject_unmanaged=True)
     open_orders = broker.fetch_open_orders()
 
     if not (math.isfinite(live_eq) and live_eq >= eff_min_equity):

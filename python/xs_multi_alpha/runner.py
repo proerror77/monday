@@ -35,8 +35,10 @@ from .market_data import (
     DAY_MS,
     InstrumentMeta,
     LiveMarketSnapshot,
+    compute_last_closed_utc_day_ms,
     fetch_bybit_funding_by_day_between,
     fetch_bybit_instruments_and_bbo,
+    fetch_full_market_bybit_snapshot,
     fetch_live_market_snapshot,
 )
 from .risk import (
@@ -55,11 +57,30 @@ from .spec import (
     SPEC_VERSION,
     StrategyProfile,
     build_frozen_spec,
+    full_market_oi_mom_params,
+    is_full_market_oi_mom_profile,
     is_micro_10c_profile,
     micro_10c_target_gross,
     risk_limits_for_profile,
     spec_sha256,
 )
+
+
+def _build_symbol_maps(
+    profile: StrategyProfile,
+    state: RuntimeState,
+    extra_syms: Sequence[str] = (),
+) -> Tuple[Dict[str, str], Dict[str, str]]:
+    """Build (canonical->bybit, bybit->canonical) symbol maps for Canon-40 or dynamic full-market profiles."""
+    if is_full_market_oi_mom_profile(profile):
+        bybit_map: Dict[str, str] = {s: s for s in extra_syms}
+        for s, p in state.positions.items():
+            bybit_map[s] = p.bybit_symbol
+        canon_by_bb = {v: k for k, v in bybit_map.items()}
+        return bybit_map, canon_by_bb
+    bybit_map = {**{s: p.bybit_symbol for s, p in state.positions.items()}, **BYBIT_SYMBOL_MAP}
+    canon_by_bb = {v: k for k, v in bybit_map.items()}
+    return bybit_map, canon_by_bb
 
 
 def _state_paths(state_dir: str) -> tuple[str, str]:
@@ -161,7 +182,42 @@ def run_rebalance_cycle(
                 )
 
     # Fetch market data outside lock so intraday monitor is never blocked during history fan-out.
-    snap = snapshot or fetch_live_market_snapshot(now_utc=start_now)
+    if snapshot is not None:
+        snap = snapshot
+    elif is_full_market_oi_mom_profile(profile):
+        fm = full_market_oi_mom_params(profile)
+        last_closed_ms = compute_last_closed_utc_day_ms(start_now)
+        snap_day_pre = datetime.datetime.fromtimestamp(
+            last_closed_ms / 1000.0, tz=datetime.timezone.utc
+        ).strftime("%Y-%m-%d")
+        skip_heavy_fetch = False
+        if pre_state.last_rebalance_day_utc is not None and not force_same_day:
+            days_since_pre = (
+                datetime.date.fromisoformat(snap_day_pre)
+                - datetime.date.fromisoformat(pre_state.last_rebalance_day_utc)
+            ).days
+            if 0 <= days_since_pre < fm.rebalance_cadence_days:
+                skip_heavy_fetch = True
+        if skip_heavy_fetch:
+            held_syms = tuple(pre_state.positions.keys())
+            held_map = {s: p.bybit_symbol for s, p in pre_state.positions.items()}
+            insts_light, bbo_light = fetch_bybit_instruments_and_bbo(held_syms, held_map)
+            snap = LiveMarketSnapshot(
+                fetched_at_utc=datetime.datetime.now(tz=datetime.timezone.utc),
+                last_closed_day_ms=last_closed_ms,
+                series_by_symbol={},
+                live_bbo=bbo_light,
+                instruments=insts_light,
+                recent_funding_24h={},
+            )
+        else:
+            snap = fetch_full_market_bybit_snapshot(
+                now_utc=start_now,
+                lookback_days=fm.lookback_days,
+                extra_symbols=tuple(pre_state.positions.keys()),
+            )
+    else:
+        snap = fetch_live_market_snapshot(now_utc=start_now)
 
     # Acquire exclusive state_dir lock and RE-LOAD state from disk so a concurrent monitor kill-switch
     # cannot be overwritten or bypassed by stale pre-fetch state!
@@ -245,6 +301,64 @@ def _execute_rebalance_under_lock(
         append_jsonl(ledger_path, receipt)
         return receipt
 
+    if is_full_market_oi_mom_profile(profile) and state.last_rebalance_day_utc is not None and not force_same_day:
+        fm = full_market_oi_mom_params(profile)
+        last_d = datetime.date.fromisoformat(state.last_rebalance_day_utc)
+        snap_d = datetime.date.fromisoformat(snap_day_utc)
+        days_since = (snap_d - last_d).days
+        if 0 < days_since < fm.rebalance_cadence_days:
+            if mode == ExecutionMode.SHADOW:
+                eval_now_ms = int(eval_now.timestamp() * 1000)
+                held_syms = [s for s, p in state.positions.items() if abs(p.qty) > 1e-12]
+                if online_mode and held_syms and state.last_funding_settled_ms is not None and eval_now_ms > state.last_funding_settled_ms:
+                    fund_pnl = 0.0
+                    for sym in held_syms:
+                        pos = state.positions[sym]
+                        by_day = fetch_bybit_funding_by_day_between(
+                            pos.bybit_symbol, state.last_funding_settled_ms, eval_now_ms
+                        )
+                        if by_day is None:
+                            raise RiskRejectionError(
+                                f"failed to fetch live Bybit funding settlements for held Shadow position {sym}"
+                            )
+                        bbo = snap.live_bbo.get(sym)
+                        live_mid = (
+                            0.5 * (bbo[0] + bbo[1])
+                            if (bbo is not None and bbo[0] > 0.0 and bbo[1] > bbo[0])
+                            else pos.last_mark_price
+                        )
+                        for rate in by_day.values():
+                            if not math.isfinite(rate):
+                                raise RiskRejectionError(f"non-finite Bybit funding rate for {sym}")
+                            fund_pnl += -(pos.qty * live_mid) * rate
+                    state.equity_usd += fund_pnl
+                    state.cumulative_funding_usd += fund_pnl
+                    state.funding_epoch_start_ms = eval_now_ms
+                    state.last_funding_settled_ms = eval_now_ms
+                    state.intraday_funding_settled_rates = {}
+                    state.funding_settled_by_day = {}
+                ShadowBroker().mark_to_market(state, snap.live_bbo, funding_rates_since_last=None)
+                atomic_write_json(state_path, state.to_dict())
+            next_rebal = (last_d + datetime.timedelta(days=fm.rebalance_cadence_days)).isoformat()
+            receipt = {
+                "event": "rebalance_skipped_cadence",
+                "timestamp_utc": eval_now.isoformat(),
+                "signal_day_utc": snap_day_utc,
+                "last_rebalance_day_utc": state.last_rebalance_day_utc,
+                "days_since_rebalance": days_since,
+                "rebalance_cadence_days": fm.rebalance_cadence_days,
+                "next_rebalance_day_utc": next_rebal,
+                "mode": mode.value,
+                "profile": profile.value,
+                "spec_sha256": spec_sha256(profile),
+                "equity_usd": round(state.equity_usd, 4),
+            }
+            append_jsonl(ledger_path, receipt)
+            return receipt
+
+    snap_all_syms = tuple(dict.fromkeys((*snap.series_by_symbol.keys(), *snap.instruments.keys(), *state.positions.keys())))
+    bybit_map, canon_by_bb = _build_symbol_maps(profile, state, snap_all_syms)
+
     verified_acct_id: Optional[str] = None
     cancelled_open_orders = 0
     if mode == ExecutionMode.LIVE_SMALL:
@@ -256,7 +370,6 @@ def _execute_rebalance_under_lock(
         )
         # Cancel stale open PostOnly orders and verify zero remain BEFORE reading live positions.
         cancelled_open_orders = broker.cancel_all_open_orders()
-        canon_by_bb = {v: k for k, v in BYBIT_SYMBOL_MAP.items()}
         prev_positions = state.positions
         live_eq, live_pos = broker.fetch_account_equity_and_positions(
             canon_by_bb, reject_unmanaged=True
@@ -473,12 +586,22 @@ def _execute_rebalance_under_lock(
             if abs(p.qty) > 1e-12
         }
 
-    # For micro-10c profiles, verify live instrument lotSize/minNotional tradability at current equity
-    # BEFORE selecting Top-5L+5S so untradable step-size coins are re-selected or rejected fail-closed!
+    # For micro-10c and full-market profiles, verify live instrument lotSize/minNotional tradability
+    # at current equity BEFORE selecting Top-K so untradable step-size coins are filtered out cleanly!
     micro_tradable: Optional[set[str]] = None
-    if is_micro_10c_profile(profile):
+    if is_micro_10c_profile(profile) or is_full_market_oi_mom_profile(profile):
         eff_max_gross, eff_max_coin_w, _, _ = guard.effective_order_limits(state.equity_usd)
-        leg_w = min(eff_max_coin_w, (min(eff_max_gross, micro_10c_target_gross(profile)) * 0.5) / MICRO_10C_TOP_K)
+        if is_micro_10c_profile(profile):
+            leg_w = min(
+                eff_max_coin_w,
+                (min(eff_max_gross, micro_10c_target_gross(profile)) * 0.5) / MICRO_10C_TOP_K,
+            )
+        else:
+            fm = full_market_oi_mom_params(profile)
+            leg_w = min(
+                eff_max_coin_w,
+                (min(eff_max_gross, fm.target_gross_leverage) * 0.5) / fm.top_k_per_side,
+            )
         leg_usd = state.equity_usd * leg_w
         micro_tradable = set()
         for sym in snap.series_by_symbol:
@@ -513,7 +636,7 @@ def _execute_rebalance_under_lock(
         state=state,
         live_bbo=snap.live_bbo,
         instruments=snap.instruments,
-        bybit_map=BYBIT_SYMBOL_MAP,
+        bybit_map=bybit_map,
     )
     deferred_increase_orders = 0
     if mode == ExecutionMode.LIVE_SMALL:
@@ -596,13 +719,13 @@ def _execute_rebalance_under_lock(
             )
         if eff_chase is not None and eff_bbo_fetcher is None and online_mode:
             def _fetch_live_chase_bbo(syms: Sequence[str]) -> Mapping[str, Tuple[float, float]]:
-                sub_map = {s: BYBIT_SYMBOL_MAP.get(s, s) for s in syms}
+                sub_map = {s: bybit_map.get(s, s) for s in syms}
                 _, fresh_bbo = fetch_bybit_instruments_and_bbo(tuple(syms), sub_map)
                 return fresh_bbo
             eff_bbo_fetcher = _fetch_live_chase_bbo
         pre_wave_risk_cb = None
         if eff_chase is not None:
-            canon_by_bb_chase = {v: k for k, v in BYBIT_SYMBOL_MAP.items()}
+            canon_by_bb_chase = dict(canon_by_bb)
 
             def _check_intraday_risk_before_wave(fresh_bbo: Mapping[str, Tuple[float, float]]) -> None:
                 live_eq_w, live_pos_w = live_broker.fetch_account_equity_and_positions(
@@ -786,7 +909,7 @@ def _execute_monitor_under_lock(
         envelope=envelope,
         confirm_live_small=confirm_live_small,
     )
-    canon_by_bb = {v: k for k, v in BYBIT_SYMBOL_MAP.items()}
+    mon_bybit_map, canon_by_bb = _build_symbol_maps(profile, state)
     cancelled_open_orders = 0
 
     def _sync_live_positions(broker: BybitV5LiveSmallBroker) -> None:
@@ -816,10 +939,11 @@ def _execute_monitor_under_lock(
         _sync_live_positions(broker)
 
     def _monitor_symbols_and_map() -> tuple[tuple[str, ...], Dict[str, str]]:
-        extra_map = {s: p.bybit_symbol for s, p in state.positions.items()}
-        full_map = {**extra_map, **BYBIT_SYMBOL_MAP}
+        cur_bybit_map, _ = _build_symbol_maps(profile, state)
+        if is_full_market_oi_mom_profile(profile):
+            return tuple(state.positions.keys()), cur_bybit_map
         full_syms = tuple(dict.fromkeys((*CANON_40_SYMBOLS, *state.positions.keys())))
-        return full_syms, full_map
+        return full_syms, cur_bybit_map
 
     if live_bbo is not None and instruments is not None:
         fetched_insts, fetched_bbo = instruments, live_bbo
@@ -981,7 +1105,7 @@ def _execute_monitor_under_lock(
                         ]
                         if not needed:
                             break
-                        target_bbs = [BYBIT_SYMBOL_MAP.get(s, s) for s in needed]
+                        target_bbs = [mon_bybit_map.get(s, s) for s in needed]
                         cancelled_open_orders += live_broker.cancel_all_open_orders(bybit_symbols=target_bbs)
                         cancelled_stop_syms.update(needed)
                         _sync_live_positions(live_broker)
