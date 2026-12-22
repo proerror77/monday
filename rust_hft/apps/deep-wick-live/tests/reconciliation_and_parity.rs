@@ -140,9 +140,9 @@ impl PublicMarketApi for MockPublicApi {
         if self.fail_public.load(Ordering::SeqCst)
             || self.fail_kline_symbols.lock().unwrap().contains(symbol)
         {
-            return Err(DeepWickError::Transport(
-                format!("simulated public REST outage for {symbol}"),
-            ));
+            return Err(DeepWickError::Transport(format!(
+                "simulated public REST outage for {symbol}"
+            )));
         }
         let guard = self.bars.lock().unwrap();
         Ok(guard
@@ -280,10 +280,18 @@ impl PrivateExecutionApi for MockPrivateApi {
         let mut st = self.state.lock().unwrap();
         let before = st.open_orders.len();
         st.open_orders.retain(|o| o.order_id != order_id);
+        let removed = st.open_orders.len() < before;
+        if removed {
+            if let Some(snap) = st.order_statuses.get_mut(order_id) {
+                if snap.status == "New" {
+                    snap.status = "Cancelled".to_string();
+                }
+            }
+        }
         if let Some((sym, pos)) = st.fill_on_cancel_symbol.take() {
             st.positions.insert(sym, pos);
         }
-        Ok(st.open_orders.len() < before)
+        Ok(removed)
     }
 
     async fn cancel_all_open_orders(&self, entry_only: bool) -> DwResult<usize> {
@@ -1134,7 +1142,10 @@ async fn backfill_klines_preserves_succeeded_symbols_when_one_symbol_fails() {
         .insert("ADAUSDT".to_string());
 
     // Backfill returns Err for the failing symbol, yet BTC and all other 35 alts MUST be retained!
-    assert!(runner.backfill_klines(None, Some(gap_now_ms)).await.is_err());
+    assert!(runner
+        .backfill_klines(None, Some(gap_now_ms))
+        .await
+        .is_err());
 
     runner.reconcile_shadow_once(gap_now_ms).await.unwrap();
     let status_val: serde_json::Value =
@@ -1143,4 +1154,167 @@ async fn backfill_klines_preserves_succeeded_symbols_when_one_symbol_fails() {
     assert_eq!(status_val["warmup_counts"]["btc_contiguous"], 1);
     assert!(status_val["warmup_counts"]["ready_alts"].as_u64().unwrap() >= 35);
     assert_eq!(status_val["cb_active"], false);
+}
+
+#[tokio::test]
+async fn two_sided_up_wick_cb_and_warmup_replay_block_post_restart_entries() {
+    let dir = tempdir().unwrap();
+    // 140 historical 1m bars; bar index 105 (35m before startup) has 10 alts printing +150bp UP-wicks
+    // with ZERO down-wicks, reproducing the 2026-12-20 13:10Z -> 13:51Z restart incident.
+    let base_ts = Utc
+        .with_ymd_and_hms(2026, 12, 20, 11, 30, 0)
+        .unwrap()
+        .timestamp_millis();
+    let pub_cli = Arc::new(MockPublicApi::new_healthy(base_ts));
+    {
+        let mut guard = pub_cli.bars.lock().unwrap();
+        let all_syms: Vec<String> = guard.keys().cloned().collect();
+        for (sym_idx, sym) in all_syms.iter().enumerate() {
+            let px = if sym == "BTCUSDT" { 90_000.0 } else { 100.0 };
+            let mut series = Vec::with_capacity(140);
+            for i in 0..140_i64 {
+                let is_up_wick_spike = sym != "BTCUSDT" && i == 105 && sym_idx <= 10;
+                series.push(Bar1m {
+                    ts_ms: base_ts + i * 60_000,
+                    open: px,
+                    high: if is_up_wick_spike {
+                        px * 1.015 // +150bp up-wick (>= 120bp), low == open (0bp down-wick)
+                    } else {
+                        px * 1.0005
+                    },
+                    low: if is_up_wick_spike { px } else { px * 0.9995 },
+                    close: px,
+                });
+            }
+            guard.insert(sym.clone(), series);
+        }
+    }
+
+    let now_ms = base_ts + 140 * 60_000 + 5_000; // 35m after bar 105 close -> 25m CB cooldown left
+    let clock = Arc::new(FixedClock::new(now_ms));
+    let priv_cli = Arc::new(MockPrivateApi::new(MockPrivateState::default()));
+    let env = signed_test_envelope(StrategyProfile::DeepWick1803xLev, now_ms, 30);
+
+    let runner = DeepWickRunner::new(RunnerConfig {
+        profile: StrategyProfile::DeepWick1803xLev,
+        mode: ExecutionMode::LiveSmall,
+        state_dir: dir.path().to_path_buf(),
+        public_client: pub_cli,
+        private_client: Some(priv_cli.clone()),
+        envelope: Some(env),
+        ws_url: "ws://127.0.0.1:9999/ws".to_string(),
+        ws_allowed_hosts: vec!["127.0.0.1".to_string()],
+        reconcile_interval: Duration::from_secs(2),
+        clock,
+    })
+    .unwrap();
+
+    let status = runner.warmup().await.unwrap();
+    assert_eq!(status["cb_active"], true);
+    assert!(status["cb_reason"]
+        .as_str()
+        .unwrap()
+        .contains("cooldown(wicks_15m="));
+    assert!(status["market_regime"]["regime"].is_string());
+
+    // Even when ZECUSDT dips -120bp after restart, replayed CB MUST block entry arming.
+    let ws_msg = json!({
+        "topic": "tickers.ZECUSDT",
+        "data": {"bid1Price": "98.75", "ask1Price": "98.85", "lastPrice": "98.80"}
+    })
+    .to_string();
+    runner.handle_ws_message(&ws_msg).await;
+    assert!(priv_cli.state.lock().unwrap().post_only_placed.is_empty());
+}
+
+#[tokio::test]
+async fn live_reconcile_records_expired_arms_and_applies_15m_backoff() {
+    let dir = tempdir().unwrap();
+    let base_ts = Utc
+        .with_ymd_and_hms(2026, 12, 20, 8, 0, 0)
+        .unwrap()
+        .timestamp_millis();
+    let now_ms = base_ts + 70 * 60_000 + 10_000;
+    let clock = Arc::new(FixedClock::new(now_ms));
+    let pub_cli = Arc::new(MockPublicApi::new_healthy(base_ts));
+    let priv_cli = Arc::new(MockPrivateApi::new(MockPrivateState::default()));
+    let env = signed_test_envelope(StrategyProfile::DeepWick1803xLev, now_ms, 30);
+
+    let runner = DeepWickRunner::new(RunnerConfig {
+        profile: StrategyProfile::DeepWick1803xLev,
+        mode: ExecutionMode::LiveSmall,
+        state_dir: dir.path().to_path_buf(),
+        public_client: pub_cli.clone(),
+        private_client: Some(priv_cli.clone()),
+        envelope: Some(env),
+        ws_url: "ws://127.0.0.1:9999/ws".to_string(),
+        ws_allowed_hosts: vec!["127.0.0.1".to_string()],
+        reconcile_interval: Duration::from_secs(2),
+        clock: clock.clone(),
+    })
+    .unwrap();
+    runner.warmup().await.unwrap();
+
+    // Arm #1 on ONDOUSDT at bar 70 (+10s), expires at bar 71 (+0s).
+    let dip_msg = json!({
+        "topic": "tickers.ONDOUSDT",
+        "data": {"bid1Price": "98.80", "ask1Price": "98.90", "lastPrice": "98.85"}
+    })
+    .to_string();
+    runner.handle_ws_message(&dip_msg).await;
+    assert_eq!(priv_cli.state.lock().unwrap().post_only_placed.len(), 1);
+
+    // Advance into bar 71 (+5s), push closed bar 70 for all symbols, reconcile -> Arm #1 expires.
+    let t1 = base_ts + 71 * 60_000 + 5_000;
+    clock.set(t1);
+    for sym in std::iter::once("BTCUSDT").chain(CANONICAL_UNIVERSE_36.iter().copied()) {
+        let px = if sym == "BTCUSDT" { 90_000.0 } else { 100.0 };
+        let km = json!({
+            "topic": format!("kline.1.{sym}"),
+            "data": [{
+                "start": base_ts + 70 * 60_000,
+                "open": px.to_string(),
+                "high": (px * 1.0005).to_string(),
+                "low": (px * 0.9995).to_string(),
+                "close": px.to_string(),
+                "confirm": true
+            }]
+        })
+        .to_string();
+        runner.handle_ws_message(&km).await;
+    }
+    runner.reconcile_live_once(t1).await.unwrap();
+
+    // Arm #2 on ONDOUSDT at bar 71 (+10s) -> allowed (only 1 prior expiry).
+    let t1b = base_ts + 71 * 60_000 + 10_000;
+    clock.set(t1b);
+    runner.handle_ws_message(&dip_msg).await;
+    assert_eq!(priv_cli.state.lock().unwrap().post_only_placed.len(), 2);
+
+    // Advance into bar 72 (+5s) -> Arm #2 expires -> triggers 15m backoff!
+    let t2 = base_ts + 72 * 60_000 + 5_000;
+    clock.set(t2);
+    for sym in std::iter::once("BTCUSDT").chain(CANONICAL_UNIVERSE_36.iter().copied()) {
+        let px = if sym == "BTCUSDT" { 90_000.0 } else { 100.0 };
+        let km = json!({
+            "topic": format!("kline.1.{sym}"),
+            "data": [{
+                "start": base_ts + 71 * 60_000,
+                "open": px.to_string(),
+                "high": (px * 1.0005).to_string(),
+                "low": (px * 0.9995).to_string(),
+                "close": px.to_string(),
+                "confirm": true
+            }]
+        })
+        .to_string();
+        runner.handle_ws_message(&km).await;
+    }
+    runner.reconcile_live_once(t2).await.unwrap();
+
+    // Arm #3 on ONDOUSDT at bar 72 (+10s) MUST be blocked by 15m backoff!
+    let t2b = base_ts + 72 * 60_000 + 10_000;
+    clock.set(t2b);
+    runner.handle_ws_message(&dip_msg).await;
+    assert_eq!(priv_cli.state.lock().unwrap().post_only_placed.len(), 2);
 }

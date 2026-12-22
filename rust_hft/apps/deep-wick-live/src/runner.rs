@@ -20,7 +20,7 @@ use crate::storage::{
 use crate::strategy::{
     account_exit_order_fill_on_pos, quantize_down, quantize_up, slice_qty_for_order_cap,
     ArmedEntryOrder, Bar1m, DeepWickEngine, EntryEvalOptions, ExitFillAccountParams,
-    InstrumentMeta, RuntimeState,
+    InstrumentMeta, MarketRegimeSnapshot, RuntimeState,
 };
 use crate::ws_client::{BybitPublicWsClient, ALLOWED_BYBIT_WS_HOSTS, BYBIT_PUBLIC_LINEAR_WS_URL};
 use crate::{random_hex, round_n, utc_day_str, utc_iso_str, Clock, DeepWickError, DwResult};
@@ -84,6 +84,7 @@ struct StatusContext<'a> {
     cb_active: bool,
     cb_reason: Option<&'a str>,
     cb_metrics: &'a BTreeMap<String, f64>,
+    market_regime: MarketRegimeSnapshot,
     ledger_healthy: bool,
     ledger_last_error: Option<&'a str>,
     reconcile_healthy: bool,
@@ -170,6 +171,15 @@ fn build_status_payload(
         "equity_usd": round_n(st.equity_usd, 4),
         "ledger_healthy": ctx.ledger_healthy,
         "ledger_last_error": ctx.ledger_last_error,
+        "market_regime": {
+            "btc_r60m_bps": ctx.market_regime.btc_r60m_bps,
+            "cs_frac_down_60m_50bp": ctx.market_regime.cs_frac_down_60m_50bp,
+            "cs_med_r60m_bps": ctx.market_regime.cs_med_r60m_bps,
+            "cs_n_down_60m_100bp": ctx.market_regime.cs_n_down_60m_100bp,
+            "ready_symbols": ctx.market_regime.ready_symbols,
+            "regime": ctx.market_regime.regime.as_str(),
+            "slot_mult": ctx.market_regime.slot_mult,
+        },
         "mode": st.mode,
         "open_notional_usd": round_n(open_notional, 2),
         "open_positions": Value::Object(open_pos_summary),
@@ -240,6 +250,7 @@ struct RunnerCore {
     cb_active: bool,
     cb_reason: Option<String>,
     cb_metrics: BTreeMap<String, f64>,
+    market_regime: MarketRegimeSnapshot,
     reconcile_healthy: bool,
     in_flight: BTreeSet<String>,
     unsettled_short_symbols: BTreeSet<String>,
@@ -281,7 +292,7 @@ impl DeepWickRunner {
         let now_ms = cfg.clock.now_ms();
         let state = load_or_init_state(&cfg.state_dir, cfg.profile, cfg.mode, now_ms)?;
         let initial_shadow_eq = state.equity_usd;
-        let engine = DeepWickEngine::new(spec, state, BTreeMap::new(), 90);
+        let engine = DeepWickEngine::new(spec, state, BTreeMap::new(), 150);
         let ledger_path = cfg.state_dir.join("ledger.jsonl");
 
         Ok(Self {
@@ -302,6 +313,7 @@ impl DeepWickRunner {
                 cb_active: true,
                 cb_reason: Some("initializing".to_string()),
                 cb_metrics: BTreeMap::new(),
+                market_regime: MarketRegimeSnapshot::default(),
                 reconcile_healthy: false,
                 in_flight: BTreeSet::new(),
                 unsettled_short_symbols: BTreeSet::new(),
@@ -321,10 +333,7 @@ impl DeepWickRunner {
     }
 
     pub fn ledger_last_error(&self) -> Option<String> {
-        self.ledger_last_error
-            .lock()
-            .ok()
-            .and_then(|g| g.clone())
+        self.ledger_last_error.lock().ok().and_then(|g| g.clone())
     }
 
     pub fn request_stop(&self) {
@@ -437,6 +446,7 @@ impl DeepWickRunner {
             cb_active: core.cb_active,
             cb_reason: core.cb_reason.as_deref(),
             cb_metrics: &core.cb_metrics,
+            market_regime: core.market_regime,
             ledger_healthy,
             ledger_last_error: ledger_err.as_deref(),
             reconcile_healthy: core.reconcile_healthy && ledger_healthy,
@@ -515,7 +525,7 @@ impl DeepWickRunner {
         for sym in &all_syms {
             let bars = self
                 .public_client
-                .fetch_closed_1m_klines(sym, now_ms, 90)
+                .fetch_closed_1m_klines(sym, now_ms, 150)
                 .await?;
             kline_batches.push((sym.clone(), bars));
         }
@@ -532,10 +542,12 @@ impl DeepWickRunner {
             }
         }
 
+        let cb_replayed = core.engine.replay_recent_systemic_cb(now_ms);
         let cb = core.engine.evaluate_systemic_cb(now_ms);
         core.cb_active = cb.active;
         core.cb_reason = cb.reason.clone();
         core.cb_metrics = cb.metrics.clone();
+        core.market_regime = core.engine.evaluate_market_regime(now_ms);
 
         self.check_ledger_writable(now_ms)?;
 
@@ -551,9 +563,13 @@ impl DeepWickRunner {
                 "cancelled_stale_entries": cancelled_stale_entries,
                 "cb_active": cb.active,
                 "cb_reason": cb.reason,
+                "cb_replayed_reason": cb_replayed.as_ref().map(|(_, r)| r.as_str()),
+                "cb_replayed_until_utc": cb_replayed.as_ref().map(|(ts, _)| utc_iso_str(*ts)),
                 "eligible_alts": eligible_alts,
                 "equity_usd": round_n(eq, 4),
                 "event": "startup_warmup_ok",
+                "market_regime": core.market_regime.regime.as_str(),
+                "regime_slot_mult": core.market_regime.slot_mult,
                 "timestamp_utc": utc_iso_str(now_ms),
             }))?;
         } else {
@@ -602,7 +618,7 @@ impl DeepWickRunner {
         for sym in &targets {
             match self
                 .public_client
-                .fetch_closed_1m_klines(sym, ts_now, 90)
+                .fetch_closed_1m_klines(sym, ts_now, 150)
                 .await
             {
                 Ok(bars) => {
@@ -618,18 +634,22 @@ impl DeepWickRunner {
             }
         }
 
-        let (cb_active, cb_reason) = {
+        let (cb_active, cb_reason, cb_replayed) = {
             let mut core = self.core.lock().await;
+            let replayed = core.engine.replay_recent_systemic_cb(ts_now);
             let cb = core.engine.evaluate_systemic_cb(ts_now);
             core.cb_active = cb.active;
             core.cb_reason = cb.reason.clone();
             core.cb_metrics = cb.metrics.clone();
-            (cb.active, cb.reason)
+            core.market_regime = core.engine.evaluate_market_regime(ts_now);
+            (cb.active, cb.reason, replayed)
         };
         if !self.log_ledger_best_effort(&json!({
             "bars_added": total_added,
             "cb_active": cb_active,
             "cb_reason": cb_reason,
+            "cb_replayed_reason": cb_replayed.as_ref().map(|(_, r)| r.as_str()),
+            "cb_replayed_until_utc": cb_replayed.as_ref().map(|(ts, _)| utc_iso_str(*ts)),
             "event": "kline_backfill_completed",
             "failed_symbols": failed_symbols,
             "symbols_count": targets.len(),
@@ -754,6 +774,7 @@ impl DeepWickRunner {
             "timestamp_utc": utc_iso_str(now_ms),
             "tp_price": pos.tp_price,
         });
+        core.engine.clear_expired_arm_backoff(sym);
         core.engine
             .state
             .open_positions
@@ -1096,6 +1117,7 @@ impl DeepWickRunner {
             core.cb_active = cb.active;
             core.cb_reason = cb.reason.clone();
             core.cb_metrics = cb.metrics.clone();
+            core.market_regime = core.engine.evaluate_market_regime(now_ms);
             if env_force_flatten && !core.engine.state.emergency_paused {
                 core.engine.state.emergency_paused = true;
                 core.engine.state.emergency_pause_reason =
@@ -1294,7 +1316,12 @@ impl DeepWickRunner {
         let ledger_ok = self.check_ledger_writable(now_ms).is_ok();
         let nav_out_of_bounds = eq < self.spec.min_nav_usd
             || self.envelope.as_ref().is_some_and(|e| eq > e.max_nav_usd);
-        if day_halted || cb_active || ws_stale || env_block_entries || nav_out_of_bounds || !ledger_ok
+        if day_halted
+            || cb_active
+            || ws_stale
+            || env_block_entries
+            || nav_out_of_bounds
+            || !ledger_ok
         {
             let has_armed = {
                 let core = self.core.lock().await;
@@ -1486,12 +1513,18 @@ impl DeepWickRunner {
                         snap.status.as_str(),
                         "Cancelled" | "Rejected" | "Deactivated" | "NotFound"
                     ) {
-                        {
+                        let arm_cooldown_until = {
                             let mut core = self.core.lock().await;
                             core.engine.state.armed_entries.remove(&sym);
-                        }
+                            if expired {
+                                core.engine.record_expired_arm(&sym, now_ms)
+                            } else {
+                                None
+                            }
+                        };
                         if expired {
                             let _ = self.log_ledger_best_effort(&json!({
+                                "arm_cooldown_until_utc": arm_cooldown_until.map(utc_iso_str),
                                 "event": "entry_quote_expired",
                                 "limit_price": armed.limit_price,
                                 "order_id": armed.order_id,
@@ -1980,12 +2013,14 @@ impl DeepWickRunner {
         core.cb_active = cb.active;
         core.cb_reason = cb.reason.clone();
         core.cb_metrics = cb.metrics.clone();
+        core.market_regime = core.engine.evaluate_market_regime(now_ms);
         if cb.active || core.engine.state.day_new_entry_halted || core.engine.state.emergency_paused
         {
             core.engine.state.armed_entries.clear();
         }
         for expired in core.engine.expired_armed_entries(now_ms) {
             core.engine.state.armed_entries.remove(&expired.symbol);
+            core.engine.record_expired_arm(&expired.symbol, now_ms);
         }
 
         let armed_syms: Vec<String> = core.engine.state.armed_entries.keys().cloned().collect();
@@ -2003,6 +2038,7 @@ impl DeepWickRunner {
             };
             if let Some((qty, limit_price)) = filled {
                 core.engine.state.armed_entries.remove(&sym);
+                core.engine.clear_expired_arm_backoff(&sym);
                 let pos = core
                     .engine
                     .build_open_position(&sym, qty, limit_price, now_ms);
@@ -2214,8 +2250,11 @@ impl DeepWickRunner {
             if self
                 .log_ledger(&json!({
                     "event": "shadow_entry_armed",
+                    "expires_at_utc": utc_iso_str(intent.expires_at_ms),
                     "limit_price": intent.limit_price,
+                    "market_regime": intent.regime.as_str(),
                     "qty": intent.qty,
+                    "regime_slot_mult": intent.regime_slot_mult,
                     "symbol": sym,
                     "timestamp_utc": utc_iso_str(now_ms),
                     "trigger_drop_bps": intent.trigger_drop_bps,
@@ -2276,10 +2315,13 @@ impl DeepWickRunner {
                 if !self.log_ledger_best_effort(&json!({
                     "anchor_mid": intent.anchor_mid,
                     "event": "entry_quote_armed",
+                    "expires_at_utc": utc_iso_str(intent.expires_at_ms),
                     "limit_price": intent.limit_price,
+                    "market_regime": intent.regime.as_str(),
                     "notional_usd": intent.notional_usd,
                     "order_id": oid,
                     "qty": intent.qty,
+                    "regime_slot_mult": intent.regime_slot_mult,
                     "status": st_str,
                     "symbol": sym,
                     "timestamp_utc": utc_iso_str(now_ms),
@@ -2351,6 +2393,7 @@ impl DeepWickRunner {
                 core.cb_active = cb.active;
                 core.cb_reason = cb.reason;
                 core.cb_metrics = cb.metrics;
+                core.market_regime = core.engine.evaluate_market_regime(now_ms);
             }
         }
     }
