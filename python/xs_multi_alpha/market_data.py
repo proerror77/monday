@@ -477,6 +477,11 @@ def fetch_full_market_bybit_snapshot(
             continue
         if it.get("status") != "Trading":
             continue
+        if bool(it.get("isPreListing", False)):
+            continue
+        sym_type = str(it.get("symbolType") or "").strip().lower()
+        if sym_type not in ("", "innovation"):
+            continue
         if not is_pure_crypto_symbol(sym):
             continue
         tk = tick_by_bb.get(sym)
