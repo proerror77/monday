@@ -4179,6 +4179,120 @@ class TestXsMultiAlpha(unittest.TestCase):
             )
             self.assertEqual(r7["event"], "rebalance_executed")
 
+    def test_full_market_oi_mom_short_oi7d_cap_and_short_only_hard_stop(self) -> None:
+        # 1) Verify all 5 Canon-40 profiles keep their exact frozen spec_sha256 unchanged!
+        from python.xs_multi_alpha.spec import spec_sha256
+
+        self.assertEqual(
+            spec_sha256(StrategyProfile.MAIN_A_SIGNALNET_3F),
+            "a3f17fdaabb927dbdadff08904cb13b997e431212a7cbb5734555cc2b3f2e49a",
+        )
+        self.assertEqual(
+            spec_sha256(StrategyProfile.MAIN_B_ALLWEATHER_4F),
+            "b315d6afa424cba641a71b78831e012adefbcfa5357935b3247adff0e4c554f6",
+        )
+        self.assertEqual(
+            spec_sha256(StrategyProfile.MAIN_B_MICRO_10C),
+            "003d29943f485dd3eb242ae47226417e19e32c0f98d45c987b0cdd326d057253",
+        )
+        self.assertEqual(
+            spec_sha256(StrategyProfile.MAIN_B_MICRO_10C_3X),
+            "f809bfb31e3186baba8fb6a6a0e18c8e8edb16d76716bd97296b1ef05c449a91",
+        )
+        self.assertEqual(
+            spec_sha256(StrategyProfile.SOLO_CARRY7D),
+            "0d6b7788d25c55d450cd2602b0f570b3cc9820e82100a1fd3c6f02928365583b",
+        )
+
+        # 2) Short OI-accumulation guard: a bottom-scored coin with +30% 7d coin-OI surge (benign funding)
+        #    MUST NOT be placed in the short leg of full_market_oi_mom_v1.
+        n_syms = 60
+        n_days = 40
+        last_closed = compute_last_closed_utc_day_ms(self.now)
+        day_grid = tuple(last_closed - (n_days - 1 - i) * DAY_MS for i in range(n_days))
+        series: dict[str, DailySeries] = {}
+        for idx in range(n_syms):
+            sym = f"OIG{idx:03d}USDT"
+            drift = (idx - n_syms / 2.0) * 0.0008
+            px = 20.0 + idx * 0.5
+            oi_val = 2_000_000.0
+            closes, highs, ois, turns, prems, fr_bb, fr_bn = [], [], [], [], [], [], []
+            for d in range(n_days):
+                px = max(1.0, px * (1.0 + drift + 0.008 * math.sin(0.5 * d + idx)))
+                # Weakest coin idx=0 has huge -30d price crash & negative prem (bottom composite score),
+                # YET its 7d coin-OI surges +35% over the last 7 days -> must be excluded from shorts!
+                if idx == 0 and d >= n_days - 7:
+                    oi_val *= 1.045  # ~+36% over 7 days
+                else:
+                    oi_val = max(10_000.0, oi_val * (1.0 + (idx - n_syms / 2.0) * 0.0005))
+                closes.append(px)
+                highs.append(px * 1.01)
+                ois.append(oi_val)
+                turns.append(12_000_000.0)
+                prems.append(-0.008 if idx == 0 else (idx - n_syms / 2.0) * 0.0001)
+                fr_bb.append(0.0001)
+                fr_bn.append(float("nan"))
+            series[sym] = DailySeries(
+                symbol=sym,
+                day_ts_ms=day_grid,
+                high=tuple(highs),
+                close=tuple(closes),
+                oi_contracts=tuple(ois),
+                fr_bybit_daily=tuple(fr_bb),
+                fr_binance_daily=tuple(fr_bn),
+                turnover_usd=tuple(turns),
+                premium_daily=tuple(prems),
+            )
+
+        res = compute_target_weights(series, StrategyProfile.FULL_MARKET_OI_MOM_V1, apply_deadband=False)
+        self.assertEqual(res.target_weights["OIG000USDT"], 0.0)
+        self.assertLess(res.target_weights["OIG001USDT"], 0.0)
+
+        # 3) Short-only 35% intraday catastrophe stop on full_market_oi_mom_v1:
+        #    - Long leg dropping -36% intraday -> NOT stopped (no long shakeout churn!)
+        #    - Short leg rallying +26% intraday -> NOT stopped (under 35% catastrophe bar)
+        #    - Short leg rallying +36% intraday -> STOPPED fail-closed!
+        guard_fm = RiskGuard(ExecutionMode.SHADOW, StrategyProfile.FULL_MARKET_OI_MOM_V1)
+        st = RuntimeState(
+            mode=ExecutionMode.SHADOW.value,
+            profile=StrategyProfile.FULL_MARKET_OI_MOM_V1.value,
+            equity_usd=5000.0,
+            peak_equity_usd=5000.0,
+            day_peak_equity_usd=5000.0,
+            positions={
+                "LONGCOINUSDT": PositionState("LONGCOINUSDT", "LONGCOINUSDT", 1.0, 100.0, 100.0, 100.0),
+                "SHORTCOINUSDT": PositionState("SHORTCOINUSDT", "SHORTCOINUSDT", -1.0, 100.0, 100.0, 100.0),
+            },
+        )
+        # Long -36% + Short +26% -> both within short-only 35% stop (and portfolio DD is only $62 / $5000 = 1.24% < 6%)
+        dec_ok = guard_fm.evaluate_intraday_risk(
+            st,
+            {"LONGCOINUSDT": (63.99, 64.01), "SHORTCOINUSDT": (125.99, 126.01)},
+        )
+        self.assertEqual(dec_ok.action, "ok")
+
+        # Short +36% -> triggers single_coin_stop ONLY on SHORTCOINUSDT (never LONGCOINUSDT)
+        dec_stop = guard_fm.evaluate_intraday_risk(
+            st,
+            {"LONGCOINUSDT": (63.99, 64.01), "SHORTCOINUSDT": (135.99, 136.01)},
+        )
+        self.assertEqual(dec_stop.action, "single_coin_stop")
+        self.assertEqual(dec_stop.triggered_symbols, ("SHORTCOINUSDT",))
+
+        # Canon-40 MUST retain symmetric 25% long+short stop!
+        guard_c40 = RiskGuard(ExecutionMode.SHADOW, StrategyProfile.MAIN_B_ALLWEATHER_4F)
+        st_c40 = RuntimeState(
+            mode=ExecutionMode.SHADOW.value,
+            profile=StrategyProfile.MAIN_B_ALLWEATHER_4F.value,
+            equity_usd=5000.0,
+            peak_equity_usd=5000.0,
+            day_peak_equity_usd=5000.0,
+            positions={"BTCUSDT": PositionState("BTCUSDT", "BTCUSDT", 0.001, 100000.0, 100000.0, 100000.0)},
+        )
+        dec_c40 = guard_c40.evaluate_intraday_risk(st_c40, {"BTCUSDT": (73995.0, 74005.0)})
+        self.assertEqual(dec_c40.action, "single_coin_stop")
+        self.assertEqual(dec_c40.triggered_symbols, ("BTCUSDT",))
+
 
 if __name__ == "__main__":
     unittest.main()
