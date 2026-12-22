@@ -591,7 +591,7 @@ def _execute_rebalance_under_lock(
         if eff_chase is None and online_mode:
             eff_chase = PostOnlyChasePolicy(
                 max_post_only_attempts=3,
-                wait_seconds=20.0,
+                wait_seconds=5.0,
                 fallback_to_ioc=True,
             )
         if eff_chase is not None and eff_bbo_fetcher is None and online_mode:
@@ -600,6 +600,42 @@ def _execute_rebalance_under_lock(
                 _, fresh_bbo = fetch_bybit_instruments_and_bbo(tuple(syms), sub_map)
                 return fresh_bbo
             eff_bbo_fetcher = _fetch_live_chase_bbo
+        pre_wave_risk_cb = None
+        if eff_chase is not None:
+            canon_by_bb_chase = {v: k for k, v in BYBIT_SYMBOL_MAP.items()}
+
+            def _check_intraday_risk_before_wave(fresh_bbo: Mapping[str, Tuple[float, float]]) -> None:
+                live_eq_w, live_pos_w = live_broker.fetch_account_equity_and_positions(
+                    canon_by_bb_chase, reject_unmanaged=False
+                )
+                prev_pos_w = state.positions
+                for s_w, p_w in live_pos_w.items():
+                    if s_w in prev_pos_w:
+                        p_w.day_ref_price = prev_pos_w[s_w].day_ref_price
+                        p_w.stopped_today = prev_pos_w[s_w].stopped_today
+                    elif s_w in state.daily_ref_prices and state.daily_ref_prices[s_w] > 0.0:
+                        p_w.day_ref_price = state.daily_ref_prices[s_w]
+                    elif p_w.entry_price > 0.0:
+                        p_w.day_ref_price = p_w.entry_price
+                state.equity_usd = live_eq_w
+                state.positions = live_pos_w
+                if live_eq_w > state.peak_equity_usd:
+                    state.peak_equity_usd = live_eq_w
+                if live_eq_w > state.day_peak_equity_usd:
+                    state.day_peak_equity_usd = live_eq_w
+                merged_bbo = {**snap.live_bbo, **fresh_bbo}
+                dec_w = guard.evaluate_intraday_risk(state, merged_bbo)
+                if dec_w.latch_pause or dec_w.action != "ok":
+                    if dec_w.latch_pause:
+                        state.paused = True
+                        state.pause_reason = dec_w.pause_reason
+                    atomic_write_json(state_path, state.to_dict())
+                    live_broker.cancel_all_open_orders()
+                    raise RiskRejectionError(
+                        f"PostOnly chase aborted: intraday risk triggered ({dec_w.action}: {dec_w.pause_reason or dec_w.triggered_symbols})"
+                    )
+
+            pre_wave_risk_cb = _check_intraday_risk_before_wave
         fills = live_broker.submit_orders(
             intents,
             snap.instruments,
@@ -609,6 +645,7 @@ def _execute_rebalance_under_lock(
             chase_policy=eff_chase,
             bbo_fetcher=eff_bbo_fetcher,
             sleep_fn=sleep_fn,
+            pre_wave_risk_check=pre_wave_risk_cb,
         )
     else:
         was_flat_before = not any(abs(p.qty) > 1e-12 for p in state.positions.values())
@@ -1132,8 +1169,8 @@ def _build_parser() -> argparse.ArgumentParser:
     p.add_argument(
         "--postonly-wait-sec",
         type=float,
-        default=20.0,
-        help="Seconds to wait for resting PostOnly orders between chase waves (default: 20.0)",
+        default=5.0,
+        help="Seconds to wait for resting PostOnly orders between chase waves (default: 5.0)",
     )
     p.add_argument(
         "--no-ioc-fallback",

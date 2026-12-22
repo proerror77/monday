@@ -299,7 +299,7 @@ class PostOnlyChasePolicy:
     """Staged PostOnly chase-to-IOC policy for LiveSmall daily rebalance orders."""
 
     max_post_only_attempts: int = 3
-    wait_seconds: float = 20.0
+    wait_seconds: float = 5.0
     fallback_to_ioc: bool = True
 
     def validate(self) -> None:
@@ -774,6 +774,7 @@ class BybitV5LiveSmallBroker:
         chase_policy: Optional[PostOnlyChasePolicy] = None,
         bbo_fetcher: Optional[Callable[[Sequence[str]], Mapping[str, Tuple[float, float]]]] = None,
         sleep_fn: Optional[Callable[[float], None]] = None,
+        pre_wave_risk_check: Optional[Callable[[Mapping[str, Tuple[float, float]]], None]] = None,
     ) -> List[FillReceipt]:
         """Submit Post-Only Maker limit orders (rebalance, optionally with chase-to-IOC) or IOC limits (stops)."""
         def _current_utc() -> datetime.datetime:
@@ -1005,6 +1006,7 @@ class BybitV5LiveSmallBroker:
         # Staged wave-based PostOnly chase-to-IOC for daily rebalance orders.
         waiter = sleep_fn if sleep_fn is not None else time.sleep
         resting_statuses = frozenset({"New", "PartiallyFilled", "Untriggered"})
+        terminal_statuses = frozenset({"Filled", "Cancelled", "Rejected", "Deactivated"})
 
         @dataclass
         class _ChaseTrack:
@@ -1012,6 +1014,7 @@ class BybitV5LiveSmallBroker:
             inst: InstrumentMeta
             target_qty: float
             chaseable: bool
+            last_ref_mid: float = 0.0
             filled_qty: float = 0.0
             filled_notional: float = 0.0
             filled_fee: Optional[float] = 0.0
@@ -1023,6 +1026,7 @@ class BybitV5LiveSmallBroker:
             active_order_accounted_notional: float = 0.0
             active_order_accounted_fee: float = 0.0
             active_order_limit_px: float = 0.0
+            cancel_unconfirmed: bool = False
 
             def remaining_qty(self) -> float:
                 return round_qty_down(max(0.0, self.target_qty - self.filled_qty), self.inst.qty_step)
@@ -1081,12 +1085,22 @@ class BybitV5LiveSmallBroker:
                 raw_px = order.bid_price if order.side == "Buy" else order.ask_price
                 px_used = round_price_to_tick(raw_px, inst.tick_size, order.side)
                 rec = _place_and_readback(order, inst, target_qty, px_used, "PostOnly", chase_stage="post_only_attempt_1")
-            tr = _ChaseTrack(order=order, inst=inst, target_qty=target_qty, chaseable=not is_emergency)
+            tr = _ChaseTrack(
+                order=order,
+                inst=inst,
+                target_qty=target_qty,
+                chaseable=not is_emergency,
+                last_ref_mid=order.ref_price,
+            )
             tr.start_new_leg(rec)
             tracks.append(tr)
 
         def _settle_and_cancel_resting(stage_label: str) -> None:
-            resting = [tr for tr in tracks if tr.chaseable and tr.active_order_id is not None]
+            resting = [
+                tr
+                for tr in tracks
+                if tr.chaseable and tr.active_order_id is not None and not tr.cancel_unconfirmed
+            ]
             if not resting:
                 return
             if chase_policy.wait_seconds > 0.0:
@@ -1097,10 +1111,23 @@ class BybitV5LiveSmallBroker:
                     continue
                 st, cq, ap, rf = self.fetch_order_fill_status(tr.order.bybit_symbol, oid)
                 tr.apply_readback(st, cq, ap, rf, tr.active_order_limit_px)
-                if st in resting_statuses:
-                    self.cancel_order(tr.order.bybit_symbol, oid)
+                if st in terminal_statuses:
+                    tr.active_order_id = None
+                    continue
+                # Must confirm explicit terminal status after cancel before placing any replacement order!
+                self.cancel_order(tr.order.bybit_symbol, oid)
+                st2, cq2, ap2, rf2 = st, cq, ap, rf
+                confirmed_terminal = False
+                for poll_idx in range(3):
+                    if poll_idx > 0 and chase_policy.wait_seconds > 0.0:
+                        waiter(min(0.5, chase_policy.wait_seconds))
                     st2, cq2, ap2, rf2 = self.fetch_order_fill_status(tr.order.bybit_symbol, oid)
                     tr.apply_readback(st2, cq2, ap2, rf2, tr.active_order_limit_px)
+                    if st2 in terminal_statuses:
+                        confirmed_terminal = True
+                        break
+                if confirmed_terminal:
+                    tr.active_order_id = None
                     if audit_ledger_path is not None:
                         append_jsonl(
                             audit_ledger_path,
@@ -1117,7 +1144,26 @@ class BybitV5LiveSmallBroker:
                                 "total_filled_qty": tr.filled_qty,
                             },
                         )
-                tr.active_order_id = None
+                else:
+                    # Keep active_order_id tracked and refuse to submit a replacement order (no double-order!).
+                    tr.cancel_unconfirmed = True
+                    tr.last_status = "CancelUnconfirmed"
+                    if audit_ledger_path is not None:
+                        append_jsonl(
+                            audit_ledger_path,
+                            {
+                                "event": "live_order_chase_cancel_unconfirmed",
+                                "timestamp_utc": _current_utc().isoformat(),
+                                "account_id": acct_id,
+                                "order_id": oid,
+                                "symbol": tr.order.symbol,
+                                "bybit_symbol": tr.order.bybit_symbol,
+                                "chase_stage": stage_label,
+                                "observed_status": st2,
+                                "confirmed_qty_on_leg": cq2,
+                                "total_filled_qty": tr.filled_qty,
+                            },
+                        )
 
         def _fetch_bbo_map(need_tracks: Sequence[_ChaseTrack]) -> Mapping[str, Tuple[float, float]]:
             syms = sorted({tr.order.symbol for tr in need_tracks})
@@ -1125,15 +1171,28 @@ class BybitV5LiveSmallBroker:
                 return bbo_fetcher(syms)
             return {tr.order.symbol: (tr.order.bid_price, tr.order.ask_price) for tr in need_tracks}
 
+        def _eligible_for_next_wave() -> List[_ChaseTrack]:
+            return [
+                tr
+                for tr in tracks
+                if tr.chaseable
+                and not tr.cancel_unconfirmed
+                and tr.active_order_id is None
+                and not tr.is_satisfied(tr.last_ref_mid)
+            ]
+
         # Waves 2..max_post_only_attempts: cancel resting, refresh BBO, re-quote PostOnly.
         for attempt_idx in range(2, chase_policy.max_post_only_attempts + 1):
             _settle_and_cancel_resting(f"before_post_only_attempt_{attempt_idx}")
-            pending = [tr for tr in tracks if tr.chaseable and not tr.is_satisfied(tr.order.ref_price)]
+            pending = _eligible_for_next_wave()
             if not pending:
                 break
             fresh_bbo = _fetch_bbo_map(pending)
+            if pre_wave_risk_check is not None:
+                pre_wave_risk_check(fresh_bbo)
             for tr in pending:
                 bid, ask, mid = _validate_fresh_bbo(tr.order.symbol, fresh_bbo.get(tr.order.symbol))
+                tr.last_ref_mid = mid
                 if tr.is_satisfied(mid):
                     continue
                 rem_qty = tr.remaining_qty()
@@ -1147,11 +1206,14 @@ class BybitV5LiveSmallBroker:
         # Final wave: optional slippage-capped IOC fallback for any remaining unfilled qty.
         if chase_policy.fallback_to_ioc:
             _settle_and_cancel_resting("before_ioc_fallback")
-            pending_ioc = [tr for tr in tracks if tr.chaseable and not tr.is_satisfied(tr.order.ref_price)]
+            pending_ioc = _eligible_for_next_wave()
             if pending_ioc:
                 fresh_bbo = _fetch_bbo_map(pending_ioc)
+                if pre_wave_risk_check is not None:
+                    pre_wave_risk_check(fresh_bbo)
                 for tr in pending_ioc:
                     _, _, mid = _validate_fresh_bbo(tr.order.symbol, fresh_bbo.get(tr.order.symbol))
+                    tr.last_ref_mid = mid
                     if tr.is_satisfied(mid):
                         continue
                     rem_qty = tr.remaining_qty()
@@ -1164,10 +1226,10 @@ class BybitV5LiveSmallBroker:
         consolidated: List[FillReceipt] = []
         for tr in tracks:
             avg_fill_px = (tr.filled_notional / tr.filled_qty) if tr.filled_qty > 0.0 else 0.0
-            if tr.is_satisfied(tr.order.ref_price) and tr.filled_qty > 0.0:
+            if tr.cancel_unconfirmed:
+                final_status = "CancelUnconfirmed"
+            elif tr.is_satisfied(tr.last_ref_mid) and tr.filled_qty > 0.0:
                 final_status = "Filled"
-            elif tr.filled_qty > 0.0 and tr.last_status not in resting_statuses:
-                final_status = "PartiallyFilled"
             else:
                 final_status = tr.last_status
             consolidated.append(
