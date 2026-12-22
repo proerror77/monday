@@ -18,10 +18,11 @@ import math
 import os
 import sys
 from dataclasses import asdict
-from typing import Dict, Iterator, Mapping, Optional
+from typing import Callable, Dict, Iterator, Mapping, Optional, Sequence, Tuple
 
 from .bybit_exec import (
     BybitV5LiveSmallBroker,
+    PostOnlyChasePolicy,
     ShadowBroker,
     append_jsonl,
     atomic_write_json,
@@ -117,6 +118,9 @@ def run_rebalance_cycle(
     force_same_day: bool = False,
     now_utc: Optional[datetime.datetime] = None,
     live_broker: Optional[BybitV5LiveSmallBroker] = None,
+    chase_policy: Optional[PostOnlyChasePolicy] = None,
+    bbo_fetcher: Optional[Callable[[Sequence[str]], Mapping[str, Tuple[float, float]]]] = None,
+    sleep_fn: Optional[Callable[[float], None]] = None,
 ) -> dict:
     """Execute one fail-closed daily rebalance cycle and emit durable audit receipt."""
     start_now = now_utc or datetime.datetime.now(tz=datetime.timezone.utc)
@@ -175,6 +179,9 @@ def run_rebalance_cycle(
             now_utc=now_utc,
             live_broker=live_broker,
             online_mode=(snapshot is None),
+            chase_policy=chase_policy,
+            bbo_fetcher=bbo_fetcher,
+            sleep_fn=sleep_fn,
         )
 
 
@@ -191,6 +198,9 @@ def _execute_rebalance_under_lock(
     now_utc: Optional[datetime.datetime],
     live_broker: Optional[BybitV5LiveSmallBroker],
     online_mode: bool = False,
+    chase_policy: Optional[PostOnlyChasePolicy] = None,
+    bbo_fetcher: Optional[Callable[[Sequence[str]], Mapping[str, Tuple[float, float]]]] = None,
+    sleep_fn: Optional[Callable[[float], None]] = None,
 ) -> dict:
     state = load_or_init_state(state_dir, mode, profile, initial_nav_usd)
     if state.paused:
@@ -576,12 +586,66 @@ def _execute_rebalance_under_lock(
 
         # Pass now_utc directly (None in live CLI -> live UTC re-read before EVERY /v5/order/create!),
         # and pass ledger_path so every accepted order_id & readback is fsynced immediately per order.
+        eff_chase = chase_policy
+        eff_bbo_fetcher = bbo_fetcher
+        if eff_chase is None and online_mode:
+            eff_chase = PostOnlyChasePolicy(
+                max_post_only_attempts=3,
+                wait_seconds=5.0,
+                fallback_to_ioc=True,
+            )
+        if eff_chase is not None and eff_bbo_fetcher is None and online_mode:
+            def _fetch_live_chase_bbo(syms: Sequence[str]) -> Mapping[str, Tuple[float, float]]:
+                sub_map = {s: BYBIT_SYMBOL_MAP.get(s, s) for s in syms}
+                _, fresh_bbo = fetch_bybit_instruments_and_bbo(tuple(syms), sub_map)
+                return fresh_bbo
+            eff_bbo_fetcher = _fetch_live_chase_bbo
+        pre_wave_risk_cb = None
+        if eff_chase is not None:
+            canon_by_bb_chase = {v: k for k, v in BYBIT_SYMBOL_MAP.items()}
+
+            def _check_intraday_risk_before_wave(fresh_bbo: Mapping[str, Tuple[float, float]]) -> None:
+                live_eq_w, live_pos_w = live_broker.fetch_account_equity_and_positions(
+                    canon_by_bb_chase, reject_unmanaged=False
+                )
+                prev_pos_w = state.positions
+                for s_w, p_w in live_pos_w.items():
+                    if s_w in prev_pos_w:
+                        p_w.day_ref_price = prev_pos_w[s_w].day_ref_price
+                        p_w.stopped_today = prev_pos_w[s_w].stopped_today
+                    elif s_w in state.daily_ref_prices and state.daily_ref_prices[s_w] > 0.0:
+                        p_w.day_ref_price = state.daily_ref_prices[s_w]
+                    elif p_w.entry_price > 0.0:
+                        p_w.day_ref_price = p_w.entry_price
+                state.equity_usd = live_eq_w
+                state.positions = live_pos_w
+                if live_eq_w > state.peak_equity_usd:
+                    state.peak_equity_usd = live_eq_w
+                if live_eq_w > state.day_peak_equity_usd:
+                    state.day_peak_equity_usd = live_eq_w
+                merged_bbo = {**snap.live_bbo, **fresh_bbo}
+                dec_w = guard.evaluate_intraday_risk(state, merged_bbo)
+                if dec_w.latch_pause or dec_w.action != "ok":
+                    if dec_w.latch_pause:
+                        state.paused = True
+                        state.pause_reason = dec_w.pause_reason
+                    atomic_write_json(state_path, state.to_dict())
+                    live_broker.cancel_all_open_orders()
+                    raise RiskRejectionError(
+                        f"PostOnly chase aborted: intraday risk triggered ({dec_w.action}: {dec_w.pause_reason or dec_w.triggered_symbols})"
+                    )
+
+            pre_wave_risk_cb = _check_intraday_risk_before_wave
         fills = live_broker.submit_orders(
             intents,
             snap.instruments,
             now_utc,
             state.equity_usd,
             audit_ledger_path=ledger_path,
+            chase_policy=eff_chase,
+            bbo_fetcher=eff_bbo_fetcher,
+            sleep_fn=sleep_fn,
+            pre_wave_risk_check=pre_wave_risk_cb,
         )
     else:
         was_flat_before = not any(abs(p.qty) > 1e-12 for p in state.positions.values())
@@ -1096,6 +1160,23 @@ def _build_parser() -> argparse.ArgumentParser:
     p.add_argument("--envelope", default=None, help="Path to LiveSmallEnvelope JSON")
     p.add_argument("--confirm-live-small", action="store_true")
     p.add_argument("--force-same-day", action="store_true")
+    p.add_argument(
+        "--postonly-attempts",
+        type=int,
+        default=3,
+        help="LiveSmall rebalance PostOnly quote attempts before IOC fallback (default: 3)",
+    )
+    p.add_argument(
+        "--postonly-wait-sec",
+        type=float,
+        default=5.0,
+        help="Seconds to wait for resting PostOnly orders between chase waves (default: 5.0)",
+    )
+    p.add_argument(
+        "--no-ioc-fallback",
+        action="store_true",
+        help="Disable final slippage-capped IOC fallback after PostOnly attempts",
+    )
     return p
 
 
@@ -1147,6 +1228,15 @@ def main(argv: Optional[list[str]] = None) -> int:
     env_obj = LiveSmallEnvelope.from_file(args.envelope) if args.envelope else None
     try:
         if args.command == "rebalance":
+            cli_chase = (
+                PostOnlyChasePolicy(
+                    max_post_only_attempts=args.postonly_attempts,
+                    wait_seconds=args.postonly_wait_sec,
+                    fallback_to_ioc=not args.no_ioc_fallback,
+                )
+                if mode == ExecutionMode.LIVE_SMALL
+                else None
+            )
             res = run_rebalance_cycle(
                 state_dir=args.state_dir,
                 mode=mode,
@@ -1155,6 +1245,7 @@ def main(argv: Optional[list[str]] = None) -> int:
                 envelope=env_obj,
                 confirm_live_small=args.confirm_live_small,
                 force_same_day=args.force_same_day,
+                chase_policy=cli_chase,
             )
         else:
             res = run_monitor_cycle(
