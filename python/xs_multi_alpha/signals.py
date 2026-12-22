@@ -177,16 +177,21 @@ def _cs_rank_zscore(mapping: Mapping[str, Optional[float]], min_valid: int = 10)
 def _rebalance_dollar_neutral_legs(
     weights: Mapping[str, float],
     single_coin_cap: float,
+    target_leg_cap: float = 0.5,
 ) -> Dict[str, float]:
     """Re-equalize long and short leg totals while enforcing single_coin_cap (no-op if already balanced)."""
     loc = {s: float(w) for s, w in weights.items()}
     l_sum = sum(w for w in loc.values() if w > 0.0)
     s_sum = sum(-w for w in loc.values() if w < 0.0)
-    if abs(l_sum - s_sum) <= 1e-9 and l_sum <= 0.5 + 1e-9 and s_sum <= 0.5 + 1e-9:
+    if (
+        abs(l_sum - s_sum) <= 1e-9
+        and l_sum <= target_leg_cap + 1e-9
+        and s_sum <= target_leg_cap + 1e-9
+    ):
         return loc
     n_l = sum(1 for w in loc.values() if w > 0.0)
     n_s = sum(1 for w in loc.values() if w < 0.0)
-    target_leg = min(0.5, n_l * single_coin_cap, n_s * single_coin_cap)
+    target_leg = min(target_leg_cap, n_l * single_coin_cap, n_s * single_coin_cap)
     if target_leg <= 1e-9 or l_sum <= 1e-12 or s_sum <= 1e-12:
         return {s: 0.0 for s in loc}
 
@@ -612,14 +617,19 @@ def _compute_full_market_oi_mom_result(
                 and abs(target[s] - cur_w) < eff_limits.deadband_min_delta_w
             ):
                 target[s] = cur_w
-        # Re-enforce exact dollar-neutral long/short leg balance after per-coin deadband holds.
-        target = _rebalance_dollar_neutral_legs(target, single_coin_cap=eff_limits.max_single_coin_weight)
+        # Re-enforce exact dollar-neutral long/short leg balance preserving profile target_leg after deadband.
+        target = _rebalance_dollar_neutral_legs(
+            target,
+            single_coin_cap=eff_limits.max_single_coin_weight,
+            target_leg_cap=target_leg,
+        )
 
     for s in symbols:
         target[s] = max(-eff_limits.max_single_coin_weight, min(eff_limits.max_single_coin_weight, target[s]))
+    gross_cap = min(eff_limits.max_gross_leverage, target_gross)
     gross = sum(abs(w) for w in target.values())
-    if gross > eff_limits.max_gross_leverage and gross > 0.0:
-        scale = eff_limits.max_gross_leverage / gross
+    if gross > gross_cap and gross > 0.0:
+        scale = gross_cap / gross
         target = {s: w * scale for s, w in target.items()}
 
     alpha_scores = {

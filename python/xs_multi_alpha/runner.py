@@ -467,13 +467,25 @@ def _execute_rebalance_under_lock(
                     state,
                     tuple(dict.fromkeys((*snap.instruments.keys(), *state.positions.keys()))),
                 )
+                prev_positions = state.positions
                 live_eq, live_pos = broker.fetch_account_equity_and_positions(
                     skip_canon_by_bb, reject_unmanaged=False
                 )
+                if state.daily_refs_day_utc == snap_day_utc:
+                    for sym, pos in live_pos.items():
+                        if sym in prev_positions:
+                            pos.day_ref_price = prev_positions[sym].day_ref_price
+                            pos.stopped_today = prev_positions[sym].stopped_today
+                        elif sym in state.daily_ref_prices and state.daily_ref_prices[sym] > 0.0:
+                            pos.day_ref_price = state.daily_ref_prices[sym]
+                        elif pos.entry_price > 0.0:
+                            pos.day_ref_price = pos.entry_price
                 state.equity_usd = live_eq
                 state.positions = live_pos
                 if live_eq > state.peak_equity_usd:
                     state.peak_equity_usd = live_eq
+                if state.daily_refs_day_utc == snap_day_utc and live_eq > state.day_peak_equity_usd:
+                    state.day_peak_equity_usd = live_eq
                 _advance_daily_risk_anchors_for_new_day(state, snap_day_utc, snap.live_bbo)
                 atomic_write_json(state_path, state.to_dict())
             next_rebal = (last_d + datetime.timedelta(days=fm.rebalance_cadence_days)).isoformat()
