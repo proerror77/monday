@@ -612,6 +612,8 @@ def _compute_full_market_oi_mom_result(
                 and abs(target[s] - cur_w) < eff_limits.deadband_min_delta_w
             ):
                 target[s] = cur_w
+        # Re-enforce exact dollar-neutral long/short leg balance after per-coin deadband holds.
+        target = _rebalance_dollar_neutral_legs(target, single_coin_cap=eff_limits.max_single_coin_weight)
 
     for s in symbols:
         target[s] = max(-eff_limits.max_single_coin_weight, min(eff_limits.max_single_coin_weight, target[s]))

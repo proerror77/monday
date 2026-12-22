@@ -4119,7 +4119,15 @@ class TestXsMultiAlpha(unittest.TestCase):
             )
             self.assertEqual(mon["action"], "ok")
 
-            # 3) Day 3: skipped by 7-day cadence
+            # 3) Day 3: skipped by 7-day cadence, BUT MUST advance daily risk anchors (daily_refs_day_utc,
+            #    reset halved_today) AND settle offline Shadow funding on held positions!
+            with open(os.path.join(td, "state.json"), "r", encoding="utf-8") as f:
+                st_pre3 = RuntimeState.from_dict(json.load(f))
+            st_pre3.halved_today = True
+            st_pre3.stopped_symbols_today = ["FM000USDT"]
+            with open(os.path.join(td, "state.json"), "w", encoding="utf-8") as f:
+                json.dump(st_pre3.to_dict(), f)
+
             snap3 = _make_fm_snap(day3)
             r3 = run_rebalance_cycle(
                 state_dir=td,
@@ -4132,8 +4140,34 @@ class TestXsMultiAlpha(unittest.TestCase):
             self.assertEqual(r3["event"], "rebalance_skipped_cadence")
             self.assertEqual(r3["days_since_rebalance"], 3)
             self.assertEqual(r3["rebalance_cadence_days"], 7)
+            self.assertEqual(r3["daily_refs_day_utc"], "2026-12-12")
+            with open(os.path.join(td, "state.json"), "r", encoding="utf-8") as f:
+                st_post3 = RuntimeState.from_dict(json.load(f))
+            self.assertFalse(st_post3.halved_today)
+            self.assertEqual(st_post3.stopped_symbols_today, [])
+            self.assertEqual(st_post3.daily_refs_day_utc, "2026-12-12")
+            self.assertEqual(st_post3.funding_epoch_start_ms, snap3.last_closed_day_ms + DAY_MS)
 
-            # 4) Day 7: weekly rebalance executes again!
+            # 4) Deadband with one-sided drift MUST remain strictly dollar-neutral!
+            res_base = compute_target_weights(
+                snap3.series_by_symbol, prof, apply_deadband=False
+            )
+            drifted_live = {
+                s: (w + 0.007 if w > 0.0 else w)
+                for s, w in res_base.target_weights.items()
+            }
+            res_db = compute_target_weights(
+                snap3.series_by_symbol,
+                prof,
+                prev_live_weights=drifted_live,
+                apply_deadband=True,
+            )
+            l_db = sum(w for w in res_db.target_weights.values() if w > 0.0)
+            s_db = sum(-w for w in res_db.target_weights.values() if w < 0.0)
+            self.assertAlmostEqual(l_db, s_db, places=6)
+            self.assertLessEqual(l_db + s_db, 1.0 + 1e-6)
+
+            # 5) Day 7: weekly rebalance executes again!
             snap7 = _make_fm_snap(day7)
             r7 = run_rebalance_cycle(
                 state_dir=td,
