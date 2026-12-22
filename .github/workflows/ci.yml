@@ -800,6 +800,7 @@ jobs:
           set -euo pipefail
           PYTHONDONTWRITEBYTECODE=1 python3 -m compileall -q python/
           PYTHONDONTWRITEBYTECODE=1 python3 -m unittest discover -s python/xs_multi_alpha/tests -v
+          PYTHONDONTWRITEBYTECODE=1 python3 -m unittest discover -s python/demon_oi_breakout/tests -v
           bash deployment/aliyun/test-xs-multi-alpha-hostctl.sh
 
   ci-gate:
