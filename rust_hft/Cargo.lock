@@ -2564,6 +2564,8 @@ dependencies = [
  "getrandom 0.2.17",
  "hex",
  "hft-fs-safety",
+ "hft-model-runtime",
+ "hft-strategy-gbdt-wick",
  "hmac 0.12.1",
  "reqwest 0.12.28",
  "rust_decimal",

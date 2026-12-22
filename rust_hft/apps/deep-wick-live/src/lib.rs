@@ -2,6 +2,7 @@
 
 pub mod bybit_v5;
 pub mod envelope;
+pub mod gbdt_runtime;
 pub mod runner;
 pub mod spec;
 pub mod storage;

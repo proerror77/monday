@@ -8,6 +8,9 @@ use crate::{DeepWickError, DwResult};
 
 pub const SPEC_VERSION: &str = "monday.deep_wick_live.v1";
 pub const MARKET_REF_SYMBOL: &str = "BTCUSDT";
+pub const STRATEGY_B_V2_MODEL_SHA256: &str =
+    "409dbab56900f6d5d5ff0d982baedb0107f7ce83a64da2bc2a9b85aa91cd01da";
+pub const GBDT_V2_UNIVERSE_36: [&str; 36] = strategy_gbdt_wick::config::ESTABLISHED_ALL_36;
 
 pub const CANONICAL_UNIVERSE_36: [&str; 36] = [
     "1000PEPEUSDT",
@@ -103,16 +106,28 @@ pub enum StrategyProfile {
     #[serde(rename = "deep_wick_180_5x")]
     #[value(name = "deep_wick_180_5x")]
     DeepWick1805x,
+    #[serde(rename = "deep_wick_gbdt_v2_p2_100")]
+    #[value(name = "deep_wick_gbdt_v2_p2_100")]
+    DeepWickGbdtV2P2100,
+    #[serde(rename = "deep_wick_gbdt_v2_p6_100")]
+    #[value(name = "deep_wick_gbdt_v2_p6_100")]
+    DeepWickGbdtV2P6100,
 }
 
 impl StrategyProfile {
-    pub const ALL: [Self; 5] = [
+    pub const ALL: [Self; 7] = [
         Self::DeepWick180Micro,
         Self::DeepWick200Micro,
         Self::DeepWick1803x,
         Self::DeepWick1803xLev,
         Self::DeepWick1805x,
+        Self::DeepWickGbdtV2P2100,
+        Self::DeepWickGbdtV2P6100,
     ];
+
+    pub const fn is_gbdt_v2(self) -> bool {
+        matches!(self, Self::DeepWickGbdtV2P2100 | Self::DeepWickGbdtV2P6100)
+    }
 
     pub const fn as_str(self) -> &'static str {
         match self {
@@ -121,6 +136,8 @@ impl StrategyProfile {
             Self::DeepWick1803x => "deep_wick_180_3x",
             Self::DeepWick1803xLev => "deep_wick_180_3x_lev",
             Self::DeepWick1805x => "deep_wick_180_5x",
+            Self::DeepWickGbdtV2P2100 => "deep_wick_gbdt_v2_p2_100",
+            Self::DeepWickGbdtV2P6100 => "deep_wick_gbdt_v2_p6_100",
         }
     }
 }
@@ -141,6 +158,8 @@ impl FromStr for StrategyProfile {
             "deep_wick_180_3x" => Ok(Self::DeepWick1803x),
             "deep_wick_180_3x_lev" => Ok(Self::DeepWick1803xLev),
             "deep_wick_180_5x" => Ok(Self::DeepWick1805x),
+            "deep_wick_gbdt_v2_p2_100" => Ok(Self::DeepWickGbdtV2P2100),
+            "deep_wick_gbdt_v2_p6_100" => Ok(Self::DeepWickGbdtV2P6100),
             other => Err(DeepWickError::Envelope(format!(
                 "unsupported strategy profile: {other:?}"
             ))),
@@ -164,6 +183,8 @@ pub struct DeepWickSpec {
     pub depth_bps: f64,
     pub emergency_account_dd_pct: f64,
     pub emergency_daily_loss_usd: f64,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub gbdt_model_sha256: Option<&'static str>,
     pub market_ref_symbol: &'static str,
     pub max_concurrent: usize,
     pub max_entry_spread_bps: f64,
@@ -175,6 +196,16 @@ pub struct DeepWickSpec {
     pub min_warmup_bars: usize,
     pub profile: &'static str,
     pub quote_ttl_seconds: i64,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub secondary_allow_isolated: Option<bool>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub secondary_allow_partial_sync: Option<bool>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub secondary_depth_bps: Option<f64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub secondary_tp_bps: Option<f64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub secondary_trigger_arm_bps: Option<f64>,
     pub spec_version: &'static str,
     pub symbol_cooldown_seconds: i64,
     pub ticker_stale_ms: i64,
@@ -200,6 +231,7 @@ const SPEC_DEEP_WICK_180_MICRO: DeepWickSpec = DeepWickSpec {
     depth_bps: 180.0,
     emergency_account_dd_pct: 0.25,
     emergency_daily_loss_usd: 15.0,
+    gbdt_model_sha256: None,
     market_ref_symbol: MARKET_REF_SYMBOL,
     max_concurrent: 3,
     max_entry_spread_bps: 60.0,
@@ -211,6 +243,11 @@ const SPEC_DEEP_WICK_180_MICRO: DeepWickSpec = DeepWickSpec {
     min_warmup_bars: 65,
     profile: "deep_wick_180_micro",
     quote_ttl_seconds: 60,
+    secondary_allow_isolated: None,
+    secondary_allow_partial_sync: None,
+    secondary_depth_bps: None,
+    secondary_tp_bps: None,
+    secondary_trigger_arm_bps: None,
     spec_version: SPEC_VERSION,
     symbol_cooldown_seconds: 3600,
     ticker_stale_ms: 30_000,
@@ -263,6 +300,47 @@ const SPEC_DEEP_WICK_180_5X: DeepWickSpec = DeepWickSpec {
     ..SPEC_DEEP_WICK_180_MICRO
 };
 
+/// Frozen Strategy B v2 LightGBM ensemble + RSI-R31 `P2` dual-depth `{120, 200}bp` all-regimes
+/// with continuous `0.25x / 0.50x / 1.00x` slot sizing tuned for ~$100 LiveSmall NAV.
+const SPEC_DEEP_WICK_GBDT_V2_P2_100: DeepWickSpec = DeepWickSpec {
+    profile: "deep_wick_gbdt_v2_p2_100",
+    gbdt_model_sha256: Some(STRATEGY_B_V2_MODEL_SHA256),
+    universe: &GBDT_V2_UNIVERSE_36,
+    min_warmup_bars: strategy_gbdt_wick::ring_buffer::WARMUP_BARS_REQUIRED,
+    min_ready_universe_symbols: 35,
+    depth_bps: 200.0,
+    tp_bps: 200.0,
+    trigger_arm_bps: 105.0,
+    secondary_depth_bps: Some(120.0),
+    secondary_tp_bps: Some(120.0),
+    secondary_trigger_arm_bps: Some(70.0),
+    secondary_allow_isolated: Some(true),
+    secondary_allow_partial_sync: Some(true),
+    clip_usd: 90.0,
+    max_order_usd_cap: 110.0,
+    max_concurrent: 2,
+    min_nav_usd: 60.0,
+    max_nav_usd: 500.0,
+    daily_new_entry_halt_usd: 10.0,
+    emergency_daily_loss_usd: 20.0,
+    ..SPEC_DEEP_WICK_180_MICRO
+};
+
+/// Frozen Strategy B v2 LightGBM ensemble + RSI-R31 `P6` (`120bp` strictly in `BroadSync`,
+/// `200bp` across all regimes) with continuous `0.25x / 0.50x / 1.00x` slot sizing.
+const SPEC_DEEP_WICK_GBDT_V2_P6_100: DeepWickSpec = DeepWickSpec {
+    profile: "deep_wick_gbdt_v2_p6_100",
+    secondary_allow_isolated: Some(false),
+    secondary_allow_partial_sync: Some(false),
+    ..SPEC_DEEP_WICK_GBDT_V2_P2_100
+};
+
+impl DeepWickSpec {
+    pub const fn requires_gbdt_model(&self) -> bool {
+        self.gbdt_model_sha256.is_some()
+    }
+}
+
 pub const fn spec_for_profile(profile: StrategyProfile) -> DeepWickSpec {
     match profile {
         StrategyProfile::DeepWick180Micro => SPEC_DEEP_WICK_180_MICRO,
@@ -270,6 +348,8 @@ pub const fn spec_for_profile(profile: StrategyProfile) -> DeepWickSpec {
         StrategyProfile::DeepWick1803x => SPEC_DEEP_WICK_180_3X,
         StrategyProfile::DeepWick1803xLev => SPEC_DEEP_WICK_180_3X_LEV,
         StrategyProfile::DeepWick1805x => SPEC_DEEP_WICK_180_5X,
+        StrategyProfile::DeepWickGbdtV2P2100 => SPEC_DEEP_WICK_GBDT_V2_P2_100,
+        StrategyProfile::DeepWickGbdtV2P6100 => SPEC_DEEP_WICK_GBDT_V2_P6_100,
     }
 }
 
@@ -319,6 +399,16 @@ mod tests {
         assert_eq!(
             spec_sha256(StrategyProfile::DeepWick1805x).unwrap(),
             "42398c4334a2b911fb3ead1900fa937500d05016f3d4f5068c7b68ab9dae9cfa"
+        );
+        // GBDT v2 profiles produce distinct 64-hex deterministic digests and pin Strategy B v2 SHA-256.
+        let p2_sha = spec_sha256(StrategyProfile::DeepWickGbdtV2P2100).unwrap();
+        let p6_sha = spec_sha256(StrategyProfile::DeepWickGbdtV2P6100).unwrap();
+        assert_eq!(p2_sha.len(), 64);
+        assert_eq!(p6_sha.len(), 64);
+        assert_ne!(p2_sha, p6_sha);
+        assert_eq!(
+            spec_for_profile(StrategyProfile::DeepWickGbdtV2P2100).gbdt_model_sha256,
+            Some(STRATEGY_B_V2_MODEL_SHA256)
         );
     }
 }

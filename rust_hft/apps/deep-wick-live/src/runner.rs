@@ -11,6 +11,7 @@ use crate::bybit_v5::{
     PrivateExecutionApi, PublicMarketApi, ENTRY_LINK_PREFIX, EXIT_LINK_PREFIX, TP_LINK_PREFIX,
 };
 use crate::envelope::{load_envelope, parse_iso_utc, LiveSmallEnvelope};
+use crate::gbdt_runtime::{load_verified_strategy_b_v2_model, GbdtLiveRuntime};
 use crate::spec::{
     spec_for_profile, spec_sha256, DeepWickSpec, ExecutionMode, StrategyProfile, SPEC_VERSION,
 };
@@ -169,6 +170,22 @@ fn build_status_payload(
         "emergency_pause_reason": st.emergency_pause_reason,
         "emergency_paused": st.emergency_paused,
         "equity_usd": round_n(st.equity_usd, 4),
+        "gbdt_v2": engine.gbdt.as_ref().map(|g| {
+            let snap = g.status_snapshot();
+            json!({
+                "cb_triggered": snap.cb_triggered,
+                "last_scored_bar_close_utc": snap.last_scored_bar_close_ms.map(utc_iso_str),
+                "model_id": snap.model_id,
+                "model_sha256": snap.model_sha256,
+                "q50_threshold_120": snap.q50_threshold_120,
+                "q50_threshold_200": snap.q50_threshold_200,
+                "ring_min_bars": snap.ring_min_bars,
+                "ring_ready": snap.ring_ready,
+                "rolling_samples_120": snap.rolling_samples_120,
+                "rolling_samples_200": snap.rolling_samples_200,
+                "secondary_120_allowed_now": snap.secondary_120_allowed_now,
+            })
+        }),
         "ledger_healthy": ctx.ledger_healthy,
         "ledger_last_error": ctx.ledger_last_error,
         "market_regime": {
@@ -223,6 +240,7 @@ pub struct RunnerConfig {
     pub profile: StrategyProfile,
     pub mode: ExecutionMode,
     pub state_dir: PathBuf,
+    pub model_path: Option<PathBuf>,
     pub public_client: Arc<dyn PublicMarketApi>,
     pub private_client: Option<Arc<dyn PrivateExecutionApi>>,
     pub envelope: Option<LiveSmallEnvelope>,
@@ -292,7 +310,28 @@ impl DeepWickRunner {
         let now_ms = cfg.clock.now_ms();
         let state = load_or_init_state(&cfg.state_dir, cfg.profile, cfg.mode, now_ms)?;
         let initial_shadow_eq = state.equity_usd;
-        let engine = DeepWickEngine::new(spec, state, BTreeMap::new(), 150);
+        let ring_len = if spec.requires_gbdt_model() {
+            1_600
+        } else {
+            150
+        };
+        let mut engine = DeepWickEngine::new(spec, state, BTreeMap::new(), ring_len);
+        if let Some(expected_sha) = spec.gbdt_model_sha256 {
+            let model_path = cfg.model_path.as_deref().ok_or_else(|| {
+                DeepWickError::Envelope(format!(
+                    "profile '{}' requires --model-path pointing to frozen Strategy B v2 model JSON",
+                    spec.profile
+                ))
+            })?;
+            let ensemble = load_verified_strategy_b_v2_model(model_path, expected_sha)?;
+            let runtime = GbdtLiveRuntime::new(
+                spec,
+                ensemble,
+                &engine.state.gbdt_rolling_scores_200,
+                &engine.state.gbdt_rolling_scores_120,
+            )?;
+            engine.attach_gbdt(runtime);
+        }
         let ledger_path = cfg.state_dir.join("ledger.jsonl");
 
         Ok(Self {
@@ -492,7 +531,9 @@ impl DeepWickRunner {
         let mut all_syms = Vec::with_capacity(self.spec.universe.len() + 1);
         all_syms.push(self.spec.market_ref_symbol.to_string());
         for sym in self.spec.universe {
-            all_syms.push((*sym).to_string());
+            if *sym != self.spec.market_ref_symbol {
+                all_syms.push((*sym).to_string());
+            }
         }
 
         let insts = self.public_client.fetch_instruments_info(&all_syms).await?;
@@ -521,11 +562,16 @@ impl DeepWickRunner {
         }
 
         let now_ms = self.clock.now_ms();
+        let fetch_limit = if self.spec.requires_gbdt_model() {
+            1_460
+        } else {
+            150
+        };
         let mut kline_batches = Vec::with_capacity(all_syms.len());
         for sym in &all_syms {
             let bars = self
                 .public_client
-                .fetch_closed_1m_klines(sym, now_ms, 150)
+                .fetch_closed_1m_klines(sym, now_ms, fetch_limit)
                 .await?;
             kline_batches.push((sym.clone(), bars));
         }
@@ -541,6 +587,7 @@ impl DeepWickRunner {
                 core.engine.append_closed_bar(&sym, bar);
             }
         }
+        core.engine.rebuild_gbdt_ring_from_bars()?;
 
         let cb_replayed = core.engine.replay_recent_systemic_cb(now_ms);
         let cb = core.engine.evaluate_systemic_cb(now_ms);
@@ -615,10 +662,15 @@ impl DeepWickRunner {
         let mut failed_symbols = Vec::new();
         let mut first_err: Option<DeepWickError> = None;
 
+        let fetch_limit = if self.spec.requires_gbdt_model() {
+            1_460
+        } else {
+            150
+        };
         for sym in &targets {
             match self
                 .public_client
-                .fetch_closed_1m_klines(sym, ts_now, 150)
+                .fetch_closed_1m_klines(sym, ts_now, fetch_limit)
                 .await
             {
                 Ok(bars) => {
@@ -636,6 +688,7 @@ impl DeepWickRunner {
 
         let (cb_active, cb_reason, cb_replayed) = {
             let mut core = self.core.lock().await;
+            let _ = core.engine.rebuild_gbdt_ring_from_bars();
             let replayed = core.engine.replay_recent_systemic_cb(ts_now);
             let cb = core.engine.evaluate_systemic_cb(ts_now);
             core.cb_active = cb.active;
@@ -761,17 +814,34 @@ impl DeepWickRunner {
         if !(entry_px.is_finite() && entry_px > 0.0) {
             return false;
         }
-        let pos = core
-            .engine
-            .build_open_position(sym, pos_snap.signed_qty, entry_px, now_ms);
+        let armed_meta = core.engine.state.armed_entries.get(sym).cloned();
+        let tp_bps_opt = armed_meta
+            .as_ref()
+            .filter(|a| a.tp_bps > 0.0)
+            .map(|a| a.tp_bps);
+        let pos = core.engine.build_open_position_with_tp(
+            sym,
+            pos_snap.signed_qty,
+            entry_px,
+            now_ms,
+            tp_bps_opt,
+        );
+        if let Some(armed) = &armed_meta {
+            if let Some(score) = armed.gbdt_score {
+                let _ = core.engine.record_gbdt_entry_fill(armed.depth_bps, score);
+            }
+        }
         let log_rec = json!({
             "deadline_utc": utc_iso_str(pos.deadline_ms),
+            "depth_bps": armed_meta.as_ref().filter(|a| a.depth_bps > 0.0).map(|a| a.depth_bps),
             "entry_price": pos.entry_price,
             "event": "position_opened",
+            "gbdt_score": armed_meta.as_ref().and_then(|a| a.gbdt_score),
             "qty": pos.qty,
             "sl_price": round_n(pos.sl_price, 6),
             "symbol": sym,
             "timestamp_utc": utc_iso_str(now_ms),
+            "tp_bps": pos.tp_bps,
             "tp_price": pos.tp_price,
         });
         core.engine.clear_expired_arm_backoff(sym);
@@ -1113,6 +1183,7 @@ impl DeepWickRunner {
         let (env_block_entries, env_force_flatten) = self.envelope_expiry_state(now_ms);
         let (cb_active, cb_reason, _cb_metrics, ws_stale) = {
             let mut core = self.core.lock().await;
+            let _ = core.engine.flush_gbdt_grace(now_ms);
             let cb = core.engine.evaluate_systemic_cb(now_ms);
             core.cb_active = cb.active;
             core.cb_reason = cb.reason.clone();
@@ -1781,11 +1852,14 @@ impl DeepWickRunner {
                     {
                         let mut core = self.core.lock().await;
                         if let Some(pos) = core.engine.state.open_positions.get_mut(sym) {
+                            let eff_tp_bps = if pos.tp_bps > 0.0 {
+                                pos.tp_bps
+                            } else {
+                                self.spec.tp_bps
+                            };
                             pos.entry_price = entry_px;
-                            pos.tp_price = quantize_up(
-                                entry_px * (1.0 + self.spec.tp_bps * 1e-4),
-                                inst.tick_size,
-                            );
+                            pos.tp_price =
+                                quantize_up(entry_px * (1.0 + eff_tp_bps * 1e-4), inst.tick_size);
                             pos.sl_price = entry_px * (1.0 - self.spec.catastrophic_sl_bps * 1e-4);
                             pos.tp_order_id = None;
                         }
@@ -2009,6 +2083,7 @@ impl DeepWickRunner {
         );
         core.shadow_last_mtm_eq = core.engine.state.equity_usd;
 
+        let _ = core.engine.flush_gbdt_grace(now_ms);
         let cb = core.engine.evaluate_systemic_cb(now_ms);
         core.cb_active = cb.active;
         core.cb_reason = cb.reason.clone();
@@ -2031,23 +2106,34 @@ impl DeepWickRunner {
                 let tq = core.engine.tickers.get(&sym);
                 match (armed, tq) {
                     (Some(a), Some(t)) if t.is_valid() && t.last_px < a.limit_price => {
-                        Some((a.qty, a.limit_price))
+                        Some(a.clone())
                     }
                     _ => None,
                 }
             };
-            if let Some((qty, limit_price)) = filled {
+            if let Some(armed) = filled {
                 core.engine.state.armed_entries.remove(&sym);
                 core.engine.clear_expired_arm_backoff(&sym);
-                let pos = core
-                    .engine
-                    .build_open_position(&sym, qty, limit_price, now_ms);
+                let tp_bps_opt = (armed.tp_bps > 0.0).then_some(armed.tp_bps);
+                let pos = core.engine.build_open_position_with_tp(
+                    &sym,
+                    armed.qty,
+                    armed.limit_price,
+                    now_ms,
+                    tp_bps_opt,
+                );
+                if let Some(score) = armed.gbdt_score {
+                    let _ = core.engine.record_gbdt_entry_fill(armed.depth_bps, score);
+                }
                 logs.push(json!({
+                    "depth_bps": (armed.depth_bps > 0.0).then_some(armed.depth_bps),
                     "entry_price": pos.entry_price,
                     "event": "shadow_position_opened",
+                    "gbdt_score": armed.gbdt_score,
                     "qty": pos.qty,
                     "symbol": sym,
                     "timestamp_utc": utc_iso_str(now_ms),
+                    "tp_bps": pos.tp_bps,
                     "tp_price": pos.tp_price,
                 }));
                 core.engine.state.open_positions.insert(sym, pos);
@@ -2225,6 +2311,10 @@ impl DeepWickRunner {
                         anchor_mid: intent.anchor_mid,
                         armed_at_ms: now_ms,
                         expires_at_ms: intent.expires_at_ms,
+                        depth_bps: intent.depth_bps,
+                        tp_bps: intent.tp_bps,
+                        gbdt_score: intent.gbdt_score,
+                        gbdt_threshold: intent.gbdt_threshold,
                     },
                 );
             } else {
@@ -2239,6 +2329,10 @@ impl DeepWickRunner {
                         anchor_mid: intent.anchor_mid,
                         armed_at_ms: now_ms,
                         expires_at_ms: intent.expires_at_ms,
+                        depth_bps: intent.depth_bps,
+                        tp_bps: intent.tp_bps,
+                        gbdt_score: intent.gbdt_score,
+                        gbdt_threshold: intent.gbdt_threshold,
                     },
                 );
                 core.in_flight.remove(sym);
@@ -2249,14 +2343,18 @@ impl DeepWickRunner {
         if self.mode != ExecutionMode::LiveSmall {
             if self
                 .log_ledger(&json!({
+                    "depth_bps": intent.depth_bps,
                     "event": "shadow_entry_armed",
                     "expires_at_utc": utc_iso_str(intent.expires_at_ms),
+                    "gbdt_score": intent.gbdt_score,
+                    "gbdt_threshold": intent.gbdt_threshold,
                     "limit_price": intent.limit_price,
                     "market_regime": intent.regime.as_str(),
                     "qty": intent.qty,
                     "regime_slot_mult": intent.regime_slot_mult,
                     "symbol": sym,
                     "timestamp_utc": utc_iso_str(now_ms),
+                    "tp_bps": intent.tp_bps,
                     "trigger_drop_bps": intent.trigger_drop_bps,
                 }))
                 .is_err()
@@ -2314,8 +2412,11 @@ impl DeepWickRunner {
                 drop(core);
                 if !self.log_ledger_best_effort(&json!({
                     "anchor_mid": intent.anchor_mid,
+                    "depth_bps": intent.depth_bps,
                     "event": "entry_quote_armed",
                     "expires_at_utc": utc_iso_str(intent.expires_at_ms),
+                    "gbdt_score": intent.gbdt_score,
+                    "gbdt_threshold": intent.gbdt_threshold,
                     "limit_price": intent.limit_price,
                     "market_regime": intent.regime.as_str(),
                     "notional_usd": intent.notional_usd,
@@ -2325,6 +2426,7 @@ impl DeepWickRunner {
                     "status": st_str,
                     "symbol": sym,
                     "timestamp_utc": utc_iso_str(now_ms),
+                    "tp_bps": intent.tp_bps,
                     "trigger_drop_bps": intent.trigger_drop_bps,
                 })) {
                     let mut core = self.core.lock().await;
@@ -2382,13 +2484,17 @@ impl DeepWickRunner {
                     high: parse_num_opt(row.get("high")),
                     low: parse_num_opt(row.get("low")),
                     close: parse_num_opt(row.get("close")),
+                    volume: parse_num_opt(row.get("volume")),
+                    turnover: parse_num_opt(row.get("turnover")),
                 };
                 if core.engine.append_closed_bar(sym, bar) {
+                    let _ = core.engine.on_live_gbdt_bar(sym, bar);
                     appended = true;
                 }
             }
             if appended {
                 core.engine.state.ws_last_msg_ms = now_ms;
+                let _ = core.engine.flush_gbdt_grace(now_ms);
                 let cb = core.engine.evaluate_systemic_cb(now_ms);
                 core.cb_active = cb.active;
                 core.cb_reason = cb.reason;
@@ -2737,6 +2843,7 @@ pub struct PreflightRequest<'a> {
     pub profile: StrategyProfile,
     pub envelope_path: &'a Path,
     pub state_dir: &'a Path,
+    pub model_path: Option<&'a Path>,
     pub allow_existing_positions: bool,
     pub public_client: &'a dyn PublicMarketApi,
     pub private_client: &'a dyn PrivateExecutionApi,
@@ -2745,6 +2852,17 @@ pub struct PreflightRequest<'a> {
 
 pub async fn run_preflight(req: &PreflightRequest<'_>) -> DwResult<Value> {
     let spec = spec_for_profile(req.profile);
+    let verified_model = if let Some(expected_sha) = spec.gbdt_model_sha256 {
+        let mpath = req.model_path.ok_or_else(|| {
+            DeepWickError::Envelope(format!(
+                "preflight rejected: profile '{}' requires --model-path",
+                spec.profile
+            ))
+        })?;
+        Some(load_verified_strategy_b_v2_model(mpath, expected_sha)?)
+    } else {
+        None
+    };
     let env = load_envelope(req.envelope_path)?;
     let state_path = req.state_dir.join("state.json");
     if state_path.exists() || state_path.symlink_metadata().is_ok() {
@@ -2794,7 +2912,9 @@ pub async fn run_preflight(req: &PreflightRequest<'_>) -> DwResult<Value> {
     let mut all_syms = Vec::with_capacity(spec.universe.len() + 1);
     all_syms.push(spec.market_ref_symbol.to_string());
     for sym in spec.universe {
-        all_syms.push((*sym).to_string());
+        if *sym != spec.market_ref_symbol {
+            all_syms.push((*sym).to_string());
+        }
     }
     let insts = req.public_client.fetch_instruments_info(&all_syms).await?;
     let tickers = req.public_client.fetch_tickers(&all_syms).await?;
@@ -2834,6 +2954,8 @@ pub async fn run_preflight(req: &PreflightRequest<'_>) -> DwResult<Value> {
         "max_concurrent": env.max_concurrent,
         "max_nav_usd": env.max_nav_usd,
         "max_order_usd": env.max_order_usd,
+        "model_id": verified_model.as_ref().map(|m| m.model_id()),
+        "model_sha256": verified_model.as_ref().map(|m| m.model_sha256()),
         "one_way_mode_verified": true,
         "open_orders_count": open_orders.len(),
         "open_positions_count": open_positions.len(),

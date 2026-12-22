@@ -20,7 +20,7 @@ ProtectSystem=strict
 ProtectHome=yes
 ReadWritePaths=/var/lib/monday-deep-wick-live-small/deep_wick_180_micro
 RestrictAddressFamilies=AF_INET AF_INET6 AF_UNIX
-MemoryMax=256M
+MemoryMax=512M
 CPUQuota=100%
 
 [Install]

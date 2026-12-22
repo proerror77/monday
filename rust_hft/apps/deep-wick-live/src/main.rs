@@ -70,6 +70,8 @@ enum Commands {
         #[arg(long)]
         state_dir: PathBuf,
         #[arg(long)]
+        model_path: Option<PathBuf>,
+        #[arg(long)]
         allow_existing_positions: bool,
     },
     Run {
@@ -81,6 +83,8 @@ enum Commands {
         state_dir: PathBuf,
         #[arg(long)]
         envelope: Option<PathBuf>,
+        #[arg(long)]
+        model_path: Option<PathBuf>,
         #[arg(long)]
         confirm_live_small: bool,
         #[arg(long)]
@@ -203,6 +207,7 @@ async fn execute(cli: Cli) -> DwResult<serde_json::Value> {
             profile,
             envelope,
             state_dir,
+            model_path,
             allow_existing_positions,
         } => {
             let spec = spec_for_profile(profile);
@@ -214,6 +219,7 @@ async fn execute(cli: Cli) -> DwResult<serde_json::Value> {
                 profile,
                 envelope_path: &envelope,
                 state_dir: &state_dir,
+                model_path: model_path.as_deref(),
                 allow_existing_positions,
                 public_client: &pub_cli,
                 private_client: &priv_cli,
@@ -251,6 +257,7 @@ async fn execute(cli: Cli) -> DwResult<serde_json::Value> {
             profile,
             state_dir,
             envelope,
+            model_path,
             confirm_live_small,
             max_runtime_seconds,
         } => {
@@ -284,6 +291,7 @@ async fn execute(cli: Cli) -> DwResult<serde_json::Value> {
                 profile,
                 mode,
                 state_dir,
+                model_path,
                 public_client: pub_cli,
                 private_client: priv_cli,
                 envelope: env_opt,
