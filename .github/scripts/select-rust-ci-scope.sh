@@ -656,7 +656,8 @@ for path in "${paths[@]}"; do
       toolchain=true
       select_job ci/rust
       ;;
-    deployment/aliyun/xs-multi-alpha-*|deployment/aliyun/test-xs-multi-alpha-*)
+    deployment/aliyun/xs-multi-alpha-*|deployment/aliyun/test-xs-multi-alpha-*|\
+    deployment/aliyun/demon-oi-breakout-*|deployment/aliyun/test-demon-oi-breakout-*)
       select_job ci/python-runtime
       select_job ploy/safety-scans
       [[ $event == pull_request ]] && select_job ploy/commit-hygiene

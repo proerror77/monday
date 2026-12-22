@@ -1,0 +1,10 @@
+[Unit]
+Description=Every 4h Closed-Bar LiveSmall Scan (00,04,08,12,16,20:02 UTC) for Engine 3A Demon OI Breakout
+
+[Timer]
+OnCalendar=*-*-* 00,04,08,12,16,20:02:00 UTC
+RandomizedDelaySec=10s
+Persistent=false
+
+[Install]
+WantedBy=timers.target

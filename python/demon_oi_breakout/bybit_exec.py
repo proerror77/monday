@@ -339,6 +339,47 @@ class BybitV5LiveSmallBroker:
         self._verified_account_id = acct_id
         return acct_id
 
+    def verify_one_way_mode(self, probe_bybit_symbol: str = "BTCUSDT") -> None:
+        """Read-only probe proving the account uses One-Way Mode (positionIdx=0) even when flat."""
+        q = f"category=linear&symbol={urllib.parse.quote(probe_bybit_symbol, safe='')}"
+        res = self._signed_request("GET", "/v5/position/list", q)
+        rows = res.get("result", {}).get("list") or []
+        if not rows:
+            raise RiskRejectionError(
+                f"unable to verify Bybit One-Way Mode: empty position/list response for {probe_bybit_symbol}"
+            )
+        try:
+            idxs = [int(item["positionIdx"]) for item in rows]
+        except (KeyError, TypeError, ValueError) as exc:
+            raise RiskRejectionError(
+                f"malformed positionIdx in Bybit position/list response for {probe_bybit_symbol}: {exc}"
+            ) from exc
+        if len(rows) != 1 or idxs != [0]:
+            raise RiskRejectionError(
+                f"Bybit account is not in One-Way Mode on {probe_bybit_symbol} (positionIdx={idxs}); "
+                "switch sub-account to One-Way Mode (positionIdx=0) before activation"
+            )
+
+    def fetch_open_orders(self, bybit_symbol: Optional[str] = None) -> list[dict]:
+        """List all active open linear USDT orders (paginated, strictly read-only)."""
+        orders: list[dict] = []
+        cursor = ""
+        while True:
+            if bybit_symbol:
+                q = f"category=linear&symbol={urllib.parse.quote(bybit_symbol, safe='')}&openOnly=0&limit=50"
+            else:
+                q = "category=linear&settleCoin=USDT&openOnly=0&limit=50"
+            if cursor:
+                q = f"{q}&cursor={urllib.parse.quote(cursor, safe='')}"
+            res = self._signed_request("GET", "/v5/order/realtime", q)
+            result = res.get("result", {})
+            orders.extend(result.get("list") or [])
+            next_cursor = str(result.get("nextPageCursor") or "")
+            if not next_cursor or next_cursor == cursor:
+                break
+            cursor = next_cursor
+        return orders
+
     def fetch_equity_and_positions(self) -> Tuple[float, Dict[str, Tuple[float, float, float]]]:
         """Return (total_equity_usd, {symbol: (signed_qty, avg_entry_px, mark_px)})."""
         w_res = self._signed_request("GET", "/v5/account/wallet-balance", "accountType=UNIFIED")
