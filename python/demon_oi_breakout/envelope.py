@@ -283,23 +283,29 @@ def preflight_live_small_account(
     profile = StrategyProfile(env.profile)
     key = hmac_secret.strip() if hmac_secret is not None else load_hmac_key(hmac_key_file)
 
+    loaded_state: Optional[RuntimeState] = None
+    pending_exits: list[str] = []
     if state_dir is not None:
         state_path = os.path.join(state_dir, "state.json")
         if os.path.exists(state_path):
             try:
                 with open(state_path, "r", encoding="utf-8") as f:
-                    st = RuntimeState.from_dict(json.load(f))
+                    loaded_state = RuntimeState.from_dict(json.load(f))
             except (OSError, ValueError, TypeError, KeyError) as exc:
                 raise RiskRejectionError(f"corrupt or unreadable state.json at {state_path}: {exc}") from exc
-            if st.mode != ExecutionMode.LIVE_SMALL.value:
-                raise RiskRejectionError(f"state.json mode mismatch: {st.mode} != live_small")
-            if st.profile != profile.value:
-                raise RiskRejectionError(f"state.json profile mismatch: {st.profile} != {profile.value}")
-            if st.paused:
-                raise RiskRejectionError(f"state.json is paused ({st.pause_reason}); cannot activate")
-            pending_exits = [s for s, p in st.positions.items() if p.pending_exit_reason is not None]
-            if pending_exits:
-                raise RiskRejectionError(f"state.json has pending exits {sorted(pending_exits)}")
+            if loaded_state.mode != ExecutionMode.LIVE_SMALL.value:
+                raise RiskRejectionError(f"state.json mode mismatch: {loaded_state.mode} != live_small")
+            if loaded_state.profile != profile.value:
+                raise RiskRejectionError(f"state.json profile mismatch: {loaded_state.profile} != {profile.value}")
+            if loaded_state.paused:
+                raise RiskRejectionError(f"state.json is paused ({loaded_state.pause_reason}); cannot activate")
+            pending_exits = sorted(
+                s for s, p in loaded_state.positions.items() if p.pending_exit_reason is not None
+            )
+            if pending_exits and not allow_existing_positions:
+                raise RiskRejectionError(
+                    f"state.json has pending exits {pending_exits}; pass --allow-existing-positions to resume exit monitoring"
+                )
 
     profile_min_nav, _ = nav_bounds_for_profile(profile)
     eff_min_equity = profile_min_nav if min_equity_usd is None else float(min_equity_usd)
@@ -344,6 +350,17 @@ def preflight_live_small_account(
             raise RiskRejectionError(
                 f"sub-account must start with 0 open orders (found {len(open_orders)} resting orders)"
             )
+    elif live_pos:
+        if loaded_state is None:
+            raise RiskRejectionError(
+                f"cannot resume with open exchange position(s) {sorted(live_pos.keys())} without an existing state.json; "
+                "restore or reconcile state.json first"
+            )
+        untracked = sorted(s for s in live_pos if s not in loaded_state.positions)
+        if untracked:
+            raise RiskRejectionError(
+                f"cannot resume with untracked open exchange position(s) {untracked} absent from state.json"
+            )
 
     return {
         "event": "live_small_preflight_ok",
@@ -358,6 +375,7 @@ def preflight_live_small_account(
         "max_order_usd": env.max_order_usd,
         "open_positions_count": len(live_pos),
         "open_orders_count": len(open_orders),
+        "pending_exits_count": len(pending_exits),
         "one_way_mode_verified": True,
         "live_orders_submitted": 0,
     }

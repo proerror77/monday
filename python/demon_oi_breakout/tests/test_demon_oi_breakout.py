@@ -663,6 +663,75 @@ class TestDemonOiBreakout(unittest.TestCase):
                 self.assertEqual(res["live_orders_submitted"], 0)
                 self.assertTrue(res["one_way_mode_verified"])
 
+            # Existing live position without state.json MUST fail even with allow_existing_positions=True;
+            # existing tracked position WITH pending_exit_reason MUST be allowed to resume monitoring!
+            from python.demon_oi_breakout.risk import OpenPosition
+
+            def fake_preflight_open(method: str, path: str, body_or_query: str) -> dict:
+                if path == "/v5/user/query-api":
+                    return {"retCode": 0, "result": {"userID": "uid-e3a-sub"}}
+                if path == "/v5/account/wallet-balance":
+                    return {"retCode": 0, "result": {"list": [{"totalEquity": "110.0"}]}}
+                if path == "/v5/position/list":
+                    if "symbol=BTCUSDT" in body_or_query:
+                        return {"retCode": 0, "result": {"list": [{"symbol": "BTCUSDT", "positionIdx": 0, "size": "0"}]}}
+                    return {"retCode": 0, "result": {"list": [{"symbol": "RIVERUSDT", "side": "Buy", "size": "5", "positionIdx": 0, "avgPrice": "4.0", "markPrice": "4.5"}], "nextPageCursor": ""}}
+                if path == "/v5/order/realtime":
+                    return {"retCode": 0, "result": {"list": [], "nextPageCursor": ""}}
+                raise AssertionError(f"unexpected {method} {path}")
+
+            state_dir = os.path.join(td, "live_state")
+            os.makedirs(state_dir, exist_ok=True)
+            with mock.patch.dict(os.environ, env_vars), mock.patch.object(
+                BybitV5LiveSmallBroker, "_signed_request", side_effect=fake_preflight_open
+            ):
+                # No state.json -> rejected fail-closed
+                with self.assertRaises(RiskRejectionError):
+                    env_mod.preflight_live_small_account(
+                        env_path,
+                        state_dir=state_dir,
+                        expected_profile=StrategyProfile.DEMON_OI_BREAKOUT_MICRO_100,
+                        allow_existing_positions=True,
+                        hmac_key_file=key_path,
+                    )
+
+                # Tracked state.json with pending_exit_reason -> allowed with allow_existing_positions=True!
+                st_resume = RuntimeState(
+                    mode=ExecutionMode.LIVE_SMALL.value,
+                    profile=StrategyProfile.DEMON_OI_BREAKOUT_MICRO_100.value,
+                    equity_usd=110.0,
+                    peak_equity_usd=110.0,
+                    live_initialized=True,
+                    positions={
+                        "RIVERUSDT": OpenPosition(
+                            symbol="RIVERUSDT",
+                            bybit_symbol="RIVERUSDT",
+                            qty=5.0,
+                            entry_price=4.0,
+                            peak_price=6.0,
+                            sl_price=3.6,
+                            last_mark_price=4.5,
+                            opened_at_ms=0,
+                            deadline_ms=168 * 3_600_000,
+                            last_peak_check_ms=3_600_000,
+                            last_funding_settled_ms=0,
+                            pending_exit_reason="trailing_stop_20pct",
+                        )
+                    },
+                )
+                with open(os.path.join(state_dir, "state.json"), "w", encoding="utf-8") as f:
+                    json.dump(st_resume.to_dict(), f)
+
+                res_resume = env_mod.preflight_live_small_account(
+                    env_path,
+                    state_dir=state_dir,
+                    expected_profile=StrategyProfile.DEMON_OI_BREAKOUT_MICRO_100,
+                    allow_existing_positions=True,
+                    hmac_key_file=key_path,
+                )
+                self.assertEqual(res_resume["event"], "live_small_preflight_ok")
+                self.assertEqual(res_resume["pending_exits_count"], 1)
+
 
 if __name__ == "__main__":
     unittest.main()
