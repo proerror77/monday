@@ -77,9 +77,9 @@ fn parse_i64_field(v: Option<&Value>) -> i64 {
 
 fn parse_required_i64_field(v: Option<&Value>, field: &str, context: &str) -> DwResult<i64> {
     match v {
-        Some(Value::Number(n)) => n.as_i64().ok_or_else(|| {
-            DeepWickError::Transport(format!("{context}: non-integer {field} {n}"))
-        }),
+        Some(Value::Number(n)) => n
+            .as_i64()
+            .ok_or_else(|| DeepWickError::Transport(format!("{context}: non-integer {field} {n}"))),
         Some(Value::String(s)) => s.trim().parse::<i64>().map_err(|_| {
             DeepWickError::Transport(format!("{context}: invalid {field} string {s:?}"))
         }),
@@ -381,23 +381,41 @@ impl PublicMarketApi for BybitV5PublicClient {
         now_ms: i64,
         limit: usize,
     ) -> DwResult<Vec<Bar1m>> {
-        let res = self
-            .get_json(
-                "/v5/market/kline",
-                &[
-                    ("category", "linear".to_string()),
-                    ("interval", "1".to_string()),
-                    ("limit", limit.to_string()),
-                    ("symbol", symbol.to_string()),
-                ],
-            )
-            .await?;
-        let mut bars = Vec::new();
-        if let Some(list) = res
-            .get("result")
-            .and_then(|r| r.get("list"))
-            .and_then(Value::as_array)
-        {
+        if limit == 0 {
+            return Ok(Vec::new());
+        }
+        let mut by_ts: BTreeMap<i64, Bar1m> = BTreeMap::new();
+        let mut cursor_end: Option<i64> = None;
+        let max_pages = (limit / 900) + 2;
+
+        for _page in 0..max_pages {
+            let remaining = limit.saturating_sub(by_ts.len());
+            if remaining == 0 {
+                break;
+            }
+            let page_limit = remaining.min(1000);
+            let mut params = vec![
+                ("category", "linear".to_string()),
+                ("interval", "1".to_string()),
+                ("limit", page_limit.to_string()),
+                ("symbol", symbol.to_string()),
+            ];
+            if let Some(end_ms) = cursor_end {
+                params.push(("end", end_ms.to_string()));
+            }
+            let res = self.get_json("/v5/market/kline", &params).await?;
+            let Some(list) = res
+                .get("result")
+                .and_then(|r| r.get("list"))
+                .and_then(Value::as_array)
+            else {
+                break;
+            };
+            if list.is_empty() {
+                break;
+            }
+            let mut earliest_ts: Option<i64> = None;
+            let mut added_this_page = 0_usize;
             for row in list {
                 let Some(arr) = row.as_array() else {
                     continue;
@@ -406,19 +424,40 @@ impl PublicMarketApi for BybitV5PublicClient {
                     continue;
                 }
                 let ts_ms = parse_i64_field(arr.first());
+                earliest_ts = Some(earliest_ts.map_or(ts_ms, |prev| prev.min(ts_ms)));
                 if ts_ms + 60_000 > now_ms {
                     continue;
                 }
-                bars.push(Bar1m {
+                let bar = Bar1m {
                     ts_ms,
                     open: parse_f64_field(arr.get(1)),
                     high: parse_f64_field(arr.get(2)),
                     low: parse_f64_field(arr.get(3)),
                     close: parse_f64_field(arr.get(4)),
-                });
+                    volume: parse_f64_field(arr.get(5)),
+                    turnover: parse_f64_field(arr.get(6)),
+                };
+                if by_ts.insert(ts_ms, bar).is_none() {
+                    added_this_page += 1;
+                }
             }
+            if by_ts.len() >= limit || list.len() < page_limit || added_this_page == 0 {
+                break;
+            }
+            let Some(min_ts) = earliest_ts else {
+                break;
+            };
+            if min_ts <= 60_000 {
+                break;
+            }
+            cursor_end = Some(min_ts - 1);
         }
-        bars.sort_by_key(|b| b.ts_ms);
+
+        let mut bars: Vec<Bar1m> = by_ts.into_values().collect();
+        if bars.len() > limit {
+            let drain_end = bars.len() - limit;
+            bars.drain(0..drain_end);
+        }
         Ok(bars)
     }
 }
@@ -1410,10 +1449,7 @@ mod tests {
         let utf8_priv = utf8_err_body.clone();
 
         let app = Router::new()
-            .route(
-                "/v5/position/list",
-                get(|| async move { Json(json!({})) }),
-            )
+            .route("/v5/position/list", get(|| async move { Json(json!({})) }))
             .route(
                 "/v5/order/realtime",
                 get(|| async move { Json(json!({"retCode": null, "result": {"list": []}})) }),
@@ -1425,10 +1461,7 @@ mod tests {
                     async move { (StatusCode::INTERNAL_SERVER_ERROR, body) }
                 }),
             )
-            .route(
-                "/v5/market/tickers",
-                get(|| async move { Json(json!({})) }),
-            )
+            .route("/v5/market/tickers", get(|| async move { Json(json!({})) }))
             .route(
                 "/v5/market/kline",
                 get(|| async move { Json(json!({"retCode": "not-an-int"})) }),
@@ -1518,5 +1551,86 @@ mod tests {
             .await
             .unwrap_err();
         assert!(pub_http_err.to_string().contains("HTTP 500"));
+    }
+
+    #[tokio::test]
+    async fn fetch_closed_1m_klines_paginates_backward_and_parses_volume_turnover() {
+        use axum::extract::Query;
+        use axum::routing::get;
+        use axum::{Json, Router};
+        use std::collections::HashMap;
+        use tokio::net::TcpListener;
+
+        let base_ts = 1_766_000_040_000_i64;
+        let total = 1_500_i64;
+        let all_rows: Vec<(i64, Value)> = (0..total)
+            .map(|i| {
+                let ts = base_ts + i * 60_000;
+                (
+                    ts,
+                    json!([
+                        ts.to_string(),
+                        "100.0",
+                        "101.0",
+                        "99.0",
+                        "100.5",
+                        "42.5",
+                        "4271.25"
+                    ]),
+                )
+            })
+            .collect();
+
+        let rows_arc = Arc::new(all_rows);
+        let app = Router::new().route(
+            "/v5/market/kline",
+            get({
+                let rows = rows_arc.clone();
+                move |Query(params): Query<HashMap<String, String>>| {
+                    let rows = rows.clone();
+                    async move {
+                        let limit = params
+                            .get("limit")
+                            .and_then(|s| s.parse::<usize>().ok())
+                            .unwrap_or(200)
+                            .min(1000);
+                        let end_ms = params.get("end").and_then(|s| s.parse::<i64>().ok());
+                        let mut filtered: Vec<Value> = rows
+                            .iter()
+                            .filter(|(ts, _)| end_ms.is_none_or(|e| *ts <= e))
+                            .rev()
+                            .take(limit)
+                            .map(|(_, v)| v.clone())
+                            .collect();
+                        // Bybit returns newest-first order
+                        filtered.shrink_to_fit();
+                        Json(json!({"retCode": 0, "result": {"list": filtered}}))
+                    }
+                }
+            }),
+        );
+
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        tokio::spawn(async move {
+            let _ = axum::serve(listener, app).await;
+        });
+
+        let pub_cli =
+            BybitV5PublicClient::new_for_test(&format!("http://{addr}"), Duration::from_secs(5))
+                .unwrap();
+        let now_ms = base_ts + total * 60_000 + 5_000;
+        let bars = pub_cli
+            .fetch_closed_1m_klines("BTCUSDT", now_ms, 1_460)
+            .await
+            .unwrap();
+        assert_eq!(bars.len(), 1_460);
+        assert_eq!(bars.first().unwrap().ts_ms, base_ts + 40 * 60_000);
+        assert_eq!(bars.last().unwrap().ts_ms, base_ts + (total - 1) * 60_000);
+        assert!((bars[0].volume - 42.5).abs() < 1e-9);
+        assert!((bars[0].turnover - 4271.25).abs() < 1e-9);
+        for w in bars.windows(2) {
+            assert_eq!(w[1].ts_ms - w[0].ts_ms, 60_000);
+        }
     }
 }

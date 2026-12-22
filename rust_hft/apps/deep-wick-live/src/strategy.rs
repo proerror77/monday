@@ -4,6 +4,7 @@ use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use std::str::FromStr;
 
+use crate::gbdt_runtime::GbdtLiveRuntime;
 use crate::spec::DeepWickSpec;
 use crate::{round_n, utc_day_str, DeepWickError, DwResult};
 
@@ -275,13 +276,17 @@ pub struct InstrumentMeta {
     pub min_notional_usd: f64,
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
+#[derive(Debug, Clone, Copy, Default, PartialEq, Serialize, Deserialize)]
 pub struct Bar1m {
     pub ts_ms: i64,
     pub open: f64,
     pub high: f64,
     pub low: f64,
     pub close: f64,
+    #[serde(default)]
+    pub volume: f64,
+    #[serde(default)]
+    pub turnover: f64,
 }
 
 #[derive(Debug, Clone, Copy, Default, PartialEq, Serialize, Deserialize)]
@@ -314,6 +319,10 @@ pub struct ArmEntryIntent {
     pub expires_at_ms: i64,
     pub regime: MarketSyncRegime,
     pub regime_slot_mult: f64,
+    pub depth_bps: f64,
+    pub tp_bps: f64,
+    pub gbdt_score: Option<f64>,
+    pub gbdt_threshold: Option<f64>,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -327,6 +336,14 @@ pub struct ArmedEntryOrder {
     pub anchor_mid: f64,
     pub armed_at_ms: i64,
     pub expires_at_ms: i64,
+    #[serde(default)]
+    pub depth_bps: f64,
+    #[serde(default)]
+    pub tp_bps: f64,
+    #[serde(default)]
+    pub gbdt_score: Option<f64>,
+    #[serde(default)]
+    pub gbdt_threshold: Option<f64>,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -336,6 +353,8 @@ pub struct OpenPosition {
     pub entry_price: f64,
     pub opened_at_ms: i64,
     pub tp_price: f64,
+    #[serde(default)]
+    pub tp_bps: f64,
     pub sl_price: f64,
     pub deadline_ms: i64,
     #[serde(default)]
@@ -422,6 +441,10 @@ pub struct RuntimeState {
     pub last_reconcile_ms: i64,
     #[serde(default)]
     pub ws_last_msg_ms: i64,
+    #[serde(default)]
+    pub gbdt_rolling_scores_200: Vec<f64>,
+    #[serde(default)]
+    pub gbdt_rolling_scores_120: Vec<f64>,
 }
 
 impl RuntimeState {
@@ -456,6 +479,8 @@ impl RuntimeState {
             started_at_utc,
             last_reconcile_ms: 0,
             ws_last_msg_ms: 0,
+            gbdt_rolling_scores_200: Vec::new(),
+            gbdt_rolling_scores_120: Vec::new(),
         }
     }
 
@@ -578,6 +603,7 @@ pub struct DeepWickEngine {
     pub all_tracked: Vec<String>,
     pub bars: BTreeMap<String, VecDeque<Bar1m>>,
     pub tickers: BTreeMap<String, TickerQuote>,
+    pub gbdt: Option<GbdtLiveRuntime>,
     ring_len: usize,
 }
 
@@ -593,7 +619,9 @@ impl DeepWickEngine {
         let mut all_tracked = Vec::with_capacity(spec.universe.len() + 1);
         all_tracked.push(spec.market_ref_symbol.to_string());
         for sym in spec.universe {
-            all_tracked.push((*sym).to_string());
+            if *sym != spec.market_ref_symbol {
+                all_tracked.push((*sym).to_string());
+            }
         }
         let mut bars = BTreeMap::new();
         let mut tickers = BTreeMap::new();
@@ -609,8 +637,46 @@ impl DeepWickEngine {
             all_tracked,
             bars,
             tickers,
+            gbdt: None,
             ring_len,
         }
+    }
+
+    pub fn attach_gbdt(&mut self, runtime: GbdtLiveRuntime) {
+        self.state.gbdt_rolling_scores_200 = runtime.gate_200_scores();
+        self.state.gbdt_rolling_scores_120 = runtime.gate_120_scores();
+        self.gbdt = Some(runtime);
+    }
+
+    pub fn rebuild_gbdt_ring_from_bars(&mut self) -> DwResult<Option<i64>> {
+        let Some(gbdt) = self.gbdt.as_mut() else {
+            return Ok(None);
+        };
+        gbdt.rebuild_from_bars(&self.bars)
+    }
+
+    pub fn on_live_gbdt_bar(&mut self, sym: &str, bar: Bar1m) -> DwResult<Option<i64>> {
+        let Some(gbdt) = self.gbdt.as_mut() else {
+            return Ok(None);
+        };
+        gbdt.on_live_bar(sym, bar)
+    }
+
+    pub fn flush_gbdt_grace(&mut self, now_ms: i64) -> DwResult<Option<i64>> {
+        let Some(gbdt) = self.gbdt.as_mut() else {
+            return Ok(None);
+        };
+        gbdt.flush_grace(now_ms)
+    }
+
+    pub fn record_gbdt_entry_fill(&mut self, depth_bps: f64, score: f64) -> DwResult<()> {
+        let Some(gbdt) = self.gbdt.as_mut() else {
+            return Ok(());
+        };
+        gbdt.record_entry_fill(depth_bps, score)?;
+        self.state.gbdt_rolling_scores_200 = gbdt.gate_200_scores();
+        self.state.gbdt_rolling_scores_120 = gbdt.gate_120_scores();
+        Ok(())
     }
 
     pub fn append_closed_bar(&mut self, sym: &str, bar: Bar1m) -> bool {
@@ -733,6 +799,11 @@ impl DeepWickEngine {
     }
 
     pub fn symbols_needing_backfill(&self, now_ms: i64) -> Vec<String> {
+        let alt_min = if self.spec.requires_gbdt_model() {
+            self.spec.min_warmup_bars
+        } else {
+            16
+        };
         let mut missing = Vec::new();
         if !self.has_contiguous_bar_window(
             self.spec.market_ref_symbol,
@@ -742,7 +813,10 @@ impl DeepWickEngine {
             missing.push(self.spec.market_ref_symbol.to_string());
         }
         for sym in self.spec.universe {
-            if !self.has_contiguous_bar_window(sym, 16, Some(now_ms)) {
+            if *sym == self.spec.market_ref_symbol {
+                continue;
+            }
+            if !self.has_contiguous_bar_window(sym, alt_min, Some(now_ms)) {
                 missing.push((*sym).to_string());
             }
         }
@@ -759,6 +833,24 @@ impl DeepWickEngine {
             self.spec.min_warmup_bars,
             now_ms,
         );
+        if self.spec.requires_gbdt_model() {
+            let gbdt_ready = self.gbdt.as_ref().is_some_and(|g| g.is_ready_fresh(now_ms));
+            let ready_alts = self
+                .spec
+                .universe
+                .iter()
+                .filter(|sym| self.has_contiguous_bar_window(sym, 16, now_ms))
+                .count();
+            let ok = btc_ok && gbdt_ready && ready_alts >= self.spec.min_ready_universe_symbols;
+            return (
+                ok,
+                WarmupCounts {
+                    btc_bars: btc_len,
+                    btc_contiguous: usize::from(btc_ok),
+                    ready_alts,
+                },
+            );
+        }
         let ready_alts = self
             .spec
             .universe
@@ -892,6 +984,11 @@ impl DeepWickEngine {
     }
 
     pub fn evaluate_market_regime(&self, now_ms: i64) -> MarketRegimeSnapshot {
+        if let Some(gbdt) = &self.gbdt {
+            if let Some(snap) = gbdt.market_regime_snapshot() {
+                return snap;
+            }
+        }
         let Some(btc_bars) = self.bars.get(self.spec.market_ref_symbol) else {
             return MarketRegimeSnapshot::default();
         };
@@ -953,6 +1050,13 @@ impl DeepWickEngine {
     }
 
     pub fn evaluate_systemic_cb(&mut self, now_ms: i64) -> SystemicCbOutcome {
+        if self.spec.requires_gbdt_model() && self.gbdt.is_none() {
+            return SystemicCbOutcome {
+                active: true,
+                reason: Some("gbdt_model_not_loaded".to_string()),
+                metrics: BTreeMap::new(),
+            };
+        }
         let (ok, counts) = self.is_warmed_up(Some(now_ms));
         if !ok {
             return SystemicCbOutcome {
@@ -1039,6 +1143,11 @@ impl DeepWickEngine {
         }
         if wicks_15m >= self.spec.cb_wick_count_15m {
             reasons.push(format!("wicks_15m={wicks_15m}"));
+        }
+        if let Some(gbdt) = &self.gbdt {
+            if gbdt.cb_triggered() && reasons.is_empty() {
+                reasons.push("gbdt_ring_cb_triggered".to_string());
+            }
         }
 
         if !reasons.is_empty() {
@@ -1211,6 +1320,18 @@ impl DeepWickEngine {
             return false;
         }
         let drop_bps = (1.0 - tq.last_px / anchor_mid) * 1e4;
+        if self.spec.requires_gbdt_model() {
+            let Some(gbdt) = &self.gbdt else {
+                return false;
+            };
+            let sec_trig = self
+                .spec
+                .secondary_trigger_arm_bps
+                .unwrap_or(self.spec.trigger_arm_bps);
+            return gbdt
+                .evaluate_signal(sym, drop_bps, self.spec.trigger_arm_bps, sec_trig, now_ms)
+                .is_some();
+        }
         drop_bps >= self.spec.trigger_arm_bps
     }
 
@@ -1296,7 +1417,16 @@ impl DeepWickEngine {
         }
 
         let drop_bps = (1.0 - tq.last_px / anchor_mid) * 1e4;
-        if drop_bps < self.spec.trigger_arm_bps {
+        let min_trigger_bps = if self.spec.requires_gbdt_model() {
+            self.spec
+                .secondary_trigger_arm_bps
+                .map_or(self.spec.trigger_arm_bps, |s| {
+                    s.min(self.spec.trigger_arm_bps)
+                })
+        } else {
+            self.spec.trigger_arm_bps
+        };
+        if drop_bps < min_trigger_bps {
             return None;
         }
 
@@ -1315,23 +1445,53 @@ impl DeepWickEngine {
             return None;
         }
 
-        let target_bid = anchor_mid * (1.0 - self.spec.depth_bps * 1e-4);
+        let (eff_depth_bps, eff_tp_bps, regime, slot_mult, gbdt_score, gbdt_threshold) = if self
+            .spec
+            .requires_gbdt_model()
+        {
+            let gbdt = self.gbdt.as_ref()?;
+            let sec_trig = self
+                .spec
+                .secondary_trigger_arm_bps
+                .unwrap_or(self.spec.trigger_arm_bps);
+            let dec =
+                gbdt.evaluate_signal(sym, drop_bps, self.spec.trigger_arm_bps, sec_trig, now_ms)?;
+            (
+                dec.depth_bps,
+                dec.tp_bps,
+                dec.regime,
+                dec.slot_mult,
+                Some(round_n(dec.score, 6)),
+                Some(round_n(dec.threshold, 6)),
+            )
+        } else {
+            let regime_snap = self.evaluate_market_regime(now_ms);
+            (
+                self.spec.depth_bps,
+                self.spec.tp_bps,
+                regime_snap.regime,
+                regime_snap.slot_mult,
+                None,
+                None,
+            )
+        };
+
+        let target_bid = anchor_mid * (1.0 - eff_depth_bps * 1e-4);
         let raw_bid = tq.bid1.min(target_bid);
         let bid_px = quantize_down(raw_bid, inst.tick_size);
         if !(bid_px > 0.0 && bid_px < tq.ask1) {
             return None;
         }
         let actual_depth_bps = (1.0 - bid_px / anchor_mid) * 1e4;
-        if actual_depth_bps < (self.spec.depth_bps - 2.0) {
+        if actual_depth_bps < (eff_depth_bps - 2.0) {
             return None;
         }
 
-        let regime_snap = self.evaluate_market_regime(now_ms);
         let eff_max_order = match opts.max_order_usd_cap {
             Some(cap) => self.spec.max_order_usd_cap.min(cap),
             None => self.spec.max_order_usd_cap,
         };
-        let eff_clip = (self.spec.clip_usd * regime_snap.slot_mult).min(eff_max_order);
+        let eff_clip = (self.spec.clip_usd * slot_mult).min(eff_max_order);
         let qty = quantize_down(eff_clip / bid_px, inst.qty_step);
         let notional = qty * bid_px;
         if qty < inst.min_order_qty || notional < inst.min_notional_usd || notional > eff_max_order
@@ -1348,8 +1508,12 @@ impl DeepWickEngine {
             anchor_mid,
             trigger_drop_bps: round_n(drop_bps, 2),
             expires_at_ms,
-            regime: regime_snap.regime,
-            regime_slot_mult: regime_snap.slot_mult,
+            regime,
+            regime_slot_mult: slot_mult,
+            depth_bps: eff_depth_bps,
+            tp_bps: eff_tp_bps,
+            gbdt_score,
+            gbdt_threshold,
         })
     }
 
@@ -1360,7 +1524,21 @@ impl DeepWickEngine {
         entry_price: f64,
         now_ms: i64,
     ) -> OpenPosition {
-        let raw_tp = entry_price * (1.0 + self.spec.tp_bps * 1e-4);
+        self.build_open_position_with_tp(sym, qty, entry_price, now_ms, None)
+    }
+
+    pub fn build_open_position_with_tp(
+        &self,
+        sym: &str,
+        qty: f64,
+        entry_price: f64,
+        now_ms: i64,
+        tp_bps_override: Option<f64>,
+    ) -> OpenPosition {
+        let eff_tp_bps = tp_bps_override
+            .filter(|v| v.is_finite() && *v > 0.0)
+            .unwrap_or(self.spec.tp_bps);
+        let raw_tp = entry_price * (1.0 + eff_tp_bps * 1e-4);
         let tp_px = match self.instruments.get(sym) {
             Some(inst) => quantize_up(raw_tp, inst.tick_size),
             None => raw_tp,
@@ -1372,6 +1550,7 @@ impl DeepWickEngine {
             entry_price,
             opened_at_ms: now_ms,
             tp_price: tp_px,
+            tp_bps: eff_tp_bps,
             sl_price: sl_px,
             deadline_ms: now_ms + self.spec.ttl_seconds * 1000,
             tp_order_id: None,
@@ -1512,6 +1691,7 @@ mod tests {
                     high: 90_050.0,
                     low: 89_950.0,
                     close: 90_000.0,
+                    ..Default::default()
                 },
             );
             for sym in spec.universe {
@@ -1523,6 +1703,7 @@ mod tests {
                         high: 100.2,
                         low: 99.8,
                         close: 100.0,
+                        ..Default::default()
                     },
                 );
             }
@@ -1585,6 +1766,7 @@ mod tests {
                     high: 90_050.0,
                     low: 89_950.0,
                     close: 90_000.0,
+                    ..Default::default()
                 },
             );
             for sym in spec.universe {
@@ -1596,6 +1778,7 @@ mod tests {
                         high: 100.1,
                         low: 99.9,
                         close: 100.0,
+                        ..Default::default()
                     },
                 );
             }
@@ -1681,6 +1864,7 @@ mod tests {
                         high: btc_px * 1.0005,
                         low: btc_px * 0.9995,
                         close: btc_px,
+                        ..Default::default()
                     },
                 );
                 for sym in spec.universe {
@@ -1692,6 +1876,7 @@ mod tests {
                             high: alt_px * 1.0005,
                             low: alt_px * 0.9995,
                             close: alt_px,
+                            ..Default::default()
                         },
                     );
                 }

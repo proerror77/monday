@@ -209,4 +209,25 @@ out_stage5x=$("$HOSTCTL" --test-root "$ROOT1" stage --profile deep_wick_180_5x "
 echo "$out_stage5x" | grep -q '"profile": "deep_wick_180_5x"'
 grep -q -- '--profile deep_wick_180_5x --state-dir /var/lib/monday-deep-wick-live-small/deep_wick_180_5x' "${ROOT1}/etc/systemd/system/deep-wick-live-small.service"
 
+# 14. GBDT v2 profiles fail closed when model JSON is absent or SHA-256 mismatched
+if "$HOSTCTL" --test-root "$ROOT1" stage --profile deep_wick_gbdt_v2_p2_100 "$TAR" "$TAR_SHA" "$COMMIT_SHA" 2>/dev/null; then
+  echo "FAIL: expected stage rejection for GBDT v2 profile without models/strategy_b_gbdt_v2.json" >&2
+  exit 1
+fi
+BAD_GBDT_DIR="${TEST_TMP}/bad-gbdt-src"
+mkdir -p "${BAD_GBDT_DIR}/bin" "${BAD_GBDT_DIR}/models"
+cp "$BIN_PATH" "${BAD_GBDT_DIR}/bin/monday-deep-wick-live"
+printf '{"tampered":true}\n' > "${BAD_GBDT_DIR}/models/strategy_b_gbdt_v2.json"
+BAD_GBDT_TAR="${TEST_TMP}/bad-gbdt-rel.tar.gz"
+tar -C "$BAD_GBDT_DIR" -czf "$BAD_GBDT_TAR" bin/monday-deep-wick-live models/strategy_b_gbdt_v2.json
+if command -v sha256sum >/dev/null 2>&1; then
+  BAD_GBDT_SHA=$(sha256sum "$BAD_GBDT_TAR" | awk '{print $1}')
+else
+  BAD_GBDT_SHA=$(shasum -a 256 "$BAD_GBDT_TAR" | awk '{print $1}')
+fi
+if "$HOSTCTL" --test-root "$ROOT1" stage --profile deep_wick_gbdt_v2_p6_100 "$BAD_GBDT_TAR" "$BAD_GBDT_SHA" "$COMMIT_SHA" 2>/dev/null; then
+  echo "FAIL: expected stage rejection for GBDT v2 profile with mismatched model SHA-256" >&2
+  exit 1
+fi
+
 echo "PASS: all deep-wick-hostctl contract tests passed"

@@ -24,6 +24,8 @@ futures-util = { workspace = true }
 getrandom = "0.2"
 hex = { workspace = true }
 hft-fs-safety = { path = "../../shared/fs-safety" }
+hft-model-runtime = { path = "../../shared/model-runtime" }
+hft-strategy-gbdt-wick = { path = "../../strategy-framework/strategies/gbdt_wick" }
 hmac = "0.12"
 reqwest = { workspace = true, features = ["json", "rustls-tls"] }
 rust_decimal = { workspace = true }

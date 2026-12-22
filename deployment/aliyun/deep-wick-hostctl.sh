@@ -2,9 +2,10 @@
 # Fail-closed host controller for isolated Aliyun Tokyo deep_wick_live LiveSmall deployment.
 #
 # Invariants:
-#   - `stage` accepts `--profile <deep_wick_180_micro|deep_wick_200_micro|deep_wick_180_3x|deep_wick_180_3x_lev|deep_wick_180_5x>` (default `deep_wick_180_micro`),
+#   - `stage` accepts `--profile <deep_wick_180_micro|deep_wick_200_micro|deep_wick_180_3x|deep_wick_180_3x_lev|deep_wick_180_5x|deep_wick_gbdt_v2_p2_100|deep_wick_gbdt_v2_p6_100>` (default `deep_wick_180_micro`),
 #     verifies service is stopped AND disabled BEFORE any filesystem mutation, validates the staged native Rust
-#     `bin/monday-deep-wick-live` binary via `verify-spec`, renders the service unit, and NEVER enables live trading.
+#     `bin/monday-deep-wick-live` binary via `verify-spec`, validates pinned `models/strategy_b_gbdt_v2.json`
+#     SHA-256 for GBDT v2 profiles, renders the service unit, and NEVER enables live trading.
 #   - `preflight` resolves staged profile from RELEASE_INFO.json, verifies installed systemd service matches
 #     that profile, enforces strict ownership/permissions (root:root 0400 secrets.env, root:mondaydw 0440/0640
 #     envelope.json, 0750 etc_dir), parses secrets.env in Python without shell eval, and runs read-only
@@ -28,6 +29,8 @@ SCRIPT_DIR=$(cd -P "$(dirname "$SCRIPT_PATH")" && pwd)
 SERVICE_PROFILE="deep_wick_180_micro"
 SERVICE_USER="mondaydw"
 SERVICE_UNIT="deep-wick-live-small.service"
+GBDT_V2_MODEL_REL_PATH="models/strategy_b_gbdt_v2.json"
+GBDT_V2_MODEL_SHA256="409dbab56900f6d5d5ff0d982baedb0107f7ce83a64da2bc2a9b85aa91cd01da"
 
 TEST_ROOT=""
 SYSTEMCTL_BIN="systemctl"
@@ -87,12 +90,19 @@ should_use_systemctl() {
   [[ -z $TEST_ROOT || -n ${DW_TEST_SYSTEMCTL:-} ]]
 }
 
+is_gbdt_v2_profile() {
+  case "${1:-}" in
+    deep_wick_gbdt_v2_p2_100|deep_wick_gbdt_v2_p6_100) return 0 ;;
+    *) return 1 ;;
+  esac
+}
+
 validate_profile_name() {
   local prof=${1:-}
   case "$prof" in
-    deep_wick_180_micro|deep_wick_200_micro|deep_wick_180_3x|deep_wick_180_3x_lev|deep_wick_180_5x) return 0 ;;
+    deep_wick_180_micro|deep_wick_200_micro|deep_wick_180_3x|deep_wick_180_3x_lev|deep_wick_180_5x|deep_wick_gbdt_v2_p2_100|deep_wick_gbdt_v2_p6_100) return 0 ;;
     *)
-      echo "ERROR: unsupported profile '$prof' (allowed: deep_wick_180_micro, deep_wick_200_micro, deep_wick_180_3x, deep_wick_180_3x_lev, deep_wick_180_5x)" >&2
+      echo "ERROR: unsupported profile '$prof' (allowed: deep_wick_180_micro, deep_wick_200_micro, deep_wick_180_3x, deep_wick_180_3x_lev, deep_wick_180_5x, deep_wick_gbdt_v2_p2_100, deep_wick_gbdt_v2_p6_100)" >&2
       exit 2
       ;;
   esac
@@ -186,7 +196,15 @@ try:
     with os.fdopen(fd, "r", encoding="utf-8") as fp:
         d = json.load(fp)
     p = str(d.get("profile") or "").strip()
-    if p not in ("deep_wick_180_micro", "deep_wick_200_micro", "deep_wick_180_3x", "deep_wick_180_3x_lev", "deep_wick_180_5x"):
+    if p not in (
+        "deep_wick_180_micro",
+        "deep_wick_200_micro",
+        "deep_wick_180_3x",
+        "deep_wick_180_3x_lev",
+        "deep_wick_180_5x",
+        "deep_wick_gbdt_v2_p2_100",
+        "deep_wick_gbdt_v2_p6_100",
+    ):
         raise ValueError(f"unsupported profile: {p!r}")
     print(p)
 except Exception as exc:
@@ -209,6 +227,12 @@ verify_installed_service_matches_profile() {
   if ! grep -Eq "^ExecStart=.*--profile ${prof} --state-dir /var/lib/monday-deep-wick-live-small/${prof}( |$)" "$unit_path"; then
     echo "ERROR: installed unit ${unit_path} does not match staged profile ${prof}" >&2
     exit 2
+  fi
+  if is_gbdt_v2_profile "$prof"; then
+    if ! grep -Eq "^ExecStart=.*--model-path /opt/monday-deep-wick-live/${GBDT_V2_MODEL_REL_PATH}( |$)" "$unit_path"; then
+      echo "ERROR: installed unit ${unit_path} missing --model-path for GBDT v2 profile ${prof}" >&2
+      exit 2
+    fi
   fi
 }
 
@@ -308,6 +332,12 @@ env = {
 bin_path = os.path.join(app_dir, "bin", "monday-deep-wick-live")
 if os.path.islink(bin_path) or not os.path.isfile(bin_path):
     fail(f"missing or unsafe runtime binary: {bin_path}")
+model_args = []
+if subcmd == "preflight" and svc_profile in ("deep_wick_gbdt_v2_p2_100", "deep_wick_gbdt_v2_p6_100"):
+    model_path = os.path.join(app_dir, "models", "strategy_b_gbdt_v2.json")
+    if os.path.islink(model_path) or not os.path.isfile(model_path):
+        fail(f"missing or unsafe GBDT v2 model file: {model_path}")
+    model_args = ["--model-path", model_path]
 cmd = [
     bin_path,
     subcmd,
@@ -317,6 +347,7 @@ cmd = [
     envelope_file,
     "--state-dir",
     state_dir,
+    *model_args,
     *extra_args,
 ]
 run_kwargs = {"env": env, "capture_output": True, "text": True}
@@ -450,6 +481,20 @@ PY
   local binary_sha
   binary_sha=$(sha256_file "$TMP_STAGE/bin/monday-deep-wick-live")
 
+  local staged_model_sha=""
+  if is_gbdt_v2_profile "$SERVICE_PROFILE"; then
+    local staged_model_src="${TMP_STAGE}/${GBDT_V2_MODEL_REL_PATH}"
+    if [[ -L $staged_model_src || ! -f $staged_model_src ]]; then
+      echo "ERROR: GBDT v2 profile '${SERVICE_PROFILE}' requires regular model file ${GBDT_V2_MODEL_REL_PATH} in release archive" >&2
+      exit 2
+    fi
+    staged_model_sha=$(sha256_file "$staged_model_src")
+    if [[ $staged_model_sha != "$GBDT_V2_MODEL_SHA256" ]]; then
+      echo "ERROR: GBDT v2 model SHA-256 mismatch: got ${staged_model_sha}, expected ${GBDT_V2_MODEL_SHA256}" >&2
+      exit 2
+    fi
+  fi
+
   # Verify the native Rust binary executes cleanly and matches the requested profile BEFORE promoting.
   local spec_sha
   spec_sha=$("$TMP_STAGE/bin/monday-deep-wick-live" verify-spec --profile "$SERVICE_PROFILE" | python3 -c 'import json,sys; print(json.load(sys.stdin)["spec_sha256"])')
@@ -539,25 +584,33 @@ except OSError as exc:
     raise SystemExit(2)
 PY
 
-  for chk_path in "${APP_DIR}/bin" "${APP_DIR}/python" "${APP_DIR}/RELEASE_INFO.json"; do
+  for chk_path in "${APP_DIR}/bin" "${APP_DIR}/models" "${APP_DIR}/python" "${APP_DIR}/RELEASE_INFO.json"; do
     if [[ -L $chk_path ]]; then
       echo "ERROR: refusing to operate on symlink path: $chk_path" >&2
       exit 2
     fi
   done
 
-  rm -rf "${APP_DIR:?}/python" "${APP_DIR:?}/bin"
+  rm -rf "${APP_DIR:?}/python" "${APP_DIR:?}/bin" "${APP_DIR:?}/models"
   mkdir -p "${APP_DIR}/bin"
   install -m 0750 "$TMP_STAGE/bin/monday-deep-wick-live" "${APP_DIR}/bin/monday-deep-wick-live"
+  if is_gbdt_v2_profile "$SERVICE_PROFILE"; then
+    mkdir -p "${APP_DIR}/models"
+    install -m 0640 "${TMP_STAGE}/${GBDT_V2_MODEL_REL_PATH}" "${APP_DIR}/${GBDT_V2_MODEL_REL_PATH}"
+  fi
 
   local staged_at
   staged_at=$(date -u +%Y-%m-%dT%H:%M:%SZ)
+  local model_json_field=""
+  if [[ -n $staged_model_sha ]]; then
+    model_json_field=$(printf ',\n  "model_sha256": "%s"' "$staged_model_sha")
+  fi
   cat > "${APP_DIR}/RELEASE_INFO.json" <<EOF
 {
   "binary_sha256": "${binary_sha}",
   "code_archive_sha256": "${actual_sha}",
   "git_commit": "${git_commit}",
-  "mode": "live_small",
+  "mode": "live_small"${model_json_field},
   "profile": "${SERVICE_PROFILE}",
   "repo": "proerror77/monday",
   "runtime": "rust",
@@ -567,6 +620,11 @@ PY
 EOF
 
   sed "s/deep_wick_180_micro/${SERVICE_PROFILE}/g" "${SCRIPT_DIR}/${SERVICE_UNIT}" > "${TMP_STAGE}/${SERVICE_UNIT}"
+  if is_gbdt_v2_profile "$SERVICE_PROFILE"; then
+    sed "s|--confirm-live-small|--model-path /opt/monday-deep-wick-live/${GBDT_V2_MODEL_REL_PATH} --confirm-live-small|g" \
+      "${TMP_STAGE}/${SERVICE_UNIT}" > "${TMP_STAGE}/${SERVICE_UNIT}.gbdt"
+    mv "${TMP_STAGE}/${SERVICE_UNIT}.gbdt" "${TMP_STAGE}/${SERVICE_UNIT}"
+  fi
   install -m 0644 "${TMP_STAGE}/${SERVICE_UNIT}" "${SYSTEMD_DIR}/${SERVICE_UNIT}"
 
   # When Ubuntu needrestart is installed on the host, exempt deep-wick-live-small.service from

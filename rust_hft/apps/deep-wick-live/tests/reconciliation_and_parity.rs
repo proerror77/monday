@@ -84,6 +84,7 @@ impl MockPublicApi {
                     high: px * 1.001,
                     low: px * 0.999,
                     close: px,
+                    ..Default::default()
                 });
             }
             bars.insert(sym, series);
@@ -560,6 +561,7 @@ fn systemic_cb_trips_on_btc_crash_and_latches_cooldown() {
                 high: btc_px,
                 low: btc_px,
                 close: btc_px,
+                ..Default::default()
             },
         );
         for sym in spec.universe {
@@ -571,6 +573,7 @@ fn systemic_cb_trips_on_btc_crash_and_latches_cooldown() {
                     high: 100.1,
                     low: 99.9,
                     close: 100.0,
+                    ..Default::default()
                 },
             );
         }
@@ -612,6 +615,7 @@ async fn startup_warmup_cancels_crash_entries_before_public_rest_outage() {
         profile: StrategyProfile::DeepWick1803xLev,
         mode: ExecutionMode::LiveSmall,
         state_dir: dir.path().to_path_buf(),
+        model_path: None,
         public_client: pub_cli,
         private_client: Some(priv_cli.clone()),
         envelope: Some(env),
@@ -647,6 +651,7 @@ async fn reconcile_attaches_tp_executes_sl_and_handles_wallet_outage_ttl_exit() 
         profile: StrategyProfile::DeepWick1803xLev,
         mode: ExecutionMode::LiveSmall,
         state_dir: dir.path().to_path_buf(),
+        model_path: None,
         public_client: pub_cli.clone(),
         private_client: Some(priv_cli.clone()),
         envelope: Some(env),
@@ -739,6 +744,7 @@ async fn pre_expiry_winddown_blocks_entries_and_flattens_positions() {
         profile: StrategyProfile::DeepWick1803xLev,
         mode: ExecutionMode::LiveSmall,
         state_dir: dir.path().to_path_buf(),
+        model_path: None,
         public_client: pub_cli,
         private_client: Some(priv_cli.clone()),
         envelope: Some(env.clone()),
@@ -793,6 +799,7 @@ async fn create_response_lost_preserves_concurrency_slot_and_resolves_by_link_id
         profile: StrategyProfile::DeepWick1803xLev,
         mode: ExecutionMode::LiveSmall,
         state_dir: dir.path().to_path_buf(),
+        model_path: None,
         public_client: pub_cli,
         private_client: Some(priv_cli.clone()),
         envelope: Some(env),
@@ -839,6 +846,7 @@ async fn preflight_and_operator_flatten_enforce_fail_closed_contracts() {
         profile: StrategyProfile::DeepWick1803xLev,
         envelope_path: &env_path,
         state_dir: dir.path(),
+        model_path: None,
         allow_existing_positions: false,
         public_client: &pub_cli,
         private_client: &priv_cli,
@@ -887,6 +895,7 @@ async fn preflight_and_operator_flatten_enforce_fail_closed_contracts() {
         profile: StrategyProfile::DeepWick1803xLev,
         envelope_path: &env_path,
         state_dir: dir.path(),
+        model_path: None,
         allow_existing_positions: false,
         public_client: &pub_cli,
         private_client: &priv_cli,
@@ -904,6 +913,7 @@ fn incremental_ioc_fill_accounting_conserves_quantity_and_notional() {
         entry_price: 100.0,
         opened_at_ms: 0,
         tp_price: 101.8,
+        tp_bps: 180.0,
         sl_price: 92.0,
         deadline_ms: 3_600_000,
         tp_order_id: None,
@@ -956,6 +966,10 @@ fn incremental_ioc_fill_accounting_conserves_quantity_and_notional() {
         anchor_mid: 100.0,
         armed_at_ms: 0,
         expires_at_ms: 60_000,
+        depth_bps: 180.0,
+        tp_bps: 180.0,
+        gbdt_score: None,
+        gbdt_threshold: None,
     };
     let empty = BTreeSet::new();
     let _opts = EntryEvalOptions {
@@ -985,6 +999,7 @@ async fn ledger_write_failure_fails_warmup_and_runtime_blocks_new_entries_while_
         profile: StrategyProfile::DeepWick1803xLev,
         mode: ExecutionMode::LiveSmall,
         state_dir: dir1.path().to_path_buf(),
+        model_path: None,
         public_client: pub1,
         private_client: Some(priv1),
         envelope: Some(env1),
@@ -1009,6 +1024,7 @@ async fn ledger_write_failure_fails_warmup_and_runtime_blocks_new_entries_while_
         profile: StrategyProfile::DeepWick1803xLev,
         mode: ExecutionMode::LiveSmall,
         state_dir: dir2.path().to_path_buf(),
+        model_path: None,
         public_client: pub2.clone(),
         private_client: Some(priv2.clone()),
         envelope: Some(env2),
@@ -1105,6 +1121,7 @@ async fn backfill_klines_preserves_succeeded_symbols_when_one_symbol_fails() {
         profile: StrategyProfile::DeepWick1803xLev,
         mode: ExecutionMode::Shadow,
         state_dir: dir.path().to_path_buf(),
+        model_path: None,
         public_client: pub_cli.clone(),
         private_client: None,
         envelope: None,
@@ -1130,6 +1147,7 @@ async fn backfill_klines_preserves_succeeded_symbols_when_one_symbol_fails() {
                     high: px * 1.001,
                     low: px * 0.999,
                     close: px,
+                    ..Default::default()
                 });
             }
         }
@@ -1184,6 +1202,7 @@ async fn two_sided_up_wick_cb_and_warmup_replay_block_post_restart_entries() {
                     },
                     low: if is_up_wick_spike { px } else { px * 0.9995 },
                     close: px,
+                    ..Default::default()
                 });
             }
             guard.insert(sym.clone(), series);
@@ -1199,6 +1218,7 @@ async fn two_sided_up_wick_cb_and_warmup_replay_block_post_restart_entries() {
         profile: StrategyProfile::DeepWick1803xLev,
         mode: ExecutionMode::LiveSmall,
         state_dir: dir.path().to_path_buf(),
+        model_path: None,
         public_client: pub_cli,
         private_client: Some(priv_cli.clone()),
         envelope: Some(env),
@@ -1244,6 +1264,7 @@ async fn live_reconcile_records_expired_arms_and_applies_15m_backoff() {
         profile: StrategyProfile::DeepWick1803xLev,
         mode: ExecutionMode::LiveSmall,
         state_dir: dir.path().to_path_buf(),
+        model_path: None,
         public_client: pub_cli.clone(),
         private_client: Some(priv_cli.clone()),
         envelope: Some(env),
@@ -1317,4 +1338,65 @@ async fn live_reconcile_records_expired_arms_and_applies_15m_backoff() {
     clock.set(t2b);
     runner.handle_ws_message(&dip_msg).await;
     assert_eq!(priv_cli.state.lock().unwrap().post_only_placed.len(), 2);
+}
+
+#[tokio::test]
+async fn gbdt_v2_profiles_fail_closed_without_verified_model() {
+    let dir = tempdir().unwrap();
+    let base_ts = Utc
+        .with_ymd_and_hms(2026, 12, 20, 8, 0, 0)
+        .unwrap()
+        .timestamp_millis();
+    let now_ms = base_ts + 70 * 60_000 + 5_000;
+    let clock = Arc::new(FixedClock::new(now_ms));
+    let pub_cli = Arc::new(MockPublicApi::new_healthy(base_ts));
+    let priv_cli = Arc::new(MockPrivateApi::new(MockPrivateState::default()));
+    let env = signed_test_envelope(StrategyProfile::DeepWickGbdtV2P2100, now_ms, 30);
+    let env_path = dir.path().join("envelope.json");
+    atomic_write_json(&env_path, &env, 0o600).unwrap();
+
+    // Missing --model-path fails closed on both Runner::new and run_preflight.
+    let runner_res = DeepWickRunner::new(RunnerConfig {
+        profile: StrategyProfile::DeepWickGbdtV2P2100,
+        mode: ExecutionMode::LiveSmall,
+        state_dir: dir.path().to_path_buf(),
+        model_path: None,
+        public_client: pub_cli.clone(),
+        private_client: Some(priv_cli.clone()),
+        envelope: Some(env),
+        ws_url: "ws://127.0.0.1:9999/ws".to_string(),
+        ws_allowed_hosts: vec!["127.0.0.1".to_string()],
+        reconcile_interval: Duration::from_secs(2),
+        clock: clock.clone(),
+    });
+    assert!(runner_res.is_err());
+
+    let pre_missing = run_preflight(&PreflightRequest {
+        profile: StrategyProfile::DeepWickGbdtV2P2100,
+        envelope_path: &env_path,
+        state_dir: dir.path(),
+        model_path: None,
+        allow_existing_positions: false,
+        public_client: pub_cli.as_ref(),
+        private_client: priv_cli.as_ref(),
+        clock: clock.as_ref(),
+    })
+    .await;
+    assert!(pre_missing.is_err());
+
+    // Tampered model file fails closed on SHA-256 verification.
+    let bad_model = dir.path().join("tampered.json");
+    std::fs::write(&bad_model, r#"{"not":"strategy_b_v2"}"#).unwrap();
+    let pre_bad = run_preflight(&PreflightRequest {
+        profile: StrategyProfile::DeepWickGbdtV2P2100,
+        envelope_path: &env_path,
+        state_dir: dir.path(),
+        model_path: Some(&bad_model),
+        allow_existing_positions: false,
+        public_client: pub_cli.as_ref(),
+        private_client: priv_cli.as_ref(),
+        clock: clock.as_ref(),
+    })
+    .await;
+    assert!(pre_bad.is_err());
 }
