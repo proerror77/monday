@@ -437,4 +437,33 @@ assert d["profile"] == "main_b_micro_10c_3x", d
 assert d["state"]["equity_usd"] == 86.82, d
 ' "$MICRO3X_EXPORT"
 
+# 10) Engine 3C full-market OI+Mom+Prem profiles (full_market_oi_mom_v1 & full_market_oi_mom_micro_100)
+for FM_PROF in full_market_oi_mom_v1 full_market_oi_mom_micro_100; do
+  FM_ROOT="${TMP}/${FM_PROF}"
+  FM_STAGE_OUT=$(XS_TEST_SYSTEMCTL="$FRESH_255_SYSCTL" \
+    bash "$HOSTCTL_LINK" --test-root "$FM_ROOT" stage --profile "$FM_PROF" "$TARBALL" "$TAR_SHA" "$DUMMY_COMMIT")
+  python3 -c '
+import json, sys
+d = json.loads(sys.argv[1])
+prof = sys.argv[2]
+assert d["event"] == "xs_multi_alpha_staged", d
+assert d["profile"] == prof, d
+assert d["state_dir"].endswith("/" + prof), d
+assert d["live_timers_enabled"] is False, d
+' "$FM_STAGE_OUT" "$FM_PROF"
+  grep -Eq "^ExecStart=.*--profile ${FM_PROF} --state-dir /var/lib/monday-xs-live-small/${FM_PROF} " \
+    "${FM_ROOT}/etc/systemd/system/xs-multi-alpha-live-small-rebalance.service"
+  grep -Eq "^ExecStart=.*--profile ${FM_PROF} --state-dir /var/lib/monday-xs-live-small/${FM_PROF} " \
+    "${FM_ROOT}/etc/systemd/system/xs-multi-alpha-live-small-monitor.service"
+  echo "{\"mode\":\"live_small\",\"profile\":\"${FM_PROF}\",\"equity_usd\":1800.0}" \
+    > "${FM_ROOT}/var/lib/monday-xs-live-small/${FM_PROF}/state.json"
+  FM_EXPORT=$(bash "$HOSTCTL" --test-root "$FM_ROOT" readonly-export)
+  python3 -c '
+import json, sys
+d = json.loads(sys.argv[1])
+assert d["profile"] == sys.argv[2], d
+assert d["state"]["equity_usd"] == 1800.0, d
+' "$FM_EXPORT" "$FM_PROF"
+done
+
 echo "PASS: xs-multi-alpha-hostctl.sh contract tests passed"
