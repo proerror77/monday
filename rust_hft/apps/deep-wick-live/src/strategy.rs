@@ -13,6 +13,13 @@ pub const MIN_BAR_REMAINING_FOR_ARM_MS: i64 = 5_000;
 pub const EXPIRED_ARM_WINDOW_MS: i64 = 300_000;
 pub const EXPIRED_ARM_BACKOFF_THRESHOLD: usize = 2;
 pub const EXPIRED_ARM_COOLDOWN_MS: i64 = 900_000;
+/// Minimum distinct symbols printing >=120bp wicks within 15m required to trip a full-market
+/// 60m systemic CB (prevents a single choppy meme coin from halting all 35 other symbols).
+pub const CB_MIN_WICK_SYMBOLS_15M: usize = 3;
+/// Per-symbol 15m wick-count noise cap: skip only that single symbol without halting the market.
+pub const PER_SYMBOL_WICK_CAP_15M: usize = 4;
+/// Reject arming a shallow bounce immediately after a vertical >= +150bp 1m green spike bar.
+pub const MAX_PRIOR_BAR_PUMP_BPS_FOR_ENTRY: f64 = 150.0;
 
 /// Strictly causal (<= t-1) RSI-R31 3-regime market-synchronization thresholds.
 pub const REGIME_ISO_BTC_R60M_GT_BPS: f64 = 0.0;
@@ -935,6 +942,7 @@ impl DeepWickEngine {
 
             let mut r15_list = Vec::with_capacity(self.spec.universe.len());
             let mut wicks_15m = 0_usize;
+            let mut wick_symbols_15m = 0_usize;
             for sym in self.spec.universe {
                 let Some(ring) = self.bars.get(*sym) else {
                     continue;
@@ -950,10 +958,15 @@ impl DeepWickEngine {
                 }
                 let r15 = (ring[end_idx].close / ring[end_idx - 15].close - 1.0) * 1e4;
                 r15_list.push(r15);
+                let mut sym_wicks = 0_usize;
                 for bar in ring.iter().take(end_idx + 1).skip(end_idx + 1 - 15) {
                     if is_two_sided_wick(*bar, wick_abs_bps) {
-                        wicks_15m += 1;
+                        sym_wicks += 1;
                     }
+                }
+                wicks_15m += sym_wicks;
+                if sym_wicks > 0 {
+                    wick_symbols_15m += 1;
                 }
             }
 
@@ -966,8 +979,10 @@ impl DeepWickEngine {
                 {
                     reasons.push(format!("breadth={cs_frac_down:.2},med={cs_med_r15:.1}bp"));
                 }
-                if wicks_15m >= self.spec.cb_wick_count_15m {
-                    reasons.push(format!("wicks_15m={wicks_15m}"));
+                if wicks_15m >= self.spec.cb_wick_count_15m
+                    && wick_symbols_15m >= CB_MIN_WICK_SYMBOLS_15M
+                {
+                    reasons.push(format!("wicks_15m={wicks_15m}({wick_symbols_15m}syms)"));
                 }
             }
 
@@ -1093,6 +1108,7 @@ impl DeepWickEngine {
         let wick_abs_bps = self.spec.cb_wick_drop_bps.abs();
         let mut r15_list = Vec::with_capacity(self.spec.universe.len());
         let mut wicks_15m = 0_usize;
+        let mut wick_symbols_15m = 0_usize;
         for sym in self.spec.universe {
             if !self.has_contiguous_bar_window(sym, 16, Some(now_ms)) {
                 continue;
@@ -1103,10 +1119,15 @@ impl DeepWickEngine {
             let len = ring.len();
             let r15 = (ring[len - 1].close / ring[len - 16].close - 1.0) * 1e4;
             r15_list.push(r15);
+            let mut sym_wicks = 0_usize;
             for bar in ring.iter().skip(len - 15) {
                 if is_two_sided_wick(*bar, wick_abs_bps) {
-                    wicks_15m += 1;
+                    sym_wicks += 1;
                 }
+            }
+            wicks_15m += sym_wicks;
+            if sym_wicks > 0 {
+                wick_symbols_15m += 1;
             }
         }
 
@@ -1128,6 +1149,7 @@ impl DeepWickEngine {
         metrics.insert("cs_frac_down_15m".to_string(), round_n(cs_frac_down, 4));
         metrics.insert("cs_med_r15m_bps".to_string(), round_n(cs_med_r15, 2));
         metrics.insert("wicks_15m".to_string(), wicks_15m as f64);
+        metrics.insert("wick_symbols_15m".to_string(), wick_symbols_15m as f64);
 
         let mut reasons = Vec::new();
         if btc_r15m <= self.spec.cb_btc_r15m_bps {
@@ -1141,13 +1163,8 @@ impl DeepWickEngine {
         {
             reasons.push(format!("breadth={cs_frac_down:.2},med={cs_med_r15:.1}bp"));
         }
-        if wicks_15m >= self.spec.cb_wick_count_15m {
-            reasons.push(format!("wicks_15m={wicks_15m}"));
-        }
-        if let Some(gbdt) = &self.gbdt {
-            if gbdt.cb_triggered() && reasons.is_empty() {
-                reasons.push("gbdt_ring_cb_triggered".to_string());
-            }
+        if wicks_15m >= self.spec.cb_wick_count_15m && wick_symbols_15m >= CB_MIN_WICK_SYMBOLS_15M {
+            reasons.push(format!("wicks_15m={wicks_15m}({wick_symbols_15m}syms)"));
         }
 
         if !reasons.is_empty() {
@@ -1319,6 +1336,10 @@ impl DeepWickEngine {
         if !(anchor_mid.is_finite() && anchor_mid > 0.0) {
             return false;
         }
+        // Per-symbol noise cap & anti-pump-pullback guard.
+        if self.symbol_is_choppy_or_pumped(sym) {
+            return false;
+        }
         let drop_bps = (1.0 - tq.last_px / anchor_mid) * 1e4;
         if self.spec.requires_gbdt_model() {
             let Some(gbdt) = &self.gbdt else {
@@ -1413,6 +1434,9 @@ impl DeepWickEngine {
             return None;
         }
         if !(anchor_mid.is_finite() && anchor_mid > 0.0) {
+            return None;
+        }
+        if self.symbol_is_choppy_or_pumped(sym) {
             return None;
         }
 
@@ -1604,6 +1628,28 @@ impl DeepWickEngine {
             return Some("ttl_60m");
         }
         None
+    }
+
+    pub fn symbol_is_choppy_or_pumped(&self, sym: &str) -> bool {
+        let Some(bars) = self.bars.get(sym) else {
+            return false;
+        };
+        if let Some(last_bar) = bars.back() {
+            if last_bar.open.is_finite() && last_bar.open > 0.0 {
+                let prior_bar_ret_bps = (last_bar.close / last_bar.open - 1.0) * 1e4;
+                if prior_bar_ret_bps >= MAX_PRIOR_BAR_PUMP_BPS_FOR_ENTRY {
+                    return true;
+                }
+            }
+        }
+        let wick_abs_bps = self.spec.cb_wick_drop_bps.abs();
+        let sym_wicks = bars
+            .iter()
+            .rev()
+            .take(15)
+            .filter(|b| is_two_sided_wick(**b, wick_abs_bps))
+            .count();
+        sym_wicks >= PER_SYMBOL_WICK_CAP_15M
     }
 
     pub fn expired_armed_entries(&self, now_ms: i64) -> Vec<ArmedEntryOrder> {
@@ -1928,5 +1974,97 @@ mod tests {
         assert_eq!(broad.regime, MarketSyncRegime::BroadSync);
         assert!((broad.regime_slot_mult - 1.00).abs() < 1e-9);
         assert!(broad.notional_usd <= 135.00 + 1e-6 && broad.notional_usd >= 133.0);
+    }
+
+    #[test]
+    fn single_coin_wick_spam_does_not_halt_market_and_pump_bar_blocks_entry() {
+        let spec = spec_for_profile(StrategyProfile::DeepWick1803xLev);
+        let state = RuntimeState::new(
+            spec.profile,
+            "live_small",
+            "2026-12-22".to_string(),
+            "2026-12-22T00:00:00Z".to_string(),
+        );
+        let mut insts = BTreeMap::new();
+        for sym in spec.universe {
+            insts.insert(
+                (*sym).to_string(),
+                InstrumentMeta {
+                    symbol: (*sym).to_string(),
+                    tick_size: 0.01,
+                    qty_step: 0.01,
+                    min_order_qty: 0.01,
+                    min_notional_usd: 5.0,
+                },
+            );
+        }
+        let mut engine = DeepWickEngine::new(spec, state, insts, 150);
+        let base_ts = 1_766_300_040_000_i64;
+        for i in 0..70_i64 {
+            let ts = base_ts + i * 60_000;
+            engine.append_closed_bar(
+                "BTCUSDT",
+                Bar1m {
+                    ts_ms: ts,
+                    open: 90_000.0,
+                    high: 90_050.0,
+                    low: 89_950.0,
+                    close: 90_000.0,
+                    ..Default::default()
+                },
+            );
+            for sym in spec.universe {
+                // Only MEMEUSDT prints 10 noisy wicks in the last 15 bars; 35 other symbols stay calm.
+                let meme_wick = *sym == "MEMEUSDT" && i >= 60;
+                // ONDOUSDT prints a +200bp green vertical pump candle on the latest closed bar.
+                let ondo_pump = *sym == "ONDOUSDT" && i == 69;
+                engine.append_closed_bar(
+                    sym,
+                    Bar1m {
+                        ts_ms: ts,
+                        open: 100.0,
+                        high: if meme_wick {
+                            101.6
+                        } else if ondo_pump {
+                            102.2
+                        } else {
+                            100.1
+                        },
+                        low: if meme_wick { 98.4 } else { 99.9 },
+                        close: if ondo_pump { 102.0 } else { 100.0 },
+                        ..Default::default()
+                    },
+                );
+            }
+        }
+        let now_ms = base_ts + 70 * 60_000 + 5_000;
+        let cb = engine.evaluate_systemic_cb(now_ms);
+        assert!(
+            !cb.active,
+            "single/two-coin wick spam must NOT trip full-market systemic CB"
+        );
+        // MEMEUSDT (10 wicks) + ONDOUSDT (1 up-wick from +200bp pump bar) = 11 total across 2 symbols (< 3).
+        assert_eq!(cb.metrics.get("wicks_15m").copied(), Some(11.0));
+        assert_eq!(cb.metrics.get("wick_symbols_15m").copied(), Some(2.0));
+
+        // MEMEUSDT itself is blocked by per-symbol wick noise cap, ONDOUSDT by pump guard, SOLUSDT passes!
+        let empty = BTreeSet::new();
+        let opts = EntryEvalOptions {
+            max_concurrent_cap: Some(2),
+            max_order_usd_cap: Some(165.0),
+            in_flight_symbols: &empty,
+        };
+        engine.update_ticker("MEMEUSDT", 98.7, 98.8, 98.75, now_ms, true);
+        engine.update_ticker("ONDOUSDT", 100.6, 100.7, 100.65, now_ms, true);
+        engine.update_ticker("SOLUSDT", 98.7, 98.8, 98.75, now_ms, true);
+        assert!(engine
+            .evaluate_entry_candidate("MEMEUSDT", now_ms, &opts)
+            .is_none());
+        assert!(engine
+            .evaluate_entry_candidate("ONDOUSDT", now_ms, &opts)
+            .is_none());
+        assert!(engine
+            .evaluate_entry_candidate("SOLUSDT", now_ms, &opts)
+            .is_some());
     }
 }

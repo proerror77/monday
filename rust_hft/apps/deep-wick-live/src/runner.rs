@@ -29,6 +29,10 @@ use crate::{random_hex, round_n, utc_day_str, utc_iso_str, Clock, DeepWickError,
 pub const PRE_EXPIRY_ENTRY_STOP_SECONDS: f64 = 7200.0;
 pub const PRE_EXPIRY_FLATTEN_SECONDS: f64 = 900.0;
 pub const RECONCILE_STALE_MS: i64 = 15_000;
+/// For GBDT v2 profiles, after 30m underwater decay passive TP target down to entry + 20bp
+/// (verified on Dec 7-22 OOS `E3b_decay30` to slash TTL losses and drawdown while staying maker).
+pub const GBDT_TP_DECAY_AFTER_MS: i64 = 1_800_000;
+pub const GBDT_TP_DECAY_TARGET_BPS: f64 = 20.0;
 
 pub fn unique_link_id(prefix: &str, tag: &str) -> DwResult<String> {
     let clean_tag: String = tag
@@ -1971,12 +1975,23 @@ impl DeepWickRunner {
                     return Ok(());
                 }
 
-                let (pos_tp_price, cur_pos_qty) = {
-                    let core = self.core.lock().await;
-                    let Some(pos) = core.engine.state.open_positions.get(sym) else {
+                let (pos_tp_price, cur_pos_qty, tracked_tp_price) = {
+                    let mut core = self.core.lock().await;
+                    let Some(pos) = core.engine.state.open_positions.get_mut(sym) else {
                         return Ok(());
                     };
-                    (pos.tp_price, pos.qty)
+                    if self.spec.requires_gbdt_model()
+                        && (now_ms - pos.opened_at_ms) >= GBDT_TP_DECAY_AFTER_MS
+                    {
+                        let decayed_raw =
+                            pos.entry_price * (1.0 + GBDT_TP_DECAY_TARGET_BPS * 1e-4);
+                        let decayed_px = quantize_up(decayed_raw, inst.tick_size);
+                        if decayed_px > 0.0 && decayed_px < pos.tp_price {
+                            pos.tp_price = decayed_px;
+                            pos.tp_bps = GBDT_TP_DECAY_TARGET_BPS;
+                        }
+                    }
+                    (pos.tp_price, pos.qty, pos.tp_order_price)
                 };
                 let eff_tp_px = if ask1 > 0.0 {
                     pos_tp_price.max(quantize_up(ask1, inst.tick_size))
@@ -1991,9 +2006,12 @@ impl DeepWickRunner {
                 };
                 let target_tp_qty = quantize_down(target_tp_raw, inst.qty_step);
                 let active_tps = ex_tp_by_sym.get(sym).cloned().unwrap_or_default();
-                let has_matching_tp = active_tps
-                    .iter()
-                    .any(|o| (o.leaves_qty - target_tp_qty).abs() <= inst.qty_step * 0.5);
+                let price_matches = tracked_tp_price
+                    .is_none_or(|tp_px| (tp_px - eff_tp_px).abs() <= inst.tick_size * 0.5);
+                let has_matching_tp = price_matches
+                    && active_tps
+                        .iter()
+                        .any(|o| (o.leaves_qty - target_tp_qty).abs() <= inst.qty_step * 0.5);
                 if target_tp_qty > 0.0 && !has_matching_tp {
                     for stale_tp in &active_tps {
                         priv_cli.cancel_order(sym, &stale_tp.order_id).await?;
@@ -2143,9 +2161,26 @@ impl DeepWickRunner {
         let open_syms: Vec<String> = core.engine.state.open_positions.keys().cloned().collect();
         let mut closed_any = false;
         for sym in open_syms {
-            let Some(pos) = core.engine.state.open_positions.get(&sym).cloned() else {
+            let Some(mut pos) = core.engine.state.open_positions.get(&sym).cloned() else {
                 continue;
             };
+            if self.spec.requires_gbdt_model()
+                && (now_ms - pos.opened_at_ms) >= GBDT_TP_DECAY_AFTER_MS
+            {
+                let decayed_raw = pos.entry_price * (1.0 + GBDT_TP_DECAY_TARGET_BPS * 1e-4);
+                let decayed_px = match core.engine.instruments.get(&sym) {
+                    Some(inst) => quantize_up(decayed_raw, inst.tick_size),
+                    None => decayed_raw,
+                };
+                if decayed_px > 0.0 && decayed_px < pos.tp_price {
+                    pos.tp_price = decayed_px;
+                    pos.tp_bps = GBDT_TP_DECAY_TARGET_BPS;
+                    if let Some(live_p) = core.engine.state.open_positions.get_mut(&sym) {
+                        live_p.tp_price = decayed_px;
+                        live_p.tp_bps = GBDT_TP_DECAY_TARGET_BPS;
+                    }
+                }
+            }
             let Some(tq) = core.engine.tickers.get(&sym).copied() else {
                 continue;
             };

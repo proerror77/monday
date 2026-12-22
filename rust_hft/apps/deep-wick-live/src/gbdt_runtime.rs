@@ -367,7 +367,14 @@ impl GbdtLiveRuntime {
             return None;
         }
         let cache = self.cache.as_ref()?;
-        if cache.cb.triggered {
+        // Hard systemic CB conditions (BTC flash-crash or cross-sectional waterfall) always block;
+        // wick-count CB is enforced with multi-symbol breadth + per-symbol noise guard in DeepWickEngine.
+        let hard_systemic_cb = !cache.cb.btc_r15m.is_finite()
+            || cache.cb.btc_r15m <= -150.0
+            || !cache.cb.btc_r60m.is_finite()
+            || cache.cb.btc_r60m <= -250.0
+            || (cache.cb.cs_frac_down_15m >= 0.90 && cache.cb.cs_med_r15m <= -80.0);
+        if hard_systemic_cb {
             return None;
         }
         let &sym_idx = self.sym_to_idx.get(sym)?;
@@ -379,7 +386,8 @@ impl GbdtLiveRuntime {
         // Priority 1: Primary 200bp sleeve (highest edge).
         let q50_200 = self.gate_200.threshold();
         let score_200 = cache.scores_200[sym_idx];
-        if drop_bps >= primary_trigger_bps && score_200 >= q50_200 {
+        let qualifies_200 = score_200 >= q50_200;
+        if qualifies_200 && drop_bps >= primary_trigger_bps {
             return Some(GbdtEntryDecision {
                 depth_bps: FROZEN_DEPTH_BPS,
                 tp_bps: FROZEN_DEPTH_BPS,
@@ -390,20 +398,28 @@ impl GbdtLiveRuntime {
             });
         }
 
+        // Anti-starvation reserve: because price crosses -70bp before -105bp, do NOT let the
+        // shallow 120bp sleeve steal the slot when the symbol already qualifies for 200bp in
+        // BroadSync or when the GBDT ensemble explicitly scores 200bp >= 120bp.
+        let q50_120 = self.gate_120.threshold();
+        let score_120 = cache.scores_120[sym_idx];
+        let reserve_for_primary_200 =
+            qualifies_200 && (regime == MarketSyncRegime::BroadSync || score_200 >= score_120);
+
         // Priority 2: Secondary 120bp sleeve (governed by P2/P6 routing policy).
-        if self.dual_depth_policy.allows_secondary(cache.regime.regime) {
-            let q50_120 = self.gate_120.threshold();
-            let score_120 = cache.scores_120[sym_idx];
-            if drop_bps >= secondary_trigger_bps && score_120 >= q50_120 {
-                return Some(GbdtEntryDecision {
-                    depth_bps: SECONDARY_DEPTH_BPS_120,
-                    tp_bps: SECONDARY_DEPTH_BPS_120,
-                    score: score_120,
-                    threshold: q50_120,
-                    regime,
-                    slot_mult,
-                });
-            }
+        if !reserve_for_primary_200
+            && self.dual_depth_policy.allows_secondary(cache.regime.regime)
+            && drop_bps >= secondary_trigger_bps
+            && score_120 >= q50_120
+        {
+            return Some(GbdtEntryDecision {
+                depth_bps: SECONDARY_DEPTH_BPS_120,
+                tp_bps: SECONDARY_DEPTH_BPS_120,
+                score: score_120,
+                threshold: q50_120,
+                regime,
+                slot_mult,
+            });
         }
         None
     }
@@ -483,20 +499,41 @@ mod tests {
         )
     }
 
-    fn synthetic_dual_depth_ensemble() -> Arc<PreparedLightGbmEnsemble> {
-        // Feature 50 is depth_bps: leaf_value=0.9 (high score) for both 120bp and 200bp.
+    fn synthetic_dual_depth_ensemble_with_leaves(
+        leaf_120_clf: f64,
+        leaf_200_clf: f64,
+        leaf_120_reg: f64,
+        leaf_200_reg: f64,
+    ) -> Arc<PreparedLightGbmEnsemble> {
+        // Feature 50 is depth_bps: threshold=150 splits 120bp (left) vs 200bp (right).
         let ens = LightGbmEnsembleV1 {
             schema_version: LIGHTGBM_ENSEMBLE_SCHEMA_V1.to_string(),
             model_id: "synthetic_strategy_b_v2_test".to_string(),
             model_sha256: "b".repeat(64),
             feature_names: FEATURE_NAMES.iter().map(|s| (*s).to_string()).collect(),
-            lgbm_clf_std_model: test_booster("binary sigmoid:1", 50, 150.0, 0.8, 1.2),
-            lgbm_clf_et_model: test_booster("binary sigmoid:1", 50, 150.0, 0.8, 1.2),
-            lgbm_reg_huber_model: test_booster("huber", 50, 150.0, 40.0, 80.0),
+            lgbm_clf_std_model: test_booster(
+                "binary sigmoid:1",
+                50,
+                150.0,
+                leaf_120_clf,
+                leaf_200_clf,
+            ),
+            lgbm_clf_et_model: test_booster(
+                "binary sigmoid:1",
+                50,
+                150.0,
+                leaf_120_clf,
+                leaf_200_clf,
+            ),
+            lgbm_reg_huber_model: test_booster("huber", 50, 150.0, leaf_120_reg, leaf_200_reg),
             rolling_seed_scores: vec![0.50; 25],
             rolling_seed_scores_120: Some(vec![0.50; 25]),
         };
         Arc::new(ens.prepare().expect("prepare synthetic ensemble"))
+    }
+
+    fn synthetic_dual_depth_ensemble() -> Arc<PreparedLightGbmEnsemble> {
+        synthetic_dual_depth_ensemble_with_leaves(0.8, 1.2, 40.0, 80.0)
     }
 
     fn build_1450_bars(btc_end: f64, alt_end: f64) -> (BTreeMap<String, VecDeque<Bar1m>>, i64) {
@@ -529,23 +566,43 @@ mod tests {
 
     #[test]
     fn p2_vs_p6_dual_depth_routing_and_fill_only_rolling_quantile() {
-        let ens = synthetic_dual_depth_ensemble();
+        // Ensemble A: 200bp outscores 120bp -> 200bp MUST NOT be starved by 120bp at -80bp dip!
+        let ens_200_fav = synthetic_dual_depth_ensemble();
+        // Ensemble B: 120bp passes while 200bp fails q50 -> secondary 120bp activates per P2/P6 policy.
+        let ens_120_only = synthetic_dual_depth_ensemble_with_leaves(1.2, -1.5, 80.0, -40.0);
 
         // Isolated regime: BTC +30bp, alts +20bp
         let (bars_iso, now_iso) = build_1450_bars(90_270.0, 100.20);
+        let mut rt_p2_reserve = GbdtLiveRuntime::new(
+            spec_for_profile(StrategyProfile::DeepWickGbdtV2P2100),
+            ens_200_fav.clone(),
+            &[],
+            &[],
+        )
+        .unwrap();
+        rt_p2_reserve.rebuild_from_bars(&bars_iso).unwrap();
+        assert!(rt_p2_reserve.is_ready_fresh(Some(now_iso)));
+        // When score_200 >= q50_200 and score_200 >= score_120, -80bp dip reserves slot for -200bp!
+        assert!(rt_p2_reserve
+            .evaluate_signal("SOLUSDT", 80.0, 105.0, 70.0, now_iso)
+            .is_none());
+        let d_p2_200 = rt_p2_reserve
+            .evaluate_signal("SOLUSDT", 110.0, 105.0, 70.0, now_iso)
+            .expect("200bp fires once drop reaches 105bp");
+        assert!((d_p2_200.depth_bps - 200.0).abs() < 1e-9);
+
+        // When only 120bp passes (or score_120 > score_200 outside BroadSync), P2 arms 120bp in Isolated (0.25x)
         let mut rt_p2 = GbdtLiveRuntime::new(
             spec_for_profile(StrategyProfile::DeepWickGbdtV2P2100),
-            ens.clone(),
+            ens_120_only.clone(),
             &[],
             &[],
         )
         .unwrap();
         rt_p2.rebuild_from_bars(&bars_iso).unwrap();
-        assert!(rt_p2.is_ready_fresh(Some(now_iso)));
-        // -80bp dip qualifies for secondary 120bp under P2 in Isolated (0.25x)
         let d_p2 = rt_p2
             .evaluate_signal("SOLUSDT", 80.0, 105.0, 70.0, now_iso)
-            .expect("P2 allows 120bp in Isolated");
+            .expect("P2 allows 120bp in Isolated when 200bp not reserved");
         assert!((d_p2.depth_bps - 120.0).abs() < 1e-9);
         assert_eq!(d_p2.regime, MarketSyncRegime::Isolated);
         assert!((d_p2.slot_mult - 0.25).abs() < 1e-9);
@@ -553,7 +610,7 @@ mod tests {
         // Under P6 in Isolated, -80bp dip (120bp sleeve) is BLOCKED, while -110bp dip (200bp sleeve) passes!
         let mut rt_p6 = GbdtLiveRuntime::new(
             spec_for_profile(StrategyProfile::DeepWickGbdtV2P6100),
-            ens.clone(),
+            ens_200_fav.clone(),
             &[],
             &[],
         )
@@ -567,22 +624,36 @@ mod tests {
             .expect("P6 allows 200bp in Isolated");
         assert!((d_p6_200.depth_bps - 200.0).abs() < 1e-9);
 
-        // In BroadSync (BTC -90bp, alts -85bp), P6 unlocks 120bp with 1.00x sizing!
+        // In BroadSync (BTC -90bp, alts -85bp), P6 unlocks 120bp ONLY when 200bp does not qualify!
         let (bars_broad, now_broad) = build_1450_bars(89_190.0, 99.15);
         rt_p6.rebuild_from_bars(&bars_broad).unwrap();
-        let d_p6_120 = rt_p6
+        assert!(rt_p6
             .evaluate_signal("SOLUSDT", 80.0, 105.0, 70.0, now_broad)
-            .expect("P6 unlocks 120bp in BroadSync");
+            .is_none());
+        let mut rt_p6_120 = GbdtLiveRuntime::new(
+            spec_for_profile(StrategyProfile::DeepWickGbdtV2P6100),
+            ens_120_only,
+            &[],
+            &[],
+        )
+        .unwrap();
+        rt_p6_120.rebuild_from_bars(&bars_broad).unwrap();
+        let d_p6_120 = rt_p6_120
+            .evaluate_signal("SOLUSDT", 80.0, 105.0, 70.0, now_broad)
+            .expect("P6 unlocks 120bp in BroadSync when 200bp fails");
         assert!((d_p6_120.depth_bps - 120.0).abs() < 1e-9);
         assert_eq!(d_p6_120.regime, MarketSyncRegime::BroadSync);
         assert!((d_p6_120.slot_mult - 1.00).abs() < 1e-9);
 
         // Rolling quantile updates ONLY the filled depth sleeve.
-        let before_200 = rt_p6.status_snapshot().rolling_samples_200;
-        let before_120 = rt_p6.status_snapshot().rolling_samples_120;
-        rt_p6.record_entry_fill(120.0, 0.72).unwrap();
-        assert_eq!(rt_p6.status_snapshot().rolling_samples_200, before_200);
-        assert_eq!(rt_p6.status_snapshot().rolling_samples_120, before_120 + 1);
+        let before_200 = rt_p6_120.status_snapshot().rolling_samples_200;
+        let before_120 = rt_p6_120.status_snapshot().rolling_samples_120;
+        rt_p6_120.record_entry_fill(120.0, 0.72).unwrap();
+        assert_eq!(rt_p6_120.status_snapshot().rolling_samples_200, before_200);
+        assert_eq!(
+            rt_p6_120.status_snapshot().rolling_samples_120,
+            before_120 + 1
+        );
     }
 
     #[test]
