@@ -10,6 +10,7 @@ import math
 import os
 import ssl
 import tempfile
+import time
 import urllib.parse
 import urllib.request
 from dataclasses import asdict, dataclass
@@ -291,6 +292,25 @@ def compute_post_rebalance_weights(
             raise RiskRejectionError(f"missing mark price for post-rebalance position {sym}")
         weights[sym] = (qty * mark) / state.equity_usd
     return weights
+
+
+@dataclass(frozen=True)
+class PostOnlyChasePolicy:
+    """Staged PostOnly chase-to-IOC policy for LiveSmall daily rebalance orders."""
+
+    max_post_only_attempts: int = 3
+    wait_seconds: float = 20.0
+    fallback_to_ioc: bool = True
+
+    def validate(self) -> None:
+        if self.max_post_only_attempts < 1:
+            raise RiskRejectionError(
+                f"max_post_only_attempts must be >= 1, got {self.max_post_only_attempts}"
+            )
+        if not (math.isfinite(self.wait_seconds) and self.wait_seconds >= 0.0):
+            raise RiskRejectionError(
+                f"wait_seconds must be finite and >= 0, got {self.wait_seconds}"
+            )
 
 
 @dataclass(frozen=True)
@@ -621,6 +641,22 @@ class BybitV5LiveSmallBroker:
                 )
         return cancelled
 
+    def cancel_order(self, bybit_symbol: str, order_id: str) -> None:
+        """Cancel a single resting order by orderId; tolerate 110001 (already filled/cancelled)."""
+        try:
+            self._signed_request(
+                "POST",
+                "/v5/order/cancel",
+                json.dumps(
+                    {"category": "linear", "symbol": bybit_symbol, "orderId": order_id},
+                    separators=(",", ":"),
+                ),
+            )
+        except RuntimeError as exc:
+            if "Bybit V5 error 110001:" in str(exc):
+                return
+            raise
+
     def fetch_order_fill_status(
         self, bybit_symbol: str, order_id: str
     ) -> Tuple[str, float, float, Optional[float]]:
@@ -735,14 +771,20 @@ class BybitV5LiveSmallBroker:
         nav_usd: float,
         clock: Optional[Callable[[], datetime.datetime]] = None,
         audit_ledger_path: Optional[str] = None,
+        chase_policy: Optional[PostOnlyChasePolicy] = None,
+        bbo_fetcher: Optional[Callable[[Sequence[str]], Mapping[str, Tuple[float, float]]]] = None,
+        sleep_fn: Optional[Callable[[float], None]] = None,
     ) -> List[FillReceipt]:
-        """Submit Post-Only Maker limit orders (rebalance) or slippage-capped IOC limits (stops)."""
+        """Submit Post-Only Maker limit orders (rebalance, optionally with chase-to-IOC) or IOC limits (stops)."""
         def _current_utc() -> datetime.datetime:
             if clock is not None:
                 return clock()
             if now_utc is not None:
                 return now_utc
             return datetime.datetime.now(tz=datetime.timezone.utc)
+
+        if chase_policy is not None:
+            chase_policy.validate()
 
         batch_now = _current_utc()
         all_reduce_only = bool(intents) and all(o.reduce_only for o in intents)
@@ -760,9 +802,16 @@ class BybitV5LiveSmallBroker:
             authenticated_account_id=acct_id,
         )
 
-        receipts: List[FillReceipt] = []
-        for order in sized_intents:
-            # Re-verify envelope expiry & authority right before EVERY /v5/order/create call!
+        accepted_order_ids: List[str] = []
+
+        def _place_and_readback(
+            order: OrderIntent,
+            inst: InstrumentMeta,
+            qty_val: float,
+            px_used: float,
+            tif: str,
+            chase_stage: Optional[str] = None,
+        ) -> FillReceipt:
             order_now = _current_utc()
             self.risk_guard.validate_activation(
                 order_now,
@@ -770,42 +819,28 @@ class BybitV5LiveSmallBroker:
                 allow_nav_above_cap_for_reduce_only=order.reduce_only,
                 authenticated_account_id=acct_id,
             )
-            inst = instruments[order.symbol]
-            qty_str = format_decimal_clean(order.delta_qty, inst.qty_step)
+            qty_str = format_decimal_clean(qty_val, inst.qty_step)
+            req_qty = float(qty_str)
             if Decimal(qty_str) <= 0:
-                continue
-            is_emergency = order.reduce_only and order.reason != "daily_rebalance"
+                raise RiskRejectionError(f"non-positive quantized qty for {order.symbol}: {qty_val}")
+            if req_qty * px_used > max_order_usd + 1e-6:
+                raise RiskRejectionError(
+                    f"order notional ${req_qty * px_used:.2f} for {order.symbol} exceeds max_order_usd ${max_order_usd:.2f}"
+                )
             body: Dict[str, object] = {
                 "category": "linear",
                 "symbol": order.bybit_symbol,
                 "side": order.side,
                 "qty": qty_str,
+                "orderType": "Limit",
+                "price": format_decimal_clean(px_used, inst.tick_size),
+                "timeInForce": tif,
                 "positionIdx": 0,
                 "reduceOnly": bool(order.reduce_only),
             }
-            if is_emergency:
-                # Slippage-capped IOC Limit order (never unbounded Market) enforcing envelope max_slippage_bps.
-                slip_mult = max_slip_bps / 1e4
-                if order.side == "Buy":
-                    raw_px = order.ref_price * (1.0 + slip_mult)
-                    lim_px = round_price_to_tick(raw_px, inst.tick_size, "Buy")
-                else:
-                    raw_px = order.ref_price * (1.0 - slip_mult)
-                    lim_px = round_price_to_tick(raw_px, inst.tick_size, "Sell")
-                body["orderType"] = "Limit"
-                body["price"] = format_decimal_clean(lim_px, inst.tick_size)
-                body["timeInForce"] = "IOC"
-                px_used = lim_px
-            else:
-                # Post-Only resting quote at best bid (Buy) or best ask (Sell) to earn VIP0 Maker fee.
-                raw_px = order.bid_price if order.side == "Buy" else order.ask_price
-                lim_px = round_price_to_tick(raw_px, inst.tick_size, order.side)
-                body["orderType"] = "Limit"
-                body["price"] = format_decimal_clean(lim_px, inst.tick_size)
-                body["timeInForce"] = "PostOnly"
-                px_used = lim_px
-
-            req_qty = float(qty_str)
+            stage_meta: Dict[str, object] = {}
+            if chase_stage is not None:
+                stage_meta["chase_stage"] = chase_stage
             try:
                 res = self._signed_request("POST", "/v5/order/create", json.dumps(body, separators=(",", ":")))
             except Exception as exc:
@@ -821,17 +856,18 @@ class BybitV5LiveSmallBroker:
                             "side": order.side,
                             "requested_qty": req_qty,
                             "limit_price": px_used,
-                            "time_in_force": body["timeInForce"],
+                            "time_in_force": tif,
                             "reduce_only": bool(order.reduce_only),
                             "reason": order.reason,
-                            "prior_accepted_order_ids": [r.order_id for r in receipts],
+                            "prior_accepted_order_ids": list(accepted_order_ids),
                             "error": str(exc),
+                            **stage_meta,
                         },
                     )
                 raise
 
             oid = str(res["result"].get("orderId", ""))
-            # Durably fsync accepted order identity BEFORE fill readback or any subsequent order call!
+            accepted_order_ids.append(oid)
             if audit_ledger_path is not None:
                 append_jsonl(
                     audit_ledger_path,
@@ -845,13 +881,13 @@ class BybitV5LiveSmallBroker:
                         "side": order.side,
                         "requested_qty": req_qty,
                         "limit_price": px_used,
-                        "time_in_force": body["timeInForce"],
+                        "time_in_force": tif,
                         "reduce_only": bool(order.reduce_only),
                         "reason": order.reason,
+                        **stage_meta,
                     },
                 )
 
-            # Always read back actual execution status, cumExecQty, and cumExecFee; never assume fill or zero fee!
             order_status = "Submitted"
             confirmed_qty = 0.0
             confirmed_px = 0.0
@@ -877,16 +913,17 @@ class BybitV5LiveSmallBroker:
                                 "reduce_only": bool(order.reduce_only),
                                 "reason": order.reason,
                                 "error": str(exc),
+                                **stage_meta,
                             },
                         )
                     raise
                 if confirmed_qty > 0.0:
                     confirmed_px = avg_px if avg_px > 0.0 else px_used
-                    confirmed_fee = raw_fee  # None explicitly marks unknown fee when exchange omits cumExecFee
+                    confirmed_fee = raw_fee
                 else:
                     confirmed_fee = raw_fee if raw_fee is not None else 0.0
 
-            receipt = FillReceipt(
+            rec = FillReceipt(
                 symbol=order.symbol,
                 bybit_symbol=order.bybit_symbol,
                 side=order.side,
@@ -902,7 +939,6 @@ class BybitV5LiveSmallBroker:
                 limit_price=px_used,
                 order_status=order_status,
             )
-            receipts.append(receipt)
             if audit_ledger_path is not None:
                 append_jsonl(
                     audit_ledger_path,
@@ -923,6 +959,233 @@ class BybitV5LiveSmallBroker:
                         "order_status": order_status,
                         "reduce_only": bool(order.reduce_only),
                         "reason": order.reason,
+                        **stage_meta,
                     },
                 )
-        return receipts
+            return rec
+
+        def _ioc_price(side: str, ref_mid: float, inst: InstrumentMeta) -> float:
+            slip_mult = max_slip_bps / 1e4
+            if side == "Buy":
+                return round_price_to_tick(ref_mid * (1.0 + slip_mult), inst.tick_size, "Buy")
+            return round_price_to_tick(ref_mid * (1.0 - slip_mult), inst.tick_size, "Sell")
+
+        def _validate_fresh_bbo(sym: str, bbo: Optional[Tuple[float, float]]) -> Tuple[float, float, float]:
+            if bbo is None:
+                raise RiskRejectionError(f"missing fresh BBO during PostOnly chase for {sym}")
+            bid, ask = bbo
+            if not (math.isfinite(bid) and math.isfinite(ask) and bid > 0.0 and ask > bid):
+                raise RiskRejectionError(f"invalid fresh BBO during PostOnly chase for {sym}: bid={bid}, ask={ask}")
+            mid = 0.5 * (bid + ask)
+            spread_bps = ((ask - bid) / mid) * 1e4
+            if spread_bps > max_slip_bps + 1e-9:
+                raise RiskRejectionError(
+                    f"fresh spread {spread_bps:.2f}bp for {sym} exceeds max_slippage_bps {max_slip_bps:.2f}bp during chase"
+                )
+            return bid, ask, mid
+
+        if chase_policy is None:
+            receipts: List[FillReceipt] = []
+            for order in sized_intents:
+                inst = instruments[order.symbol]
+                qty_str = format_decimal_clean(order.delta_qty, inst.qty_step)
+                if Decimal(qty_str) <= 0:
+                    continue
+                is_emergency = order.reduce_only and order.reason != "daily_rebalance"
+                if is_emergency:
+                    px_used = _ioc_price(order.side, order.ref_price, inst)
+                    tif = "IOC"
+                else:
+                    raw_px = order.bid_price if order.side == "Buy" else order.ask_price
+                    px_used = round_price_to_tick(raw_px, inst.tick_size, order.side)
+                    tif = "PostOnly"
+                receipts.append(_place_and_readback(order, inst, float(qty_str), px_used, tif))
+            return receipts
+
+        # Staged wave-based PostOnly chase-to-IOC for daily rebalance orders.
+        waiter = sleep_fn if sleep_fn is not None else time.sleep
+        resting_statuses = frozenset({"New", "PartiallyFilled", "Untriggered"})
+
+        @dataclass
+        class _ChaseTrack:
+            order: OrderIntent
+            inst: InstrumentMeta
+            target_qty: float
+            chaseable: bool
+            filled_qty: float = 0.0
+            filled_notional: float = 0.0
+            filled_fee: Optional[float] = 0.0
+            last_order_id: str = ""
+            last_limit_price: float = 0.0
+            last_status: str = "Submitted"
+            active_order_id: Optional[str] = None
+            active_order_accounted_qty: float = 0.0
+            active_order_accounted_notional: float = 0.0
+            active_order_accounted_fee: float = 0.0
+            active_order_limit_px: float = 0.0
+
+            def remaining_qty(self) -> float:
+                return round_qty_down(max(0.0, self.target_qty - self.filled_qty), self.inst.qty_step)
+
+            def apply_readback(
+                self, status: str, cum_qty: float, avg_px: float, raw_fee: Optional[float], fallback_px: float
+            ) -> None:
+                self.last_status = status
+                if cum_qty > self.active_order_accounted_qty + 1e-12:
+                    delta_q = cum_qty - self.active_order_accounted_qty
+                    eff_px = avg_px if avg_px > 0.0 else fallback_px
+                    target_notional = cum_qty * eff_px
+                    delta_notional = max(0.0, target_notional - self.active_order_accounted_notional)
+                    self.filled_qty += delta_q
+                    self.filled_notional += delta_notional
+                    self.active_order_accounted_qty = cum_qty
+                    self.active_order_accounted_notional = target_notional
+                    if raw_fee is None:
+                        self.filled_fee = None
+                    elif self.filled_fee is not None:
+                        delta_fee = raw_fee - self.active_order_accounted_fee
+                        self.filled_fee += delta_fee
+                        self.active_order_accounted_fee = raw_fee
+
+            def is_satisfied(self, ref_mid: float) -> bool:
+                rem = self.remaining_qty()
+                if rem < self.inst.min_order_qty - 1e-12:
+                    return True
+                if (not self.order.reduce_only) and self.filled_qty > 0.0 and (rem * ref_mid) < self.inst.min_notional_usd:
+                    return True
+                return False
+
+            def start_new_leg(self, rec: FillReceipt) -> None:
+                self.last_order_id = rec.order_id
+                self.last_limit_price = rec.limit_price
+                self.active_order_id = rec.order_id if (rec.order_id and rec.order_status in resting_statuses) else None
+                self.active_order_accounted_qty = 0.0
+                self.active_order_accounted_notional = 0.0
+                self.active_order_accounted_fee = 0.0
+                self.active_order_limit_px = rec.limit_price
+                self.apply_readback(rec.order_status, rec.qty, rec.fill_price, rec.fee_usd, rec.limit_price)
+
+        tracks: List[_ChaseTrack] = []
+        # Wave 1: initial order placement for every intent.
+        for order in sized_intents:
+            inst = instruments[order.symbol]
+            qty_str = format_decimal_clean(order.delta_qty, inst.qty_step)
+            if Decimal(qty_str) <= 0:
+                continue
+            target_qty = float(qty_str)
+            is_emergency = order.reduce_only and order.reason != "daily_rebalance"
+            if is_emergency:
+                px_used = _ioc_price(order.side, order.ref_price, inst)
+                rec = _place_and_readback(order, inst, target_qty, px_used, "IOC")
+            else:
+                raw_px = order.bid_price if order.side == "Buy" else order.ask_price
+                px_used = round_price_to_tick(raw_px, inst.tick_size, order.side)
+                rec = _place_and_readback(order, inst, target_qty, px_used, "PostOnly", chase_stage="post_only_attempt_1")
+            tr = _ChaseTrack(order=order, inst=inst, target_qty=target_qty, chaseable=not is_emergency)
+            tr.start_new_leg(rec)
+            tracks.append(tr)
+
+        def _settle_and_cancel_resting(stage_label: str) -> None:
+            resting = [tr for tr in tracks if tr.chaseable and tr.active_order_id is not None]
+            if not resting:
+                return
+            if chase_policy.wait_seconds > 0.0:
+                waiter(chase_policy.wait_seconds)
+            for tr in resting:
+                oid = tr.active_order_id
+                if not oid:
+                    continue
+                st, cq, ap, rf = self.fetch_order_fill_status(tr.order.bybit_symbol, oid)
+                tr.apply_readback(st, cq, ap, rf, tr.active_order_limit_px)
+                if st in resting_statuses:
+                    self.cancel_order(tr.order.bybit_symbol, oid)
+                    st2, cq2, ap2, rf2 = self.fetch_order_fill_status(tr.order.bybit_symbol, oid)
+                    tr.apply_readback(st2, cq2, ap2, rf2, tr.active_order_limit_px)
+                    if audit_ledger_path is not None:
+                        append_jsonl(
+                            audit_ledger_path,
+                            {
+                                "event": "live_order_chase_cancelled",
+                                "timestamp_utc": _current_utc().isoformat(),
+                                "account_id": acct_id,
+                                "order_id": oid,
+                                "symbol": tr.order.symbol,
+                                "bybit_symbol": tr.order.bybit_symbol,
+                                "chase_stage": stage_label,
+                                "order_status_after_cancel": st2,
+                                "confirmed_qty_on_leg": cq2,
+                                "total_filled_qty": tr.filled_qty,
+                            },
+                        )
+                tr.active_order_id = None
+
+        def _fetch_bbo_map(need_tracks: Sequence[_ChaseTrack]) -> Mapping[str, Tuple[float, float]]:
+            syms = sorted({tr.order.symbol for tr in need_tracks})
+            if bbo_fetcher is not None:
+                return bbo_fetcher(syms)
+            return {tr.order.symbol: (tr.order.bid_price, tr.order.ask_price) for tr in need_tracks}
+
+        # Waves 2..max_post_only_attempts: cancel resting, refresh BBO, re-quote PostOnly.
+        for attempt_idx in range(2, chase_policy.max_post_only_attempts + 1):
+            _settle_and_cancel_resting(f"before_post_only_attempt_{attempt_idx}")
+            pending = [tr for tr in tracks if tr.chaseable and not tr.is_satisfied(tr.order.ref_price)]
+            if not pending:
+                break
+            fresh_bbo = _fetch_bbo_map(pending)
+            for tr in pending:
+                bid, ask, mid = _validate_fresh_bbo(tr.order.symbol, fresh_bbo.get(tr.order.symbol))
+                if tr.is_satisfied(mid):
+                    continue
+                rem_qty = tr.remaining_qty()
+                raw_px = bid if tr.order.side == "Buy" else ask
+                px_used = round_price_to_tick(raw_px, tr.inst.tick_size, tr.order.side)
+                rec = _place_and_readback(
+                    tr.order, tr.inst, rem_qty, px_used, "PostOnly", chase_stage=f"post_only_attempt_{attempt_idx}"
+                )
+                tr.start_new_leg(rec)
+
+        # Final wave: optional slippage-capped IOC fallback for any remaining unfilled qty.
+        if chase_policy.fallback_to_ioc:
+            _settle_and_cancel_resting("before_ioc_fallback")
+            pending_ioc = [tr for tr in tracks if tr.chaseable and not tr.is_satisfied(tr.order.ref_price)]
+            if pending_ioc:
+                fresh_bbo = _fetch_bbo_map(pending_ioc)
+                for tr in pending_ioc:
+                    _, _, mid = _validate_fresh_bbo(tr.order.symbol, fresh_bbo.get(tr.order.symbol))
+                    if tr.is_satisfied(mid):
+                        continue
+                    rem_qty = tr.remaining_qty()
+                    px_used = _ioc_price(tr.order.side, mid, tr.inst)
+                    rec = _place_and_readback(
+                        tr.order, tr.inst, rem_qty, px_used, "IOC", chase_stage="ioc_fallback"
+                    )
+                    tr.start_new_leg(rec)
+
+        consolidated: List[FillReceipt] = []
+        for tr in tracks:
+            avg_fill_px = (tr.filled_notional / tr.filled_qty) if tr.filled_qty > 0.0 else 0.0
+            if tr.is_satisfied(tr.order.ref_price) and tr.filled_qty > 0.0:
+                final_status = "Filled"
+            elif tr.filled_qty > 0.0 and tr.last_status not in resting_statuses:
+                final_status = "PartiallyFilled"
+            else:
+                final_status = tr.last_status
+            consolidated.append(
+                FillReceipt(
+                    symbol=tr.order.symbol,
+                    bybit_symbol=tr.order.bybit_symbol,
+                    side=tr.order.side,
+                    qty=tr.filled_qty,
+                    fill_price=avg_fill_px,
+                    notional_usd=tr.filled_notional,
+                    fee_usd=tr.filled_fee,
+                    reduce_only=tr.order.reduce_only,
+                    order_id=tr.last_order_id,
+                    mode=ExecutionMode.LIVE_SMALL.value,
+                    reason=tr.order.reason,
+                    requested_qty=tr.target_qty,
+                    limit_price=tr.last_limit_price,
+                    order_status=final_status,
+                )
+            )
+        return consolidated
