@@ -13,7 +13,7 @@ import stat
 import sys
 import tempfile
 from dataclasses import asdict
-from typing import Optional
+from typing import Mapping, Optional, Tuple
 
 from .bybit_exec import BybitV5LiveSmallBroker
 from .risk import (
@@ -254,6 +254,27 @@ def verify_live_small_envelope(
     }
 
 
+def _is_tracked_reduce_only_exit_order(
+    order: object,
+    live_pos: Mapping[str, Tuple[float, float, float]],
+    loaded_state: Optional[RuntimeState],
+) -> bool:
+    """Return True iff order is strictly a reduce-only Sell exit on an already-tracked open long."""
+    if not isinstance(order, Mapping):
+        return False
+    if order.get("reduceOnly") is not True:
+        return False
+    if str(order.get("side") or "").strip() != "Sell":
+        return False
+    sym = str(order.get("symbol") or "").strip()
+    return bool(
+        sym
+        and sym in live_pos
+        and loaded_state is not None
+        and sym in loaded_state.positions
+    )
+
+
 def preflight_live_small_account(
     envelope_path: str,
     *,
@@ -360,6 +381,20 @@ def preflight_live_small_account(
         if untracked:
             raise RiskRejectionError(
                 f"cannot resume with untracked open exchange position(s) {untracked} absent from state.json"
+            )
+
+    if allow_existing_positions and open_orders:
+        disallowed_orders = [
+            f"{o.get('symbol', '?')}:{o.get('side', '?')}:reduceOnly={o.get('reduceOnly')}:{o.get('orderId', '?')}"
+            if isinstance(o, Mapping)
+            else repr(o)
+            for o in open_orders
+            if not _is_tracked_reduce_only_exit_order(o, live_pos, loaded_state)
+        ]
+        if disallowed_orders:
+            raise RiskRejectionError(
+                "cannot activate with unmanaged or non-reduce-only open order(s) "
+                f"(only reduceOnly=true Sell orders on tracked open longs may remain): {disallowed_orders}"
             )
 
     return {

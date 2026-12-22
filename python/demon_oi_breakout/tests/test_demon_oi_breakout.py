@@ -732,6 +732,73 @@ class TestDemonOiBreakout(unittest.TestCase):
                 self.assertEqual(res_resume["event"], "live_small_preflight_ok")
                 self.assertEqual(res_resume["pending_exits_count"], 1)
 
+            # Unmanaged resting entry order (e.g. $4,000 Buy limit) MUST fail even with allow_existing_positions=True,
+            # both when flat and when holding a tracked position; only reduceOnly=True Sell on tracked long is allowed.
+            def _make_orders_mock(live_rows: list[dict], order_rows: list[dict]):
+                def _fn(method: str, path: str, body_or_query: str) -> dict:
+                    if path == "/v5/user/query-api":
+                        return {"retCode": 0, "result": {"userID": "uid-e3a-sub"}}
+                    if path == "/v5/account/wallet-balance":
+                        return {"retCode": 0, "result": {"list": [{"totalEquity": "110.0"}]}}
+                    if path == "/v5/position/list":
+                        if "symbol=BTCUSDT" in body_or_query:
+                            return {"retCode": 0, "result": {"list": [{"symbol": "BTCUSDT", "positionIdx": 0, "size": "0"}]}}
+                        return {"retCode": 0, "result": {"list": live_rows, "nextPageCursor": ""}}
+                    if path == "/v5/order/realtime":
+                        return {"retCode": 0, "result": {"list": order_rows, "nextPageCursor": ""}}
+                    raise AssertionError(f"unexpected {method} {path}")
+                return _fn
+
+            flat_with_entry_order = _make_orders_mock(
+                [],
+                [{"symbol": "BTCUSDT", "side": "Buy", "reduceOnly": False, "orderId": "ord-rogue-buy"}],
+            )
+            with mock.patch.dict(os.environ, env_vars), mock.patch.object(
+                BybitV5LiveSmallBroker, "_signed_request", side_effect=flat_with_entry_order
+            ):
+                with self.assertRaises(RiskRejectionError) as ctx:
+                    env_mod.preflight_live_small_account(
+                        env_path,
+                        state_dir=os.path.join(td, "empty_state"),
+                        expected_profile=StrategyProfile.DEMON_OI_BREAKOUT_MICRO_100,
+                        allow_existing_positions=True,
+                        hmac_key_file=key_path,
+                    )
+                self.assertIn("non-reduce-only", str(ctx.exception))
+
+            tracked_with_non_ro_sell = _make_orders_mock(
+                [{"symbol": "RIVERUSDT", "side": "Buy", "size": "5", "positionIdx": 0, "avgPrice": "4.0", "markPrice": "4.5"}],
+                [{"symbol": "RIVERUSDT", "side": "Sell", "reduceOnly": False, "orderId": "ord-non-ro"}],
+            )
+            with mock.patch.dict(os.environ, env_vars), mock.patch.object(
+                BybitV5LiveSmallBroker, "_signed_request", side_effect=tracked_with_non_ro_sell
+            ):
+                with self.assertRaises(RiskRejectionError):
+                    env_mod.preflight_live_small_account(
+                        env_path,
+                        state_dir=state_dir,
+                        expected_profile=StrategyProfile.DEMON_OI_BREAKOUT_MICRO_100,
+                        allow_existing_positions=True,
+                        hmac_key_file=key_path,
+                    )
+
+            tracked_with_ro_exit = _make_orders_mock(
+                [{"symbol": "RIVERUSDT", "side": "Buy", "size": "5", "positionIdx": 0, "avgPrice": "4.0", "markPrice": "4.5"}],
+                [{"symbol": "RIVERUSDT", "side": "Sell", "reduceOnly": True, "orderId": "ord-ro-sl"}],
+            )
+            with mock.patch.dict(os.environ, env_vars), mock.patch.object(
+                BybitV5LiveSmallBroker, "_signed_request", side_effect=tracked_with_ro_exit
+            ):
+                res_ro = env_mod.preflight_live_small_account(
+                    env_path,
+                    state_dir=state_dir,
+                    expected_profile=StrategyProfile.DEMON_OI_BREAKOUT_MICRO_100,
+                    allow_existing_positions=True,
+                    hmac_key_file=key_path,
+                )
+                self.assertEqual(res_ro["event"], "live_small_preflight_ok")
+                self.assertEqual(res_ro["open_orders_count"], 1)
+
 
 if __name__ == "__main__":
     unittest.main()
