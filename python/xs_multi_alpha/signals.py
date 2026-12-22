@@ -17,7 +17,10 @@ from .spec import (
     MICRO_10C_TOP_K,
     RiskLimits,
     StrategyProfile,
+    full_market_oi_mom_params,
+    is_full_market_oi_mom_profile,
     is_micro_10c_profile,
+    is_pure_crypto_symbol,
     micro_10c_target_gross,
     risk_limits_for_profile,
 )
@@ -34,6 +37,8 @@ class DailySeries:
     oi_contracts: Tuple[float, ...]
     fr_bybit_daily: Tuple[float, ...]
     fr_binance_daily: Tuple[float, ...]
+    turnover_usd: Tuple[float, ...] = ()
+    premium_daily: Tuple[float, ...] = ()
 
 
 @dataclass(frozen=True)
@@ -116,6 +121,43 @@ def _cs_zscore(mapping: Mapping[str, Optional[float]], clip: float = 3.0) -> Dic
     return out
 
 
+def _median(vals: Sequence[float]) -> float:
+    s = sorted(vals)
+    n = len(s)
+    mid = n // 2
+    if n % 2 == 1:
+        return s[mid]
+    return 0.5 * (s[mid - 1] + s[mid])
+
+
+def _cs_mad_zscore(
+    mapping: Mapping[str, Optional[float]],
+    clip: float = 4.0,
+) -> Dict[str, Optional[float]]:
+    """Robust MAD-scaled cross-sectional Z-score matching Engine 3C XS16."""
+    valid = [(k, v) for k, v in mapping.items() if v is not None and math.isfinite(v)]
+    out: Dict[str, Optional[float]] = {k: None for k in mapping}
+    if len(valid) < 3:
+        return out
+    vals = [v for _, v in valid]
+    med = _median(vals)
+    mad = _median([abs(v - med) for v in vals]) * 1.4826
+    if mad < 1e-12:
+        mu = sum(vals) / len(vals)
+        var = sum((v - mu) * (v - mu) for v in vals) / len(vals)
+        scale = math.sqrt(max(var, 0.0))
+    else:
+        scale = mad
+    if scale < 1e-12:
+        for k, _ in valid:
+            out[k] = 0.0
+        return out
+    for k, v in valid:
+        z = (v - med) / scale
+        out[k] = max(-clip, min(clip, z))
+    return out
+
+
 def _cs_rank_zscore(mapping: Mapping[str, Optional[float]], min_valid: int = 10) -> Dict[str, Optional[float]]:
     valid = [(k, v) for k, v in mapping.items() if v is not None and math.isfinite(v)]
     out: Dict[str, Optional[float]] = {k: None for k in mapping}
@@ -135,16 +177,21 @@ def _cs_rank_zscore(mapping: Mapping[str, Optional[float]], min_valid: int = 10)
 def _rebalance_dollar_neutral_legs(
     weights: Mapping[str, float],
     single_coin_cap: float,
+    target_leg_cap: float = 0.5,
 ) -> Dict[str, float]:
     """Re-equalize long and short leg totals while enforcing single_coin_cap (no-op if already balanced)."""
     loc = {s: float(w) for s, w in weights.items()}
     l_sum = sum(w for w in loc.values() if w > 0.0)
     s_sum = sum(-w for w in loc.values() if w < 0.0)
-    if abs(l_sum - s_sum) <= 1e-9 and l_sum <= 0.5 + 1e-9 and s_sum <= 0.5 + 1e-9:
+    if (
+        abs(l_sum - s_sum) <= 1e-9
+        and l_sum <= target_leg_cap + 1e-9
+        and s_sum <= target_leg_cap + 1e-9
+    ):
         return loc
     n_l = sum(1 for w in loc.values() if w > 0.0)
     n_s = sum(1 for w in loc.values() if w < 0.0)
-    target_leg = min(0.5, n_l * single_coin_cap, n_s * single_coin_cap)
+    target_leg = min(target_leg_cap, n_l * single_coin_cap, n_s * single_coin_cap)
     if target_leg <= 1e-9 or l_sum <= 1e-12 or s_sum <= 1e-12:
         return {s: 0.0 for s in loc}
 
@@ -385,6 +432,232 @@ def _select_micro_10c_weights(
     return out
 
 
+def _compute_full_market_oi_mom_result(
+    series_by_symbol: Mapping[str, DailySeries],
+    profile: StrategyProfile,
+    signal_day_utc: str,
+    signal_day_ts_ms: int,
+    prev_live_weights: Optional[Mapping[str, float]],
+    apply_deadband: bool,
+    eff_limits: RiskLimits,
+    tradable_symbols: Optional[Collection[str]],
+) -> SignalComputationResult:
+    """Engine 3C XS16: Full-market dynamic XS OI + 30d Momentum + Premium + Funding L/S.
+
+    Score = z_mad(r30) + 0.5*z_mad(coin_oi_7d) + 0.5*z_mad(coin_oi_1d) + z_mad(prem_1d) + z_mad(fr_3d).
+    Shorts strictly enforce 24h Bybit funding >= short_fr24_floor_bps (-10bp/24h default) to prevent squeeze bleed.
+    """
+    fm = full_market_oi_mom_params(profile)
+    symbols = list(series_by_symbol.keys())
+    allowed = frozenset(tradable_symbols) if tradable_symbols is not None else None
+    fr_short_floor = fm.short_fr24_floor_bps / 1e4
+
+    vol14_map: Dict[str, Optional[float]] = {s: None for s in symbols}
+    r30_map: Dict[str, Optional[float]] = {s: None for s in symbols}
+    coi7_map: Dict[str, Optional[float]] = {s: None for s in symbols}
+    coi1_map: Dict[str, Optional[float]] = {s: None for s in symbols}
+    prem1_map: Dict[str, Optional[float]] = {s: None for s in symbols}
+    fr3_map: Dict[str, Optional[float]] = {s: None for s in symbols}
+    fr1_map: Dict[str, Optional[float]] = {s: None for s in symbols}
+    eligible_flags: Dict[str, bool] = {s: False for s in symbols}
+
+    for sym in symbols:
+        if not is_pure_crypto_symbol(sym):
+            continue
+        if allowed is not None and sym not in allowed:
+            continue
+        ds = series_by_symbol[sym]
+        n = len(ds.close)
+        if n < 31:
+            continue
+        if len(ds.turnover_usd) != n or len(ds.premium_daily) != n:
+            continue
+        c_now = ds.close[-1]
+        oi_now = ds.oi_contracts[-1]
+        turn_now = ds.turnover_usd[-1]
+        prem_now = ds.premium_daily[-1]
+        fr_now = ds.fr_bybit_daily[-1]
+        if not (
+            _is_pos_finite(c_now)
+            and _is_pos_finite(oi_now)
+            and _is_pos_finite(turn_now)
+            and math.isfinite(prem_now)
+            and math.isfinite(fr_now)
+        ):
+            continue
+        if turn_now < fm.min_turn_24h_usd:
+            continue
+        if (oi_now * c_now) < fm.min_oi_usd:
+            continue
+
+        ret1: List[float] = [float("nan")] * n
+        for i in range(1, n):
+            if _is_pos_finite(ds.close[i]) and _is_pos_finite(ds.close[i - 1]):
+                ret1[i] = ds.close[i] / ds.close[i - 1] - 1.0
+        vol14 = _rolling_std_tail(ret1, 14)
+        r30 = _cum_return(ds.close, 30)
+        fr3 = _rolling_mean_tail(ds.fr_bybit_daily, 3, min_frac=0.66)
+        oi_prev7 = ds.oi_contracts[-8]
+        oi_prev1 = ds.oi_contracts[-2]
+        coi7 = math.log(oi_now / oi_prev7) if _is_pos_finite(oi_prev7) else None
+        coi1 = math.log(oi_now / oi_prev1) if _is_pos_finite(oi_prev1) else None
+        if (
+            vol14 is None
+            or vol14 <= 1e-5
+            or r30 is None
+            or coi7 is None
+            or coi1 is None
+            or fr3 is None
+        ):
+            continue
+        vol14_map[sym] = vol14
+        r30_map[sym] = r30
+        coi7_map[sym] = coi7
+        coi1_map[sym] = coi1
+        prem1_map[sym] = prem_now
+        fr3_map[sym] = fr3
+        fr1_map[sym] = fr_now
+        eligible_flags[sym] = True
+
+    valid_syms = [s for s in symbols if eligible_flags[s]]
+    valid_symbol_count = len(valid_syms)
+    if valid_symbol_count < eff_limits.min_valid_universe_symbols:
+        raise ValueError(
+            f"fail-closed: valid full-market universe {valid_symbol_count} < min {eff_limits.min_valid_universe_symbols}"
+        )
+
+    z_r30 = _cs_mad_zscore({s: r30_map[s] for s in valid_syms}, clip=4.0)
+    z_coi7 = _cs_mad_zscore({s: coi7_map[s] for s in valid_syms}, clip=4.0)
+    z_coi1 = _cs_mad_zscore({s: coi1_map[s] for s in valid_syms}, clip=4.0)
+    z_prem1 = _cs_mad_zscore({s: prem1_map[s] for s in valid_syms}, clip=4.0)
+    z_fr3 = _cs_mad_zscore({s: fr3_map[s] for s in valid_syms}, clip=4.0)
+
+    score_map: Dict[str, Optional[float]] = {s: None for s in symbols}
+    scored: List[Tuple[str, float]] = []
+    for s in valid_syms:
+        vals = (z_r30[s], z_coi7[s], z_coi1[s], z_prem1[s], z_fr3[s])
+        if any(v is None for v in vals):
+            continue
+        sc = float(z_r30[s]) + 0.5 * float(z_coi7[s]) + 0.5 * float(z_coi1[s]) + float(z_prem1[s]) + float(z_fr3[s])  # type: ignore[arg-type]
+        score_map[s] = sc
+        scored.append((s, sc))
+
+    scored_desc = sorted(scored, key=lambda x: (-x[1], x[0]))
+    scored_asc = sorted(scored, key=lambda x: (x[1], x[0]))
+    top_k = fm.top_k_per_side
+    min_required_per_side = min(top_k, max(5, top_k // 2))
+
+    chosen_l = [s for s, _ in scored_desc[:top_k]]
+    chosen_l_set = set(chosen_l)
+    short_cands = [
+        s
+        for s, _ in scored_asc
+        if s not in chosen_l_set
+        and fr1_map[s] is not None
+        and float(fr1_map[s]) >= fr_short_floor  # type: ignore[arg-type]
+    ]
+    chosen_s = short_cands[:top_k]
+
+    n_side = min(len(chosen_l), len(chosen_s), top_k)
+    if n_side < min_required_per_side:
+        raise ValueError(
+            f"fail-closed: {profile.value} requires >= {min_required_per_side} balanced longs and funding-capped shorts "
+            f"(got {len(chosen_l)}L / {len(chosen_s)}S with short_fr24 >= {fm.short_fr24_floor_bps:.1f}bp)"
+        )
+    chosen_l = chosen_l[:n_side]
+    chosen_s = chosen_s[:n_side]
+
+    target_gross = min(eff_limits.max_gross_leverage, fm.target_gross_leverage)
+    cap = min(eff_limits.cs_single_coin_cap, eff_limits.max_single_coin_weight)
+    target_leg = min(target_gross * 0.5, len(chosen_l) * cap, len(chosen_s) * cap)
+    if target_leg <= 1e-9:
+        raise ValueError("fail-closed: non-positive target leg exposure")
+
+    def _inv_vol_leg(leg_syms: Sequence[str], sign: float) -> Dict[str, float]:
+        inv_v = {
+            s: 1.0 / max(0.015, min(0.25, float(vol14_map[s])))  # type: ignore[arg-type]
+            for s in leg_syms
+        }
+        tot = sum(inv_v.values())
+        w_leg = {s: min(cap, target_leg * inv_v[s] / tot) for s in leg_syms}
+        for _ in range(12):
+            cur = sum(w_leg.values())
+            if abs(cur - target_leg) < 1e-9 or cur <= 0.0:
+                break
+            sc = target_leg / cur
+            w_leg = {s: min(cap, w * sc) for s, w in w_leg.items()}
+        return {s: sign * w for s, w in w_leg.items()}
+
+    w_long = _inv_vol_leg(chosen_l, 1.0)
+    w_short = _inv_vol_leg(chosen_s, -1.0)
+    l_sum = sum(w_long.values())
+    s_sum = sum(-w for w in w_short.values())
+    common_leg = min(l_sum, s_sum)
+    if l_sum > common_leg + 1e-12:
+        ratio = common_leg / l_sum
+        w_long = {s: w * ratio for s, w in w_long.items()}
+    if s_sum > common_leg + 1e-12:
+        ratio = common_leg / s_sum
+        w_short = {s: w * ratio for s, w in w_short.items()}
+
+    raw_w_a = {s: 0.0 for s in symbols}
+    for s, w in w_long.items():
+        raw_w_a[s] = w
+    for s, w in w_short.items():
+        raw_w_a[s] = w
+    raw_w_t = {s: 0.0 for s in symbols}
+
+    target = dict(raw_w_a)
+    if apply_deadband and prev_live_weights is not None and eff_limits.deadband_min_delta_w > 0.0:
+        for s in symbols:
+            cur_w = float(prev_live_weights.get(s, 0.0))
+            if (
+                target[s] != 0.0
+                and (cur_w * target[s] > 0.0)
+                and abs(target[s] - cur_w) < eff_limits.deadband_min_delta_w
+            ):
+                target[s] = cur_w
+        # Re-enforce exact dollar-neutral long/short leg balance preserving profile cap & target_leg after deadband.
+        target = _rebalance_dollar_neutral_legs(
+            target,
+            single_coin_cap=cap,
+            target_leg_cap=target_leg,
+        )
+
+    for s in symbols:
+        target[s] = max(-cap, min(cap, target[s]))
+    gross_cap = min(eff_limits.max_gross_leverage, target_gross)
+    gross = sum(abs(w) for w in target.values())
+    if gross > gross_cap and gross > 0.0:
+        scale = gross_cap / gross
+        target = {s: w * scale for s, w in target.items()}
+
+    alpha_scores = {
+        s: {
+            "r30": r30_map[s],
+            "coin_oi_7d": coi7_map[s],
+            "coin_oi_1d": coi1_map[s],
+            "prem_1d": prem1_map[s],
+            "fr_3d": fr3_map[s],
+            "fr_1d": fr1_map[s],
+            "score_xs16": score_map[s],
+            "vol14": vol14_map[s],
+        }
+        for s in symbols
+    }
+    return SignalComputationResult(
+        signal_day_utc=signal_day_utc,
+        signal_day_ts_ms=signal_day_ts_ms,
+        valid_symbol_count=valid_symbol_count,
+        raw_weights_a=raw_w_a,
+        ema_weights_a=dict(raw_w_a),
+        raw_weights_tsmom=raw_w_t,
+        ema_weights_tsmom=dict(raw_w_t),
+        target_weights=target,
+        alpha_scores=alpha_scores,
+    )
+
+
 def compute_target_weights(
     series_by_symbol: Mapping[str, DailySeries],
     profile: StrategyProfile,
@@ -414,6 +687,18 @@ def compute_target_weights(
     signal_day_utc = datetime.datetime.fromtimestamp(
         signal_day_ts_ms / 1000.0, tz=datetime.timezone.utc
     ).strftime("%Y-%m-%d")
+
+    if is_full_market_oi_mom_profile(profile):
+        return _compute_full_market_oi_mom_result(
+            series_by_symbol=series_by_symbol,
+            profile=profile,
+            signal_day_utc=signal_day_utc,
+            signal_day_ts_ms=signal_day_ts_ms,
+            prev_live_weights=prev_live_weights,
+            apply_deadband=apply_deadband,
+            eff_limits=eff_limits,
+            tradable_symbols=tradable_symbols,
+        )
 
     vol14_map: Dict[str, Optional[float]] = {}
     carry7_map: Dict[str, Optional[float]] = {}

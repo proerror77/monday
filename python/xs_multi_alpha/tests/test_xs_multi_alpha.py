@@ -3904,6 +3904,281 @@ class TestXsMultiAlpha(unittest.TestCase):
                 st = RuntimeState.from_dict(json.load(f))
             self.assertTrue(st.paused)
 
+    def test_full_market_oi_mom_spec_and_pure_crypto_filter(self) -> None:
+        from python.xs_multi_alpha.spec import (
+            FULL_MARKET_OI_MOM_V1_PARAMS,
+            is_full_market_oi_mom_profile,
+            is_pure_crypto_symbol,
+        )
+
+        self.assertTrue(is_full_market_oi_mom_profile(StrategyProfile.FULL_MARKET_OI_MOM_V1))
+        self.assertTrue(is_full_market_oi_mom_profile(StrategyProfile.FULL_MARKET_OI_MOM_MICRO_100))
+        self.assertFalse(is_full_market_oi_mom_profile(StrategyProfile.MAIN_B_ALLWEATHER_4F))
+        self.assertEqual(FULL_MARKET_OI_MOM_V1_PARAMS.top_k_per_side, 15)
+        self.assertEqual(FULL_MARKET_OI_MOM_V1_PARAMS.rebalance_cadence_days, 7)
+        self.assertEqual(FULL_MARKET_OI_MOM_V1_PARAMS.short_fr24_floor_bps, -10.0)
+
+        # Deterministic, distinct spec hashes
+        h_v1 = spec_sha256(StrategyProfile.FULL_MARKET_OI_MOM_V1)
+        h_m100 = spec_sha256(StrategyProfile.FULL_MARKET_OI_MOM_MICRO_100)
+        self.assertEqual(h_v1, spec_sha256(StrategyProfile.FULL_MARKET_OI_MOM_V1))
+        self.assertNotEqual(h_v1, h_m100)
+        self.assertNotEqual(h_v1, spec_sha256(StrategyProfile.MAIN_B_ALLWEATHER_4F))
+
+        # Pure crypto filter excludes stables, commodities, and stock perps
+        self.assertTrue(is_pure_crypto_symbol("BTCUSDT"))
+        self.assertTrue(is_pure_crypto_symbol("1000PEPEUSDT"))
+        self.assertFalse(is_pure_crypto_symbol("USDCUSDT"))
+        self.assertFalse(is_pure_crypto_symbol("XAUTUSDT"))
+        self.assertFalse(is_pure_crypto_symbol("NVDAUSDT"))
+        self.assertFalse(is_pure_crypto_symbol("MSTRUSDT"))
+        self.assertFalse(is_pure_crypto_symbol("AAPLSTOCKUSDT"))
+        self.assertFalse(is_pure_crypto_symbol("BTCUSDC"))
+
+    def test_full_market_oi_mom_ranking_short_funding_cap_and_dollar_neutrality(self) -> None:
+        # Construct 60 synthetic dynamic symbols where the bottom-5 score coins have extreme negative
+        # funding (-25bp/24h < -10bp/24h floor), so the short leg MUST skip them and pick the next shorts!
+        n_syms = 60
+        n_days = 40
+        last_closed = compute_last_closed_utc_day_ms(self.now)
+        day_grid = tuple(last_closed - (n_days - 1 - i) * DAY_MS for i in range(n_days))
+
+        series: dict[str, DailySeries] = {}
+        bbo: dict[str, tuple[float, float]] = {}
+        insts: dict[str, InstrumentMeta] = {}
+        rec_fr: dict[str, float] = {}
+
+        for idx in range(n_syms):
+            sym = f"DYN{idx:03d}USDT"
+            # Monotonic ascending score with idx: idx=59 strongest (Long), idx=0 weakest (Short)
+            drift = (idx - n_syms / 2.0) * 0.0006
+            oi_drift = (idx - n_syms / 2.0) * 0.0008
+            px = 20.0 + idx * 0.5
+            oi_val = 2_000_000.0
+            closes, highs, ois, turns, prems, fr_bb, fr_bn = [], [], [], [], [], [], []
+            for d in range(n_days):
+                wave = 0.01 * math.sin(0.5 * d + idx)
+                px = max(1.0, px * (1.0 + drift + wave))
+                oi_val = max(10_000.0, oi_val * (1.0 + oi_drift))
+                closes.append(px)
+                highs.append(px * 1.01)
+                ois.append(oi_val)
+                turns.append(12_000_000.0)  # >= $5M floor
+                prems.append((idx - n_syms / 2.0) * 0.0001)
+                # Bottom 5 weakest symbols have severe negative funding (-25bp/24h) -> must be blocked from shorting!
+                if idx < 5:
+                    f_rate = -0.0025
+                else:
+                    f_rate = (idx - n_syms / 2.0) * 0.000015  # well above -10bp/24h floor
+                fr_bb.append(f_rate)
+                fr_bn.append(float("nan"))  # zero Binance dependency
+            series[sym] = DailySeries(
+                symbol=sym,
+                day_ts_ms=day_grid,
+                high=tuple(highs),
+                close=tuple(closes),
+                oi_contracts=tuple(ois),
+                fr_bybit_daily=tuple(fr_bb),
+                fr_binance_daily=tuple(fr_bn),
+                turnover_usd=tuple(turns),
+                premium_daily=tuple(prems),
+            )
+            mid = closes[-1]
+            bbo[sym] = (mid * 0.9999, mid * 1.0001)
+            insts[sym] = InstrumentMeta(sym, sym, "Trading", "0.01", 0.01, 5.0, "0.001")
+            rec_fr[sym] = fr_bb[-1]
+
+        # Add a non-crypto perp and an illiquid coin (<$5M turnover) that must both be ignored!
+        series["XAUTUSDT"] = series["DYN059USDT"]
+        low_turn_src = series["DYN058USDT"]
+        series["ILLIQUSDT"] = DailySeries(
+            symbol="ILLIQUSDT",
+            day_ts_ms=low_turn_src.day_ts_ms,
+            high=low_turn_src.high,
+            close=low_turn_src.close,
+            oi_contracts=low_turn_src.oi_contracts,
+            fr_bybit_daily=low_turn_src.fr_bybit_daily,
+            fr_binance_daily=low_turn_src.fr_binance_daily,
+            turnover_usd=(1_000_000.0,) * n_days,
+            premium_daily=low_turn_src.premium_daily,
+        )
+
+        res = compute_target_weights(
+            series,
+            StrategyProfile.FULL_MARKET_OI_MOM_V1,
+            apply_deadband=False,
+        )
+        self.assertEqual(res.valid_symbol_count, 60)
+        longs = {s: w for s, w in res.target_weights.items() if w > 0.0}
+        shorts = {s: w for s, w in res.target_weights.items() if w < 0.0}
+        self.assertEqual(len(longs), 15)
+        self.assertEqual(len(shorts), 15)
+        self.assertAlmostEqual(sum(longs.values()), 0.5, places=6)
+        self.assertAlmostEqual(sum(-w for w in shorts.values()), 0.5, places=6)
+        self.assertLessEqual(max(abs(w) for w in res.target_weights.values()), 0.08 + 1e-9)
+        self.assertEqual(res.target_weights.get("XAUTUSDT", 0.0), 0.0)
+        self.assertEqual(res.target_weights.get("ILLIQUSDT", 0.0), 0.0)
+        # Critical short-funding-cap check: DYN000..DYN004 (-25bp/24h) MUST NEVER be shorted!
+        for bad_idx in range(5):
+            self.assertEqual(res.target_weights.get(f"DYN{bad_idx:03d}USDT", 0.0), 0.0)
+        # Next weakest coins (DYN005..DYN019) SHOULD be shorted
+        for ok_idx in range(5, 15):
+            self.assertLess(res.target_weights[f"DYN{ok_idx:03d}USDT"], 0.0)
+
+        # Micro-100 profile selects 5L + 5S at 0.94x gross
+        res_m = compute_target_weights(
+            series,
+            StrategyProfile.FULL_MARKET_OI_MOM_MICRO_100,
+            apply_deadband=False,
+        )
+        longs_m = {s: w for s, w in res_m.target_weights.items() if w > 0.0}
+        shorts_m = {s: w for s, w in res_m.target_weights.items() if w < 0.0}
+        self.assertEqual(len(longs_m), 5)
+        self.assertEqual(len(shorts_m), 5)
+        self.assertAlmostEqual(sum(longs_m.values()), 0.47, places=6)
+        self.assertAlmostEqual(sum(-w for w in shorts_m.values()), 0.47, places=6)
+
+    def test_full_market_oi_mom_weekly_cadence_and_dynamic_monitor(self) -> None:
+        # Day 0 executes rebalance; Day 3 skips via weekly 7d cadence; Day 7 executes rotation!
+        def _make_fm_snap(now_dt: datetime.datetime) -> LiveMarketSnapshot:
+            n_syms = 50
+            n_days = 40
+            last_closed = compute_last_closed_utc_day_ms(now_dt)
+            day_grid = tuple(last_closed - (n_days - 1 - i) * DAY_MS for i in range(n_days))
+            series: dict[str, DailySeries] = {}
+            bbo: dict[str, tuple[float, float]] = {}
+            insts: dict[str, InstrumentMeta] = {}
+            rec_fr: dict[str, float] = {}
+            for idx in range(n_syms):
+                sym = f"FM{idx:03d}USDT"
+                drift = (idx - n_syms / 2.0) * 0.002
+                px = 15.0 + idx * 0.4
+                oi_val = 2_000_000.0
+                closes, highs, ois, turns, prems, fr_bb, fr_bn = [], [], [], [], [], [], []
+                for d in range(n_days):
+                    px = max(1.0, px * (1.0 + drift + 0.008 * math.sin(0.4 * d + idx)))
+                    oi_val = max(10_000.0, oi_val * (1.0 + drift))
+                    closes.append(px)
+                    highs.append(px * 1.01)
+                    ois.append(oi_val)
+                    turns.append(10_000_000.0)
+                    prems.append(drift * 0.05)
+                    fr_bb.append(0.0001)
+                    fr_bn.append(float("nan"))
+                series[sym] = DailySeries(
+                    symbol=sym,
+                    day_ts_ms=day_grid,
+                    high=tuple(highs),
+                    close=tuple(closes),
+                    oi_contracts=tuple(ois),
+                    fr_bybit_daily=tuple(fr_bb),
+                    fr_binance_daily=tuple(fr_bn),
+                    turnover_usd=tuple(turns),
+                    premium_daily=tuple(prems),
+                )
+                mid = closes[-1]
+                bbo[sym] = (mid * 0.9999, mid * 1.0001)
+                insts[sym] = InstrumentMeta(sym, sym, "Trading", "0.01", 0.01, 5.0, "0.001")
+                rec_fr[sym] = 0.0001
+            return LiveMarketSnapshot(
+                fetched_at_utc=now_dt,
+                last_closed_day_ms=last_closed,
+                series_by_symbol=series,
+                live_bbo=bbo,
+                instruments=insts,
+                recent_funding_24h=rec_fr,
+            )
+
+        prof = StrategyProfile.FULL_MARKET_OI_MOM_V1
+        day0 = datetime.datetime(2026, 12, 10, 0, 10, tzinfo=datetime.timezone.utc)
+        day3 = day0 + datetime.timedelta(days=3)
+        day7 = day0 + datetime.timedelta(days=7)
+
+        with tempfile.TemporaryDirectory() as td:
+            # 1) Day 0: cold-start weekly rebalance executes (30 orders = 15L + 15S)
+            snap0 = _make_fm_snap(day0)
+            r0 = run_rebalance_cycle(
+                state_dir=td,
+                mode=ExecutionMode.SHADOW,
+                profile=prof,
+                initial_nav_usd=5000.0,
+                snapshot=snap0,
+                now_utc=day0,
+            )
+            self.assertEqual(r0["event"], "rebalance_executed")
+            self.assertEqual(r0["orders_submitted"], 30)
+
+            # 2) Intraday monitor works cleanly on dynamic non-Canon-40 symbols
+            mon = run_monitor_cycle(
+                state_dir=td,
+                mode=ExecutionMode.SHADOW,
+                profile=prof,
+                live_bbo=snap0.live_bbo,
+                instruments=snap0.instruments,
+                now_utc=day0 + datetime.timedelta(hours=4),
+            )
+            self.assertEqual(mon["action"], "ok")
+
+            # 3) Day 3: skipped by 7-day cadence, BUT MUST advance daily risk anchors (daily_refs_day_utc,
+            #    reset halved_today) AND settle offline Shadow funding on held positions!
+            with open(os.path.join(td, "state.json"), "r", encoding="utf-8") as f:
+                st_pre3 = RuntimeState.from_dict(json.load(f))
+            st_pre3.halved_today = True
+            st_pre3.stopped_symbols_today = ["FM000USDT"]
+            with open(os.path.join(td, "state.json"), "w", encoding="utf-8") as f:
+                json.dump(st_pre3.to_dict(), f)
+
+            snap3 = _make_fm_snap(day3)
+            r3 = run_rebalance_cycle(
+                state_dir=td,
+                mode=ExecutionMode.SHADOW,
+                profile=prof,
+                initial_nav_usd=5000.0,
+                snapshot=snap3,
+                now_utc=day3,
+            )
+            self.assertEqual(r3["event"], "rebalance_skipped_cadence")
+            self.assertEqual(r3["days_since_rebalance"], 3)
+            self.assertEqual(r3["rebalance_cadence_days"], 7)
+            self.assertEqual(r3["daily_refs_day_utc"], "2026-12-12")
+            with open(os.path.join(td, "state.json"), "r", encoding="utf-8") as f:
+                st_post3 = RuntimeState.from_dict(json.load(f))
+            self.assertFalse(st_post3.halved_today)
+            self.assertEqual(st_post3.stopped_symbols_today, [])
+            self.assertEqual(st_post3.daily_refs_day_utc, "2026-12-12")
+            self.assertEqual(st_post3.funding_epoch_start_ms, snap3.last_closed_day_ms + DAY_MS)
+
+            # 4) Deadband with one-sided drift MUST remain strictly dollar-neutral!
+            res_base = compute_target_weights(
+                snap3.series_by_symbol, prof, apply_deadband=False
+            )
+            drifted_live = {
+                s: (w + 0.007 if w > 0.0 else w)
+                for s, w in res_base.target_weights.items()
+            }
+            res_db = compute_target_weights(
+                snap3.series_by_symbol,
+                prof,
+                prev_live_weights=drifted_live,
+                apply_deadband=True,
+            )
+            l_db = sum(w for w in res_db.target_weights.values() if w > 0.0)
+            s_db = sum(-w for w in res_db.target_weights.values() if w < 0.0)
+            self.assertAlmostEqual(l_db, s_db, places=6)
+            self.assertLessEqual(l_db + s_db, 1.0 + 1e-6)
+
+            # 5) Day 7: weekly rebalance executes again!
+            snap7 = _make_fm_snap(day7)
+            r7 = run_rebalance_cycle(
+                state_dir=td,
+                mode=ExecutionMode.SHADOW,
+                profile=prof,
+                initial_nav_usd=5000.0,
+                snapshot=snap7,
+                now_utc=day7,
+            )
+            self.assertEqual(r7["event"], "rebalance_executed")
+
 
 if __name__ == "__main__":
     unittest.main()
