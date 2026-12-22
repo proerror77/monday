@@ -80,6 +80,7 @@ class OpenPosition:
     entry_prem_24h_bps: float = 0.0
     entry_fee_usd: float = 0.0
     cumulative_funding_usd: float = 0.0
+    pending_exit_reason: Optional[str] = None
 
 
 @dataclass
@@ -90,6 +91,7 @@ class RuntimeState:
     profile: str = StrategyProfile.DEMON_OI_BREAKOUT_V1.value
     equity_usd: float = 5000.0
     peak_equity_usd: float = 5000.0
+    live_initialized: bool = False
     day_utc: Optional[str] = None
     day_start_equity_usd: float = 5000.0
     day_new_entry_halted: bool = False
@@ -124,6 +126,7 @@ class RuntimeState:
             profile=str(raw.get("profile", StrategyProfile.DEMON_OI_BREAKOUT_V1.value)),
             equity_usd=float(raw.get("equity_usd", 5000.0)),  # type: ignore[arg-type]
             peak_equity_usd=float(raw.get("peak_equity_usd", 5000.0)),  # type: ignore[arg-type]
+            live_initialized=bool(raw.get("live_initialized", False)),
             day_utc=str(raw["day_utc"]) if raw.get("day_utc") is not None else None,
             day_start_equity_usd=float(raw.get("day_start_equity_usd", 5000.0)),  # type: ignore[arg-type]
             day_new_entry_halted=bool(raw.get("day_new_entry_halted", False)),
@@ -188,54 +191,78 @@ def _parse_iso_utc(ts: str) -> datetime.datetime:
 
 def evaluate_position_exit(
     pos: OpenPosition,
-    high_since: Optional[float],
-    low_since: Optional[float],
+    bars_1h: Sequence[Tuple[int, float, float]],
     live_mid: float,
     now_ms: int,
     params: DemonBreakoutParams,
 ) -> Tuple[float, Optional[ExitTrigger]]:
-    """Evaluate hard SL (-10%), trailing stop (-20% from peak), and 168h max hold.
+    """Evaluate hard SL (-10%), trailing stop (-20% from peak), and 168h max hold chronologically.
 
-    Returns (updated_peak_price, optional ExitTrigger). Hard SL takes strict worst-case priority.
+    Iterates closed 1h bars in ascending timestamp order so a future bar's peak NEVER retroactively
+    stops an earlier bar's low. Any already-latched `pos.pending_exit_reason` continues retrying
+    until confirmed flat.
     """
-    eff_high = max(
-        pos.peak_price,
-        live_mid,
-        high_since if (high_since is not None and math.isfinite(high_since) and high_since > 0.0) else 0.0,
-    )
-    eff_low = live_mid
-    if low_since is not None and math.isfinite(low_since) and low_since > 0.0:
-        eff_low = min(live_mid, low_since)
+    peak = pos.peak_price
+    if pos.pending_exit_reason is not None:
+        return max(peak, live_mid), ExitTrigger(
+            symbol=pos.symbol,
+            reason=pos.pending_exit_reason,
+            trigger_price=live_mid,
+            updated_peak_price=max(peak, live_mid),
+        )
 
-    # 1) Hard SL (-10% from entry)
-    if eff_low <= pos.sl_price or live_mid <= pos.sl_price:
-        return eff_high, ExitTrigger(
+    for _ts, h, l in sorted(bars_1h, key=lambda x: x[0]):
+        if not (math.isfinite(h) and math.isfinite(l) and h > 0.0 and l > 0.0):
+            continue
+        # 1) Hard SL (-10% from entry) checked first on each bar
+        if l <= pos.sl_price:
+            return peak, ExitTrigger(
+                symbol=pos.symbol,
+                reason="hard_sl_10pct",
+                trigger_price=min(live_mid, pos.sl_price),
+                updated_peak_price=peak,
+            )
+        # 2) Update peak through this bar only, then check -20% trailing stop on this bar's low
+        if h > peak:
+            peak = h
+        trail_px = peak * (1.0 - params.trailing_stop_pct)
+        if l <= trail_px:
+            return peak, ExitTrigger(
+                symbol=pos.symbol,
+                reason="trailing_stop_20pct",
+                trigger_price=min(live_mid, trail_px),
+                updated_peak_price=peak,
+            )
+
+    # 3) Evaluate live mid price after closed bars
+    if live_mid <= pos.sl_price:
+        return peak, ExitTrigger(
             symbol=pos.symbol,
             reason="hard_sl_10pct",
             trigger_price=min(live_mid, pos.sl_price),
-            updated_peak_price=eff_high,
+            updated_peak_price=peak,
         )
-
-    # 2) Trailing stop (-20% from peak price since entry)
-    trail_px = eff_high * (1.0 - params.trailing_stop_pct)
-    if eff_low <= trail_px or live_mid <= trail_px:
-        return eff_high, ExitTrigger(
+    if live_mid > peak:
+        peak = live_mid
+    trail_px = peak * (1.0 - params.trailing_stop_pct)
+    if live_mid <= trail_px:
+        return peak, ExitTrigger(
             symbol=pos.symbol,
             reason="trailing_stop_20pct",
             trigger_price=min(live_mid, trail_px),
-            updated_peak_price=eff_high,
+            updated_peak_price=peak,
         )
 
-    # 3) Max hold time stop (168h)
+    # 4) Max hold time stop (168h)
     if now_ms >= pos.deadline_ms:
-        return eff_high, ExitTrigger(
+        return peak, ExitTrigger(
             symbol=pos.symbol,
             reason="max_hold_168h",
             trigger_price=live_mid,
-            updated_peak_price=eff_high,
+            updated_peak_price=peak,
         )
 
-    return eff_high, None
+    return peak, None
 
 
 class RiskGuard:
@@ -361,29 +388,31 @@ class RiskGuard:
             )
 
         max_gross, max_coin_w, max_order_usd, max_slip_bps = self.effective_order_limits(state.equity_usd)
+        slip_guard = 1.0 + max_slip_bps / 1e4
         cur_notional = sum(p.qty * p.last_mark_price for p in state.positions.values())
         add_notional = 0.0
         for ent in entries:
             if not (math.isfinite(ent.qty) and ent.qty > 0.0 and math.isfinite(ent.notional_usd) and ent.notional_usd > 0.0):
                 raise RiskRejectionError(f"invalid entry qty/notional for {ent.symbol}")
-            if ent.notional_usd > max_order_usd + 1e-6:
+            if not (ent.bid_price > 0.0 and ent.ask_price > ent.bid_price):
+                raise RiskRejectionError(f"invalid BBO for {ent.symbol}")
+            worst_entry_notional = ent.qty * ent.ask_price * slip_guard
+            if worst_entry_notional > max_order_usd + 1e-6:
                 raise RiskRejectionError(
-                    f"entry notional breach for {ent.symbol}: ${ent.notional_usd:.2f} > max ${max_order_usd:.2f}"
+                    f"entry worst-case limit notional breach for {ent.symbol}: ${worst_entry_notional:.2f} > max ${max_order_usd:.2f}"
                 )
-            coin_w = ent.notional_usd / state.equity_usd
+            coin_w = worst_entry_notional / state.equity_usd
             if coin_w > max_coin_w + 1e-6:
                 raise RiskRejectionError(
                     f"single-coin weight breach for {ent.symbol}: {coin_w:.4f} > {max_coin_w:.4f}"
                 )
-            if not (ent.bid_price > 0.0 and ent.ask_price > ent.bid_price):
-                raise RiskRejectionError(f"invalid BBO for {ent.symbol}")
             mid = 0.5 * (ent.bid_price + ent.ask_price)
             spread_bps = (ent.ask_price - ent.bid_price) / mid * 1e4
             if spread_bps > max_slip_bps:
                 raise RiskRejectionError(
                     f"spread gate breach for {ent.symbol}: {spread_bps:.2f}bp > {max_slip_bps:.2f}bp"
                 )
-            add_notional += ent.notional_usd
+            add_notional += worst_entry_notional
 
         post_gross = (cur_notional + add_notional) / state.equity_usd
         if post_gross > max_gross + 1e-5:

@@ -406,6 +406,180 @@ class TestDemonOiBreakout(unittest.TestCase):
         with self.assertRaises(RiskRejectionError):
             BybitV5LiveSmallBroker(g_shadow)
 
+    def test_chronological_1h_trailing_stop_and_latched_live_exit_and_order_slicing(self) -> None:
+        from unittest import mock
+        from python.demon_oi_breakout.risk import OpenPosition, evaluate_position_exit
+        from python.demon_oi_breakout.spec import params_for_profile
+
+        prof = StrategyProfile.DEMON_OI_BREAKOUT_V1
+        params = params_for_profile(prof)
+        # 1) Chronological 1h bar check: bar 1 low=100 high=105, bar 2 low=145 high=150, live=149.
+        #    MUST NOT falsely stop out against future peak 150!
+        pos = OpenPosition(
+            symbol="CHRONOUSDT",
+            bybit_symbol="CHRONOUSDT",
+            qty=10.0,
+            entry_price=100.0,
+            peak_price=100.0,
+            sl_price=90.0,
+            last_mark_price=100.0,
+            opened_at_ms=0,
+            deadline_ms=168 * 3_600_000,
+            last_peak_check_ms=3_600_000,
+            last_funding_settled_ms=0,
+        )
+        new_peak, trig = evaluate_position_exit(
+            pos,
+            bars_1h=[(3_600_000, 105.0, 100.0), (7_200_000, 150.0, 145.0)],
+            live_mid=149.0,
+            now_ms=10_000_000,
+            params=params,
+        )
+        self.assertIsNone(trig)
+        self.assertAlmostEqual(new_peak, 150.0, places=6)
+
+        # 2) LiveSmall first-run equity baseline initialization (initial_nav=5000, live_eq=1000, max_nav=2000)
+        #    + exit slicing <= max_order_usd + latched pending_exit_reason retry after partial IOC + real fill readback!
+        secret = hashlib.sha256(b"demon-oi-live-review-fixture").hexdigest()
+        base = dict(
+            envelope_id="env-e3a-live-1",
+            mode=ExecutionMode.LIVE_SMALL.value,
+            venue="bybit",
+            account_id="uid-e3a-99",
+            profile=prof.value,
+            spec_version=SPEC_VERSION,
+            spec_sha256=spec_sha256(prof),
+            expires_at_utc=(self.now + datetime.timedelta(days=7)).isoformat(),
+            max_nav_usd=2000.0,
+            max_gross_leverage=0.50,
+            max_single_coin_weight=0.15,
+            max_order_usd=200.0,
+            max_slippage_bps=40.0,
+            hmac_sha256=None,
+        )
+        unsigned = LiveSmallEnvelope(**base)  # type: ignore[arg-type]
+        sig = hmac.new(secret.encode("utf-8"), unsigned.canonical_payload_bytes(), hashlib.sha256).hexdigest()
+        env = LiveSmallEnvelope(**{**base, "hmac_sha256": sig})  # type: ignore[arg-type]
+        env_vars = {"MONDAY_ENVELOPE_HMAC_KEY": secret, "BYBIT_API_KEY": "k", "BYBIT_API_SECRET": "s"}
+
+        # Test first-run live_eq=1000 does NOT trigger false DD pause against default nav=5000,
+        # and unmanaged exchange position rejects scan fail-closed!
+        def fake_unmanaged(method: str, path: str, body_or_query: str) -> dict:
+            if path == "/v5/user/query-api":
+                return {"retCode": 0, "result": {"userID": "uid-e3a-99"}}
+            if path == "/v5/account/wallet-balance":
+                return {"retCode": 0, "result": {"list": [{"totalEquity": "1000.0"}]}}
+            if path == "/v5/position/list":
+                return {"retCode": 0, "result": {"list": [{"symbol": "ROGUEUSDT", "side": "Buy", "size": "5", "positionIdx": 0, "avgPrice": "10", "markPrice": "10"}], "nextPageCursor": ""}}
+            raise AssertionError(f"unexpected {method} {path}")
+
+        snap = _make_scan_snapshot(self.now, btc_bull=False)
+        with tempfile.TemporaryDirectory() as td, mock.patch.dict(os.environ, env_vars), mock.patch.object(
+            BybitV5LiveSmallBroker, "_signed_request", side_effect=fake_unmanaged
+        ):
+            with self.assertRaises(RiskRejectionError) as ctx:
+                run_scan_cycle(
+                    state_dir=td,
+                    mode=ExecutionMode.LIVE_SMALL,
+                    profile=prof,
+                    initial_nav_usd=5000.0,
+                    snapshot=snap,
+                    envelope=env,
+                    confirm_live_small=True,
+                    now_utc=self.now,
+                )
+            self.assertIn("unmanaged", str(ctx.exception))
+
+        # Test oversized exit ($500 position > $200 max_order_usd) slices into <= $200 chunks,
+        # latches pending_exit_reason on partial fill, and retries even if price bounces above trail!
+        created_exits: list[dict] = []
+        live_rem_qty = [50.0]
+
+        def fake_exit(method: str, path: str, body_or_query: str) -> dict:
+            if path == "/v5/user/query-api":
+                return {"retCode": 0, "result": {"userID": "uid-e3a-99"}}
+            if path == "/v5/account/wallet-balance":
+                return {"retCode": 0, "result": {"list": [{"totalEquity": "1500.0"}]}}
+            if path == "/v5/position/list":
+                if live_rem_qty[0] > 0.0:
+                    return {"retCode": 0, "result": {"list": [{"symbol": "MOONUSDT", "side": "Buy", "size": str(live_rem_qty[0]), "positionIdx": 0, "avgPrice": "5.0", "markPrice": "10.0"}], "nextPageCursor": ""}}
+                return {"retCode": 0, "result": {"list": [], "nextPageCursor": ""}}
+            if path == "/v5/order/create":
+                body = json.loads(body_or_query)
+                created_exits.append(body)
+                return {"retCode": 0, "result": {"orderId": f"ex-{len(created_exits)}"}}
+            if path in ("/v5/order/realtime", "/v5/order/history"):
+                # Simulate first pass filling 0 (IOC rejected/cancelled), second pass filling fully
+                if len(created_exits) <= 3:
+                    return {"retCode": 0, "result": {"list": [{"orderStatus": "Cancelled", "cumExecQty": "0", "avgPrice": "0", "cumExecFee": "0"}]}}
+                live_rem_qty[0] = 0.0
+                return {"retCode": 0, "result": {"list": [{"orderStatus": "Filled", "cumExecQty": "17.0", "avgPrice": "12.5", "cumExecFee": "0.1"}]}}
+            raise AssertionError(f"unexpected {method} {path}")
+
+        with tempfile.TemporaryDirectory() as td, mock.patch.dict(os.environ, env_vars), mock.patch.object(
+            BybitV5LiveSmallBroker, "_signed_request", side_effect=fake_exit
+        ):
+            st_init = RuntimeState(
+                mode=ExecutionMode.LIVE_SMALL.value,
+                profile=prof.value,
+                equity_usd=1500.0,
+                peak_equity_usd=1500.0,
+                live_initialized=True,
+                day_utc=self.now.strftime("%Y-%m-%d"),
+                day_start_equity_usd=1500.0,
+                positions={
+                    "MOONUSDT": OpenPosition(
+                        symbol="MOONUSDT",
+                        bybit_symbol="MOONUSDT",
+                        qty=50.0,
+                        entry_price=5.0,
+                        peak_price=15.0,
+                        sl_price=4.5,
+                        last_mark_price=11.5,
+                        opened_at_ms=0,
+                        deadline_ms=int((self.now + datetime.timedelta(days=5)).timestamp() * 1000),
+                        last_peak_check_ms=3_600_000,
+                        last_funding_settled_ms=0,
+                    )
+                },
+            )
+            with open(os.path.join(td, "state.json"), "w", encoding="utf-8") as f:
+                json.dump(st_init.to_dict(), f)
+
+            inst_moon = {"MOONUSDT": InstrumentMeta("MOONUSDT", "MOONUSDT", "Trading", "1", 1.0, 5.0, "0.01")}
+            # Pass 1: price=11.5 <= 12.0 (trail from peak 15.0) -> 50 * 11.5 = $575 -> sliced into 3 orders <= $200!
+            m1 = run_monitor_cycle(
+                state_dir=td,
+                mode=ExecutionMode.LIVE_SMALL,
+                profile=prof,
+                live_bbo={"MOONUSDT": (11.49, 11.51)},
+                instruments=inst_moon,
+                bars_1h_by_symbol={},
+                envelope=env,
+                confirm_live_small=True,
+                now_utc=self.now,
+            )
+            self.assertEqual(len(created_exits), 3)
+            for b in created_exits:
+                self.assertLessEqual(float(b["qty"]) * 11.51, 200.0 + 1e-6)
+            self.assertEqual(m1["exits_count"], 0)  # real fill readback = 0!
+            self.assertEqual(m1["pending_exit_symbols"], ["MOONUSDT"])
+
+            # Pass 2: price bounces back ABOVE trail (12.50 > 12.0), YET latched pending_exit_reason MUST retry!
+            m2 = run_monitor_cycle(
+                state_dir=td,
+                mode=ExecutionMode.LIVE_SMALL,
+                profile=prof,
+                live_bbo={"MOONUSDT": (12.49, 12.51)},
+                instruments=inst_moon,
+                bars_1h_by_symbol={},
+                envelope=env,
+                confirm_live_small=True,
+                now_utc=self.now + datetime.timedelta(minutes=15),
+            )
+            self.assertGreater(m2["exits_count"], 0)
+            self.assertEqual(m2["open_positions_count"], 0)
+
 
 if __name__ == "__main__":
     unittest.main()

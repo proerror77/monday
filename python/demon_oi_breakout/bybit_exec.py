@@ -86,14 +86,17 @@ def append_jsonl(path: str, record: Mapping[str, object]) -> None:
 class TradeReceipt:
     symbol: str
     side: str
-    qty: float
-    fill_price: float
-    notional_usd: float
-    fee_usd: float
+    qty: float  # confirmed filled qty
+    fill_price: float  # confirmed average fill price
+    notional_usd: float  # confirmed filled notional
+    fee_usd: Optional[float]
     realized_pnl_usd: Optional[float]
     reason: str
     order_id: str
     mode: str
+    requested_qty: float = 0.0
+    limit_price: float = 0.0
+    order_status: str = "Filled"
 
 
 class ShadowBroker:
@@ -188,6 +191,9 @@ class ShadowBroker:
             reason="demon_oi_breakout_entry",
             order_id=f"shadow-e3a-open-{ts_tag}-{seq_idx:02d}",
             mode=ExecutionMode.SHADOW.value,
+            requested_qty=intent.qty,
+            limit_price=fill_px,
+            order_status="Filled",
         )
 
     def close_long(
@@ -244,6 +250,9 @@ class ShadowBroker:
             reason=reason,
             order_id=f"shadow-e3a-close-{ts_tag}-{seq_idx:02d}",
             mode=ExecutionMode.SHADOW.value,
+            requested_qty=pos.qty,
+            limit_price=exit_px,
+            order_status="Filled",
         )
 
 
@@ -355,6 +364,66 @@ class BybitV5LiveSmallBroker:
             cursor = next_cursor
         return equity, positions
 
+    def fetch_order_fill_status(
+        self, bybit_symbol: str, order_id: str
+    ) -> Tuple[str, float, float, Optional[float]]:
+        """Read back terminal execution status, cumExecQty, avgPrice, and optional fee from Bybit V5."""
+        q = f"category=linear&symbol={urllib.parse.quote(bybit_symbol, safe='')}&orderId={urllib.parse.quote(order_id, safe='')}"
+        for endpoint in ("/v5/order/realtime", "/v5/order/history"):
+            res = self._signed_request("GET", endpoint, q)
+            lst = res.get("result", {}).get("list") or []
+            if lst:
+                item = lst[0]
+                status = str(item.get("orderStatus") or "Unknown")
+                exec_qty = float(item.get("cumExecQty") or 0.0)
+                avg_px = float(item.get("avgPrice") or 0.0)
+                fee_usd: Optional[float] = None
+                raw_fee = item.get("cumExecFee")
+                if raw_fee is not None and str(raw_fee).strip() != "":
+                    val = float(raw_fee)
+                    if math.isfinite(val):
+                        fee_usd = val
+                return status, exec_qty, avg_px, fee_usd
+        return "Unknown", 0.0, 0.0, None
+
+    def _slice_qty_to_max_order_usd(
+        self,
+        symbol: str,
+        qty: float,
+        price_ref: float,
+        inst: InstrumentMeta,
+        max_order_usd: float,
+    ) -> list[float]:
+        """Slice order quantity into lot-size-valid chunks each <= max_order_usd."""
+        if not (math.isfinite(max_order_usd) and max_order_usd > 0.0 and price_ref > 0.0):
+            raise RiskRejectionError(f"invalid order sizing inputs for {symbol}")
+        step = Decimal(inst.qty_step)
+        total_units = int((Decimal(str(qty)) / step).to_integral_value(rounding=ROUND_DOWN))
+        if total_units <= 0:
+            return []
+        if float(Decimal(total_units) * step) * price_ref <= max_order_usd + 1e-6:
+            return [float(Decimal(total_units) * step)]
+        max_chunk_qty = round_qty_down((max_order_usd * 0.999999) / price_ref, inst.qty_step)
+        max_units = int((Decimal(str(max_chunk_qty)) / step).to_integral_value(rounding=ROUND_DOWN))
+        if max_units <= 0 or max_chunk_qty < inst.min_order_qty:
+            raise RiskRejectionError(
+                f"minimum lot for {symbol} exceeds envelope max_order_usd ${max_order_usd:.2f}"
+            )
+        n_slices = max(2, (total_units + max_units - 1) // max_units)
+        base_u, rem_u = divmod(total_units, n_slices)
+        chunks: list[float] = []
+        for i in range(n_slices):
+            u = base_u + (1 if i < rem_u else 0)
+            if u <= 0:
+                continue
+            cq = float(Decimal(u) * step)
+            if cq < inst.min_order_qty - 1e-12:
+                raise RiskRejectionError(f"sliced qty for {symbol} below min_order_qty {inst.min_order_qty}")
+            if cq * price_ref > max_order_usd + 1e-6:
+                raise RiskRejectionError(f"sliced notional for {symbol} exceeds max_order_usd ${max_order_usd:.2f}")
+            chunks.append(cq)
+        return chunks
+
     def submit_ioc_long_entry(
         self,
         intent: EntryOrderIntent,
@@ -365,32 +434,44 @@ class BybitV5LiveSmallBroker:
         self.risk_guard.validate_activation(
             now_utc, nav_usd, authenticated_account_id=self._verified_account_id
         )
-        _, _, _, max_slip_bps = self.risk_guard.effective_order_limits(nav_usd)
-        cap_px = intent.ask_price * (1.0 + max_slip_bps / 1e4)
+        _, _, max_order_usd, max_slip_bps = self.risk_guard.effective_order_limits(nav_usd)
+        cap_px_raw = intent.ask_price * (1.0 + max_slip_bps / 1e4)
+        cap_px_str = format_decimal_clean(cap_px_raw, inst.tick_size)
+        cap_px = float(cap_px_str)
+        qty_str = format_decimal_clean(intent.qty, inst.qty_step)
+        req_qty = float(qty_str)
+        if req_qty * cap_px > max_order_usd + 1e-6:
+            raise RiskRejectionError(
+                f"entry submitted limit notional ${req_qty * cap_px:.2f} exceeds envelope max_order_usd ${max_order_usd:.2f}"
+            )
         body = {
             "category": "linear",
             "symbol": intent.bybit_symbol,
             "side": "Buy",
             "orderType": "Limit",
-            "qty": format_decimal_clean(intent.qty, inst.qty_step),
-            "price": format_decimal_clean(cap_px, inst.tick_size),
+            "qty": qty_str,
+            "price": cap_px_str,
             "timeInForce": "IOC",
             "reduceOnly": False,
             "stopLoss": format_decimal_clean(intent.sl_price, inst.tick_size),
         }
         res = self._signed_request("POST", "/v5/order/create", json.dumps(body, separators=(",", ":")))
         order_id = str(res["result"]["orderId"])
+        status, exec_qty, avg_px, fee_usd = self.fetch_order_fill_status(intent.bybit_symbol, order_id)
         return TradeReceipt(
             symbol=intent.symbol,
             side="Buy",
-            qty=intent.qty,
-            fill_price=intent.ask_price,
-            notional_usd=intent.qty * intent.ask_price,
-            fee_usd=0.0,
+            qty=exec_qty,
+            fill_price=avg_px if exec_qty > 0.0 else 0.0,
+            notional_usd=(exec_qty * avg_px) if exec_qty > 0.0 else 0.0,
+            fee_usd=fee_usd,
             realized_pnl_usd=None,
             reason="demon_oi_breakout_entry",
             order_id=order_id,
             mode=ExecutionMode.LIVE_SMALL.value,
+            requested_qty=req_qty,
+            limit_price=cap_px,
+            order_status=status,
         )
 
     def submit_reduce_only_exit(
@@ -398,40 +479,69 @@ class BybitV5LiveSmallBroker:
         symbol: str,
         qty: float,
         bid_price: float,
+        ask_price: float,
         inst: InstrumentMeta,
         reason: str,
         now_utc: datetime.datetime,
         nav_usd: float,
-    ) -> TradeReceipt:
+    ) -> list[TradeReceipt]:
         self.risk_guard.validate_activation(
             now_utc,
             nav_usd,
             allow_nav_above_cap_for_reduce_only=True,
             authenticated_account_id=self._verified_account_id,
         )
-        _, _, _, max_slip_bps = self.risk_guard.effective_order_limits(nav_usd)
-        floor_px = bid_price * (1.0 - max_slip_bps / 1e4)
-        body = {
-            "category": "linear",
-            "symbol": symbol,
-            "side": "Sell",
-            "orderType": "Limit",
-            "qty": format_decimal_clean(qty, inst.qty_step),
-            "price": format_decimal_clean(floor_px, inst.tick_size),
-            "timeInForce": "IOC",
-            "reduceOnly": True,
-        }
-        res = self._signed_request("POST", "/v5/order/create", json.dumps(body, separators=(",", ":")))
-        order_id = str(res["result"]["orderId"])
-        return TradeReceipt(
+        _, _, max_order_usd, max_slip_bps = self.risk_guard.effective_order_limits(nav_usd)
+        if not (bid_price > 0.0 and ask_price > bid_price):
+            raise RiskRejectionError(f"invalid exit BBO for {symbol}")
+        mid = 0.5 * (bid_price + ask_price)
+        spread_bps = (ask_price - bid_price) / mid * 1e4
+        if spread_bps > max_slip_bps:
+            raise RiskRejectionError(
+                f"exit spread breach for {symbol}: {spread_bps:.2f}bp > max {max_slip_bps:.2f}bp"
+            )
+        floor_px_raw = bid_price * (1.0 - max_slip_bps / 1e4)
+        floor_px_str = format_decimal_clean(floor_px_raw, inst.tick_size)
+        floor_px = float(floor_px_str)
+        chunks = self._slice_qty_to_max_order_usd(
             symbol=symbol,
-            side="Sell",
             qty=qty,
-            fill_price=bid_price,
-            notional_usd=qty * bid_price,
-            fee_usd=0.0,
-            realized_pnl_usd=None,
-            reason=reason,
-            order_id=order_id,
-            mode=ExecutionMode.LIVE_SMALL.value,
+            price_ref=max(bid_price, ask_price),
+            inst=inst,
+            max_order_usd=max_order_usd,
         )
+        receipts: list[TradeReceipt] = []
+        for chunk_qty in chunks:
+            qty_str = format_decimal_clean(chunk_qty, inst.qty_step)
+            req_q = float(qty_str)
+            body = {
+                "category": "linear",
+                "symbol": symbol,
+                "side": "Sell",
+                "orderType": "Limit",
+                "qty": qty_str,
+                "price": floor_px_str,
+                "timeInForce": "IOC",
+                "reduceOnly": True,
+            }
+            res = self._signed_request("POST", "/v5/order/create", json.dumps(body, separators=(",", ":")))
+            order_id = str(res["result"]["orderId"])
+            status, exec_qty, avg_px, fee_usd = self.fetch_order_fill_status(symbol, order_id)
+            receipts.append(
+                TradeReceipt(
+                    symbol=symbol,
+                    side="Sell",
+                    qty=exec_qty,
+                    fill_price=avg_px if exec_qty > 0.0 else 0.0,
+                    notional_usd=(exec_qty * avg_px) if exec_qty > 0.0 else 0.0,
+                    fee_usd=fee_usd,
+                    realized_pnl_usd=None,
+                    reason=reason,
+                    order_id=order_id,
+                    mode=ExecutionMode.LIVE_SMALL.value,
+                    requested_qty=req_q,
+                    limit_price=floor_px,
+                    order_status=status,
+                )
+            )
+        return receipts

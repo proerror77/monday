@@ -33,8 +33,8 @@ from .market_data import (
     InstrumentMeta,
     ScanMarketSnapshot,
     compute_last_closed_4h_bar_open_ms,
-    fetch_1h_high_low_since,
     fetch_4h_scan_snapshot,
+    fetch_closed_1h_bars_since,
     fetch_funding_between,
     fetch_instruments_and_bbo,
 )
@@ -114,6 +114,67 @@ def _prune_expired_cooldowns(state: RuntimeState, now_ms: int) -> None:
     state.symbol_cooldown_until_ms = {
         s: ts for s, ts in state.symbol_cooldown_until_ms.items() if ts > now_ms
     }
+
+
+def _sync_live_account_and_positions(
+    state: RuntimeState,
+    broker: BybitV5LiveSmallBroker,
+    params: object,
+    now_ms: int,
+    *,
+    reject_unmanaged: bool,
+) -> None:
+    """Reconcile live UTA equity and exchange positions BEFORE any risk or order calculation."""
+    live_eq, live_pos = broker.fetch_equity_and_positions()
+    if not state.live_initialized:
+        state.equity_usd = live_eq
+        state.peak_equity_usd = live_eq
+        state.day_start_equity_usd = live_eq
+        state.live_initialized = True
+    else:
+        state.equity_usd = live_eq
+        if live_eq > state.peak_equity_usd:
+            state.peak_equity_usd = live_eq
+
+    # Check for unmanaged or short exchange positions
+    unmanaged = [s for s, (sq, _, _) in live_pos.items() if (s not in state.positions) or (sq <= 0.0)]
+    if reject_unmanaged and unmanaged:
+        raise RiskRejectionError(
+            f"unmanaged or short open position(s) on LiveSmall account: {sorted(unmanaged)}; "
+            "close or reconcile before opening new entries"
+        )
+
+    # Prune locally tracked positions that already closed on exchange (e.g. exchange SL filled)
+    for sym in list(state.positions.keys()):
+        if sym not in live_pos or live_pos[sym][0] <= 0.0:
+            state.positions.pop(sym, None)
+            state.symbol_cooldown_until_ms[sym] = now_ms + int(getattr(params, "symbol_cooldown_hours", 24)) * ONE_H_MS
+
+    # Update live qty/mark on tracked positions; in monitor mode also track any unexpected open long for risk exits
+    next_full_hour_ms = ((now_ms // ONE_H_MS) + 1) * ONE_H_MS
+    for sym, (sq, avg_px, mark_px) in live_pos.items():
+        if sq <= 0.0:
+            continue
+        if sym in state.positions:
+            pos = state.positions[sym]
+            pos.qty = sq
+            pos.last_mark_price = mark_px
+            if mark_px > pos.peak_price:
+                pos.peak_price = mark_px
+        else:
+            state.positions[sym] = OpenPosition(
+                symbol=sym,
+                bybit_symbol=sym,
+                qty=sq,
+                entry_price=avg_px,
+                peak_price=max(avg_px, mark_px),
+                sl_price=avg_px * (1.0 - float(getattr(params, "hard_sl_pct", 0.10))),
+                last_mark_price=mark_px,
+                opened_at_ms=now_ms,
+                deadline_ms=now_ms + int(getattr(params, "max_hold_hours", 168)) * ONE_H_MS,
+                last_peak_check_ms=next_full_hour_ms,
+                last_funding_settled_ms=now_ms,
+            )
 
 
 def _check_portfolio_halts(state: RuntimeState, guard: RiskGuard) -> bool:
@@ -223,18 +284,31 @@ def run_scan_cycle(
         if mode == ExecutionMode.LIVE_SMALL:
             broker = live_broker if live_broker is not None else BybitV5LiveSmallBroker(guard)
             live_broker = broker
-            verified_acct_id = broker.verify_account_identity(eval_now, state.equity_usd)
-            live_eq, _ = broker.fetch_equity_and_positions()
-            state.equity_usd = live_eq
-            if live_eq > state.peak_equity_usd:
-                state.peak_equity_usd = live_eq
+            # Allow NAV above cap until we read real live account equity (avoids default --nav-usd false reject)
+            verified_acct_id = broker.verify_account_identity(
+                eval_now, state.equity_usd, allow_nav_above_cap_for_reduce_only=True
+            )
+            _sync_live_account_and_positions(
+                state, broker, params, eval_now_ms, reject_unmanaged=True
+            )
+            guard.validate_activation(
+                eval_now, state.equity_usd, authenticated_account_id=verified_acct_id
+            )
         else:
             ShadowBroker().mark_to_market(state, snap.live_bbo)
 
         _check_portfolio_halts(state, guard)
 
-        # Compute tradability at target slot notional BEFORE signal filtering
-        slot_usd = state.equity_usd * params.slot_weight
+        pending_exits = [s for s, p in state.positions.items() if p.pending_exit_reason is not None]
+        if pending_exits:
+            raise RiskRejectionError(
+                f"pending exit(s) {sorted(pending_exits)} must finish via monitor before opening new entries"
+            )
+
+        # Compute tradability at target bounded slot notional BEFORE signal filtering
+        _, _, max_order_usd, max_slip_bps = guard.effective_order_limits(state.equity_usd)
+        slip_guard = 1.0 + max_slip_bps / 1e4
+        eff_slot_usd = min(state.equity_usd * params.slot_weight, max_order_usd)
         tradable: set[str] = set()
         for sym in snap.alt_series_by_symbol:
             inst = snap.instruments.get(sym)
@@ -244,7 +318,8 @@ def run_scan_cycle(
             bid, ask = bbo
             if not (math.isfinite(bid) and math.isfinite(ask) and bid > 0.0 and ask > bid):
                 continue
-            q_down = round_qty_down(slot_usd / ask, inst.qty_step)
+            cap_px = ask * slip_guard
+            q_down = round_qty_down(eff_slot_usd / cap_px, inst.qty_step)
             if q_down >= inst.min_order_qty and (q_down * ask) >= inst.min_notional_usd:
                 tradable.add(sym)
 
@@ -280,10 +355,10 @@ def run_scan_cycle(
                 bid, ask = bbo
                 mid = 0.5 * (bid + ask)
                 spread_bps = (ask - bid) / mid * 1e4
-                _, _, _, max_slip_bps = guard.effective_order_limits(state.equity_usd)
                 if spread_bps > max_slip_bps:
                     continue
-                qty = round_qty_down(slot_usd / ask, inst.qty_step)
+                cap_px = ask * slip_guard
+                qty = round_qty_down(eff_slot_usd / cap_px, inst.qty_step)
                 notional = qty * ask
                 if qty < inst.min_order_qty or notional < inst.min_notional_usd:
                     continue
@@ -304,7 +379,7 @@ def run_scan_cycle(
 
         check_now = now_utc if now_utc is not None else datetime.datetime.now(tz=datetime.timezone.utc)
         data_age_sec = (check_now - snap.fetched_at_utc).total_seconds()
-        fills: List[TradeReceipt] = []
+        submitted_orders: List[TradeReceipt] = []
         if entry_intents:
             guard.validate_entry_orders(
                 state=state,
@@ -321,7 +396,7 @@ def run_scan_cycle(
                     rec = live_broker.submit_ioc_long_entry(
                         ent, snap.instruments[ent.symbol], check_now, state.equity_usd
                     )
-                    fills.append(rec)
+                    submitted_orders.append(rec)
                 # Reconcile actual exchange-filled positions after IOC entry submissions
                 live_eq_post, live_pos_post = live_broker.fetch_equity_and_positions()
                 state.equity_usd = live_eq_post
@@ -352,8 +427,9 @@ def run_scan_cycle(
             else:
                 sb = ShadowBroker()
                 for idx, ent in enumerate(entry_intents):
-                    fills.append(sb.open_long(state, ent, check_now, params, seq_idx=idx))
+                    submitted_orders.append(sb.open_long(state, ent, check_now, params, seq_idx=idx))
 
+        confirmed_fills = [f for f in submitted_orders if f.qty > 0.0]
         state.last_scan_bar_ms = snap.last_closed_4h_bar_ms
         atomic_write_json(state_path, state.to_dict())
 
@@ -382,13 +458,15 @@ def run_scan_cycle(
                 }
                 for c in scan_eval.candidates[:8]
             ],
-            "entries_opened": len(fills),
+            "orders_submitted": len(submitted_orders),
+            "entries_opened": len(confirmed_fills),
             "open_positions_count": len(state.positions),
             "open_symbols": sorted(state.positions.keys()),
             "equity_usd": round(state.equity_usd, 4),
             "day_new_entry_halted": state.day_new_entry_halted,
             "paused": state.paused,
-            "fills": [asdict(f) for f in fills],
+            "submitted_orders": [asdict(f) for f in submitted_orders],
+            "fills": [asdict(f) for f in confirmed_fills],
         }
         append_jsonl(ledger_path, receipt)
         return receipt
@@ -401,13 +479,14 @@ def run_monitor_cycle(
     live_bbo: Optional[Mapping[str, Tuple[float, float]]] = None,
     instruments: Optional[Mapping[str, InstrumentMeta]] = None,
     high_low_by_symbol: Optional[Mapping[str, Tuple[float, float]]] = None,
+    bars_1h_by_symbol: Optional[Mapping[str, list[Tuple[int, float, float]]]] = None,
     funding_by_symbol: Optional[Mapping[str, float]] = None,
     envelope: Optional[LiveSmallEnvelope] = None,
     confirm_live_small: bool = False,
     now_utc: Optional[datetime.datetime] = None,
     live_broker: Optional[BybitV5LiveSmallBroker] = None,
 ) -> dict:
-    """Monitor open Engine 3A positions: settle funding, track peaks, enforce SL/-20% trail/168h TTL."""
+    """Monitor open Engine 3A positions: settle funding, track peaks chronologically, enforce exits."""
     now = now_utc or datetime.datetime.now(tz=datetime.timezone.utc)
     now_ms = int(now.timestamp() * 1000)
     state_path, ledger_path = _state_paths(state_dir)
@@ -430,6 +509,14 @@ def run_monitor_cycle(
         _roll_utc_day_if_needed(state, now)
         _prune_expired_cooldowns(state, now_ms)
 
+        if mode == ExecutionMode.LIVE_SMALL:
+            broker = live_broker if live_broker is not None else BybitV5LiveSmallBroker(guard)
+            live_broker = broker
+            broker.verify_account_identity(now, state.equity_usd, allow_nav_above_cap_for_reduce_only=True)
+            _sync_live_account_and_positions(
+                state, broker, params, now_ms, reject_unmanaged=False
+            )
+
         held_syms = sorted(state.positions.keys())
         online_mode = live_bbo is None
         if live_bbo is not None and instruments is not None:
@@ -440,8 +527,7 @@ def run_monitor_cycle(
             fetched_insts, fetched_bbo = fetch_instruments_and_bbo(held_syms)
 
         eff_funding: Dict[str, float] = {}
-        eff_hl: Dict[str, Tuple[float, float]] = {}
-        eff_hl_latest_ms: Dict[str, int] = {}
+        eff_bars: Dict[str, list[Tuple[int, float, float]]] = {}
         if funding_by_symbol is not None:
             eff_funding = {k: float(v) for k, v in funding_by_symbol.items()}
         elif online_mode and mode == ExecutionMode.SHADOW:
@@ -452,25 +538,21 @@ def run_monitor_cycle(
                     raise RiskRejectionError(f"failed to fetch funding for open position {sym}")
                 eff_funding[sym] = fr
 
-        if high_low_by_symbol is not None:
-            eff_hl = {k: (float(v[0]), float(v[1])) for k, v in high_low_by_symbol.items()}
+        if bars_1h_by_symbol is not None:
+            eff_bars = {k: list(v) for k, v in bars_1h_by_symbol.items()}
+        elif high_low_by_symbol is not None:
+            eff_bars = {
+                k: [(now_ms - ONE_H_MS, float(v[0]), float(v[1]))]
+                for k, v in high_low_by_symbol.items()
+            }
         elif online_mode:
             for sym in held_syms:
                 pos = state.positions[sym]
-                hl = fetch_1h_high_low_since(pos.bybit_symbol, pos.last_peak_check_ms, now_ms)
-                if hl is not None:
-                    eff_hl[sym] = (hl[0], hl[1])
-                    eff_hl_latest_ms[sym] = hl[2]
+                bars = fetch_closed_1h_bars_since(pos.bybit_symbol, pos.last_peak_check_ms, now_ms)
+                if bars:
+                    eff_bars[sym] = bars
 
-        if mode == ExecutionMode.LIVE_SMALL:
-            broker = live_broker if live_broker is not None else BybitV5LiveSmallBroker(guard)
-            live_broker = broker
-            broker.verify_account_identity(now, state.equity_usd, allow_nav_above_cap_for_reduce_only=True)
-            live_eq, _ = broker.fetch_equity_and_positions()
-            state.equity_usd = live_eq
-            if live_eq > state.peak_equity_usd:
-                state.peak_equity_usd = live_eq
-        else:
+        if mode == ExecutionMode.SHADOW:
             ShadowBroker().mark_to_market(
                 state,
                 fetched_bbo,
@@ -480,45 +562,58 @@ def run_monitor_cycle(
 
         emergency_flatten = _check_portfolio_halts(state, guard)
 
-        exits_to_execute: List[Tuple[str, float, float, str]] = []
+        exits_to_execute: List[Tuple[str, float, float, float, str]] = []
+        latched_dirty = False
         for sym in list(state.positions.keys()):
             pos = state.positions[sym]
             bbo = fetched_bbo.get(sym)
             if bbo is None or bbo[0] <= 0.0 or bbo[1] <= bbo[0]:
+                if emergency_flatten or state.paused:
+                    pos.pending_exit_reason = pos.pending_exit_reason or "emergency_dd_pause"
+                    latched_dirty = True
                 continue
             bid, ask = bbo
             mid = 0.5 * (bid + ask)
             if emergency_flatten or state.paused:
-                exits_to_execute.append((sym, bid, bid, "emergency_dd_pause"))
+                reason = pos.pending_exit_reason or "emergency_dd_pause"
+                if pos.pending_exit_reason != reason:
+                    pos.pending_exit_reason = reason
+                    latched_dirty = True
+                exits_to_execute.append((sym, bid, ask, bid, reason))
                 continue
-            hl_pair = eff_hl.get(sym)
-            h_since = hl_pair[0] if hl_pair is not None else None
-            l_since = hl_pair[1] if hl_pair is not None else None
-            new_peak, trig = evaluate_position_exit(pos, h_since, l_since, mid, now_ms, params)
+            sym_bars = eff_bars.get(sym, [])
+            new_peak, trig = evaluate_position_exit(pos, sym_bars, mid, now_ms, params)
             pos.peak_price = new_peak
-            if sym in eff_hl_latest_ms:
-                pos.last_peak_check_ms = eff_hl_latest_ms[sym] + ONE_H_MS
+            if sym_bars:
+                pos.last_peak_check_ms = max(ts for ts, _, _ in sym_bars) + ONE_H_MS
             if trig is not None:
-                exits_to_execute.append((sym, bid, trig.trigger_price, trig.reason))
+                if pos.pending_exit_reason != trig.reason:
+                    pos.pending_exit_reason = trig.reason
+                    latched_dirty = True
+                exits_to_execute.append((sym, bid, ask, trig.trigger_price, trig.reason))
 
-        exit_fills: List[TradeReceipt] = []
+        # Atomically persist latched pending_exit_reason BEFORE submitting any exit order!
+        if latched_dirty:
+            atomic_write_json(state_path, state.to_dict())
+
+        submitted_exits: List[TradeReceipt] = []
         if exits_to_execute:
             if mode == ExecutionMode.LIVE_SMALL:
                 assert live_broker is not None
-                for sym, bid, _trig_px, reason in exits_to_execute:
+                for sym, bid, ask, _trig_px, reason in exits_to_execute:
                     pos = state.positions[sym]
                     inst = fetched_insts.get(sym)
                     if inst is None:
                         continue
-                    exit_fills.append(
+                    submitted_exits.extend(
                         live_broker.submit_reduce_only_exit(
-                            sym, pos.qty, bid, inst, reason, now, state.equity_usd
+                            sym, pos.qty, bid, ask, inst, reason, now, state.equity_usd
                         )
                     )
                 # Reconcile actual live positions before clearing tracked positions
                 live_eq_post, live_pos_post = live_broker.fetch_equity_and_positions()
                 state.equity_usd = live_eq_post
-                for sym, _bid, _trig_px, _reason in exits_to_execute:
+                for sym, _bid, _ask, _trig_px, _reason in exits_to_execute:
                     if sym in live_pos_post and live_pos_post[sym][0] > 0.0:
                         state.positions[sym].qty = live_pos_post[sym][0]
                         state.positions[sym].last_mark_price = live_pos_post[sym][2]
@@ -529,11 +624,12 @@ def run_monitor_cycle(
                         )
             else:
                 sb = ShadowBroker()
-                for idx, (sym, bid, trig_px, reason) in enumerate(exits_to_execute):
-                    exit_fills.append(
+                for idx, (sym, bid, _ask, trig_px, reason) in enumerate(exits_to_execute):
+                    submitted_exits.append(
                         sb.close_long(state, sym, bid, trig_px, reason, now, params, seq_idx=idx)
                     )
 
+        confirmed_exits = [e for e in submitted_exits if e.qty > 0.0]
         atomic_write_json(state_path, state.to_dict())
 
         peak = max(state.peak_equity_usd, state.equity_usd, 1e-9)
@@ -548,8 +644,13 @@ def run_monitor_cycle(
             "dd_pct": round(dd_pct * 100.0, 4),
             "open_positions_count": len(state.positions),
             "open_symbols": sorted(state.positions.keys()),
-            "exits_count": len(exit_fills),
-            "exits": [asdict(f) for f in exit_fills],
+            "pending_exit_symbols": sorted(
+                s for s, p in state.positions.items() if p.pending_exit_reason is not None
+            ),
+            "exit_orders_submitted": len(submitted_exits),
+            "exits_count": len(confirmed_exits),
+            "submitted_exits": [asdict(f) for f in submitted_exits],
+            "exits": [asdict(f) for f in confirmed_exits],
             "paused": state.paused,
             "pause_reason": state.pause_reason,
             "day_new_entry_halted": state.day_new_entry_halted,

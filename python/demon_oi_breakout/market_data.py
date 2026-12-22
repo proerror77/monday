@@ -274,43 +274,31 @@ def fetch_4h_scan_snapshot(
     )
 
 
-def fetch_1h_high_low_since(
+def fetch_closed_1h_bars_since(
     bybit_symbol: str,
     start_ms_inclusive: int,
     end_ms_inclusive: int,
-) -> Optional[Tuple[float, float, int]]:
-    """Fetch max high and min low across CLOSED 1h candles opening >= start_ms_inclusive.
-
-    Returns (max_high, min_low, latest_closed_bar_open_ms) or None if no closed post-entry 1h bar exists.
-    """
+) -> Optional[list[Tuple[int, float, float]]]:
+    """Fetch chronologically ordered CLOSED 1h bars [(open_ms, high, low), ...] with open_ms >= start_ms_inclusive."""
     if end_ms_inclusive < start_ms_inclusive + ONE_H_MS:
-        return None
+        return []
     kl = _http_get_json(
         f"https://api.bybit.com/v5/market/kline?category=linear&symbol={bybit_symbol}&interval=60&start={start_ms_inclusive}&end={end_ms_inclusive}&limit=200"
     )
     if not isinstance(kl, dict) or kl.get("retCode") != 0:
         return None
     lst = kl["result"]["list"]
-    if not lst:
-        return None
-    max_h = 0.0
-    min_l = float("inf")
-    latest_ts = 0
+    bars: list[Tuple[int, float, float]] = []
     for it in lst:
         t = int(it[0])
         if t < start_ms_inclusive or (t + ONE_H_MS) > end_ms_inclusive:
             continue
         h = float(it[2])
         l = float(it[3])
-        if h > max_h:
-            max_h = h
-        if l > 0.0 and l < min_l:
-            min_l = l
-        if t > latest_ts:
-            latest_ts = t
-    if max_h <= 0.0 or not (min_l < float("inf")) or latest_ts <= 0:
-        return None
-    return max_h, min_l, latest_ts
+        if h > 0.0 and l > 0.0:
+            bars.append((t, h, l))
+    bars.sort(key=lambda x: x[0])
+    return bars
 
 
 def fetch_funding_between(
