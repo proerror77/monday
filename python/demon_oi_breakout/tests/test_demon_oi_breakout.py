@@ -580,6 +580,89 @@ class TestDemonOiBreakout(unittest.TestCase):
             self.assertGreater(m2["exits_count"], 0)
             self.assertEqual(m2["open_positions_count"], 0)
 
+    def test_envelope_cli_sign_verify_and_readonly_preflight(self) -> None:
+        from unittest import mock
+        from python.demon_oi_breakout import envelope as env_mod
+
+        secret = hashlib.sha256(b"demon-envelope-cli-fixture-key").hexdigest()
+        with tempfile.TemporaryDirectory() as td:
+            key_path = os.path.join(td, "hmac.key")
+            env_path = os.path.join(td, "env.json")
+            with open(key_path, "w", encoding="utf-8") as f:
+                f.write(secret + "\n")
+            os.chmod(key_path, 0o600)
+
+            rc_sign = env_mod.main(
+                [
+                    "sign",
+                    "--profile",
+                    "demon_oi_breakout_micro_100",
+                    "--account-id",
+                    "uid-e3a-sub",
+                    "--max-nav-usd",
+                    "150",
+                    "--max-order-usd",
+                    "40",
+                    "--ttl-days",
+                    "14",
+                    "--hmac-key-file",
+                    key_path,
+                    "--output",
+                    env_path,
+                ]
+            )
+            self.assertEqual(rc_sign, 0)
+
+            rc_ver = env_mod.main(
+                [
+                    "verify",
+                    "--envelope",
+                    env_path,
+                    "--nav-usd",
+                    "100",
+                    "--expected-account-id",
+                    "uid-e3a-sub",
+                    "--expected-profile",
+                    "demon_oi_breakout_micro_100",
+                    "--hmac-key-file",
+                    key_path,
+                ]
+            )
+            self.assertEqual(rc_ver, 0)
+
+            # Overly open key file permissions (0644) MUST fail closed
+            os.chmod(key_path, 0o644)
+            with self.assertRaises(RiskRejectionError):
+                env_mod.load_hmac_key(key_path)
+            os.chmod(key_path, 0o600)
+
+            # Strictly read-only preflight passes on flat One-Way subaccount, rejects Hedge Mode & wrong UID
+            def fake_preflight(method: str, path: str, body_or_query: str) -> dict:
+                if path == "/v5/user/query-api":
+                    return {"retCode": 0, "result": {"userID": "uid-e3a-sub"}}
+                if path == "/v5/account/wallet-balance":
+                    return {"retCode": 0, "result": {"list": [{"totalEquity": "110.0"}]}}
+                if path == "/v5/position/list":
+                    if "symbol=BTCUSDT" in body_or_query:
+                        return {"retCode": 0, "result": {"list": [{"symbol": "BTCUSDT", "positionIdx": 0, "size": "0"}]}}
+                    return {"retCode": 0, "result": {"list": [], "nextPageCursor": ""}}
+                if path == "/v5/order/realtime":
+                    return {"retCode": 0, "result": {"list": [], "nextPageCursor": ""}}
+                raise AssertionError(f"unexpected {method} {path}")
+
+            env_vars = {"BYBIT_API_KEY": "k", "BYBIT_API_SECRET": "s"}
+            with mock.patch.dict(os.environ, env_vars), mock.patch.object(
+                BybitV5LiveSmallBroker, "_signed_request", side_effect=fake_preflight
+            ):
+                res = env_mod.preflight_live_small_account(
+                    env_path,
+                    expected_profile=StrategyProfile.DEMON_OI_BREAKOUT_MICRO_100,
+                    hmac_key_file=key_path,
+                )
+                self.assertEqual(res["event"], "live_small_preflight_ok")
+                self.assertEqual(res["live_orders_submitted"], 0)
+                self.assertTrue(res["one_way_mode_verified"])
+
 
 if __name__ == "__main__":
     unittest.main()

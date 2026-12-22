@@ -1,0 +1,20 @@
+[Unit]
+Description=Monday Engine 3A Demon-Coin OI Breakout 4h LiveSmall Scan (Gated by Signed Envelope)
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=oneshot
+User=mondaydemon
+Group=mondaydemon
+WorkingDirectory=/opt/monday-demon-oi-breakout
+Environment=PYTHONDONTWRITEBYTECODE=1
+EnvironmentFile=/etc/monday-demon-oi-breakout-live-small/secrets.env
+NoNewPrivileges=true
+PrivateTmp=true
+ProtectSystem=strict
+ProtectHome=true
+LimitCORE=0
+ReadOnlyPaths=/opt/monday-demon-oi-breakout /etc/monday-demon-oi-breakout-live-small/envelope.json
+ReadWritePaths=/var/lib/monday-demon-oi-breakout-live-small
+ExecStart=/usr/bin/python3 -m python.demon_oi_breakout.runner scan --mode live_small --profile demon_oi_breakout_v1 --state-dir /var/lib/monday-demon-oi-breakout-live-small/demon_oi_breakout_v1 --envelope /etc/monday-demon-oi-breakout-live-small/envelope.json --confirm-live-small
