@@ -17,6 +17,7 @@ from python.xs_multi_alpha import market_data as md_mod
 from python.xs_multi_alpha import runner as runner_mod
 from python.xs_multi_alpha.bybit_exec import (
     BybitV5LiveSmallBroker,
+    PostOnlyChasePolicy,
     ShadowBroker,
     build_rebalance_intents,
     compute_post_rebalance_weights,
@@ -3537,6 +3538,371 @@ class TestXsMultiAlpha(unittest.TestCase):
             )
             self.assertTrue(dec_kill.latch_pause)
             self.assertEqual(dec_kill.action, "kill_switch_flatten")
+
+    def test_postonly_chase_requotes_after_immediate_cancel_and_fills(self) -> None:
+        # Exact Dec 17 1000PEPEUSDT scenario: Wave 1 PostOnly is immediately Cancelled,
+        # Wave 2 refreshes BBO and fills cleanly -> rebalance_executed with 0 failed legs!
+        prof = StrategyProfile.MAIN_A_SIGNALNET_3F
+        hmac_key = hashlib.sha256(b"monday-xs-chase-requote-fixture").hexdigest()
+        env = _valid_envelope(prof, self.now, secret=hmac_key, account_id="uid-ch1", max_nav_usd=5000.0, max_order_usd=1000.0)
+        guard = RiskGuard(ExecutionMode.LIVE_SMALL, prof, envelope=env, confirm_live_small=True, hmac_secret=hmac_key)
+        inst = InstrumentMeta("SOLUSDT", "SOLUSDT", "Trading", "0.01", 0.01, 5.0, "0.01")
+        intent = OrderIntent("SOLUSDT", "SOLUSDT", "Buy", 2.0, 200.0, 100.0, 99.98, 100.02, False, "daily_rebalance")
+
+        created: list[dict] = []
+        sleeps: list[float] = []
+
+        def fake_signed(method: str, path: str, body_or_query: str) -> dict:
+            if path == "/v5/user/query-api":
+                return {"retCode": 0, "result": {"userID": "uid-ch1"}}
+            if path == "/v5/order/create":
+                body = json.loads(body_or_query)
+                created.append(body)
+                return {"retCode": 0, "result": {"orderId": f"ord-{len(created)}"}}
+            if path in ("/v5/order/realtime", "/v5/order/history"):
+                if "orderId=ord-1" in body_or_query:
+                    return {"retCode": 0, "result": {"list": [{"orderStatus": "Cancelled", "cumExecQty": "0", "avgPrice": "0", "cumExecFee": "0"}]}}
+                if "orderId=ord-2" in body_or_query:
+                    return {"retCode": 0, "result": {"list": [{"orderStatus": "Filled", "cumExecQty": "2.0", "avgPrice": "100.05", "cumExecFee": "0.04"}]}}
+                return {"retCode": 0, "result": {"list": [], "nextPageCursor": ""}}
+            raise AssertionError(f"unexpected {method} {path}")
+
+        env_vars = {"MONDAY_ENVELOPE_HMAC_KEY": hmac_key, "BYBIT_API_KEY": "k", "BYBIT_API_SECRET": "s"}
+        with tempfile.TemporaryDirectory() as td, mock.patch.dict(os.environ, env_vars), mock.patch.object(
+            BybitV5LiveSmallBroker, "_signed_request", side_effect=fake_signed
+        ):
+            ledger = os.path.join(td, "ledger.jsonl")
+            broker = BybitV5LiveSmallBroker(guard)
+            receipts = broker.submit_orders(
+                [intent],
+                {"SOLUSDT": inst},
+                self.now,
+                4000.0,
+                audit_ledger_path=ledger,
+                chase_policy=PostOnlyChasePolicy(max_post_only_attempts=3, wait_seconds=5.0, fallback_to_ioc=True),
+                bbo_fetcher=lambda syms: {"SOLUSDT": (100.05, 100.07)},
+                sleep_fn=lambda s: sleeps.append(s),
+            )
+            self.assertEqual(len(created), 2)
+            self.assertEqual(created[0]["timeInForce"], "PostOnly")
+            self.assertEqual(created[0]["price"], "99.98")
+            self.assertEqual(created[1]["timeInForce"], "PostOnly")
+            self.assertEqual(created[1]["price"], "100.05")
+            # Immediate cancel had no resting orders -> zero unnecessary wait!
+            self.assertEqual(sleeps, [])
+            self.assertEqual(len(receipts), 1)
+            self.assertEqual(receipts[0].order_status, "Filled")
+            self.assertAlmostEqual(receipts[0].qty, 2.0, places=6)
+            self.assertAlmostEqual(receipts[0].fill_price, 100.05, places=6)
+            self.assertAlmostEqual(float(receipts[0].fee_usd or 0.0), 0.04, places=6)
+
+    def test_postonly_chase_partial_fill_cancel_race_and_ioc_fallback(self) -> None:
+        # Wave 1 partially fills 0.80, cancel race fills another 0.40 (total 1.20),
+        # Wave 2 PostOnly rests unfilled and gets cancelled, final IOC fills remaining 0.80!
+        prof = StrategyProfile.MAIN_A_SIGNALNET_3F
+        hmac_key = hashlib.sha256(b"monday-xs-chase-ioc-fixture").hexdigest()
+        env = _valid_envelope(prof, self.now, secret=hmac_key, account_id="uid-ch2", max_nav_usd=5000.0, max_order_usd=1000.0, max_slippage_bps=25.0)
+        guard = RiskGuard(ExecutionMode.LIVE_SMALL, prof, envelope=env, confirm_live_small=True, hmac_secret=hmac_key)
+        inst = InstrumentMeta("SOLUSDT", "SOLUSDT", "Trading", "0.01", 0.01, 5.0, "0.01")
+        intent = OrderIntent("SOLUSDT", "SOLUSDT", "Buy", 2.0, 200.0, 100.0, 99.98, 100.02, False, "daily_rebalance")
+
+        created: list[dict] = []
+        cancelled: list[str] = []
+        ord1_polls = [0]
+
+        def fake_signed(method: str, path: str, body_or_query: str) -> dict:
+            if path == "/v5/user/query-api":
+                return {"retCode": 0, "result": {"userID": "uid-ch2"}}
+            if path == "/v5/order/create":
+                body = json.loads(body_or_query)
+                created.append(body)
+                return {"retCode": 0, "result": {"orderId": f"ord-{len(created)}"}}
+            if path == "/v5/order/cancel":
+                body = json.loads(body_or_query)
+                cancelled.append(body["orderId"])
+                return {"retCode": 0, "result": {"orderId": body["orderId"]}}
+            if path in ("/v5/order/realtime", "/v5/order/history"):
+                if "orderId=ord-1" in body_or_query:
+                    ord1_polls[0] += 1
+                    if ord1_polls[0] <= 2:
+                        return {"retCode": 0, "result": {"list": [{"orderStatus": "PartiallyFilled", "cumExecQty": "0.80", "avgPrice": "100.00", "cumExecFee": "0.016"}]}}
+                    # Cancel race filled an extra 0.40 -> cumExecQty=1.20 before cancel took effect!
+                    return {"retCode": 0, "result": {"list": [{"orderStatus": "Cancelled", "cumExecQty": "1.20", "avgPrice": "100.00", "cumExecFee": "0.024"}]}}
+                if "orderId=ord-2" in body_or_query:
+                    if "ord-2" in cancelled:
+                        return {"retCode": 0, "result": {"list": [{"orderStatus": "Cancelled", "cumExecQty": "0", "avgPrice": "0", "cumExecFee": "0"}]}}
+                    return {"retCode": 0, "result": {"list": [{"orderStatus": "New", "cumExecQty": "0", "avgPrice": "0", "cumExecFee": "0"}]}}
+                if "orderId=ord-3" in body_or_query:
+                    return {"retCode": 0, "result": {"list": [{"orderStatus": "Filled", "cumExecQty": "0.80", "avgPrice": "100.10", "cumExecFee": "0.044"}]}}
+                return {"retCode": 0, "result": {"list": [], "nextPageCursor": ""}}
+            raise AssertionError(f"unexpected {method} {path}")
+
+        env_vars = {"MONDAY_ENVELOPE_HMAC_KEY": hmac_key, "BYBIT_API_KEY": "k", "BYBIT_API_SECRET": "s"}
+        with tempfile.TemporaryDirectory() as td, mock.patch.dict(os.environ, env_vars), mock.patch.object(
+            BybitV5LiveSmallBroker, "_signed_request", side_effect=fake_signed
+        ):
+            ledger = os.path.join(td, "ledger.jsonl")
+            broker = BybitV5LiveSmallBroker(guard)
+            receipts = broker.submit_orders(
+                [intent],
+                {"SOLUSDT": inst},
+                self.now,
+                4000.0,
+                audit_ledger_path=ledger,
+                chase_policy=PostOnlyChasePolicy(max_post_only_attempts=2, wait_seconds=1.0, fallback_to_ioc=True),
+                bbo_fetcher=lambda syms: {"SOLUSDT": (100.04, 100.06)},
+                sleep_fn=lambda _: None,
+            )
+            self.assertEqual(cancelled, ["ord-1", "ord-2"])
+            self.assertEqual(len(created), 3)
+            # Wave 2 must only order the exact remaining 0.80 (never double-ordering cancel-race fill!)
+            self.assertEqual(created[1]["qty"], "0.80")
+            self.assertEqual(created[1]["timeInForce"], "PostOnly")
+            # Wave 3 IOC fallback must order 0.80 at slippage-capped limit <= 100.05 * 1.0025 = 100.30
+            self.assertEqual(created[2]["qty"], "0.80")
+            self.assertEqual(created[2]["timeInForce"], "IOC")
+            self.assertEqual(created[2]["price"], "100.30")
+            self.assertEqual(len(receipts), 1)
+            r = receipts[0]
+            self.assertEqual(r.order_status, "Filled")
+            self.assertAlmostEqual(r.qty, 2.0, places=6)
+            expected_vwap = (1.20 * 100.00 + 0.80 * 100.10) / 2.0
+            self.assertAlmostEqual(r.fill_price, expected_vwap, places=6)
+            self.assertAlmostEqual(float(r.fee_usd or 0.0), 0.068, places=6)
+
+    def test_postonly_chase_rejects_wide_spread_and_envelope_expiry_fail_closed(self) -> None:
+        prof = StrategyProfile.MAIN_A_SIGNALNET_3F
+        hmac_key = hashlib.sha256(b"monday-xs-chase-guard-fixture").hexdigest()
+        env = _valid_envelope(
+            prof,
+            self.now,
+            secret=hmac_key,
+            account_id="uid-ch3",
+            max_nav_usd=5000.0,
+            max_order_usd=1000.0,
+            max_slippage_bps=20.0,
+            expires_at_utc=(self.now + datetime.timedelta(seconds=30)).isoformat(),
+        )
+        guard = RiskGuard(ExecutionMode.LIVE_SMALL, prof, envelope=env, confirm_live_small=True, hmac_secret=hmac_key)
+        inst = InstrumentMeta("SOLUSDT", "SOLUSDT", "Trading", "0.01", 0.01, 5.0, "0.01")
+        intent = OrderIntent("SOLUSDT", "SOLUSDT", "Buy", 1.0, 100.0, 100.0, 99.98, 100.02, False, "daily_rebalance")
+
+        def fake_signed(method: str, path: str, body_or_query: str) -> dict:
+            if path == "/v5/user/query-api":
+                return {"retCode": 0, "result": {"userID": "uid-ch3"}}
+            if path == "/v5/order/create":
+                return {"retCode": 0, "result": {"orderId": "ord-c1"}}
+            if path in ("/v5/order/realtime", "/v5/order/history"):
+                return {"retCode": 0, "result": {"list": [{"orderStatus": "Cancelled", "cumExecQty": "0", "avgPrice": "0"}]}}
+            raise AssertionError(f"unexpected {method} {path}")
+
+        env_vars = {"MONDAY_ENVELOPE_HMAC_KEY": hmac_key, "BYBIT_API_KEY": "k", "BYBIT_API_SECRET": "s"}
+        with mock.patch.dict(os.environ, env_vars), mock.patch.object(
+            BybitV5LiveSmallBroker, "_signed_request", side_effect=fake_signed
+        ):
+            broker = BybitV5LiveSmallBroker(guard)
+            # 1) Fresh BBO spread widens to 50bp (> 20bp max_slippage_bps) -> fail closed BEFORE wave 2!
+            with self.assertRaises(RiskRejectionError):
+                broker.submit_orders(
+                    [intent],
+                    {"SOLUSDT": inst},
+                    self.now,
+                    4000.0,
+                    chase_policy=PostOnlyChasePolicy(max_post_only_attempts=2, wait_seconds=0.0, fallback_to_ioc=True),
+                    bbo_fetcher=lambda syms: {"SOLUSDT": (99.75, 100.25)},
+                    sleep_fn=lambda _: None,
+                )
+
+            # 2) Envelope expires between wave 1 and wave 2 -> fail closed BEFORE wave 2!
+            ticks = iter([
+                self.now,
+                self.now + datetime.timedelta(seconds=5),
+                self.now + datetime.timedelta(seconds=45),  # expired!
+            ])
+            with self.assertRaises(RiskRejectionError):
+                broker.submit_orders(
+                    [intent],
+                    {"SOLUSDT": inst},
+                    None,
+                    4000.0,
+                    clock=lambda: next(ticks),
+                    chase_policy=PostOnlyChasePolicy(max_post_only_attempts=2, wait_seconds=0.0, fallback_to_ioc=True),
+                    bbo_fetcher=lambda syms: {"SOLUSDT": (99.98, 100.02)},
+                    sleep_fn=lambda _: None,
+                )
+
+    def test_postonly_chase_incomplete_ioc_stays_incomplete_and_preserves_retry(self) -> None:
+        prof = StrategyProfile.MAIN_A_SIGNALNET_3F
+        hmac_key = hashlib.sha256(b"monday-xs-chase-fail-fixture").hexdigest()
+        env = _valid_envelope(prof, self.now, secret=hmac_key, account_id="uid-ch4", max_nav_usd=5000.0, max_order_usd=1000.0)
+        snap = _make_synthetic_snapshot(self.now, n_syms=30)
+
+        def fake_signed(method: str, path: str, body_or_query: str) -> dict:
+            if path == "/v5/user/query-api":
+                return {"retCode": 0, "result": {"userID": "uid-ch4"}}
+            if path in ("/v5/order/realtime", "/v5/order/history"):
+                if "orderId=" in body_or_query:
+                    return {"retCode": 0, "result": {"list": [{"orderStatus": "Cancelled", "cumExecQty": "0", "avgPrice": "0"}]}}
+                return {"retCode": 0, "result": {"list": [], "nextPageCursor": ""}}
+            if path == "/v5/account/wallet-balance":
+                return {"retCode": 0, "result": {"list": [{"totalEquity": "4000.0"}]}}
+            if path == "/v5/position/list":
+                return {"retCode": 0, "result": {"list": [], "nextPageCursor": ""}}
+            if path == "/v5/order/create":
+                return {"retCode": 0, "result": {"orderId": "ord-fail"}}
+            raise AssertionError(f"unexpected {method} {path}")
+
+        env_vars = {"MONDAY_ENVELOPE_HMAC_KEY": hmac_key, "BYBIT_API_KEY": "k", "BYBIT_API_SECRET": "s"}
+        with tempfile.TemporaryDirectory() as td, mock.patch.dict(os.environ, env_vars), mock.patch.object(
+            BybitV5LiveSmallBroker, "_signed_request", side_effect=fake_signed
+        ):
+            rec = run_rebalance_cycle(
+                state_dir=td,
+                mode=ExecutionMode.LIVE_SMALL,
+                profile=prof,
+                initial_nav_usd=4000.0,
+                snapshot=snap,
+                envelope=env,
+                confirm_live_small=True,
+                now_utc=self.now,
+                chase_policy=PostOnlyChasePolicy(max_post_only_attempts=2, wait_seconds=0.0, fallback_to_ioc=True),
+                bbo_fetcher=lambda syms: {s: snap.live_bbo[s] for s in syms},
+                sleep_fn=lambda _: None,
+            )
+            self.assertEqual(rec["event"], "rebalance_incomplete_orders")
+            self.assertGreater(rec["failed_orders_count"], 0)
+            with open(os.path.join(td, "state.json"), "r", encoding="utf-8") as f:
+                st = RuntimeState.from_dict(json.load(f))
+            self.assertIsNone(st.last_rebalance_day_utc)
+
+    def test_postonly_chase_refuses_replacement_on_unconfirmed_cancel_and_preserves_partial_ioc_incomplete(self) -> None:
+        prof = StrategyProfile.MAIN_A_SIGNALNET_3F
+        hmac_key = hashlib.sha256(b"monday-xs-chase-p1-codex-fixture").hexdigest()
+        env = _valid_envelope(prof, self.now, secret=hmac_key, account_id="uid-ch5", max_nav_usd=5000.0, max_order_usd=1000.0)
+        guard = RiskGuard(ExecutionMode.LIVE_SMALL, prof, envelope=env, confirm_live_small=True, hmac_secret=hmac_key)
+        inst = InstrumentMeta("SOLUSDT", "SOLUSDT", "Trading", "0.01", 0.01, 5.0, "0.01")
+        intent = OrderIntent("SOLUSDT", "SOLUSDT", "Buy", 2.0, 200.0, 100.0, 99.98, 100.02, False, "daily_rebalance")
+
+        # 1) P1-1: Cancel readback stays "New" -> MUST NOT submit a replacement order (no double-order!).
+        created_stuck: list[dict] = []
+
+        def fake_stuck(method: str, path: str, body_or_query: str) -> dict:
+            if path == "/v5/user/query-api":
+                return {"retCode": 0, "result": {"userID": "uid-ch5"}}
+            if path == "/v5/order/create":
+                created_stuck.append(json.loads(body_or_query))
+                return {"retCode": 0, "result": {"orderId": f"stuck-{len(created_stuck)}"}}
+            if path == "/v5/order/cancel":
+                return {"retCode": 0, "result": {"orderId": "stuck-1"}}
+            if path in ("/v5/order/realtime", "/v5/order/history"):
+                return {"retCode": 0, "result": {"list": [{"orderStatus": "New", "cumExecQty": "0", "avgPrice": "0"}]}}
+            raise AssertionError(f"unexpected {method} {path}")
+
+        env_vars = {"MONDAY_ENVELOPE_HMAC_KEY": hmac_key, "BYBIT_API_KEY": "k", "BYBIT_API_SECRET": "s"}
+        with mock.patch.dict(os.environ, env_vars), mock.patch.object(
+            BybitV5LiveSmallBroker, "_signed_request", side_effect=fake_stuck
+        ):
+            broker = BybitV5LiveSmallBroker(guard)
+            recs = broker.submit_orders(
+                [intent],
+                {"SOLUSDT": inst},
+                self.now,
+                4000.0,
+                chase_policy=PostOnlyChasePolicy(max_post_only_attempts=2, wait_seconds=0.0, fallback_to_ioc=True),
+                bbo_fetcher=lambda syms: {"SOLUSDT": (99.98, 100.02)},
+                sleep_fn=lambda _: None,
+            )
+            self.assertEqual(len(created_stuck), 1)
+            self.assertEqual(recs[0].order_status, "CancelUnconfirmed")
+
+        # 2) P1-2: Final IOC fills only 1.0 of 2.0 and terminates as "Cancelled" -> MUST remain "Cancelled"
+        # so runner marks rebalance_incomplete_orders instead of advancing last_rebalance_day_utc!
+        created_part: list[dict] = []
+
+        def fake_partial_ioc(method: str, path: str, body_or_query: str) -> dict:
+            if path == "/v5/user/query-api":
+                return {"retCode": 0, "result": {"userID": "uid-ch5"}}
+            if path == "/v5/order/create":
+                created_part.append(json.loads(body_or_query))
+                return {"retCode": 0, "result": {"orderId": f"pioc-{len(created_part)}"}}
+            if path in ("/v5/order/realtime", "/v5/order/history"):
+                if "orderId=pioc-1" in body_or_query:
+                    return {"retCode": 0, "result": {"list": [{"orderStatus": "Cancelled", "cumExecQty": "0", "avgPrice": "0"}]}}
+                if "orderId=pioc-2" in body_or_query:
+                    return {"retCode": 0, "result": {"list": [{"orderStatus": "Cancelled", "cumExecQty": "1.0", "avgPrice": "100.10", "cumExecFee": "0.055"}]}}
+                return {"retCode": 0, "result": {"list": [], "nextPageCursor": ""}}
+            raise AssertionError(f"unexpected {method} {path}")
+
+        with mock.patch.dict(os.environ, env_vars), mock.patch.object(
+            BybitV5LiveSmallBroker, "_signed_request", side_effect=fake_partial_ioc
+        ):
+            broker = BybitV5LiveSmallBroker(guard)
+            recs = broker.submit_orders(
+                [intent],
+                {"SOLUSDT": inst},
+                self.now,
+                4000.0,
+                chase_policy=PostOnlyChasePolicy(max_post_only_attempts=1, wait_seconds=0.0, fallback_to_ioc=True),
+                bbo_fetcher=lambda syms: {"SOLUSDT": (99.98, 100.02)},
+                sleep_fn=lambda _: None,
+            )
+            self.assertEqual(len(created_part), 2)
+            self.assertEqual(created_part[1]["timeInForce"], "IOC")
+            self.assertEqual(recs[0].order_status, "Cancelled")
+            self.assertAlmostEqual(recs[0].qty, 1.0, places=6)
+
+    def test_postonly_chase_aborts_before_next_wave_if_intraday_kill_switch_triggers(self) -> None:
+        # P2-3: If equity drops -10% between waves, chase MUST abort and latch paused BEFORE wave 2!
+        prof = StrategyProfile.MAIN_A_SIGNALNET_3F
+        hmac_key = hashlib.sha256(b"monday-xs-chase-risk-wave-fixture").hexdigest()
+        env = _valid_envelope(prof, self.now, secret=hmac_key, account_id="uid-ch6", max_nav_usd=5000.0, max_order_usd=1000.0)
+        snap = _make_synthetic_snapshot(self.now, n_syms=30)
+        wallet_calls = [0]
+        create_calls = [0]
+
+        def fake_signed(method: str, path: str, body_or_query: str) -> dict:
+            if path == "/v5/user/query-api":
+                return {"retCode": 0, "result": {"userID": "uid-ch6"}}
+            if path == "/v5/account/wallet-balance":
+                wallet_calls[0] += 1
+                # First call (initial sync): $4000; second call (before wave 2): $3500 (-12.5% DD -> kill-switch!)
+                eq = "4000.0" if wallet_calls[0] == 1 else "3500.0"
+                return {"retCode": 0, "result": {"list": [{"totalEquity": eq}]}}
+            if path == "/v5/position/list":
+                return {"retCode": 0, "result": {"list": [], "nextPageCursor": ""}}
+            if path == "/v5/order/create":
+                create_calls[0] += 1
+                return {"retCode": 0, "result": {"orderId": f"w-{create_calls[0]}"}}
+            if path == "/v5/order/cancel-all":
+                return {"retCode": 0, "result": {}}
+            if path in ("/v5/order/realtime", "/v5/order/history"):
+                if "orderId=" in body_or_query:
+                    return {"retCode": 0, "result": {"list": [{"orderStatus": "Cancelled", "cumExecQty": "0", "avgPrice": "0"}]}}
+                return {"retCode": 0, "result": {"list": [], "nextPageCursor": ""}}
+            raise AssertionError(f"unexpected {method} {path}")
+
+        env_vars = {"MONDAY_ENVELOPE_HMAC_KEY": hmac_key, "BYBIT_API_KEY": "k", "BYBIT_API_SECRET": "s"}
+        with tempfile.TemporaryDirectory() as td, mock.patch.dict(os.environ, env_vars), mock.patch.object(
+            BybitV5LiveSmallBroker, "_signed_request", side_effect=fake_signed
+        ):
+            with self.assertRaises(RiskRejectionError) as ctx:
+                run_rebalance_cycle(
+                    state_dir=td,
+                    mode=ExecutionMode.LIVE_SMALL,
+                    profile=prof,
+                    initial_nav_usd=4000.0,
+                    snapshot=snap,
+                    envelope=env,
+                    confirm_live_small=True,
+                    now_utc=self.now,
+                    chase_policy=PostOnlyChasePolicy(max_post_only_attempts=2, wait_seconds=0.0, fallback_to_ioc=True),
+                    bbo_fetcher=lambda syms: {s: snap.live_bbo[s] for s in syms},
+                    sleep_fn=lambda _: None,
+                )
+            self.assertIn("intraday risk triggered", str(ctx.exception))
+            with open(os.path.join(td, "state.json"), "r", encoding="utf-8") as f:
+                st = RuntimeState.from_dict(json.load(f))
+            self.assertTrue(st.paused)
 
 
 if __name__ == "__main__":
