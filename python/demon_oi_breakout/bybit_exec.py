@@ -13,7 +13,7 @@ import tempfile
 import urllib.parse
 import urllib.request
 from dataclasses import dataclass
-from decimal import Decimal, ROUND_DOWN
+from decimal import Decimal, ROUND_DOWN, ROUND_UP
 from typing import Dict, Mapping, Optional, Tuple
 
 from .market_data import InstrumentMeta
@@ -53,6 +53,12 @@ def round_qty_down(qty: float, qty_step: str) -> float:
 def format_decimal_clean(val: float, step_str: str) -> str:
     step = Decimal(step_str).normalize()
     q = Decimal(str(val)).quantize(step, rounding=ROUND_DOWN)
+    return format(q, "f")
+
+
+def format_decimal_up(val: float, step_str: str) -> str:
+    step = Decimal(step_str).normalize()
+    q = Decimal(str(val)).quantize(step, rounding=ROUND_UP)
     return format(q, "f")
 
 
@@ -501,8 +507,13 @@ class BybitV5LiveSmallBroker:
                 f"exit spread breach for {symbol}: {spread_bps:.2f}bp > max {max_slip_bps:.2f}bp"
             )
         floor_px_raw = bid_price * (1.0 - max_slip_bps / 1e4)
-        floor_px_str = format_decimal_clean(floor_px_raw, inst.tick_size)
+        floor_px_str = format_decimal_up(floor_px_raw, inst.tick_size)
         floor_px = float(floor_px_str)
+        actual_slip_bps = (bid_price - floor_px) / bid_price * 1e4
+        if actual_slip_bps > max_slip_bps + 1e-6:
+            raise RiskRejectionError(
+                f"exit rounded limit price {floor_px_str} breaches slippage cap {max_slip_bps:.2f}bp ({actual_slip_bps:.2f}bp)"
+            )
         chunks = self._slice_qty_to_max_order_usd(
             symbol=symbol,
             qty=qty,
