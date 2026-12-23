@@ -702,6 +702,7 @@ fn apply_strategy_bundle(
                         max_symbol_exposure: total_notional,
                         max_order_notional: total_notional,
                         max_portfolio_notional: Some(portfolio_notional),
+                        max_order_quantity: Some(requested_order_quantity),
                     },
                 },
                 vec![strategy_name.clone()],
@@ -950,6 +951,116 @@ fn xs_policy_execution_contract(
 
     venue.simulate_execution = true;
     venue.execution_mode = Some("Paper".to_string());
+
+    let mut data_map = venue
+        .data_config
+        .as_ref()
+        .and_then(serde_yaml::Value::as_mapping)
+        .cloned()
+        .unwrap_or_default();
+    data_map.insert(
+        serde_yaml::Value::String("subscribe_kline_1m".to_string()),
+        serde_yaml::Value::Bool(true),
+    );
+    let existing_warmup = data_map
+        .get(serde_yaml::Value::String(
+            "warmup_kline_1m_bars".to_string(),
+        ))
+        .and_then(serde_yaml::Value::as_u64)
+        .unwrap_or(0);
+    data_map.insert(
+        serde_yaml::Value::String("warmup_kline_1m_bars".to_string()),
+        serde_yaml::Value::Number(existing_warmup.max(4325).into()),
+    );
+    let existing_depth = data_map
+        .get(serde_yaml::Value::String("depth_levels".to_string()))
+        .and_then(serde_yaml::Value::as_u64)
+        .unwrap_or(0);
+    data_map.insert(
+        serde_yaml::Value::String("depth_levels".to_string()),
+        serde_yaml::Value::Number(existing_depth.max(1).into()),
+    );
+    venue.data_config = Some(serde_yaml::Value::Mapping(data_map));
+
+    let mut exec_map = venue
+        .execution_config
+        .as_ref()
+        .and_then(serde_yaml::Value::as_mapping)
+        .cloned()
+        .unwrap_or_default();
+    if let Some(existing_mode) =
+        exec_map.get(serde_yaml::Value::String("simulation_mode".to_string()))
+    {
+        let valid_mode = existing_mode
+            .as_str()
+            .is_some_and(|m| m.trim().eq_ignore_ascii_case("trade_through"));
+        if !valid_mode {
+            return Err(
+                "XS allocator policy Paper/Shadow requires execution_config.simulation_mode 'trade_through'"
+                    .to_string(),
+            );
+        }
+    }
+    if target_venue == hft_core::VenueId::BINANCE_FUTURES {
+        for field in ["market", "market_type"] {
+            if let Some(existing) = exec_map.get(serde_yaml::Value::String(field.to_string())) {
+                let valid = existing.as_str().is_some_and(|value| {
+                    matches!(
+                        value.trim().to_ascii_lowercase().as_str(),
+                        "usdm" | "usd-m" | "usd_m" | "binance_usdm" | "binance-usdm"
+                    )
+                });
+                if !valid {
+                    return Err(format!(
+                        "XS allocator policy Binance USD-M venue execution_config.{field} must select usdm"
+                    ));
+                }
+            }
+        }
+        exec_map.insert(
+            serde_yaml::Value::String("market".to_string()),
+            serde_yaml::Value::String("usdm".to_string()),
+        );
+    }
+    let mut trade_through = match exec_map
+        .get(serde_yaml::Value::String("trade_through".to_string()))
+    {
+        Some(existing) => {
+            serde_yaml::from_value::<runtime::TradeThroughPaperConfig>(existing.clone())
+                .map_err(|error| format!("invalid venue execution_config.trade_through: {error}"))?
+        }
+        None => runtime::TradeThroughPaperConfig::default(),
+    };
+    trade_through.post_only_reject_on_cross = true;
+    trade_through.strict_trade_through = true;
+    trade_through.symbol_qty_steps.clear();
+    for precision in &strategy.symbol_precisions {
+        let step = rust_decimal::Decimal::from_f64(precision.qty_step)
+            .filter(|d| *d > rust_decimal::Decimal::ZERO)
+            .map(|d| d.normalize())
+            .ok_or_else(|| {
+                format!(
+                    "deployment symbol_precisions.qty_step={} for {} must be positive and representable",
+                    precision.qty_step, precision.symbol
+                )
+            })?;
+        trade_through
+            .symbol_qty_steps
+            .insert(hft_core::Symbol::new(&precision.symbol), step);
+    }
+    trade_through
+        .validate()
+        .map_err(|error| format!("invalid TradeThroughPaperConfig: {error}"))?;
+    exec_map.insert(
+        serde_yaml::Value::String("simulation_mode".to_string()),
+        serde_yaml::Value::String("trade_through".to_string()),
+    );
+    exec_map.insert(
+        serde_yaml::Value::String("trade_through".to_string()),
+        serde_yaml::to_value(&trade_through)
+            .map_err(|error| format!("failed to serialize TradeThroughPaperConfig: {error}"))?,
+    );
+    venue.execution_config = Some(serde_yaml::Value::Mapping(exec_map));
 
     let starting_balance = positive_decimal("starting_balance_usd", strategy.starting_balance_usd)?;
     config.risk.starting_balance = Some(starting_balance);

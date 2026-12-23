@@ -46,6 +46,7 @@ fn create_xs_policy_strategy(
         max_symbol_exposure,
         max_order_notional,
         max_portfolio_notional,
+        max_order_quantity,
     } = &config.params
     else {
         return Err(
@@ -77,6 +78,7 @@ fn create_xs_policy_strategy(
             max_symbol_exposure: *max_symbol_exposure,
             max_order_notional: *max_order_notional,
             max_portfolio_notional: portfolio_cap,
+            max_order_quantity: *max_order_quantity,
         },
     )?;
     Ok(vec![Box::new(strategy)])

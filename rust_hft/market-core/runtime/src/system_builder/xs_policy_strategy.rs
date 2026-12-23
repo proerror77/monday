@@ -43,6 +43,7 @@ pub struct XsPolicyStrategyInit {
     pub max_symbol_exposure: Decimal,
     pub max_order_notional: Decimal,
     pub max_portfolio_notional: Option<Decimal>,
+    pub max_order_quantity: Option<Decimal>,
 }
 
 #[derive(Debug, Clone)]
@@ -323,10 +324,11 @@ pub struct XsPolicyShadowStrategy {
     max_symbol_exposure: f64,
     max_order_notional: f64,
     max_portfolio_notional: Option<f64>,
+    max_order_quantity: Option<Decimal>,
     last_rebalance_ts_us: Option<Timestamp>,
     open_orders: HashMap<OrderId, Symbol>,
     canceling_orders: HashSet<OrderId>,
-    deferred_rebalance_symbols: HashSet<Symbol>,
+    rebalance_awaiting_cancels: bool,
     last_reduce_only_intents: HashSet<(Symbol, bool, Decimal)>,
     pending_cancels: Vec<OrderId>,
 }
@@ -379,6 +381,17 @@ impl XsPolicyShadowStrategy {
             }
             None => None,
         };
+        let max_order_quantity = match init.max_order_quantity {
+            Some(qty_cap) => {
+                if qty_cap <= Decimal::ZERO {
+                    return Err(HftError::Config(
+                        "invalid XsPolicy max_order_quantity".to_string(),
+                    ));
+                }
+                Some(qty_cap)
+            }
+            None => None,
+        };
         Ok(Self {
             name: init.name,
             policy: init.policy,
@@ -391,10 +404,11 @@ impl XsPolicyShadowStrategy {
             max_symbol_exposure,
             max_order_notional,
             max_portfolio_notional,
+            max_order_quantity,
             last_rebalance_ts_us: None,
             open_orders: HashMap::new(),
             canceling_orders: HashSet::new(),
-            deferred_rebalance_symbols: HashSet::new(),
+            rebalance_awaiting_cancels: false,
             last_reduce_only_intents: HashSet::new(),
             pending_cancels: Vec::new(),
         })
@@ -540,11 +554,10 @@ impl XsPolicyShadowStrategy {
         latest
     }
 
-    fn compute_orders_for_allowed_symbols(
+    fn compute_full_portfolio_orders(
         &mut self,
         eval_min: Option<u64>,
         account: &AccountView,
-        allowed_symbols: &HashSet<Symbol>,
     ) -> Option<Vec<OrderIntent>> {
         if self.states.iter().any(|st| st.mid.is_none()) {
             return None;
@@ -558,8 +571,10 @@ impl XsPolicyShadowStrategy {
         let equity_usd = self.effective_equity_usd(account);
         let mut current_weights = Vec::with_capacity(self.states.len());
         let mut current_notionals = Vec::with_capacity(self.states.len());
+        let mut per_sym_qty_weight_caps = Vec::with_capacity(self.states.len());
 
         for st in &self.states {
+            let mid_dec = st.mid.filter(|d| *d > Decimal::ZERO)?;
             let mid = st.mid_f64()?;
             let pos_qty = account
                 .positions
@@ -574,6 +589,33 @@ impl XsPolicyShadowStrategy {
             };
             current_weights.push(cur_w);
             current_notionals.push(cur_notional);
+
+            if let (Some(max_qty), true) = (self.max_order_quantity, equity_usd > 0.0) {
+                let buy_ref = if self.cross_spread {
+                    st.ask.unwrap_or(mid_dec)
+                } else {
+                    st.bid.unwrap_or(mid_dec)
+                };
+                let sell_ref = if self.cross_spread {
+                    st.bid.unwrap_or(mid_dec)
+                } else {
+                    st.ask.unwrap_or(mid_dec)
+                };
+                let buy_px =
+                    Self::quantize_price_decimal(buy_ref, st.tick_dec, true, self.cross_spread)
+                        .map(|p| p.0)
+                        .unwrap_or(mid_dec);
+                let sell_px =
+                    Self::quantize_price_decimal(sell_ref, st.tick_dec, false, self.cross_spread)
+                        .map(|p| p.0)
+                        .unwrap_or(mid_dec);
+                let min_exec_px = buy_px.min(sell_px);
+                let max_notional_from_qty = (max_qty * min_exec_px)
+                    .to_f64()
+                    .filter(|v| v.is_finite() && *v >= 0.0)
+                    .unwrap_or(0.0);
+                per_sym_qty_weight_caps.push(max_notional_from_qty / equity_usd);
+            }
         }
 
         let scores = self.policy.predict_blended_scores(&features).ok()?;
@@ -585,6 +627,10 @@ impl XsPolicyShadowStrategy {
                 .map_or(self.policy.optimizer.max_gross_leverage, |cap| {
                     cap / equity_usd
                 }),
+            per_symbol_order_weight_delta_caps: self
+                .max_order_quantity
+                .is_some()
+                .then_some(per_sym_qty_weight_caps.as_slice()),
         });
         let decision = self
             .policy
@@ -594,9 +640,6 @@ impl XsPolicyShadowStrategy {
         self.last_reduce_only_intents.clear();
         let mut intents = Vec::new();
         for (idx, st) in self.states.iter().enumerate() {
-            if !allowed_symbols.contains(&st.symbol) {
-                continue;
-            }
             let Some(mid_dec) = st.mid.filter(|d| *d > Decimal::ZERO) else {
                 continue;
             };
@@ -628,7 +671,10 @@ impl XsPolicyShadowStrategy {
             else {
                 continue;
             };
-            let raw_qty_dec = abs_delta_dec / limit_price.0;
+            let mut raw_qty_dec = abs_delta_dec / limit_price.0;
+            if let Some(max_qty) = self.max_order_quantity {
+                raw_qty_dec = raw_qty_dec.min(max_qty);
+            }
             let dec_qty = Self::quantize_step_floor_decimal(raw_qty_dec, st.step_dec).normalize();
             let qty_f64 = dec_qty.to_f64().unwrap_or(0.0);
             let notional_f64 = (dec_qty * limit_price.0).to_f64().unwrap_or(0.0);
@@ -675,34 +721,25 @@ impl XsPolicyShadowStrategy {
         Some(intents)
     }
 
-    fn flush_deferred_rebalance(
+    fn flush_pending_cancel_rebalance(
         &mut self,
         timestamp: Timestamp,
         account: &AccountView,
         ledger: Option<&dyn LedgerReadView>,
     ) -> Vec<OrderIntent> {
-        if self.deferred_rebalance_symbols.is_empty() {
+        if !self.rebalance_awaiting_cancels {
             return Vec::new();
         }
-        let busy = self.active_busy_symbols(ledger);
-        let ready_deferred: HashSet<Symbol> = self
-            .deferred_rebalance_symbols
-            .iter()
-            .filter(|sym| !busy.contains(*sym))
-            .cloned()
-            .collect();
-        if ready_deferred.is_empty() {
+        if !self.active_busy_symbols(ledger).is_empty() {
+            self.queue_all_open_order_cancels();
             return Vec::new();
         }
         let eval_min = Some(timestamp / MINUTE_US);
-        let Some(intents) =
-            self.compute_orders_for_allowed_symbols(eval_min, account, &ready_deferred)
-        else {
+        let Some(intents) = self.compute_full_portfolio_orders(eval_min, account) else {
             return Vec::new();
         };
-        for sym in &ready_deferred {
-            self.deferred_rebalance_symbols.remove(sym);
-        }
+        self.rebalance_awaiting_cancels = false;
+        self.last_rebalance_ts_us = Some(timestamp);
         intents
     }
 
@@ -717,31 +754,29 @@ impl XsPolicyShadowStrategy {
             .optimizer
             .rebalance_interval_millis
             .saturating_mul(1_000);
+        if self.rebalance_awaiting_cancels {
+            return self.flush_pending_cancel_rebalance(timestamp, account, ledger);
+        }
         if let Some(prev_ts) = self.last_rebalance_ts_us {
             if timestamp.saturating_sub(prev_ts) < interval_us {
-                return self.flush_deferred_rebalance(timestamp, account, ledger);
+                return Vec::new();
             }
         }
 
-        let eval_min = Some(timestamp / MINUTE_US);
-        let busy_symbols = self.active_busy_symbols(ledger);
-        let free_symbols: HashSet<Symbol> = self
-            .states
-            .iter()
-            .map(|st| st.symbol.clone())
-            .filter(|sym| !busy_symbols.contains(sym))
-            .collect();
-
-        let Some(intents) =
-            self.compute_orders_for_allowed_symbols(eval_min, account, &free_symbols)
-        else {
+        // Wait for all resting orders from the previous round to settle cancellation before solving
+        // the next round so the entire portfolio is optimized atomically on true settled positions.
+        if !self.active_busy_symbols(ledger).is_empty() {
             self.queue_all_open_order_cancels();
+            self.rebalance_awaiting_cancels = true;
+            return Vec::new();
+        }
+
+        let eval_min = Some(timestamp / MINUTE_US);
+        let Some(intents) = self.compute_full_portfolio_orders(eval_min, account) else {
             return Vec::new();
         };
 
         self.last_rebalance_ts_us = Some(timestamp);
-        self.queue_all_open_order_cancels();
-        self.deferred_rebalance_symbols = busy_symbols;
         intents
     }
 
@@ -874,13 +909,13 @@ impl Strategy for XsPolicyShadowStrategy {
 
     fn on_market_event(&mut self, event: &MarketEvent, account: &AccountView) -> Vec<OrderIntent> {
         let ev_ts = self.ingest_market_event(event);
-        if self.deferred_rebalance_symbols.is_empty() {
+        if !self.rebalance_awaiting_cancels {
             return Vec::new();
         }
         let Some(ts) = ev_ts.or_else(|| self.latest_known_timestamp()) else {
             return Vec::new();
         };
-        self.flush_deferred_rebalance(ts, account, None)
+        self.flush_pending_cancel_rebalance(ts, account, None)
     }
 
     fn on_market_event_with_context(
@@ -908,7 +943,7 @@ impl Strategy for XsPolicyShadowStrategy {
             }
         }
         let ev_ts = self.ingest_market_event(event);
-        if self.deferred_rebalance_symbols.is_empty() {
+        if !self.rebalance_awaiting_cancels {
             return Vec::new();
         }
         let Some(ts) = ev_ts
@@ -917,7 +952,7 @@ impl Strategy for XsPolicyShadowStrategy {
         else {
             return Vec::new();
         };
-        self.flush_deferred_rebalance(ts, context.account, context.ledger)
+        self.flush_pending_cancel_rebalance(ts, context.account, context.ledger)
     }
 
     fn clock_interval_micros(&self) -> Option<u64> {
@@ -948,13 +983,13 @@ impl Strategy for XsPolicyShadowStrategy {
         account: &AccountView,
     ) -> Vec<OrderIntent> {
         let ev_ts = self.record_execution_event(event);
-        if self.deferred_rebalance_symbols.is_empty() {
+        if !self.rebalance_awaiting_cancels {
             return Vec::new();
         }
         let Some(ts) = ev_ts.or_else(|| self.latest_known_timestamp()) else {
             return Vec::new();
         };
-        self.flush_deferred_rebalance(ts, account, None)
+        self.flush_pending_cancel_rebalance(ts, account, None)
     }
 
     fn observe_execution_state(&mut self, event: &ExecutionEvent, _account: &AccountView) {
@@ -1135,6 +1170,7 @@ mod tests {
             max_symbol_exposure: Decimal::from(100),
             max_order_notional: Decimal::from(100),
             max_portfolio_notional: Some(Decimal::from(200)),
+            max_order_quantity: None,
         })
         .unwrap();
 
@@ -1258,25 +1294,19 @@ mod tests {
         );
 
         // Round 2 (+1h):
-        // - BTCUSDT already holds $108 >= $100 max_symbol_exposure -> MUST NOT buy more BTCUSDT!
-        // - ETHUSDT has resting order ord-eth-resting-1 -> queues cancel and withholds duplicate ETH order!
+        // - ETHUSDT has resting order ord-eth-resting-1 -> queues cancel and withholds the entire
+        //   portfolio rebalance until cancel confirmation so no partial subset drifts non-neutral!
         let intents_r2 = strat.on_clock(r2_ts + 1_000, &acct_after_btc_fill);
         let cancels = strat.drain_cancel_requests();
         assert_eq!(cancels, vec![OrderId("ord-eth-resting-1".to_string())]);
         assert!(
-            intents_r2
-                .iter()
-                .all(|i| !(i.symbol.as_str() == "BTCUSDT" && i.side == Side::Buy)),
-            "cumulative max_symbol_exposure exceeded on round 2: {intents_r2:?}"
-        );
-        assert!(
-            intents_r2.iter().all(|i| i.symbol.as_str() != "ETHUSDT"),
-            "submitted duplicate order while resting order cancellation pending: {intents_r2:?}"
+            intents_r2.is_empty(),
+            "emitted partial subset orders while resting order cancellation pending: {intents_r2:?}"
         );
 
         // 5ms later (within the same 1h rebalance window!), ord-eth-resting-1 confirms OrderCanceled
         // via observe_execution_state (Engine hook) followed by the next market event:
-        // strategy MUST complete the deferred ETHUSDT rebalance immediately instead of skipping an hour.
+        // strategy MUST atomically solve & emit the full post-cancel portfolio rebalance immediately.
         let cancel_ack_ts = r2_ts + 5_000;
         strat.observe_execution_state(
             &ExecutionEvent::OrderCanceled {
@@ -1325,9 +1355,24 @@ mod tests {
         };
         let deferred_intents =
             strat.on_market_event_with_context(&post_cancel_upd, &post_cancel_ctx);
-        assert_eq!(deferred_intents.len(), 1, "{deferred_intents:?}");
-        assert_eq!(deferred_intents[0].symbol.as_str(), "ETHUSDT");
-        assert_eq!(deferred_intents[0].side, Side::Sell);
+        assert!(
+            deferred_intents
+                .iter()
+                .all(|i| !(i.symbol.as_str() == "BTCUSDT" && i.side == Side::Buy)),
+            "cumulative max_symbol_exposure exceeded on post-cancel rebalance: {deferred_intents:?}"
+        );
+        for btc_trim in deferred_intents
+            .iter()
+            .filter(|i| i.symbol.as_str() == "BTCUSDT")
+        {
+            assert!(strat.intent_is_reduce_only(btc_trim));
+        }
+        assert!(
+            deferred_intents
+                .iter()
+                .any(|i| i.symbol.as_str() == "ETHUSDT" && i.side == Side::Sell),
+            "missing post-cancel ETHUSDT Sell order: {deferred_intents:?}"
+        );
         // Subsequent tick in the same round must NOT emit another duplicate order
         let repeat_intents = strat.on_market_event_with_context(&post_cancel_upd, &post_cancel_ctx);
         assert!(repeat_intents.is_empty(), "{repeat_intents:?}");
@@ -1405,6 +1450,7 @@ mod tests {
             max_symbol_exposure: Decimal::from(100),
             max_order_notional: Decimal::from(100),
             max_portfolio_notional: Some(Decimal::from(100)),
+            max_order_quantity: Some(Decimal::from_str("0.60").unwrap()),
         })
         .unwrap();
         let acct = AccountView {

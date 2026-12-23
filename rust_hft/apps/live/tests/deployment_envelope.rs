@@ -1597,10 +1597,33 @@ fn xs_allocator_policy_multi_symbol_bybit_shadow_activates_and_blocks_live_small
         &active_config.strategies[0].params,
         runtime::StrategyParams::XsPolicy {
             max_portfolio_notional: Some(cap),
+            max_order_quantity: Some(qty_cap),
             ..
         } if *cap == active_config.risk.global_notional_limit
+            && *qty_cap > rust_decimal::Decimal::ZERO
     ));
     assert!(active_config.venues[0].simulate_execution);
+    let exec_map = active_config.venues[0]
+        .execution_config
+        .as_ref()
+        .and_then(serde_yaml::Value::as_mapping)
+        .expect("trade_through execution_config mapping");
+    assert_eq!(
+        exec_map
+            .get(serde_yaml::Value::String("simulation_mode".to_string()))
+            .and_then(serde_yaml::Value::as_str),
+        Some("trade_through")
+    );
+    let tt_cfg = serde_yaml::from_value::<runtime::TradeThroughPaperConfig>(
+        exec_map
+            .get(serde_yaml::Value::String("trade_through".to_string()))
+            .expect("trade_through config")
+            .clone(),
+    )
+    .expect("valid TradeThroughPaperConfig");
+    assert!(tt_cfg.post_only_reject_on_cross);
+    assert!(tt_cfg.strict_trade_through);
+    assert_eq!(tt_cfg.symbol_qty_steps.len(), 36);
     assert_eq!(
         active_config.risk.starting_balance,
         Some(rust_decimal::Decimal::from(1000))

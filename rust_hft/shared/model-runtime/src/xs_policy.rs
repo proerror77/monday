@@ -187,10 +187,11 @@ pub enum XsRebalanceAction {
 }
 
 #[derive(Debug, Clone, Copy, PartialEq)]
-pub struct XsRuntimeExposureCaps {
+pub struct XsRuntimeExposureCaps<'a> {
     pub max_symbol_weight_cap: f64,
     pub max_order_weight_delta_cap: f64,
     pub max_gross_leverage_cap: f64,
+    pub per_symbol_order_weight_delta_caps: Option<&'a [f64]>,
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -327,7 +328,7 @@ impl FrozenXsAllocatorPolicyV1 {
         raw_scores: &[f64],
         rv_bps: &[f64],
         current_weights: &[f64],
-        runtime_caps: Option<XsRuntimeExposureCaps>,
+        runtime_caps: Option<XsRuntimeExposureCaps<'_>>,
     ) -> Result<XsAllocationDecision, XsPolicyError> {
         let n = raw_scores.len();
         if n < 2 || rv_bps.len() != n || current_weights.len() != n {
@@ -516,27 +517,33 @@ fn prox_two_point_l1_scalar(v: f64, w0: f64, tau_turn: f64, tau_unc: f64) -> f64
 fn build_per_asset_weight_bounds(
     w0: &[f64],
     max_w: f64,
-    runtime_caps: Option<XsRuntimeExposureCaps>,
+    runtime_caps: Option<XsRuntimeExposureCaps<'_>>,
 ) -> (Vec<f64>, Vec<f64>) {
     let cap_w = max_w.max(0.0);
     let Some(caps) = runtime_caps.filter(|c| c.max_order_weight_delta_cap.is_finite()) else {
         return (vec![-cap_w; w0.len()], vec![cap_w; w0.len()]);
     };
-    let ord_cap = caps.max_order_weight_delta_cap.max(0.0);
+    let base_ord_cap = caps.max_order_weight_delta_cap.max(0.0);
     let mut lb = Vec::with_capacity(w0.len());
     let mut ub = Vec::with_capacity(w0.len());
-    for &w0_i in w0 {
-        let raw_l = (-cap_w).max(w0_i - ord_cap);
-        let raw_u = cap_w.min(w0_i + ord_cap);
+    for (idx, &w0_i) in w0.iter().enumerate() {
+        let sym_qty_cap = caps
+            .per_symbol_order_weight_delta_caps
+            .and_then(|slice| slice.get(idx))
+            .copied()
+            .filter(|v| v.is_finite())
+            .map_or(base_ord_cap, |v| base_ord_cap.min(v.max(0.0)));
+        let raw_l = (-cap_w).max(w0_i - sym_qty_cap);
+        let raw_u = cap_w.min(w0_i + sym_qty_cap);
         if raw_l <= raw_u {
             lb.push(raw_l);
             ub.push(raw_u);
         } else if w0_i > cap_w {
-            lb.push(w0_i - ord_cap);
+            lb.push(w0_i - sym_qty_cap);
             ub.push(w0_i);
         } else {
             lb.push(w0_i);
-            ub.push(w0_i + ord_cap);
+            ub.push(w0_i + sym_qty_cap);
         }
     }
     (lb, ub)
@@ -1008,6 +1015,7 @@ mod tests {
                     max_symbol_weight_cap: 0.20,
                     max_order_weight_delta_cap: 0.20,
                     max_gross_leverage_cap: 1.0,
+                    per_symbol_order_weight_delta_caps: None,
                 }),
             )
             .unwrap();
@@ -1029,6 +1037,7 @@ mod tests {
                     max_symbol_weight_cap: 0.10,
                     max_order_weight_delta_cap: 0.10,
                     max_gross_leverage_cap: 0.10,
+                    per_symbol_order_weight_delta_caps: None,
                 }),
             )
             .unwrap();
@@ -1043,6 +1052,31 @@ mod tests {
         assert!(
             gross_capped.gross_leverage <= 0.10 + 1e-12,
             "{gross_capped:?}"
+        );
+
+        // Per-symbol order quantity cap: BTC ($50k, 0.01 -> $500 => 0.50w) vs ETH ($2k, 0.01 -> $20 => 0.02w)
+        // jointly constrains both legs to [+0.02, -0.02] instead of rejecting only ETH.
+        let qty_caps = [0.50_f64, 0.02_f64];
+        let qty_capped = policy
+            .optimize_target_weights_with_caps(
+                &[45.0, -45.0],
+                &[20.0, 20.0],
+                &[0.0, 0.0],
+                Some(XsRuntimeExposureCaps {
+                    max_symbol_weight_cap: 0.10,
+                    max_order_weight_delta_cap: 0.10,
+                    max_gross_leverage_cap: 1.0,
+                    per_symbol_order_weight_delta_caps: Some(&qty_caps),
+                }),
+            )
+            .unwrap();
+        assert!(
+            (qty_capped.weights[0] - 0.02).abs() < 1e-9,
+            "{qty_capped:?}"
+        );
+        assert!(
+            (qty_capped.weights[1] + 0.02).abs() < 1e-9,
+            "{qty_capped:?}"
         );
     }
 }
