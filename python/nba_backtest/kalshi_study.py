@@ -13,6 +13,7 @@ depth beyond top-of-book and queue fill priority are unavailable.
 from __future__ import annotations
 
 import concurrent.futures
+import dataclasses
 import json
 import math
 import urllib.parse
@@ -340,10 +341,20 @@ def fetch_kalshi_inplay_study_dataset(
 def _calibration_buckets_independent(rows: list[dict[str, Any]]) -> list[dict[str, Any]]:
     """Compute independent per-game calibration buckets across favorite/underdog probabilities.
 
-    For `[0.00-0.20)`, `[0.20-0.40)`, `[0.60-0.80)`, and `[0.80-1.00]` each game contributes at most
-    one outcome to a given bucket (the underdog or the favorite). For `[0.40-0.60)` only the away
-    side is included so every bucket contains strictly independent game outcomes for its z-score.
+    Deduplicates `rows` to one pre-defined observation per game (the earliest chronological
+    checkpoint per `poly_slug`, e.g. Q1 break before Q3 break) so correlated intra-game
+    checkpoints never double-count outcomes or inflate binomial z-scores. For `[0.40-0.60)`
+    only the away side is included so every bucket contains strictly independent game outcomes.
     """
+    dedup_rows: list[dict[str, Any]] = []
+    seen_games: set[str] = set()
+    for r in rows:
+        slug = str(r["poly_slug"])
+        if slug in seen_games:
+            continue
+        seen_games.add(slug)
+        dedup_rows.append(r)
+
     buckets: dict[str, list[tuple[float, float]]] = {
         "0.00-0.20": [],
         "0.20-0.40": [],
@@ -351,7 +362,7 @@ def _calibration_buckets_independent(rows: list[dict[str, Any]]) -> list[dict[st
         "0.60-0.80": [],
         "0.80-1.00": [],
     }
-    for r in rows:
+    for r in dedup_rows:
         p_away = float(r["kalshi_away_mid"])
         y_away = 1.0 if r["winner_team"] == r["away_team"] else 0.0
         p_home = 1.0 - p_away
@@ -395,10 +406,14 @@ def _calibration_buckets_independent(rows: list[dict[str, Any]]) -> list[dict[st
 
 
 def _eval_sigma_brier(
-    rows: list[dict[str, Any]], sigmas: tuple[float, ...]
+    rows: list[dict[str, Any]],
+    sigmas: tuple[float, ...],
+    *,
+    base_spec: InPlayModelSpec | None = None,
 ) -> dict[str, Any]:
     if not rows:
         return {"n": 0, "market_brier": None, "market_log_loss": None, "sigmas": {}}
+    template_spec = base_spec or InPlayModelSpec()
     y_vals = [1.0 if r["winner_team"] == r["away_team"] else 0.0 for r in rows]
     m_vals = [float(r["kalshi_away_mid"]) for r in rows]
     m_brier = sum((p - y) ** 2 for p, y in zip(m_vals, y_vals)) / len(rows)
@@ -414,7 +429,7 @@ def _eval_sigma_brier(
     )
     sigma_out: dict[str, Any] = {}
     for sig in sigmas:
-        sp = InPlayModelSpec(sigma_full_pts=sig)
+        sp = dataclasses.replace(template_spec, sigma_full_pts=sig)
         s_vals = [
             compute_stern_gabel_redner_prob(
                 float(r["pregame_away_prob"]),
@@ -756,13 +771,13 @@ def run_kalshi_inplay_falsification_study(
         "median_halftime_spread_bps": median_ht_spread_bps,
         "halftime_calibration_buckets": _calibration_buckets_independent(ht_rows),
         "quarter_break_calibration_buckets": _calibration_buckets_independent(qb_rows),
-        "sigma_sensitivity_halftime_full": _eval_sigma_brier(ht_rows, sigmas),
+        "sigma_sensitivity_halftime_full": _eval_sigma_brier(ht_rows, sigmas, base_spec=cfg),
         "sigma_sensitivity_halftime_tertiles": {
-            "period_1_early": _eval_sigma_brier(p1_ht, sigmas),
-            "period_2_mid": _eval_sigma_brier(p2_ht, sigmas),
-            "period_3_late_oos": _eval_sigma_brier(p3_ht, sigmas),
+            "period_1_early": _eval_sigma_brier(p1_ht, sigmas, base_spec=cfg),
+            "period_2_mid": _eval_sigma_brier(p2_ht, sigmas, base_spec=cfg),
+            "period_3_late_oos": _eval_sigma_brier(p3_ht, sigmas, base_spec=cfg),
         },
-        "sigma_sensitivity_quarter_break_full": _eval_sigma_brier(qb_rows, sigmas),
+        "sigma_sensitivity_quarter_break_full": _eval_sigma_brier(qb_rows, sigmas, base_spec=cfg),
         "arms_full": arms_full,
         "arms_late_third_oos": arms_late_third_oos,
     }

@@ -7,6 +7,7 @@ import tempfile
 import unittest
 from pathlib import Path
 
+from python.nba_backtest.inplay import InPlayModelSpec
 from python.nba_backtest.kalshi_study import (
     KALSHI_STUDY_FIDELITY,
     _process_single_kalshi_game,
@@ -178,6 +179,66 @@ class TestKalshiInPlayStudy(unittest.TestCase):
             ds.write_text("\n".join(json.dumps(r) for r in bad_pre) + "\n", encoding="utf-8")
             with self.assertRaises(ValueError):
                 run_kalshi_inplay_falsification_study(ds)
+
+    def test_quarter_break_calibration_dedups_by_game_and_preserves_restoring_kappa(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            ds = Path(tmp) / "qb_dedup.jsonl"
+            q1 = {
+                "date_iso": "2026-11-10",
+                "poly_slug": "nba-ind-phi-2026-11-10",
+                "kalshi_event_ticker": "KXNBAGAME-26NOV10INDPHI",
+                "away_team": "IND",
+                "home_team": "PHI",
+                "tipoff_utc_s": 1_794_300_000,
+                "settled_utc_ms": 1_794_310_000_000,
+                "winner_team": "PHI",
+                "pregame_candle_end_ts": 1_794_299_700,
+                "pregame_away_prob": 0.50,
+                "regime": "quarter_break",
+                "period": 1,
+                "secs_remaining": 2160,
+                "away_score": 20,
+                "home_score": 32,
+                "score_diff": -12,
+                "checkpoint_wallclock_s": 1_794_301_800,
+                "next_play_wallclock_s": 1_794_302_100,
+                "kalshi_live_candle_end_ts": 1_794_301_920,
+                "kalshi_away_bid": 0.29,
+                "kalshi_away_ask": 0.31,
+                "kalshi_away_mid": 0.30,
+                "kalshi_spread_bps": 200.0,
+            }
+            q3 = dict(q1)
+            q3["period"] = 3
+            q3["secs_remaining"] = 720
+            q3["checkpoint_wallclock_s"] = 1_794_305_800
+            q3["next_play_wallclock_s"] = 1_794_306_100
+            q3["kalshi_live_candle_end_ts"] = 1_794_305_920
+            ht = dict(q1)
+            ht["regime"] = "halftime"
+            ht["period"] = 2
+            ht["secs_remaining"] = 1440
+            ht["checkpoint_wallclock_s"] = 1_794_303_600
+            ht["next_play_wallclock_s"] = 1_794_304_500
+            ht["kalshi_live_candle_end_ts"] = 1_794_303_720
+            ds.write_text(
+                "\n".join(json.dumps(r) for r in (q1, ht, q3)) + "\n", encoding="utf-8"
+            )
+            rep_k0 = run_kalshi_inplay_falsification_study(
+                ds, spec=InPlayModelSpec(restoring_kappa=0.0)
+            )
+            rep_k8 = run_kalshi_inplay_falsification_study(
+                ds, spec=InPlayModelSpec(restoring_kappa=0.08)
+            )
+            # Same game's Q1 and Q3 breaks must count as n=1 independent game in 0.60-0.80 bucket!
+            b_qb = next(
+                b for b in rep_k0["quarter_break_calibration_buckets"] if b["bucket"] == "0.60-0.80"
+            )
+            self.assertEqual(b_qb["n"], 1)
+            # Caller's restoring_kappa=0.0 must be preserved in sigma sensitivity Brier!
+            brier_k0 = rep_k0["sigma_sensitivity_halftime_full"]["sigmas"]["14.0"]["brier"]
+            brier_k8 = rep_k8["sigma_sensitivity_halftime_full"]["sigmas"]["14.0"]["brier"]
+            self.assertNotAlmostEqual(brier_k0, brier_k8, places=4)
 
 
 if __name__ == "__main__":
