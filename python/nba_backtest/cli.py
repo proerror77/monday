@@ -7,6 +7,10 @@ import json
 import sys
 from pathlib import Path
 
+from .alpha_study import (
+    fetch_outer_loop_alpha_dataset,
+    run_outer_loop_alpha_study,
+)
 from .historical import fetch_historical_nba_dataset, run_historical_trade_only_backtest
 from .inplay import InPlayModelSpec, fetch_historical_inplay_dataset, run_inplay_backtest
 from .kalshi_study import (
@@ -112,6 +116,25 @@ def main(argv: list[str] | None = None) -> int:
     p_bt_ks.add_argument("--dead-ball-buffer-secs", type=int, default=60)
     p_bt_ks.add_argument("--output-json", type=Path)
 
+    p_fetch_alpha = sub.add_parser(
+        "fetch-alpha-study",
+        help="Fetch multi-month finalized NBA games for pre-game shock & halftime non-score outer-loop study.",
+    )
+    p_fetch_alpha.add_argument("--start-date", required=True, help="YYYY-MM-DD inclusive")
+    p_fetch_alpha.add_argument("--end-date", required=True, help="YYYY-MM-DD inclusive")
+    p_fetch_alpha.add_argument("--out", required=True, type=Path)
+    p_fetch_alpha.add_argument("--min-shock-bps", type=float, default=400.0)
+    p_fetch_alpha.add_argument("--dead-ball-buffer-secs", type=int, default=60)
+
+    p_bt_alpha = sub.add_parser(
+        "backtest-alpha-study",
+        help="Run strict-PIT chronological OOS evaluation of pre-game shocks & halftime non-score features.",
+    )
+    p_bt_alpha.add_argument("--dataset", required=True, type=Path)
+    p_bt_alpha.add_argument("--l2-lambda", type=float, default=10.0)
+    p_bt_alpha.add_argument("--min-model-edge-bps", type=float, default=150.0)
+    p_bt_alpha.add_argument("--output-json", type=Path)
+
     args = parser.parse_args(argv)
     spec = NbaBacktestSpec()
     spec.validate()
@@ -198,6 +221,28 @@ def main(argv: list[str] | None = None) -> int:
         report = run_kalshi_inplay_falsification_study(
             args.dataset,
             spec=inplay_spec,
+        )
+        if args.output_json is not None:
+            write_json_canonical(args.output_json, report)
+        print(json.dumps(report, indent=2, sort_keys=True))
+        return 0
+
+    if args.command == "fetch-alpha-study":
+        manifest = fetch_outer_loop_alpha_dataset(
+            args.start_date,
+            args.end_date,
+            args.out,
+            dead_ball_buffer_secs=args.dead_ball_buffer_secs,
+            min_shock_bps=args.min_shock_bps,
+        )
+        print(json.dumps(manifest, indent=2, sort_keys=True))
+        return 0
+
+    if args.command == "backtest-alpha-study":
+        report = run_outer_loop_alpha_study(
+            args.dataset,
+            l2_lambda=args.l2_lambda,
+            min_model_edge_bps=args.min_model_edge_bps,
         )
         if args.output_json is not None:
             write_json_canonical(args.output_json, report)
