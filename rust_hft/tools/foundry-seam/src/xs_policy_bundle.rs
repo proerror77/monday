@@ -162,6 +162,69 @@ fn sha256_hex_bytes(bytes: &[u8]) -> String {
     hex::encode(hasher.finalize())
 }
 
+fn write_python_json_f64(v: f64, out: &mut Vec<u8>) -> Result<(), SeamError> {
+    if !v.is_finite() {
+        return Err(SeamError::Validation(
+            "non-finite float is forbidden in canonical JSON".to_string(),
+        ));
+    }
+    if v.is_sign_negative() {
+        out.push(b'-');
+    }
+    let av = v.abs();
+    if av == 0.0 {
+        out.extend_from_slice(b"0.0");
+        return Ok(());
+    }
+    let sci = format!("{av:e}");
+    let (mant, exp_str) = sci.split_once('e').ok_or_else(|| {
+        SeamError::Validation(format!("unexpected float scientific format '{sci}'"))
+    })?;
+    let exp: i32 = exp_str
+        .parse()
+        .map_err(|_| SeamError::Validation(format!("invalid float exponent '{exp_str}'")))?;
+    let mut digits = String::with_capacity(mant.len());
+    for ch in mant.chars() {
+        if ch != '.' {
+            digits.push(ch);
+        }
+    }
+    while digits.len() > 1 && digits.ends_with('0') {
+        digits.pop();
+    }
+    if !(-4..16).contains(&exp) {
+        out.push(digits.as_bytes()[0]);
+        if digits.len() > 1 {
+            out.push(b'.');
+            out.extend_from_slice(&digits.as_bytes()[1..]);
+        }
+        out.push(b'e');
+        out.push(if exp >= 0 { b'+' } else { b'-' });
+        out.extend_from_slice(format!("{:02}", exp.unsigned_abs()).as_bytes());
+        return Ok(());
+    }
+    let pos = exp + 1;
+    if pos <= 0 {
+        out.extend_from_slice(b"0.");
+        for _ in 0..(-pos) {
+            out.push(b'0');
+        }
+        out.extend_from_slice(digits.as_bytes());
+    } else if (pos as usize) >= digits.len() {
+        out.extend_from_slice(digits.as_bytes());
+        for _ in 0..((pos as usize) - digits.len()) {
+            out.push(b'0');
+        }
+        out.extend_from_slice(b".0");
+    } else {
+        let split = pos as usize;
+        out.extend_from_slice(&digits.as_bytes()[..split]);
+        out.push(b'.');
+        out.extend_from_slice(&digits.as_bytes()[split..]);
+    }
+    Ok(())
+}
+
 fn write_canonical_sorted_json(
     val: &serde_json::Value,
     include_nulls: bool,
@@ -195,6 +258,17 @@ fn write_canonical_sorted_json(
                 write_canonical_sorted_json(item, include_nulls, out)?;
             }
             out.push(b']');
+        }
+        serde_json::Value::Number(num) => {
+            if let Some(i) = num.as_i64() {
+                out.extend_from_slice(i.to_string().as_bytes());
+            } else if let Some(u) = num.as_u64() {
+                out.extend_from_slice(u.to_string().as_bytes());
+            } else if let Some(f) = num.as_f64() {
+                write_python_json_f64(f, out)?;
+            } else {
+                serde_json::to_writer(out, num)?;
+            }
         }
         other => {
             serde_json::to_writer(out, other)?;

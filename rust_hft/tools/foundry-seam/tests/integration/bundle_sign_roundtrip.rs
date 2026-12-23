@@ -1328,4 +1328,63 @@ fn xs_policy_bundle_sign_cli_roundtrip_and_fail_closed_envelope_binding() {
         .output()
         .expect("run tampered PolicyBundleV1 cli");
     assert!(!tampered_pb_cli.status.success());
+
+    // Pinned CPython golden vectors containing `1e-05`, `1e-06`, `-2.5e-06`, `2.5e-05`, and `0.0001`
+    // (produced directly by `build_frozen_xs_allocator_policy_v1` and `build_policy_bundle_v1` in
+    // `monday-foundry-solution/research-pipeline/lib/weak_signal_optimizer.py`) MUST match byte-for-byte
+    // and materialize end-to-end even after `serde_json` re-formatting!
+    const PINNED_PY_POL_SHA: &str =
+        "0a7f55afd9a5402b474356eef080585f7d687c5dcbb4136a7dfcab8675172edf";
+    const PINNED_PY_PB_SHA: &str =
+        "91adcfc190cf9ecd4fcd97d4ed928e5965f8256389bcc98155510a92661f7f0e";
+    let py_pol_raw = r#"{"calibrator": {"effective_slope_step_bps": 1e-05, "funding_already_deducted_in_target": true, "max_abs_mu_bps": 150.0, "residual_mad_bps": 15.0}, "feature_names": ["cs_r28_oi_ret_24h", "cs_xvenue_funding_spread_bps"], "horizon_blend_weights": [0.25, 0.5, 0.25], "horizons_hours": [4, 12, 24], "linear_weights": [[1e-05, -2.5e-06, 0.8], [-0.2, 0.0001, -0.5]], "optimizer": {"btc_beta_risk_multiplier": 3.0, "impact_bps_at_unit_turnover": 6.0, "max_gross_leverage": 1.0, "max_symbol_weight": 0.5, "no_trade_deadband": 1e-05, "one_way_cost_bps": 3.0, "rebalance_interval_millis": 14400000, "risk_aversion": 1e-06, "spread_cost_multiplier": 0.5, "turnover_amortization": 0.5, "uncertainty_aversion": 2.5e-05}, "policy_id": "r28-py-golden-sci-float", "policy_sha256": "0a7f55afd9a5402b474356eef080585f7d687c5dcbb4136a7dfcab8675172edf", "schema_version": "monday.xs_allocator_policy.v1"}"#;
+    let py_pb_raw = r#"{"best_evaluated_arm": "arm_sci", "calibrator": {"effective_slope_step_bps": 1e-05, "funding_already_deducted_in_target": true, "max_abs_mu_bps": 150.0, "residual_mad_bps": 15.0}, "cost_model": {"fee_rt_bps": 6.0, "funding_deducted_in_return_target": true, "market": "linear", "one_way_cost_bps": 3.0, "primary_gate_tier": "vip0_maker_slip_6bp", "venue": "bybit"}, "data_window": ["2026-06-01T00:00:00Z", "2026-12-01T00:00:00Z"], "dataset_snapshot_digest": "5555555555555555555555555555555555555555555555555555555555555555", "feature_spec": {"eps": 1e-06, "n_features": 2}, "independent_evaluation_summary": {"arm_sci": {"blind_oos_net_metrics_6bp": {"max_fold_dd_pct": 2.5e-06, "mean_fold_sharpe": 2.1, "ret_91d_pct": 7.2}, "model_family": "ridge_sci", "val_net_metrics_6bp": {"max_dd_pct": 1e-05, "ret_pct": 4.5, "sharpe": 9.5}}}, "model_family": "ridge_sci", "multiple_testing": {"deflated_sharpe_ratio": 0.968844, "effective_trial_count": 3, "expected_max_null_ann_sharpe": 2.9767, "gate_passed": true, "min_dsr_gate": 0.65, "n_obs": 720, "observed_ann_sharpe": 9.5, "required_ann_sharpe_hurdle": 4.3217}, "optimizer_policy": {"max_gross_leverage": 1.0, "max_weight": 0.5}, "policy_bundle_sha256": "91adcfc190cf9ecd4fcd97d4ed928e5965f8256389bcc98155510a92661f7f0e", "promotable": true, "promotion_status": "PROMOTED_TO_SHADOW_CANDIDATE", "rejection_reasons": [], "risk_constraints": {"dollar_neutral": true, "max_gross_leverage": 1.0, "max_symbol_weight": 0.5, "max_val_dd_pct_gate": 15.0}, "schema_version": "monday.policy_bundle.v1", "sealed_holdout_from": "2026-12-08T00:00:00Z", "selection_basis": "purged_validation_vip0_maker_slip_6bp", "study_id": "foundry-r28-py-golden-v1", "symbols": ["BTCUSDT", "ETHUSDT"], "winning_allocator_policy_sha256": "0a7f55afd9a5402b474356eef080585f7d687c5dcbb4136a7dfcab8675172edf", "winning_arm": "arm_sci", "winning_artifact_files": {"frozen_xs_allocator_policy_v1.json": {"bytes": 512, "sha256": "0a7f55afd9a5402b474356eef080585f7d687c5dcbb4136a7dfcab8675172edf"}}}"#;
+    assert_eq!(
+        hft_foundry_seam::xs_policy_bundle::compute_canonical_xs_allocator_policy_sha256(
+            py_pol_raw.as_bytes()
+        )
+        .unwrap(),
+        PINNED_PY_POL_SHA
+    );
+    assert_eq!(
+        hft_foundry_seam::xs_policy_bundle::compute_canonical_policy_bundle_sha256(
+            py_pb_raw.as_bytes()
+        )
+        .unwrap(),
+        PINNED_PY_PB_SHA
+    );
+    // Re-serialize via `serde_json::to_vec_pretty` (which formats `1e-05` as `0.00001`) and confirm CLI still matches CPython's digest!
+    let py_pol_reformatted = root.join("py-golden-pol.json");
+    let py_pb_reformatted = root.join("py-golden-pb.json");
+    let pol_v: serde_json::Value = serde_json::from_str(py_pol_raw).unwrap();
+    let pb_v: serde_json::Value = serde_json::from_str(py_pb_raw).unwrap();
+    fs::write(&py_pol_reformatted, serde_json::to_vec_pretty(&pol_v).unwrap()).unwrap();
+    fs::write(&py_pb_reformatted, serde_json::to_vec_pretty(&pb_v).unwrap()).unwrap();
+    let py_golden_cli = std::process::Command::new(env!("CARGO_BIN_EXE_monday-bundle-sign"))
+        .args([
+            "compile-v3-xs-policy-bundle",
+            "--mandate-bundle",
+            v3_mandate_path.to_str().unwrap(),
+            "--policy-bundle",
+            py_pb_reformatted.to_str().unwrap(),
+            "--allocator-policy",
+            py_pol_reformatted.to_str().unwrap(),
+            "--signing-key",
+            priv_key_path.to_str().unwrap(),
+            "--key-id",
+            "xs-key-1",
+            "--bundle-out",
+            root.join("py-golden-bundle.json").to_str().unwrap(),
+            "--envelope-out",
+            root.join("py-golden-env.json").to_str().unwrap(),
+            "--now",
+            "2026-12-23T06:00:00Z",
+        ])
+        .output()
+        .expect("run CPython golden sci-float cli");
+    assert!(
+        py_golden_cli.status.success(),
+        "CPython scientific-float golden vector failed: {}",
+        String::from_utf8_lossy(&py_golden_cli.stderr)
+    );
 }
