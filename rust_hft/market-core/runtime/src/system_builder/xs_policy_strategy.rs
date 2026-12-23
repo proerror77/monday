@@ -224,8 +224,12 @@ struct SymbolMarketState {
     has_explicit_funding_interval: bool,
     last_mark_px: Option<f64>,
     last_index_px: Option<f64>,
+    last_prem_ts_us: Option<Timestamp>,
+    premium_contiguous_since_hour: Option<u64>,
     last_funding_bps: Option<f64>,
+    last_funding_ts_us: Option<Timestamp>,
     last_next_funding_time_ms: Option<u64>,
+    funding_contiguous_since_hour: Option<u64>,
     hourly_factor_history: VecDeque<(u64, [f64; XS_FACTOR_SIGNAL_COUNT])>,
     peer_venue: PeerVenueReferenceState,
 }
@@ -298,8 +302,12 @@ impl SymbolMarketState {
             has_explicit_funding_interval: false,
             last_mark_px: None,
             last_index_px: None,
+            last_prem_ts_us: None,
+            premium_contiguous_since_hour: None,
             last_funding_bps: None,
+            last_funding_ts_us: None,
             last_next_funding_time_ms: None,
+            funding_contiguous_since_hour: None,
             hourly_factor_history: VecDeque::with_capacity(172),
             peer_venue: PeerVenueReferenceState::default(),
         })
@@ -638,6 +646,15 @@ impl SymbolMarketState {
         if meta.mark_price.is_some() || meta.index_price.is_some() {
             if let (Some(mk), Some(ix)) = (self.last_mark_px, self.last_index_px) {
                 if ix > 0.0 {
+                    let prem_blackout = self.last_prem_ts_us.is_some_and(|prev_ts| {
+                        ts_us > prev_ts && ts_us.saturating_sub(prev_ts) > 75 * MINUTE_US
+                    });
+                    if prem_blackout || self.premium_contiguous_since_hour.is_none() {
+                        self.premium_contiguous_since_hour = Some(hour_bucket);
+                    }
+                    if self.last_prem_ts_us.is_none_or(|prev_ts| ts_us >= prev_ts) {
+                        self.last_prem_ts_us = Some(ts_us);
+                    }
                     let prem = (1e4 * (mk - ix) / ix).clamp(-150.0, 150.0);
                     upsert_hourly_scalar(&mut self.hourly_prem_bps, hour_bucket, prem);
                 }
@@ -655,21 +672,56 @@ impl SymbolMarketState {
             .funding_rate
             .filter(|v| v.is_finite())
             .map(|fr| (fr * 1e4).clamp(-50.0, 50.0));
+        let obs_blackout = self.last_funding_ts_us.is_some_and(|prev_ts| {
+            ts_us > prev_ts && ts_us.saturating_sub(prev_ts) > 75 * MINUTE_US
+        });
+        let has_any_rate = self.last_funding_bps.is_some() || new_fl_bps.is_some();
+        let ts_ms = ts_us / 1_000;
         let mut settled_bps = 0.0_f64;
         if let Some(nft) = meta.next_funding_time_ms.filter(|&v| v > 0) {
             if let Some(prev_nft) = self.last_next_funding_time_ms {
                 if nft > prev_nft {
                     let dt_h = ((nft - prev_nft) as f64) / 3_600_000.0;
-                    if !self.has_explicit_funding_interval && (1.0..=24.0).contains(&dt_h) {
-                        self.funding_interval_hours = dt_h;
-                        self.has_explicit_funding_interval = true;
+                    let single_contiguous_settlement = if self.has_explicit_funding_interval {
+                        !obs_blackout && (dt_h - self.funding_interval_hours).abs() <= 0.25
+                    } else {
+                        !obs_blackout && (1.0..=24.0).contains(&dt_h)
+                    };
+                    if single_contiguous_settlement {
+                        if !self.has_explicit_funding_interval {
+                            self.funding_interval_hours = dt_h;
+                            self.has_explicit_funding_interval = true;
+                        }
+                        settled_bps = self.last_funding_bps.or(new_fl_bps).unwrap_or(0.0);
+                        if self.funding_contiguous_since_hour.is_none() && has_any_rate {
+                            self.funding_contiguous_since_hour = Some(hour_bucket);
+                        }
+                    } else {
+                        // Missed one or more intermediate settlements or reconnected across a gap:
+                        // never fabricate missing settlements; restart the contiguous cumulative window here.
+                        self.funding_contiguous_since_hour = has_any_rate.then_some(hour_bucket);
                     }
-                    settled_bps = self.last_funding_bps.or(new_fl_bps).unwrap_or(0.0);
                     self.last_next_funding_time_ms = Some(nft);
+                } else if ts_ms > prev_nft.saturating_add(15 * 60_000) {
+                    self.funding_contiguous_since_hour = None;
+                } else if obs_blackout {
+                    self.funding_contiguous_since_hour = has_any_rate.then_some(hour_bucket);
+                } else if self.funding_contiguous_since_hour.is_none() && has_any_rate {
+                    self.funding_contiguous_since_hour = Some(hour_bucket);
                 }
             } else {
                 self.last_next_funding_time_ms = Some(nft);
+                if has_any_rate && ts_ms <= nft.saturating_add(15 * 60_000) {
+                    self.funding_contiguous_since_hour = Some(hour_bucket);
+                }
             }
+        } else if new_fl_bps.is_some() {
+            self.funding_contiguous_since_hour = None;
+        }
+        if (new_fl_bps.is_some() || meta.next_funding_time_ms.is_some())
+            && self.last_funding_ts_us.is_none_or(|prev_ts| ts_us >= prev_ts)
+        {
+            self.last_funding_ts_us = Some(ts_us);
         }
         if let Some(fl_bps) = new_fl_bps {
             self.last_funding_bps = Some(fl_bps);
@@ -1091,26 +1143,34 @@ impl SymbolMarketState {
     }
 
     fn has_fresh_funding_lookback(&self, cur_hour: u64, hours_back: u64) -> bool {
+        let max_tail_age_hours = if hours_back == 0 { 12 } else { 1 };
         let fresh_now = self
             .hourly_funding
             .back()
-            .is_some_and(|&(h, _, _)| cur_hour >= h && cur_hour.saturating_sub(h) <= 12);
+            .is_some_and(|&(h, _, _)| cur_hour >= h && cur_hour.saturating_sub(h) <= max_tail_age_hours);
         let has_window = hours_back == 0
-            || cur_hour
+            || (cur_hour
                 .checked_sub(hours_back)
-                .is_some_and(|th| self.hourly_funding.front().is_some_and(|&(h0, _, _)| h0 <= th));
+                .is_some_and(|th| self.hourly_funding.front().is_some_and(|&(h0, _, _)| h0 <= th))
+                && self
+                    .funding_contiguous_since_hour
+                    .is_some_and(|start_h| cur_hour >= start_h && cur_hour.saturating_sub(start_h) >= hours_back));
         fresh_now && has_window
     }
 
     fn has_fresh_premium_lookback(&self, cur_hour: u64, hours_back: u64) -> bool {
+        let max_tail_age_hours = if hours_back == 0 { 12 } else { 1 };
         let fresh_now = self
             .hourly_prem_bps
             .back()
-            .is_some_and(|&(h, _)| cur_hour >= h && cur_hour.saturating_sub(h) <= 12);
+            .is_some_and(|&(h, _)| cur_hour >= h && cur_hour.saturating_sub(h) <= max_tail_age_hours);
         let has_window = hours_back == 0
-            || cur_hour
+            || (cur_hour
                 .checked_sub(hours_back)
-                .is_some_and(|th| self.hourly_prem_bps.front().is_some_and(|&(h0, _)| h0 <= th));
+                .is_some_and(|th| self.hourly_prem_bps.front().is_some_and(|&(h0, _)| h0 <= th))
+                && self
+                    .premium_contiguous_since_hour
+                    .is_some_and(|start_h| cur_hour >= start_h && cur_hour.saturating_sub(start_h) >= hours_back));
         fresh_now && has_window
     }
 }
@@ -3949,5 +4009,79 @@ mod tests {
                 .is_none(),
             "single post-warmup funding tick must fail closed when policy requires 24h cumulative funding"
         );
+
+        // Once 72h of contiguous 8h settlements exist, a 16h ticker blackout that skips 2 settlements
+        // MUST block `r28_fund_cum_24h` until a fresh 24h contiguous window ages out the gap!
+        let mut pol_gap24 = test_policy();
+        pol_gap24.feature_names = vec!["raw_r28_fund_cum_24h".to_string()];
+        pol_gap24.linear_weights = vec![vec![1.0, 1.0]];
+        let mut strat_gap24 = XsPolicyShadowStrategy::new(XsPolicyStrategyInit {
+            name: "xs_cum24_gap".to_string(),
+            policy: pol_gap24,
+            precisions: test_precisions(),
+            initial_equity_usd: 1_000.0,
+            target_venue: VenueId::BYBIT_LINEAR,
+            cross_spread: false,
+            max_symbol_exposure: Decimal::from(300),
+            max_order_notional: Decimal::from(300),
+            max_portfolio_notional: Some(Decimal::from(1_000)),
+            max_order_quantity: None,
+            max_position_quantity: None,
+        })
+        .unwrap();
+        for m in 0..=(113 * 60_u64) {
+            let ts = base_ts + m * MINUTE_US;
+            feed_minute_bar(&mut strat_gap24, &acct, ts, 50_000.0, 2_500.0);
+            if m % 60 == 0 {
+                let hr = m / 60;
+                // Simulate a 16h funding ticker blackout across hr = 73..=88 (missing hr=80 and hr=88 settlements!)
+                if !(73..=88).contains(&hr) {
+                    let nft = 1_780_028_800_000 + (hr / 8) * 28_800_000;
+                    for (sym, px) in [("BTCUSDT", 50_000.0), ("ETHUSDT", 2_500.0)] {
+                        strat_gap24.on_market_event(
+                            &MarketEvent::TickerMeta(ports::TickerMetaEvent {
+                                symbol: Symbol::new(sym),
+                                timestamp: ts,
+                                open_interest_usd: Some(1.0e8),
+                                mark_price: Some(Price(Decimal::from_f64(px).unwrap())),
+                                index_price: Some(Price(Decimal::from_f64(px).unwrap())),
+                                funding_rate: Some(1.0e-4),
+                                next_funding_time_ms: Some(nft),
+                                funding_interval_hours: Some(8.0),
+                                turnover_24h_usd: Some(1.0e8),
+                                source_venue: Some(VenueId::BYBIT_LINEAR),
+                                timestamps: MarketDataTimestamps::default(),
+                            }),
+                            &acct,
+                        );
+                    }
+                }
+                if hr == 72 {
+                    assert!(
+                        strat_gap24
+                            .build_cross_sectional_features(Some(ts / MINUTE_US), &rv)
+                            .is_some(),
+                        "contiguous 72h funding history should be ready at hr=72"
+                    );
+                } else if hr == 89 || hr == 112 {
+                    assert!(
+                        strat_gap24
+                            .build_cross_sectional_features(Some(ts / MINUTE_US), &rv)
+                            .is_none(),
+                        "missed settlements in trailing 24h must block r28_fund_cum_24h at hr={hr}"
+                    );
+                } else if hr == 113 {
+                    let recovered = strat_gap24
+                        .build_cross_sectional_features(Some(ts / MINUTE_US), &rv)
+                        .expect("24 contiguous hours after hr=89 reconnect should recover at hr=113");
+                    // In [90..=113] (24 hours), settlements occurred at hr=96, 104, 112 -> 3 * 1.0 bps = 3.0 bps!
+                    assert!(
+                        (recovered[0][0] - 3.0).abs() < 1e-6,
+                        "expected exact 3.0 bps settled over recovered 24h window, got {}",
+                        recovered[0][0]
+                    );
+                }
+            }
+        }
     }
 }
