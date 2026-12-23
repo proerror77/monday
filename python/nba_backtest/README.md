@@ -47,4 +47,8 @@ python3 -m python.nba_backtest.cli backtest-history --dataset /tmp/nba-history.j
 # 4. Fetch & backtest live in-play NBA dead-ball checkpoints (halftime/quarter-break/timeout)
 python3 -m python.nba_backtest.cli fetch-inplay --start-date 2026-12-10 --end-date 2026-12-22 --out /tmp/nba-inplay.jsonl
 python3 -m python.nba_backtest.cli backtest-inplay --dataset /tmp/nba-inplay.jsonl --slippage-bps 0,50,100,150 --output-json /tmp/nba-inplay-bt.json
+
+# 5. Multi-month Kalshi 1m top-of-book falsification study (200-400+ NBA games)
+python3 -m python.nba_backtest.cli fetch-inplay-kalshi --start-date 2026-11-01 --end-date 2026-12-22 --out /tmp/nba-kalshi-study.jsonl
+python3 -m python.nba_backtest.cli backtest-inplay-kalshi --dataset /tmp/nba-kalshi-study.jsonl --sigma-full-pts 14.0 --output-json /tmp/nba-kalshi-report.json
 ```
