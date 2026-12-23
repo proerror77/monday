@@ -147,45 +147,50 @@ async fn execute_single_scan(
     spec: &NbaCrossMarketSpec,
     args: &ScanArgs,
 ) -> Result<CliRunSummary> {
-    let (now_ms, today_iso) = boundary_utc_now();
     let date_iso = match &args.date {
         Some(d) => validate_date_iso(d)?,
-        None => today_iso,
+        None => boundary_utc_now().1,
     };
 
     let (poly_games, kalshi_by_pair, espn_ctx) = client.fetch_all_for_date(&date_iso).await?;
+    let (captured_utc_ms, _) = boundary_utc_now();
+
     let mut reports = Vec::with_capacity(poly_games.len());
     for pg in &poly_games {
         let pair = (pg.away_team.clone(), pg.home_team.clone());
         let kg = kalshi_by_pair.get(&pair);
         let eg = espn_ctx.games_by_pair.get(&pair);
-        let away_out = espn_ctx
-            .out_counts_by_team
-            .get(&pg.away_team)
-            .copied()
-            .unwrap_or(0);
-        let home_out = espn_ctx
-            .out_counts_by_team
-            .get(&pg.home_team)
-            .copied()
-            .unwrap_or(0);
+        let away_out = espn_ctx.verified_out_count(&pg.away_team);
+        let home_out = espn_ctx.verified_out_count(&pg.home_team);
         reports.push(evaluate_aligned_game(
-            pg, kg, eg, away_out, home_out, now_ms, spec,
+            pg,
+            kg,
+            eg,
+            away_out,
+            home_out,
+            captured_utc_ms,
+            spec,
         ));
     }
 
     print_scan_table(&date_iso, &reports);
 
-    let (frame, ledger, frame_count) =
-        persist_scan_frame_and_ledger(&args.state_dir, &date_iso, spec, reports, now_ms)?;
+    let (frame, ledger, frame_count) = persist_scan_frame_and_ledger(
+        &args.state_dir,
+        &date_iso,
+        spec,
+        reports,
+        captured_utc_ms,
+    )?;
 
     let code_digest = resolve_code_digest();
+    let (projection_now_ms, _) = boundary_utc_now();
     let built = build_monday_v3_batches(&ProjectionBuildInput {
         frame: &frame,
         ledger: &ledger,
         frame_count,
         code_digest: &code_digest,
-        now_utc_ms: now_ms,
+        now_utc_ms: projection_now_ms.max(captured_utc_ms),
         max_stale_ms: DEFAULT_MAX_STALE_MS,
     })?;
 
@@ -226,7 +231,7 @@ async fn execute_single_scan(
         producer: "polymarket-nba-cross-market",
         source_revision: BUILD_SOURCE_REVISION,
         date_iso,
-        captured_utc_ms: now_ms,
+        captured_utc_ms,
         frame_sha256: frame.frame_sha256,
         frame_count,
         game_count: built.game_count,
@@ -265,7 +270,8 @@ fn print_scan_table(date_iso: &str, games: &[GameScanReport]) {
     );
     for g in games {
         let matchup = format!("{}@{}", g.away_team, g.home_team);
-        let out_pair = format!("{}/{}", g.away_out_count, g.home_out_count);
+        let fmt_cnt = |c: Option<u32>| c.map_or_else(|| "?".to_owned(), |n| n.to_string());
+        let out_pair = format!("{}/{}", fmt_cnt(g.away_out_count), fmt_cnt(g.home_out_count));
         for side in [&g.away_report, &g.home_report] {
             let ba = match (side.poly_best_bid, side.poly_best_ask) {
                 (Some(b), Some(a)) => format!("{b:.2}/{a:.2}"),

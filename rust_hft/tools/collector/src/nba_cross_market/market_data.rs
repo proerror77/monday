@@ -82,10 +82,15 @@ impl OutcomeOrderBook {
     pub fn mid_price(&self) -> Option<f64> {
         match (self.best_bid(), self.best_ask()) {
             (Some(bid), Some(ask)) if ask > bid => Some(0.5 * (bid + ask)),
-            (Some(bid), None) => Some(bid),
-            (None, Some(ask)) => Some(ask),
             _ => None,
         }
+    }
+
+    pub fn total_ask_usd(&self) -> f64 {
+        self.asks
+            .iter()
+            .map(|lvl| lvl.price * lvl.size_shares)
+            .sum()
     }
 
     pub fn top_n_bid_usd(&self, n: usize) -> f64 {
@@ -179,6 +184,17 @@ pub struct EspnGameAnchor {
 pub struct EspnNbaContext {
     pub games_by_pair: HashMap<(String, String), EspnGameAnchor>,
     pub out_counts_by_team: HashMap<String, u32>,
+    pub injuries_feed_healthy: bool,
+}
+
+impl EspnNbaContext {
+    /// Returns verified Out count for `team` only when the league-wide ESPN injury feed parsed cleanly.
+    pub fn verified_out_count(&self, team: &str) -> Option<u32> {
+        if !self.injuries_feed_healthy {
+            return None;
+        }
+        Some(self.out_counts_by_team.get(team).copied().unwrap_or(0))
+    }
 }
 
 /// Converts an American moneyline (`-150`, `+130`) to raw implied probability in `(0, 1)`.
@@ -219,44 +235,196 @@ fn validate_allowed_https_url(raw_url: &str) -> Result<Url> {
     Ok(parsed)
 }
 
-/// Maps NBA team names/nicknames (`Lakers`, `Los Angeles Lakers`, `76ers`, etc.) to 3-letter codes.
+/// Maps NBA team names/nicknames (`Lakers`, `Los Angeles Lakers`, `Hornets`, `Kings`, `76ers`, etc.)
+/// to canonical 3-letter codes using exact alias and word-boundary matching.
 pub fn nba_team_code_from_label(label: &str) -> Option<&'static str> {
-    let low = label.trim().to_ascii_lowercase();
-    let table: &[(&[&str], &str)] = &[
-        (&["atl", "hawks", "atlanta"], "ATL"),
-        (&["bos", "celtics", "boston"], "BOS"),
-        (&["bkn", "nets", "brooklyn"], "BKN"),
-        (&["cha", "hornets", "charlotte"], "CHA"),
-        (&["chi", "bulls", "chicago"], "CHI"),
-        (&["cle", "cavaliers", "cavs", "cleveland"], "CLE"),
-        (&["dal", "mavericks", "mavs", "dallas"], "DAL"),
-        (&["den", "nuggets", "denver"], "DEN"),
-        (&["det", "pistons", "detroit"], "DET"),
-        (&["gsw", "gs", "warriors", "golden state"], "GSW"),
-        (&["hou", "rockets", "houston"], "HOU"),
-        (&["ind", "pacers", "indiana"], "IND"),
-        (&["lac", "clippers", "la clippers", "los angeles clippers"], "LAC"),
-        (&["lal", "lakers", "la lakers", "los angeles lakers"], "LAL"),
-        (&["mem", "grizzlies", "memphis"], "MEM"),
-        (&["mia", "heat", "miami"], "MIA"),
-        (&["mil", "bucks", "milwaukee"], "MIL"),
-        (&["min", "timberwolves", "wolves", "minnesota"], "MIN"),
-        (&["nop", "no", "pelicans", "new orleans"], "NOP"),
-        (&["nyk", "ny", "knicks", "new york"], "NYK"),
-        (&["okc", "thunder", "oklahoma city"], "OKC"),
-        (&["orl", "magic", "orlando"], "ORL"),
-        (&["phi", "76ers", "sixers", "philadelphia"], "PHI"),
-        (&["phx", "suns", "phoenix"], "PHX"),
-        (&["por", "trail blazers", "blazers", "portland"], "POR"),
-        (&["sac", "kings", "sacramento"], "SAC"),
-        (&["sas", "sa", "spurs", "san antonio"], "SAS"),
-        (&["tor", "raptors", "toronto"], "TOR"),
-        (&["uta", "utah", "jazz"], "UTA"),
-        (&["was", "wsh", "wizards", "washington"], "WAS"),
+    let normalized = label
+        .chars()
+        .map(|c| {
+            if c.is_ascii_alphanumeric() {
+                c.to_ascii_lowercase()
+            } else {
+                ' '
+            }
+        })
+        .collect::<String>()
+        .split_whitespace()
+        .collect::<Vec<_>>()
+        .join(" ");
+    if normalized.is_empty() {
+        return None;
+    }
+
+    struct TeamAliasRow {
+        code: &'static str,
+        exact_only: &'static [&'static str],
+        word_suffixes: &'static [&'static str],
+    }
+
+    let table: &[TeamAliasRow] = &[
+        TeamAliasRow {
+            code: "ATL",
+            exact_only: &["atl", "atlanta"],
+            word_suffixes: &["hawks"],
+        },
+        TeamAliasRow {
+            code: "BOS",
+            exact_only: &["bos", "boston"],
+            word_suffixes: &["celtics"],
+        },
+        TeamAliasRow {
+            code: "BKN",
+            exact_only: &["bkn", "brk", "brooklyn"],
+            word_suffixes: &["nets"],
+        },
+        TeamAliasRow {
+            code: "CHA",
+            exact_only: &["cha", "charlotte"],
+            word_suffixes: &["hornets"],
+        },
+        TeamAliasRow {
+            code: "CHI",
+            exact_only: &["chi", "chicago"],
+            word_suffixes: &["bulls"],
+        },
+        TeamAliasRow {
+            code: "CLE",
+            exact_only: &["cle", "cleveland"],
+            word_suffixes: &["cavaliers", "cavs"],
+        },
+        TeamAliasRow {
+            code: "DAL",
+            exact_only: &["dal", "dallas"],
+            word_suffixes: &["mavericks", "mavs"],
+        },
+        TeamAliasRow {
+            code: "DEN",
+            exact_only: &["den", "denver"],
+            word_suffixes: &["nuggets"],
+        },
+        TeamAliasRow {
+            code: "DET",
+            exact_only: &["det", "detroit"],
+            word_suffixes: &["pistons"],
+        },
+        TeamAliasRow {
+            code: "GSW",
+            exact_only: &["gsw", "gs", "golden state"],
+            word_suffixes: &["warriors"],
+        },
+        TeamAliasRow {
+            code: "HOU",
+            exact_only: &["hou", "houston"],
+            word_suffixes: &["rockets"],
+        },
+        TeamAliasRow {
+            code: "IND",
+            exact_only: &["ind", "indiana"],
+            word_suffixes: &["pacers"],
+        },
+        TeamAliasRow {
+            code: "LAC",
+            exact_only: &["lac", "la clippers", "los angeles clippers"],
+            word_suffixes: &["clippers"],
+        },
+        TeamAliasRow {
+            code: "LAL",
+            exact_only: &["lal", "la lakers", "los angeles lakers"],
+            word_suffixes: &["lakers"],
+        },
+        TeamAliasRow {
+            code: "MEM",
+            exact_only: &["mem", "memphis"],
+            word_suffixes: &["grizzlies"],
+        },
+        TeamAliasRow {
+            code: "MIA",
+            exact_only: &["mia", "miami"],
+            word_suffixes: &["heat"],
+        },
+        TeamAliasRow {
+            code: "MIL",
+            exact_only: &["mil", "milwaukee"],
+            word_suffixes: &["bucks"],
+        },
+        TeamAliasRow {
+            code: "MIN",
+            exact_only: &["min", "minnesota"],
+            word_suffixes: &["timberwolves", "wolves"],
+        },
+        TeamAliasRow {
+            code: "NOP",
+            exact_only: &["nop", "no", "new orleans"],
+            word_suffixes: &["pelicans"],
+        },
+        TeamAliasRow {
+            code: "NYK",
+            exact_only: &["nyk", "ny", "new york"],
+            word_suffixes: &["knicks"],
+        },
+        TeamAliasRow {
+            code: "OKC",
+            exact_only: &["okc", "oklahoma city"],
+            word_suffixes: &["thunder"],
+        },
+        TeamAliasRow {
+            code: "ORL",
+            exact_only: &["orl", "orlando"],
+            word_suffixes: &["magic"],
+        },
+        TeamAliasRow {
+            code: "PHI",
+            exact_only: &["phi", "philadelphia"],
+            word_suffixes: &["76ers", "sixers"],
+        },
+        TeamAliasRow {
+            code: "PHX",
+            exact_only: &["phx", "phoenix"],
+            word_suffixes: &["suns"],
+        },
+        TeamAliasRow {
+            code: "POR",
+            exact_only: &["por", "portland"],
+            word_suffixes: &["trail blazers", "blazers"],
+        },
+        TeamAliasRow {
+            code: "SAC",
+            exact_only: &["sac", "sacramento"],
+            word_suffixes: &["kings"],
+        },
+        TeamAliasRow {
+            code: "SAS",
+            exact_only: &["sas", "sa", "san antonio"],
+            word_suffixes: &["spurs"],
+        },
+        TeamAliasRow {
+            code: "TOR",
+            exact_only: &["tor", "toronto"],
+            word_suffixes: &["raptors"],
+        },
+        TeamAliasRow {
+            code: "UTA",
+            exact_only: &["uta", "utah"],
+            word_suffixes: &["jazz"],
+        },
+        TeamAliasRow {
+            code: "WAS",
+            exact_only: &["was", "wsh", "washington"],
+            word_suffixes: &["wizards"],
+        },
     ];
-    for (patterns, code) in table {
-        if patterns.iter().any(|p| low == *p || low.ends_with(p)) {
-            return Some(*code);
+
+    for row in table {
+        if row.exact_only.contains(&normalized.as_str()) {
+            return Some(row.code);
+        }
+        if row.word_suffixes.iter().any(|suffix| {
+            normalized == *suffix
+                || (normalized.len() > suffix.len()
+                    && normalized.ends_with(suffix)
+                    && normalized.as_bytes()[normalized.len() - suffix.len() - 1] == b' ')
+        }) {
+            return Some(row.code);
         }
     }
     None
@@ -600,45 +768,63 @@ impl NbaMarketDataClient {
             games_by_pair.insert((anchor.away_team.clone(), anchor.home_team.clone()), anchor);
         }
 
-        let mut out_counts_by_team = HashMap::new();
-        if let Ok(inj_val) = inj_res {
-            if let Some(teams) = inj_val.get("injuries").and_then(Value::as_array) {
-                for t in teams {
-                    let team_code = t
-                        .pointer("/team/abbreviation")
-                        .and_then(Value::as_str)
-                        .map(normalize_espn_team_abbr)
-                        .or_else(|| {
-                            t.get("displayName")
-                                .and_then(Value::as_str)
-                                .and_then(nba_team_code_from_label)
-                                .map(str::to_owned)
-                        });
-                    let Some(code) = team_code else {
-                        continue;
-                    };
-                    let out_cnt = t
-                        .get("injuries")
-                        .and_then(Value::as_array)
-                        .map(|list| {
-                            list.iter()
-                                .filter(|row| {
-                                    row.get("status")
-                                        .and_then(Value::as_str)
-                                        .is_some_and(|st| st.eq_ignore_ascii_case("out"))
-                                })
-                                .count() as u32
-                        })
-                        .unwrap_or(0);
-                    out_counts_by_team.insert(code, out_cnt);
-                }
-            }
-        }
+        let (out_counts_by_team, injuries_feed_healthy) = match inj_res {
+            Ok(ref inj_val) => match parse_espn_injuries_payload(inj_val) {
+                Some(counts) => (counts, true),
+                None => (HashMap::new(), false),
+            },
+            Err(_) => (HashMap::new(), false),
+        };
 
         Ok(EspnNbaContext {
             games_by_pair,
             out_counts_by_team,
+            injuries_feed_healthy,
         })
+    }
+}
+
+/// Parses ESPN's league-wide NBA `/injuries` payload. Returns `None` when the top-level
+/// `"injuries"` array is missing, empty, or yields zero recognizable NBA team entries.
+pub fn parse_espn_injuries_payload(inj_val: &Value) -> Option<HashMap<String, u32>> {
+    let teams = inj_val.get("injuries")?.as_array()?;
+    if teams.is_empty() {
+        return None;
+    }
+    let mut out_counts_by_team = HashMap::new();
+    for t in teams {
+        let team_code = t
+            .pointer("/team/abbreviation")
+            .and_then(Value::as_str)
+            .map(normalize_espn_team_abbr)
+            .or_else(|| {
+                t.get("displayName")
+                    .and_then(Value::as_str)
+                    .and_then(nba_team_code_from_label)
+                    .map(str::to_owned)
+            });
+        let Some(code) = team_code else {
+            continue;
+        };
+        let out_cnt = t
+            .get("injuries")
+            .and_then(Value::as_array)
+            .map(|list| {
+                list.iter()
+                    .filter(|row| {
+                        row.get("status")
+                            .and_then(Value::as_str)
+                            .is_some_and(|st| st.eq_ignore_ascii_case("out"))
+                    })
+                    .count() as u32
+            })
+            .unwrap_or(0);
+        out_counts_by_team.insert(code, out_cnt);
+    }
+    if out_counts_by_team.is_empty() {
+        None
+    } else {
+        Some(out_counts_by_team)
     }
 }
 

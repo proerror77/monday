@@ -13,14 +13,20 @@ pub mod spec;
 
 #[cfg(test)]
 mod tests {
+    use std::fs;
+
     use serde_json::json;
     use tempfile::tempdir;
 
-    use super::foundry_v3::{build_monday_v3_batches, ProjectionBuildInput};
+    use super::foundry_v3::{
+        batch_requires_index_poll, build_monday_v3_batches, ProjectionBuildInput,
+        SubmittedBatchReceipt,
+    };
     use super::ledger::{persist_scan_frame_and_ledger, reconcile_shadow_ledger, ShadowLedger};
     use super::market_data::{
-        devig_two_way_moneylines, enrich_espn_anchor_from_summary, parse_kalshi_orderbook_mid,
-        parse_polymarket_book, BookLevel, EspnGameAnchor, OutcomeOrderBook,
+        devig_two_way_moneylines, enrich_espn_anchor_from_summary, nba_team_code_from_label,
+        parse_espn_injuries_payload, parse_kalshi_orderbook_mid, parse_polymarket_book, BookLevel,
+        EspnGameAnchor, EspnNbaContext, OutcomeOrderBook,
     };
     use super::model::{
         classify_clock_window, evaluate_outcome_weak_signals, verify_rule_alignment,
@@ -134,8 +140,8 @@ mod tests {
                 kalshi_mid: Some(0.485),
                 sportsbook_prob: Some(0.491),
                 bpi_prob: Some(0.663),
-                team_out_count: 5,
-                opp_out_count: 2,
+                team_out_count: Some(5),
+                opp_out_count: Some(2),
                 volume_24h_usd: 25_000.0,
                 clock_window: ClockSafetyWindow::PreGameSafe,
                 rule_verdict: &rules,
@@ -169,8 +175,8 @@ mod tests {
                 kalshi_mid: Some(0.515),
                 sportsbook_prob: Some(0.515),
                 bpi_prob: Some(0.515),
-                team_out_count: 0,
-                opp_out_count: 0,
+                team_out_count: Some(0),
+                opp_out_count: Some(0),
                 volume_24h_usd: 30_000.0,
                 clock_window: ClockSafetyWindow::PreGameSafe,
                 rule_verdict: &rules,
@@ -197,8 +203,8 @@ mod tests {
                 kalshi_mid: Some(0.642),
                 sportsbook_prob: Some(0.645),
                 bpi_prob: Some(0.660),
-                team_out_count: 0,
-                opp_out_count: 1,
+                team_out_count: Some(0),
+                opp_out_count: Some(1),
                 volume_24h_usd: 40_000.0,
                 clock_window: ClockSafetyWindow::PreGameSafe,
                 rule_verdict: &rules,
@@ -226,8 +232,8 @@ mod tests {
                 kalshi_mid: Some(0.62),
                 sportsbook_prob: Some(0.63),
                 bpi_prob: Some(0.61),
-                team_out_count: 0,
-                opp_out_count: 3,
+                team_out_count: Some(0),
+                opp_out_count: Some(3),
                 volume_24h_usd: 40_000.0,
                 clock_window: ClockSafetyWindow::PreGameSafe,
                 rule_verdict: &rules,
@@ -273,8 +279,8 @@ mod tests {
                 kalshi_mid: Some(0.41),
                 sportsbook_prob: Some(0.405),
                 bpi_prob: None,
-                team_out_count: 3,
-                opp_out_count: 0,
+                team_out_count: Some(3),
+                opp_out_count: Some(0),
                 volume_24h_usd: 25_000.0,
                 clock_window: ClockSafetyWindow::PreGameSafe,
                 rule_verdict: &rules,
@@ -288,8 +294,8 @@ mod tests {
                 kalshi_mid: Some(0.62),
                 sportsbook_prob: Some(0.625),
                 bpi_prob: Some(0.60),
-                team_out_count: 0,
-                opp_out_count: 3,
+                team_out_count: Some(0),
+                opp_out_count: Some(3),
                 volume_24h_usd: 25_000.0,
                 clock_window: ClockSafetyWindow::PreGameSafe,
                 rule_verdict: &rules,
@@ -306,8 +312,9 @@ mod tests {
             clock_window: ClockSafetyWindow::PreGameSafe,
             rule_verdict: rules,
             volume_24h_usd: 25_000.0,
-            away_out_count: 3,
-            home_out_count: 0,
+            injuries_verified: true,
+            away_out_count: Some(3),
+            home_out_count: Some(0),
             away_report: away_rep,
             home_report: home_rep,
         };
@@ -381,12 +388,23 @@ mod tests {
             .expect("DET regime");
         assert!(empty_det_reg.pointer("/properties/bidPrice").is_none());
         assert!(empty_det_reg.pointer("/properties/askPrice").is_none());
+        assert!(empty_det_reg.pointer("/properties/midPrice").is_none());
+        assert!(empty_det_reg
+            .pointer("/properties/pricingSurface/markPrice")
+            .is_none());
+        assert!(empty_det_reg
+            .pointer("/properties/pricingSurface/probabilitySum")
+            .is_none());
+        assert!(built
+            .time_series_points
+            .iter()
+            .all(|pt| pt.series_id != "src:market:polymarket:nba-det-atl-2026-12-23:DET"));
         assert_eq!(
             empty_det_reg.pointer("/properties/regimeState"),
             Some(&json!("illiquid"))
         );
 
-        // Verify ledger tipoff-freeze cancel behavior
+        // Verify ledger tipoff-freeze cancel and vanished-scan quote sweep
         let mut l = ShadowLedger::default();
         l.open_maker_quotes.insert(
             "nba-det-atl-2026-12-23:DET".to_owned(),
@@ -402,10 +420,302 @@ mod tests {
                 updated_utc_ms: now_ms,
             },
         );
+        l.open_maker_quotes.insert(
+            "nba-stale-closed-2026-12-22:LAL".to_owned(),
+            super::ledger::OpenMakerQuote {
+                quote_key: "nba-stale-closed-2026-12-22:LAL".to_owned(),
+                poly_slug: "nba-stale-closed-2026-12-22".to_owned(),
+                team: "LAL".to_owned(),
+                token_id: "tok-lal".to_owned(),
+                bid_price: 0.61,
+                notional_usd: 30.0,
+                fair_prob_at_quote: 0.63,
+                created_utc_ms: now_ms,
+                updated_utc_ms: now_ms,
+            },
+        );
         let mut frozen_game = frame2.games[0].clone();
         frozen_game.clock_window = ClockSafetyWindow::TipoffFreeze;
         reconcile_shadow_ledger(&mut l, &[frozen_game], now_ms + 70_000);
         assert!(l.open_maker_quotes.is_empty());
-        assert_eq!(l.canceled_quotes.len(), 1);
+        assert_eq!(l.canceled_quotes.len(), 2);
+        assert!(l
+            .canceled_quotes
+            .iter()
+            .any(|c| c.quote_key == "nba-stale-closed-2026-12-22:LAL"
+                && c.reason == "missing_from_active_scan"));
+    }
+
+    #[test]
+    fn word_boundary_team_aliases_prevent_hornets_nets_and_kings_gs_collisions() {
+        let all_thirty = [
+            ("Atlanta Hawks", "Hawks", "ATL"),
+            ("Boston Celtics", "Celtics", "BOS"),
+            ("Brooklyn Nets", "Nets", "BKN"),
+            ("Charlotte Hornets", "Hornets", "CHA"),
+            ("Chicago Bulls", "Bulls", "CHI"),
+            ("Cleveland Cavaliers", "Cavs", "CLE"),
+            ("Dallas Mavericks", "Mavericks", "DAL"),
+            ("Denver Nuggets", "Nuggets", "DEN"),
+            ("Detroit Pistons", "Pistons", "DET"),
+            ("Golden State Warriors", "GS", "GSW"),
+            ("Houston Rockets", "Rockets", "HOU"),
+            ("Indiana Pacers", "Pacers", "IND"),
+            ("Los Angeles Clippers", "LA Clippers", "LAC"),
+            ("Los Angeles Lakers", "LA Lakers", "LAL"),
+            ("Memphis Grizzlies", "Grizzlies", "MEM"),
+            ("Miami Heat", "Heat", "MIA"),
+            ("Milwaukee Bucks", "Bucks", "MIL"),
+            ("Minnesota Timberwolves", "Wolves", "MIN"),
+            ("New Orleans Pelicans", "NO", "NOP"),
+            ("New York Knicks", "NY", "NYK"),
+            ("Oklahoma City Thunder", "Thunder", "OKC"),
+            ("Orlando Magic", "Magic", "ORL"),
+            ("Philadelphia 76ers", "Sixers", "PHI"),
+            ("Phoenix Suns", "Suns", "PHX"),
+            ("Portland Trail Blazers", "Blazers", "POR"),
+            ("Sacramento Kings", "Kings", "SAC"),
+            ("San Antonio Spurs", "SA", "SAS"),
+            ("Toronto Raptors", "Raptors", "TOR"),
+            ("Utah Jazz", "Utah", "UTA"),
+            ("Washington Wizards", "WSH", "WAS"),
+        ];
+        for (full, alias, expected) in all_thirty {
+            assert_eq!(nba_team_code_from_label(full), Some(expected), "failed full={full}");
+            assert_eq!(nba_team_code_from_label(alias), Some(expected), "failed alias={alias}");
+        }
+    }
+
+    #[test]
+    fn unverified_injury_feed_blocks_execution_and_taker_sizing_respects_book_depth() {
+        let spec = NbaCrossMarketSpec::default();
+        let rules = passing_rules();
+
+        assert!(parse_espn_injuries_payload(&json!({})).is_none());
+        assert!(parse_espn_injuries_payload(&json!({"injuries": []})).is_none());
+        let healthy_payload = json!({
+            "injuries": [
+                {"displayName": "Charlotte Hornets", "injuries": [{"status": "Out"}]},
+                {"displayName": "Sacramento Kings", "injuries": []}
+            ]
+        });
+        let parsed_inj = parse_espn_injuries_payload(&healthy_payload).expect("valid injuries");
+        assert_eq!(parsed_inj.get("CHA"), Some(&1));
+        assert_eq!(parsed_inj.get("SAC"), Some(&0));
+
+        let unhealthy_ctx = EspnNbaContext::default();
+        assert_eq!(unhealthy_ctx.verified_out_count("LAL"), None);
+
+        // Unverified injury feed (`None`) must suppress BPI and block execution fail-closed
+        let deep_book = OutcomeOrderBook::from_unsorted_levels(
+            "okc-tok",
+            vec![BookLevel {
+                price: 0.48,
+                size_shares: 5_000.0,
+            }],
+            vec![BookLevel {
+                price: 0.49,
+                size_shares: 5_000.0,
+            }],
+        );
+        let unverified_rep = evaluate_outcome_weak_signals(
+            &OutcomeSignalInput {
+                team: "OKC",
+                book: &deep_book,
+                kalshi_mid: Some(0.55),
+                sportsbook_prob: Some(0.55),
+                bpi_prob: Some(0.75),
+                team_out_count: None,
+                opp_out_count: None,
+                volume_24h_usd: 40_000.0,
+                clock_window: ClockSafetyWindow::PreGameSafe,
+                rule_verdict: &rules,
+            },
+            &spec,
+        );
+        assert_eq!(unverified_rep.action, ExecutionAction::NoTrade);
+        assert_eq!(unverified_rep.reason, "unverified_injury_feed");
+
+        // Limited $75 ask depth at 0.52 with strong 0.75 anchors must cap Taker size to <= $75 (not $150!)
+        let capped_book = OutcomeOrderBook::from_unsorted_levels(
+            "sac-tok",
+            vec![BookLevel {
+                price: 0.51,
+                size_shares: 2_000.0,
+            }],
+            vec![BookLevel {
+                price: 0.52,
+                size_shares: 75.0 / 0.52,
+            }],
+        );
+        let capped_rep = evaluate_outcome_weak_signals(
+            &OutcomeSignalInput {
+                team: "SAC",
+                book: &capped_book,
+                kalshi_mid: Some(0.75),
+                sportsbook_prob: Some(0.75),
+                bpi_prob: Some(0.75),
+                team_out_count: Some(0),
+                opp_out_count: Some(0),
+                volume_24h_usd: 50_000.0,
+                clock_window: ClockSafetyWindow::PreGameSafe,
+                rule_verdict: &rules,
+            },
+            &spec,
+        );
+        assert_eq!(capped_rep.action, ExecutionAction::TakerShockSnipe);
+        assert!(
+            (capped_rep.recommended_usd - 75.0).abs() < 1e-6,
+            "expected $75 cap, got {}",
+            capped_rep.recommended_usd
+        );
+        assert!(capped_book.ask_vwap_for_usd(capped_rep.recommended_usd).is_some());
+    }
+
+    #[test]
+    fn ledger_replays_crash_interrupted_frames_and_foundry_rejects_missing_tx_id() {
+        let now_ms = 1_798_006_800_000_i64;
+        let spec = NbaCrossMarketSpec::default();
+        let rules = passing_rules();
+
+        let make_game = |lal_bid: f64, lal_ask: f64| -> super::model::GameScanReport {
+            let lal_book = OutcomeOrderBook::from_unsorted_levels(
+                "lal-tok",
+                vec![BookLevel {
+                    price: lal_bid,
+                    size_shares: 5_000.0,
+                }],
+                vec![BookLevel {
+                    price: lal_ask,
+                    size_shares: 5_000.0,
+                }],
+            );
+            let sac_book = OutcomeOrderBook::from_unsorted_levels(
+                "sac-tok",
+                vec![BookLevel {
+                    price: 0.35,
+                    size_shares: 5_000.0,
+                }],
+                vec![BookLevel {
+                    price: 0.36,
+                    size_shares: 5_000.0,
+                }],
+            );
+            let lal_rep = evaluate_outcome_weak_signals(
+                &OutcomeSignalInput {
+                    team: "LAL",
+                    book: &lal_book,
+                    kalshi_mid: Some(0.642),
+                    sportsbook_prob: Some(0.645),
+                    bpi_prob: Some(0.660),
+                    team_out_count: Some(0),
+                    opp_out_count: Some(1),
+                    volume_24h_usd: 40_000.0,
+                    clock_window: ClockSafetyWindow::PreGameSafe,
+                    rule_verdict: &rules,
+                },
+                &spec,
+            );
+            let sac_rep = evaluate_outcome_weak_signals(
+                &OutcomeSignalInput {
+                    team: "SAC",
+                    book: &sac_book,
+                    kalshi_mid: Some(0.355),
+                    sportsbook_prob: Some(0.355),
+                    bpi_prob: Some(0.340),
+                    team_out_count: Some(1),
+                    opp_out_count: Some(0),
+                    volume_24h_usd: 40_000.0,
+                    clock_window: ClockSafetyWindow::PreGameSafe,
+                    rule_verdict: &rules,
+                },
+                &spec,
+            );
+            super::model::GameScanReport {
+                date_iso: "2026-12-23".to_owned(),
+                away_team: "LAL".to_owned(),
+                home_team: "SAC".to_owned(),
+                poly_slug: "nba-lal-sac-2026-12-23".to_owned(),
+                kalshi_event_ticker: Some("KXNBAGAME-26DEC23LALSAC".to_owned()),
+                clock_window: ClockSafetyWindow::PreGameSafe,
+                rule_verdict: rules.clone(),
+                volume_24h_usd: 40_000.0,
+                injuries_verified: true,
+                away_out_count: Some(0),
+                home_out_count: Some(1),
+                away_report: lal_rep,
+                home_report: sac_rep,
+            }
+        };
+
+        let dir = tempdir().expect("tempdir");
+        // Frame 1 places resting Maker bid on LAL at 0.62
+        let (_f1, ledger1, _) = persist_scan_frame_and_ledger(
+            dir.path(),
+            "2026-12-23",
+            &spec,
+            vec![make_game(0.62, 0.63)],
+            now_ms,
+        )
+        .expect("frame 1");
+        assert_eq!(ledger1.open_maker_quotes.len(), 1);
+        let stale_ledger_bytes =
+            fs::read(dir.path().join("shadow_ledger.json")).expect("read ledger 1");
+
+        // Frame 2 drops LAL ask to 0.62 (filling the resting 0.62 Maker bid), then simulate crash by restoring ledger 1!
+        let (_f2, _ledger2, _) = persist_scan_frame_and_ledger(
+            dir.path(),
+            "2026-12-23",
+            &spec,
+            vec![make_game(0.61, 0.62)],
+            now_ms + 30_000,
+        )
+        .expect("frame 2");
+        fs::write(dir.path().join("shadow_ledger.json"), stale_ledger_bytes)
+            .expect("simulate pre-ledger-write crash");
+
+        // Frame 3 bounces LAL back to 0.62/0.63; replay MUST recover Frame 2's Maker fill!
+        let (f3, recovered_ledger, count3) = persist_scan_frame_and_ledger(
+            dir.path(),
+            "2026-12-23",
+            &spec,
+            vec![make_game(0.62, 0.63)],
+            now_ms + 60_000,
+        )
+        .expect("frame 3");
+        assert_eq!(count3, 3);
+        assert_eq!(recovered_ledger.last_applied_frame_sha256, f3.frame_sha256);
+        assert_eq!(recovered_ledger.filled_positions.len(), 1);
+        assert_eq!(
+            recovered_ledger.filled_positions[0].fill_mode,
+            "maker_zero_fee_bid"
+        );
+        assert_eq!(
+            recovered_ledger.filled_positions[0].filled_utc_ms,
+            now_ms + 30_000
+        );
+
+        // Foundry stream batch receipt without tx_id while pending/failed must fail closed
+        assert!(!batch_requires_index_poll(&SubmittedBatchReceipt {
+            source: "MarketSource".to_owned(),
+            row_count: 1,
+            tx_id: String::new(),
+            final_state: "applied".to_owned(),
+        })
+        .expect("applied needs no poll"));
+        assert!(batch_requires_index_poll(&SubmittedBatchReceipt {
+            source: "MarketSource".to_owned(),
+            row_count: 1,
+            tx_id: String::new(),
+            final_state: "pending".to_owned(),
+        })
+        .is_err());
+        assert!(batch_requires_index_poll(&SubmittedBatchReceipt {
+            source: "MarketSource".to_owned(),
+            row_count: 1,
+            tx_id: "tx-1".to_owned(),
+            final_state: "failed".to_owned(),
+        })
+        .is_err());
     }
 }

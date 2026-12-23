@@ -1,12 +1,12 @@
 //! Hash-chained append-only `snapshots.jsonl` and atomic `shadow_ledger.json` persistence
 //! for passive zero-fee Maker quote lifecycle, toxic-flow cancellation, and simulated fills.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::fs::{self, OpenOptions};
 use std::io::{BufRead, BufReader, Write};
 use std::path::Path;
 
-use anyhow::{Context, Result};
+use anyhow::{bail, Context, Result};
 use hft_fs_safety::{write_json_atomic, WritePolicy};
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
@@ -53,6 +53,8 @@ pub struct CanceledQuoteEvent {
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
 pub struct ShadowLedger {
+    #[serde(default)]
+    pub last_applied_frame_sha256: String,
     pub open_maker_quotes: BTreeMap<String, OpenMakerQuote>,
     pub filled_positions: Vec<FilledShadowPosition>,
     pub canceled_quotes: Vec<CanceledQuoteEvent>,
@@ -75,6 +77,31 @@ pub fn reconcile_shadow_ledger(
     games: &[GameScanReport],
     now_utc_ms: i64,
 ) {
+    let active_quote_keys: BTreeSet<String> = games
+        .iter()
+        .flat_map(|g| {
+            [
+                format!("{}:{}", g.poly_slug, g.away_report.team),
+                format!("{}:{}", g.poly_slug, g.home_report.team),
+            ]
+        })
+        .collect();
+
+    let vanished_keys: Vec<String> = ledger
+        .open_maker_quotes
+        .keys()
+        .filter(|k| !active_quote_keys.contains(*k))
+        .cloned()
+        .collect();
+    for quote_key in vanished_keys {
+        ledger.open_maker_quotes.remove(&quote_key);
+        ledger.canceled_quotes.push(CanceledQuoteEvent {
+            quote_key,
+            reason: "missing_from_active_scan".to_owned(),
+            canceled_utc_ms: now_utc_ms,
+        });
+    }
+
     for g in games {
         for side in [&g.away_report, &g.home_report] {
             let quote_key = format!("{}:{}", g.poly_slug, side.team);
@@ -203,7 +230,8 @@ pub fn load_shadow_ledger(state_dir: &Path) -> Result<ShadowLedger> {
         .with_context(|| format!("invalid shadow ledger JSON {}", path.display()))
 }
 
-/// Appends a JCS SHA-256 hash-chained `ScanFrame` to `snapshots.jsonl` and atomically persists `shadow_ledger.json`.
+/// Appends a JCS SHA-256 hash-chained `ScanFrame` to `snapshots.jsonl`, replays any
+/// crash-interrupted persisted frames missing from `shadow_ledger.json`, and atomically updates the ledger.
 pub fn persist_scan_frame_and_ledger(
     state_dir: &Path,
     date_iso: &str,
@@ -215,7 +243,14 @@ pub fn persist_scan_frame_and_ledger(
         .with_context(|| format!("failed creating state_dir {}", state_dir.display()))?;
 
     let snapshots_path = state_dir.join("snapshots.jsonl");
-    let (prev_frame_sha256, prior_count) = read_tail_frame_digest(&snapshots_path)?;
+    let existing_frames = read_verified_frames(&snapshots_path)?;
+    let prior_count = existing_frames.len();
+    let prev_frame_sha256 = existing_frames
+        .last()
+        .map_or_else(|| "0".repeat(64), |f| f.frame_sha256.clone());
+
+    let mut ledger = load_shadow_ledger(state_dir)?;
+    replay_unapplied_frames(&mut ledger, &existing_frames)?;
 
     let spec_sha256 = spec.sha256()?;
     let body_val = json!({
@@ -248,8 +283,8 @@ pub fn persist_scan_frame_and_ledger(
     file.write_all(line.as_bytes())?;
     file.sync_data()?;
 
-    let mut ledger = load_shadow_ledger(state_dir)?;
-    reconcile_shadow_ledger(&mut ledger, &frame.games, now_utc_ms);
+    reconcile_shadow_ledger(&mut ledger, &frame.games, frame.captured_utc_ms);
+    ledger.last_applied_frame_sha256 = frame.frame_sha256.clone();
 
     let ledger_path = state_dir.join("shadow_ledger.json");
     write_json_atomic(&ledger_path, &ledger, WritePolicy::default())
@@ -258,31 +293,69 @@ pub fn persist_scan_frame_and_ledger(
     Ok((frame, ledger, prior_count + 1))
 }
 
-fn read_tail_frame_digest(snapshots_path: &Path) -> Result<(String, usize)> {
+fn replay_unapplied_frames(ledger: &mut ShadowLedger, existing_frames: &[ScanFrame]) -> Result<()> {
+    if existing_frames.is_empty() {
+        return Ok(());
+    }
+    let genesis = "0".repeat(64);
+    let replay_start_idx = if ledger.last_applied_frame_sha256.is_empty()
+        || ledger.last_applied_frame_sha256 == genesis
+    {
+        if !ledger.open_maker_quotes.is_empty()
+            || !ledger.filled_positions.is_empty()
+            || !ledger.canceled_quotes.is_empty()
+        {
+            bail!(
+                "shadow_ledger.json is non-empty without last_applied_frame_sha256 while snapshots.jsonl has {} frames",
+                existing_frames.len()
+            );
+        }
+        0
+    } else {
+        let pos = existing_frames
+            .iter()
+            .position(|f| f.frame_sha256 == ledger.last_applied_frame_sha256)
+            .ok_or_else(|| {
+                anyhow::anyhow!(
+                    "shadow_ledger.json last_applied_frame_sha256 {} not found in snapshots.jsonl",
+                    ledger.last_applied_frame_sha256
+                )
+            })?;
+        pos + 1
+    };
+
+    for unapplied in &existing_frames[replay_start_idx..] {
+        reconcile_shadow_ledger(ledger, &unapplied.games, unapplied.captured_utc_ms);
+        ledger.last_applied_frame_sha256 = unapplied.frame_sha256.clone();
+    }
+    Ok(())
+}
+
+fn read_verified_frames(snapshots_path: &Path) -> Result<Vec<ScanFrame>> {
     if !snapshots_path.exists() {
-        return Ok(("0".repeat(64), 0));
+        return Ok(Vec::new());
     }
     let f = fs::File::open(snapshots_path)?;
     let reader = BufReader::new(f);
     let mut expected_prev = "0".repeat(64);
-    let mut count = 0usize;
+    let mut frames = Vec::new();
     for line_res in reader.lines() {
         let line = line_res?;
         let trimmed = line.trim();
         if trimmed.is_empty() {
             continue;
         }
-        let mut val: Value = serde_json::from_str(trimmed)
-            .context("corrupt JSON line in snapshots.jsonl")?;
+        let mut val: Value =
+            serde_json::from_str(trimmed).context("corrupt JSON line in snapshots.jsonl")?;
         let recorded_prev = val
             .get("prev_frame_sha256")
             .and_then(Value::as_str)
             .unwrap_or_default()
             .to_owned();
         if recorded_prev != expected_prev {
-            anyhow::bail!(
+            bail!(
                 "snapshots.jsonl hash-chain broken at frame {}: expected prev {}, got {}",
-                count + 1,
+                frames.len() + 1,
                 expected_prev,
                 recorded_prev
             );
@@ -292,20 +365,22 @@ fn read_tail_frame_digest(snapshots_path: &Path) -> Result<(String, usize)> {
             .and_then(Value::as_str)
             .unwrap_or_default()
             .to_owned();
+        let parsed_frame: ScanFrame = serde_json::from_value(val.clone())
+            .with_context(|| format!("invalid ScanFrame schema at frame {}", frames.len() + 1))?;
         if let Some(obj) = val.as_object_mut() {
             obj.remove("frame_sha256");
         }
         let actual_sha = sha256_jcs_value(&val);
         if actual_sha != recorded_sha {
-            anyhow::bail!(
+            bail!(
                 "snapshots.jsonl frame {} SHA-256 mismatch: expected {}, got {}",
-                count + 1,
+                frames.len() + 1,
                 recorded_sha,
                 actual_sha
             );
         }
         expected_prev = recorded_sha;
-        count += 1;
+        frames.push(parsed_frame);
     }
-    Ok((expected_prev, count))
+    Ok(frames)
 }

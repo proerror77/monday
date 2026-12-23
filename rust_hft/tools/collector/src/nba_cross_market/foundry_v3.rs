@@ -324,15 +324,41 @@ pub fn build_monday_v3_batches(input: &ProjectionBuildInput<'_>) -> Result<Built
         let away_inst_id = format!("src:instrument:nba:{date_iso}:{pair_key}:{}", g.away_team);
         let home_inst_id = format!("src:instrument:nba:{date_iso}:{pair_key}:{}", g.home_team);
         let rule_risk = if g.rule_verdict.passed { "low" } else { "high" };
-        let poly_mid_sum =
-            g.away_report.poly_mid.unwrap_or(0.5) + g.home_report.poly_mid.unwrap_or(0.5);
+        let away_valid_mid = match (g.away_report.poly_best_bid, g.away_report.poly_best_ask) {
+            (Some(b), Some(a)) if a > b && b > 0.0 && a < 1.0 => {
+                Some(g.away_report.poly_mid.unwrap_or(0.5 * (b + a)))
+            }
+            _ => None,
+        };
+        let home_valid_mid = match (g.home_report.poly_best_bid, g.home_report.poly_best_ask) {
+            (Some(b), Some(a)) if a > b && b > 0.0 && a < 1.0 => {
+                Some(g.home_report.poly_mid.unwrap_or(0.5 * (b + a)))
+            }
+            _ => None,
+        };
+        let poly_mid_sum_opt = match (away_valid_mid, home_valid_mid) {
+            (Some(a), Some(h)) => Some(round4(a + h)),
+            _ => None,
+        };
 
         let sides = [
-            (&g.away_team, &g.away_report, &away_inst_id, &home_inst_id),
-            (&g.home_team, &g.home_report, &home_inst_id, &away_inst_id),
+            (
+                &g.away_team,
+                &g.away_report,
+                &away_inst_id,
+                &home_inst_id,
+                away_valid_mid,
+            ),
+            (
+                &g.home_team,
+                &g.home_report,
+                &home_inst_id,
+                &away_inst_id,
+                home_valid_mid,
+            ),
         ];
 
-        for (team, side, inst_id, peer_inst_id) in sides {
+        for (team, side, inst_id, peer_inst_id, valid_poly_mid) in sides {
             let rules_digest = sha256_hex(
                 format!(
                     "{}:{}:{team}",
@@ -369,27 +395,11 @@ pub fn build_monday_v3_batches(input: &ProjectionBuildInput<'_>) -> Result<Built
 
             let poly_mkt_id = format!("src:market:polymarket:{}:{team}", g.poly_slug);
             target_market_refs.push(poly_mkt_id.clone());
-            let has_two_sided = match (side.poly_best_bid, side.poly_best_ask) {
-                (Some(b), Some(a)) => a > b && b > 0.0 && a < 1.0,
-                _ => false,
-            };
-            let poly_mid = side
-                .poly_mid
-                .or_else(|| {
-                    if has_two_sided {
-                        Some(0.5 * (side.poly_best_bid? + side.poly_best_ask?))
-                    } else {
-                        None
-                    }
-                })
-                .unwrap_or(0.5);
+            let has_two_sided = valid_poly_mid.is_some();
             let poly_spread_bps = match (side.poly_best_bid, side.poly_best_ask) {
-                (Some(b), Some(a)) if a > b => Some(round2((a - b) * 10_000.0)),
+                (Some(b), Some(a)) if a > b && b > 0.0 && a < 1.0 => Some(round2((a - b) * 10_000.0)),
                 _ => None,
             };
-            let poly_v2_fee_ppm = ((0.05 * poly_mid * (1.0 - poly_mid) * 1_000_000.0).round()
-                as i64)
-                .clamp(0, 1_000_000);
 
             let mut poly_mkt_props = Map::new();
             poly_mkt_props.insert(
@@ -414,7 +424,12 @@ pub fn build_monday_v3_batches(input: &ProjectionBuildInput<'_>) -> Result<Built
                     side.token_id.as_str()
                 }),
             );
-            poly_mkt_props.insert("feePpm".to_owned(), json!(poly_v2_fee_ppm));
+            if let Some(poly_mid) = valid_poly_mid {
+                let poly_v2_fee_ppm = ((0.05 * poly_mid * (1.0 - poly_mid) * 1_000_000.0).round()
+                    as i64)
+                    .clamp(0, 1_000_000);
+                poly_mkt_props.insert("feePpm".to_owned(), json!(poly_v2_fee_ppm));
+            }
             poly_mkt_props.insert(
                 "precisionSpec".to_owned(),
                 json!({
@@ -447,13 +462,15 @@ pub fn build_monday_v3_batches(input: &ProjectionBuildInput<'_>) -> Result<Built
             }
             market_ids.push(poly_mkt_id.clone());
             markets.push(json!({ "key": poly_mkt_id, "properties": poly_mkt_props }));
-            time_series_points.push(TimeSeriesPointSpec {
-                sync: "market-mid-price",
-                datasource: "MarketSource",
-                series_id: poly_mkt_id.clone(),
-                ts: observed_iso.clone(),
-                value: poly_mid,
-            });
+            if let Some(poly_mid) = valid_poly_mid {
+                time_series_points.push(TimeSeriesPointSpec {
+                    sync: "market-mid-price",
+                    datasource: "MarketSource",
+                    series_id: poly_mkt_id.clone(),
+                    ts: observed_iso.clone(),
+                    value: poly_mid,
+                });
+            }
 
             let poly_regime_state = match g.clock_window {
                 ClockSafetyWindow::PreGameSafe if has_two_sided => "normal",
@@ -479,24 +496,27 @@ pub fn build_monday_v3_batches(input: &ProjectionBuildInput<'_>) -> Result<Built
                 json!("monday:rust-nba-cross-market"),
             );
             poly_reg_props.insert("regimeState".to_owned(), json!(poly_regime_state));
-            poly_reg_props.insert("midPrice".to_owned(), json!(dec_unsigned(poly_mid)));
-            if let Some(b) = side.poly_best_bid {
+            if let Some(poly_mid) = valid_poly_mid {
+                poly_reg_props.insert("midPrice".to_owned(), json!(dec_unsigned(poly_mid)));
+            }
+            if let Some(b) = side.poly_best_bid.filter(|p| *p > 0.0 && *p < 1.0) {
                 poly_reg_props.insert("bidPrice".to_owned(), json!(dec_unsigned(b)));
             }
-            if let Some(a) = side.poly_best_ask {
+            if let Some(a) = side.poly_best_ask.filter(|p| *p > 0.0 && *p < 1.0) {
                 poly_reg_props.insert("askPrice".to_owned(), json!(dec_unsigned(a)));
             }
             if let Some(sp) = poly_spread_bps {
                 poly_reg_props.insert("spreadBps".to_owned(), json!(sp));
             }
-            poly_reg_props.insert(
-                "pricingSurface".to_owned(),
-                json!({
-                    "markPrice": dec_unsigned(poly_mid),
-                    "volume24hUsd": g.volume_24h_usd.max(0.0),
-                    "probabilitySum": round4(poly_mid_sum)
-                }),
-            );
+            let mut pricing_surface = Map::new();
+            pricing_surface.insert("volume24hUsd".to_owned(), json!(g.volume_24h_usd.max(0.0)));
+            if let Some(poly_mid) = valid_poly_mid {
+                pricing_surface.insert("markPrice".to_owned(), json!(dec_unsigned(poly_mid)));
+            }
+            if let Some(prob_sum) = poly_mid_sum_opt {
+                pricing_surface.insert("probabilitySum".to_owned(), json!(prob_sum));
+            }
+            poly_reg_props.insert("pricingSurface".to_owned(), Value::Object(pricing_surface));
             regime_ids.push(poly_regime_id.clone());
             regimes.push(json!({ "key": poly_regime_id, "properties": poly_reg_props }));
 
@@ -602,27 +622,33 @@ pub fn build_monday_v3_batches(input: &ProjectionBuildInput<'_>) -> Result<Built
                 actionable_signals += 1;
             }
 
-            let fair_prob = side.fair_prob_l2.unwrap_or(poly_mid);
-            let (gross_edge_bps, venue_fee_bps, slippage_bps) = if is_maker {
-                let quote = side
-                    .maker_bid_quote
-                    .or(side.poly_best_bid)
-                    .unwrap_or(poly_mid);
-                (round2((fair_prob - quote) * 10_000.0), 0.0, 0.0)
-            } else {
-                let ask_vwap = side
-                    .taker_vwap_ask
-                    .or(side.poly_best_ask)
-                    .unwrap_or(poly_mid);
-                let v2_fee = side
-                    .taker_v2_fee
-                    .unwrap_or(0.05 * ask_vwap * (1.0 - ask_vwap));
-                (
-                    round2((fair_prob - poly_mid) * 10_000.0),
-                    round2(v2_fee * 10_000.0),
-                    round2((ask_vwap - poly_mid).max(0.0) * 10_000.0),
-                )
-            };
+            let (fair_prob_opt, gross_edge_bps, venue_fee_bps, slippage_bps, cost_coverage) =
+                if let Some(poly_mid) = valid_poly_mid {
+                    let fair_prob = side.fair_prob_l2.unwrap_or(poly_mid);
+                    let (gross, fee, slip) = if is_maker {
+                        let quote = side
+                            .maker_bid_quote
+                            .or(side.poly_best_bid)
+                            .unwrap_or(poly_mid);
+                        (round2((fair_prob - quote) * 10_000.0), 0.0, 0.0)
+                    } else {
+                        let ask_vwap = side
+                            .taker_vwap_ask
+                            .or(side.poly_best_ask)
+                            .unwrap_or(poly_mid);
+                        let v2_fee = side
+                            .taker_v2_fee
+                            .unwrap_or(0.05 * ask_vwap * (1.0 - ask_vwap));
+                        (
+                            round2((fair_prob - poly_mid) * 10_000.0),
+                            round2(v2_fee * 10_000.0),
+                            round2((ask_vwap - poly_mid).max(0.0) * 10_000.0),
+                        )
+                    };
+                    (Some(fair_prob), gross, fee, slip, "complete")
+                } else {
+                    (side.fair_prob_l2, 0.0, 0.0, 0.0, "unknown")
+                };
             let total_cost_bps = round2(venue_fee_bps + slippage_bps);
 
             let rejection_reason = if !g.rule_verdict.passed {
@@ -631,12 +657,16 @@ pub fn build_monday_v3_batches(input: &ProjectionBuildInput<'_>) -> Result<Built
                 "thin_liquidity"
             } else if is_actionable {
                 "none"
-            } else if g.clock_window != ClockSafetyWindow::PreGameSafe {
+            } else if g.clock_window != ClockSafetyWindow::PreGameSafe || !g.injuries_verified {
                 "stale_quote"
-            } else if fair_prob - poly_mid <= 0.0005 {
-                "no_gross_edge"
+            } else if let (Some(fair_prob), Some(poly_mid)) = (fair_prob_opt, valid_poly_mid) {
+                if fair_prob - poly_mid <= 0.0005 {
+                    "no_gross_edge"
+                } else {
+                    "cost_exceeds_edge"
+                }
             } else {
-                "cost_exceeds_edge"
+                "thin_liquidity"
             };
             let risk_state = if !g.rule_verdict.passed {
                 "rule_basis_exposed"
@@ -656,12 +686,26 @@ pub fn build_monday_v3_batches(input: &ProjectionBuildInput<'_>) -> Result<Built
                 0.0
             };
 
+            let opp_title = match (fair_prob_opt, valid_poly_mid) {
+                (Some(fair_prob), Some(poly_mid)) => format!(
+                    "NBA {}@{} [{team}] L2={fair_prob:.4} vs Poly={poly_mid:.4} ({})",
+                    g.away_team,
+                    g.home_team,
+                    side.action.as_str()
+                ),
+                _ => format!(
+                    "NBA {}@{} [{team}] Polymarket unquoted/crossed ({})",
+                    g.away_team,
+                    g.home_team,
+                    side.action.as_str()
+                ),
+            };
             let opp_id = format!("src:opp:nba:{date_iso}:{pair_key}:{team}");
             opportunity_ids.push(opp_id.clone());
             opportunities.push(json!({
                 "key": opp_id,
                 "properties": {
-                    "title": format!("NBA {}@{} [{team}] L2={fair_prob:.4} vs Poly={poly_mid:.4} ({})", g.away_team, g.home_team, side.action.as_str()),
+                    "title": opp_title,
                     "mandateRef": mandate_id,
                     "programRef": program_id,
                     "paradigm": "prediction_parity",
@@ -679,13 +723,13 @@ pub fn build_monday_v3_batches(input: &ProjectionBuildInput<'_>) -> Result<Built
                     },
                     "estimatedEdgeBps": gross_edge_bps,
                     "estimatedCostBps": total_cost_bps,
-                    "costCoverage": "complete",
+                    "costCoverage": cost_coverage,
                     "costBreakdown": {
                         "venueFeeBps": venue_fee_bps,
                         "networkFeeBps": 0,
                         "slippageBps": slippage_bps,
                         "totalCostBps": total_cost_bps,
-                        "coverage": "complete"
+                        "coverage": cost_coverage
                     },
                     "riskProfile": {
                         "netDeltaUsd": delta_risk,
@@ -697,48 +741,51 @@ pub fn build_monday_v3_batches(input: &ProjectionBuildInput<'_>) -> Result<Built
                 }
             }));
 
-            let entry_px = if is_maker {
-                side.maker_bid_quote
-                    .or(side.poly_best_bid)
-                    .unwrap_or(poly_mid)
+            let entry_px_opt = if is_maker {
+                side.maker_bid_quote.or(side.poly_best_bid).or(valid_poly_mid)
             } else {
-                side.taker_vwap_ask
-                    .or(side.poly_best_ask)
-                    .unwrap_or(poly_mid)
-            };
-            let leg0_id = format!("src:oppleg:nba:{date_iso}:{pair_key}:{team}:0");
-            opportunity_leg_ids.push(leg0_id.clone());
-            opportunity_legs.push(json!({
-                "key": leg0_id,
-                "properties": {
-                    "title": format!("Leg 0 Polymarket {} {team}", if is_maker { "Zero-Fee Maker Bid" } else { "CLOB V2 Taker" }),
-                    "opportunityRef": opp_id,
-                    "marketRef": poly_mkt_id,
-                    "legIndex": 0,
-                    "mechanic": "clob_order",
-                    "role": if is_maker { "trigger_maker" } else { "hedge_taker" },
-                    "side": "buy",
-                    "entryPrice": dec_unsigned(entry_px),
-                    "size": {
-                        "assetId": "USDC",
-                        "amount": dec_signed(notional_amt)
-                    },
-                    "verificationMethod": if is_maker { "top_of_book" } else { "depth_vwap" },
-                    "entryAt": observed_iso
-                }
-            }));
+                side.taker_vwap_ask.or(side.poly_best_ask).or(valid_poly_mid)
+            }
+            .filter(|px| *px > 0.0 && *px < 1.0);
 
-            if let Some(anchor_mkt) = kalshi_mkt_id.or(sb_mkt_id) {
-                let leg1_id = format!("src:oppleg:nba:{date_iso}:{pair_key}:{team}:1");
-                let anchor_p = side.kalshi_mid.or(side.sportsbook_prob).unwrap_or(fair_prob);
+            if let Some(entry_px) = entry_px_opt {
+                let leg0_id = format!("src:oppleg:nba:{date_iso}:{pair_key}:{team}:0");
+                opportunity_leg_ids.push(leg0_id.clone());
+                opportunity_legs.push(json!({
+                    "key": leg0_id,
+                    "properties": {
+                        "title": format!("Leg 0 Polymarket {} {team}", if is_maker { "Zero-Fee Maker Bid" } else { "CLOB V2 Taker" }),
+                        "opportunityRef": opp_id,
+                        "marketRef": poly_mkt_id,
+                        "legIndex": 0,
+                        "mechanic": "clob_order",
+                        "role": if is_maker { "trigger_maker" } else { "hedge_taker" },
+                        "side": "buy",
+                        "entryPrice": dec_unsigned(entry_px),
+                        "size": {
+                            "assetId": "USDC",
+                            "amount": dec_signed(notional_amt)
+                        },
+                        "verificationMethod": if is_maker { "top_of_book" } else { "depth_vwap" },
+                        "entryAt": observed_iso
+                    }
+                }));
+            }
+
+            if let (Some(anchor_mkt), Some(anchor_p)) = (
+                kalshi_mkt_id.or(sb_mkt_id),
+                side.kalshi_mid.or(side.sportsbook_prob),
+            ) {
+                let anchor_leg_idx = usize::from(entry_px_opt.is_some());
+                let leg1_id = format!("src:oppleg:nba:{date_iso}:{pair_key}:{team}:{anchor_leg_idx}");
                 opportunity_leg_ids.push(leg1_id.clone());
                 opportunity_legs.push(json!({
                     "key": leg1_id,
                     "properties": {
-                        "title": format!("Leg 1 Institutional Pricing Anchor {team}"),
+                        "title": format!("Leg {anchor_leg_idx} Institutional Pricing Anchor {team}"),
                         "opportunityRef": opp_id,
                         "marketRef": anchor_mkt,
-                        "legIndex": 1,
+                        "legIndex": anchor_leg_idx,
                         "mechanic": "clob_order",
                         "role": "hedge_taker",
                         "side": "sell",
@@ -1200,7 +1247,7 @@ pub async fn push_projection_to_foundry(
     }
 
     for item in &mut submitted_batches {
-        if item.tx_id.is_empty() || item.final_state == "applied" {
+        if !batch_requires_index_poll(item)? {
             continue;
         }
         let mut state = item.final_state.clone();
@@ -1381,6 +1428,30 @@ async fn foundry_post(
     } else {
         serde_json::from_str(&text).with_context(|| format!("Invalid JSON from Foundry {path}"))
     }
+}
+
+/// Validates the initial `submit_stream_batch` receipt. Returns `Ok(false)` only when already
+/// explicitly `"applied"`; returns `Ok(true)` when polling by non-empty `tx_id` is required;
+/// bails fail-closed when `"failed"`/`"canceled"` or missing `tx_id` while unapplied.
+pub fn batch_requires_index_poll(item: &SubmittedBatchReceipt) -> Result<bool> {
+    if item.final_state == "applied" {
+        return Ok(false);
+    }
+    if item.final_state == "failed" || item.final_state == "canceled" {
+        bail!(
+            "Foundry submit_stream_batch for {} rejected immediately with state={}",
+            item.source,
+            item.final_state
+        );
+    }
+    if item.tx_id.is_empty() {
+        bail!(
+            "Foundry submit_stream_batch for {} returned unapplied state={} without transactionId",
+            item.source,
+            item.final_state
+        );
+    }
+    Ok(true)
 }
 
 fn round2(v: f64) -> f64 {

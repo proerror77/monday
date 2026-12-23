@@ -90,14 +90,15 @@ pub fn verify_rule_alignment(
 }
 
 /// Input bundle for evaluating one team outcome on Polymarket against cross-market anchors.
+/// `team_out_count` / `opp_out_count` are `None` when the ESPN injury feed is unavailable.
 pub struct OutcomeSignalInput<'a> {
     pub team: &'a str,
     pub book: &'a OutcomeOrderBook,
     pub kalshi_mid: Option<f64>,
     pub sportsbook_prob: Option<f64>,
     pub bpi_prob: Option<f64>,
-    pub team_out_count: u32,
-    pub opp_out_count: u32,
+    pub team_out_count: Option<u32>,
+    pub opp_out_count: Option<u32>,
     pub volume_24h_usd: f64,
     pub clock_window: ClockSafetyWindow,
     pub rule_verdict: &'a RuleAlignmentVerdict,
@@ -138,8 +139,9 @@ pub struct GameScanReport {
     pub clock_window: ClockSafetyWindow,
     pub rule_verdict: RuleAlignmentVerdict,
     pub volume_24h_usd: f64,
-    pub away_out_count: u32,
-    pub home_out_count: u32,
+    pub injuries_verified: bool,
+    pub away_out_count: Option<u32>,
+    pub home_out_count: Option<u32>,
     pub away_report: OutcomeDecisionReport,
     pub home_report: OutcomeDecisionReport,
 }
@@ -199,8 +201,15 @@ pub fn evaluate_outcome_weak_signals(
         live_anchor_count += 1;
     }
 
-    let out_diff = (input.team_out_count as i64) - (input.opp_out_count as i64);
-    if let Some(bpi_p) = input.bpi_prob.filter(|p| *p > 0.01 && *p < 0.99) {
+    let verified_out_diff = match (input.team_out_count, input.opp_out_count) {
+        (Some(team_out), Some(opp_out)) => Some((team_out as i64) - (opp_out as i64)),
+        _ => None,
+    };
+
+    if let (Some(out_diff), Some(bpi_p)) = (
+        verified_out_diff,
+        input.bpi_prob.filter(|p| *p > 0.01 && *p < 0.99),
+    ) {
         let raw_bpi_res = logit(bpi_p) - base_logit;
         // Static ESPN BPI lags late star scratches: mute positive BPI residual when team has more Outs.
         let injury_gated_bpi_res = if out_diff > 0 && raw_bpi_res > 0.0 {
@@ -212,7 +221,7 @@ pub fn evaluate_outcome_weak_signals(
         active_weight_sum += spec.w_bpi_logit;
     }
 
-    if out_diff != 0 {
+    if let Some(out_diff) = verified_out_diff.filter(|d| *d != 0) {
         let injury_shift = -(out_diff as f64) * spec.injury_out_logit_penalty * 0.25;
         weighted_residual_sum += injury_shift;
     }
@@ -221,7 +230,8 @@ pub fn evaluate_outcome_weak_signals(
     let fair_prob = round6(sigmoid(base_logit + shrunk_offset));
 
     let probe_notional = (spec.max_per_game_usd * 0.5).max(25.0);
-    let taker_vwap = round6(input.book.ask_vwap_for_usd(probe_notional).unwrap_or(ask));
+    let probe_vwap_opt = input.book.ask_vwap_for_usd(probe_notional);
+    let taker_vwap = round6(probe_vwap_opt.unwrap_or(ask));
     let v2_fee = round6(polymarket_v2_taker_fee_per_share(
         taker_vwap,
         spec.poly_taker_fee_rate,
@@ -261,6 +271,9 @@ pub fn evaluate_outcome_weak_signals(
             &format!("clock_window_blocked:{}", input.clock_window.as_str()),
         );
     }
+    if verified_out_diff.is_none() {
+        return build_rejected_from_metrics(input, rejected_metrics, "unverified_injury_feed");
+    }
     if input.volume_24h_usd < spec.min_game_volume_usd {
         return build_rejected_from_metrics(input, rejected_metrics, "insufficient_24h_volume");
     }
@@ -278,13 +291,16 @@ pub fn evaluate_outcome_weak_signals(
         .chain(input.sportsbook_prob)
         .fold(0.0_f64, f64::max);
 
-    // Tier 1: Taker Shock Snipe (must clear V2 parabolic taker fee + ask VWAP + live anchor confirmation)
-    if net_taker_edge >= spec.min_net_taker_edge_prob
-        && input.book.ask_vwap_for_usd(probe_notional).is_some()
-        && max_live_anchor >= eff_taker_cost + 0.005
-    {
-        let usd = compute_fractional_kelly_usd(fair_prob, eff_taker_cost, spec);
-        if usd >= 10.0 {
+    // Tier 1: Taker Shock Snipe (re-verifies visible ask depth, VWAP, V2 fee, and anchor confirmation at final notional)
+    if probe_vwap_opt.is_some() && net_taker_edge >= spec.min_net_taker_edge_prob {
+        if let Some(verified_taker) = resolve_verified_taker_execution(
+            input.book,
+            fair_prob,
+            eff_taker_cost,
+            probe_notional,
+            max_live_anchor,
+            spec,
+        ) {
             return OutcomeDecisionReport {
                 team: input.team.to_owned(),
                 token_id: input.book.token_id.clone(),
@@ -297,16 +313,16 @@ pub fn evaluate_outcome_weak_signals(
                 sportsbook_prob: input.sportsbook_prob.map(round6),
                 bpi_prob: input.bpi_prob.map(round6),
                 fair_prob_l2: Some(fair_prob),
-                taker_vwap_ask: Some(taker_vwap),
-                taker_v2_fee: Some(v2_fee),
-                net_taker_edge: Some(net_taker_edge),
+                taker_vwap_ask: Some(verified_taker.vwap_ask),
+                taker_v2_fee: Some(verified_taker.v2_fee),
+                net_taker_edge: Some(verified_taker.net_edge),
                 maker_bid_quote: Some(maker_quote),
                 net_maker_edge: Some(net_maker_edge),
                 action: ExecutionAction::TakerShockSnipe,
-                recommended_usd: usd,
+                recommended_usd: verified_taker.notional_usd,
                 reason: format!(
-                    "net_taker_edge={net_taker_edge:+.4}>={:.4}",
-                    spec.min_net_taker_edge_prob
+                    "net_taker_edge={:+.4}>={:.4}",
+                    verified_taker.net_edge, spec.min_net_taker_edge_prob
                 ),
             };
         }
@@ -351,8 +367,8 @@ pub fn evaluate_aligned_game(
     poly: &PolymarketNbaGame,
     kalshi: Option<&KalshiNbaGame>,
     espn: Option<&EspnGameAnchor>,
-    away_out_count: u32,
-    home_out_count: u32,
+    away_out_count: Option<u32>,
+    home_out_count: Option<u32>,
     now_utc_ms: i64,
     spec: &NbaCrossMarketSpec,
 ) -> GameScanReport {
@@ -366,6 +382,7 @@ pub fn evaluate_aligned_game(
         spec.tipoff_freeze_seconds,
     );
     let rule_verdict = verify_rule_alignment(&poly.description, kalshi);
+    let injuries_verified = away_out_count.is_some() && home_out_count.is_some();
 
     let away_input = OutcomeSignalInput {
         team: &poly.away_team,
@@ -404,11 +421,91 @@ pub fn evaluate_aligned_game(
         clock_window,
         rule_verdict,
         volume_24h_usd: round2(poly.volume_24h_usd),
+        injuries_verified,
         away_out_count,
         home_out_count,
         away_report,
         home_report,
     }
+}
+
+struct VerifiedTakerExecution {
+    notional_usd: f64,
+    vwap_ask: f64,
+    v2_fee: f64,
+    net_edge: f64,
+}
+
+fn verify_taker_at_notional(
+    book: &OutcomeOrderBook,
+    fair_prob: f64,
+    candidate_usd: f64,
+    max_live_anchor: f64,
+    spec: &NbaCrossMarketSpec,
+) -> Option<VerifiedTakerExecution> {
+    if candidate_usd < 10.0 {
+        return None;
+    }
+    let raw_vwap = book.ask_vwap_for_usd(candidate_usd)?;
+    let raw_fee = polymarket_v2_taker_fee_per_share(
+        raw_vwap,
+        spec.poly_taker_fee_rate,
+        spec.poly_taker_fee_exponent,
+    );
+    let sized_usd = compute_fractional_kelly_usd(fair_prob, raw_vwap + raw_fee, spec)
+        .min(round2_floor(candidate_usd));
+    if sized_usd < 10.0 {
+        return None;
+    }
+    let vwap_ask = round6(book.ask_vwap_for_usd(sized_usd)?);
+    let v2_fee = round6(polymarket_v2_taker_fee_per_share(
+        vwap_ask,
+        spec.poly_taker_fee_rate,
+        spec.poly_taker_fee_exponent,
+    ));
+    let eff_cost = vwap_ask + v2_fee;
+    let net_edge = round6(fair_prob - eff_cost);
+    if net_edge >= spec.min_net_taker_edge_prob && max_live_anchor >= eff_cost + 0.005 {
+        Some(VerifiedTakerExecution {
+            notional_usd: sized_usd,
+            vwap_ask,
+            v2_fee,
+            net_edge,
+        })
+    } else {
+        None
+    }
+}
+
+fn resolve_verified_taker_execution(
+    book: &OutcomeOrderBook,
+    fair_prob: f64,
+    probe_eff_cost: f64,
+    probe_notional: f64,
+    max_live_anchor: f64,
+    spec: &NbaCrossMarketSpec,
+) -> Option<VerifiedTakerExecution> {
+    let available_ask_usd = round2_floor(book.total_ask_usd());
+    if available_ask_usd < 10.0 {
+        return None;
+    }
+    let desired_usd = compute_fractional_kelly_usd(fair_prob, probe_eff_cost, spec)
+        .min(available_ask_usd);
+    if let Some(verified) =
+        verify_taker_at_notional(book, fair_prob, desired_usd, max_live_anchor, spec)
+    {
+        return Some(verified);
+    }
+    if desired_usd > probe_notional {
+        return verify_taker_at_notional(
+            book,
+            fair_prob,
+            probe_notional.min(available_ask_usd),
+            max_live_anchor,
+            spec,
+        );
+    }
+    None
 }
 
 fn compute_fractional_kelly_usd(
@@ -464,6 +561,10 @@ fn build_rejected_from_metrics(
 
 fn round2(v: f64) -> f64 {
     (v * 100.0).round() / 100.0
+}
+
+fn round2_floor(v: f64) -> f64 {
+    ((v * 100.0) + 1e-9).floor() / 100.0
 }
 
 fn round4(v: f64) -> f64 {

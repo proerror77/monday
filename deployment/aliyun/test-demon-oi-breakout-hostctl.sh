@@ -166,6 +166,7 @@ fi
 # Shell injection marker in secrets.env MUST never execute
 MARKER="${TMP}/pwned_marker"
 chmod 0600 "${ETC}/secrets.env"
+# shellcheck disable=SC2016 # Literal $(...) payload tests that preflight never expands shell metacharacters.
 printf '%s=$(touch %s)\n%s=%s\n%s=%s\n' \
   "$FIX_KEY_NAME" "$MARKER" \
   "$FIX_SEC_NAME" "$FIX_SENTINEL" \
