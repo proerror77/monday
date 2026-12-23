@@ -17,6 +17,10 @@ from .kalshi_study import (
     fetch_kalshi_inplay_study_dataset,
     run_kalshi_inplay_falsification_study,
 )
+from .prediction_dip_study import (
+    fetch_season_prediction_dip_dataset,
+    run_prediction_and_dip_study,
+)
 from .settlement import (
     extract_games_meta_from_state_dir,
     load_outcomes_json,
@@ -135,6 +139,25 @@ def main(argv: list[str] | None = None) -> int:
     p_bt_alpha.add_argument("--min-model-edge-bps", type=float, default=150.0)
     p_bt_alpha.add_argument("--output-json", type=Path)
 
+    p_fetch_pd = sub.add_parser(
+        "fetch-prediction-dip",
+        help="Fetch full regular-season ESPN games (PIT Elo/fatigue) + Kalshi 1m quotes for prediction & dip-buy study.",
+    )
+    p_fetch_pd.add_argument("--season-start-date", required=True, help="YYYY-MM-DD season start")
+    p_fetch_pd.add_argument("--eval-start-date", required=True, help="YYYY-MM-DD eval window start")
+    p_fetch_pd.add_argument("--end-date", required=True, help="YYYY-MM-DD inclusive")
+    p_fetch_pd.add_argument("--out", required=True, type=Path)
+    p_fetch_pd.add_argument("--dead-ball-buffer-secs", type=int, default=60)
+
+    p_bt_pd = sub.add_parser(
+        "backtest-prediction-dip",
+        help="Run walk-forward NBA outcome prediction & trailing dip-buying study (taker + passive limit proxy).",
+    )
+    p_bt_pd.add_argument("--dataset", required=True, type=Path)
+    p_bt_pd.add_argument("--min-train-games", type=int, default=80)
+    p_bt_pd.add_argument("--l2-lambda", type=float, default=10.0)
+    p_bt_pd.add_argument("--output-json", type=Path)
+
     args = parser.parse_args(argv)
     spec = NbaBacktestSpec()
     spec.validate()
@@ -243,6 +266,28 @@ def main(argv: list[str] | None = None) -> int:
             args.dataset,
             l2_lambda=args.l2_lambda,
             min_model_edge_bps=args.min_model_edge_bps,
+        )
+        if args.output_json is not None:
+            write_json_canonical(args.output_json, report)
+        print(json.dumps(report, indent=2, sort_keys=True))
+        return 0
+
+    if args.command == "fetch-prediction-dip":
+        manifest = fetch_season_prediction_dip_dataset(
+            args.season_start_date,
+            args.eval_start_date,
+            args.end_date,
+            args.out,
+            dead_ball_buffer_secs=args.dead_ball_buffer_secs,
+        )
+        print(json.dumps(manifest, indent=2, sort_keys=True))
+        return 0
+
+    if args.command == "backtest-prediction-dip":
+        report = run_prediction_and_dip_study(
+            args.dataset,
+            min_train_games=args.min_train_games,
+            l2_lambda=args.l2_lambda,
         )
         if args.output_json is not None:
             write_json_canonical(args.output_json, report)

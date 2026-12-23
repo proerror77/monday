@@ -55,4 +55,8 @@ python3 -m python.nba_backtest.cli backtest-inplay-kalshi --dataset /tmp/nba-kal
 # 6. Outer-loop study: pre-game T-6h..T-15m shock drift/reversion & halftime non-score features
 python3 -m python.nba_backtest.cli fetch-alpha-study --start-date 2026-11-01 --end-date 2026-12-22 --out /tmp/nba-alpha-study.jsonl
 python3 -m python.nba_backtest.cli backtest-alpha-study --dataset /tmp/nba-alpha-study.jsonl --output-json /tmp/nba-alpha-report.json
+
+# 7. Independent NBA prediction model (PIT MOV Elo + rest/B2B) & trailing dip-buying study
+python3 -m python.nba_backtest.cli fetch-prediction-dip --season-start-date 2026-10-18 --eval-start-date 2026-11-01 --end-date 2026-12-22 --out /tmp/nba-pred-dip.jsonl
+python3 -m python.nba_backtest.cli backtest-prediction-dip --dataset /tmp/nba-pred-dip.jsonl --output-json /tmp/nba-pred-dip-report.json
 ```
