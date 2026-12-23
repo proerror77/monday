@@ -42,6 +42,7 @@ fn create_xs_policy_strategy(
         initial_equity_usd,
         target_venue,
         cross_spread,
+        max_symbol_exposure,
         max_order_notional,
     } = &config.params
     else {
@@ -57,6 +58,7 @@ fn create_xs_policy_strategy(
             initial_equity_usd: *initial_equity_usd,
             target_venue: *target_venue,
             cross_spread: *cross_spread,
+            max_symbol_exposure: *max_symbol_exposure,
             max_order_notional: *max_order_notional,
         },
     )?;

@@ -699,6 +699,7 @@ fn apply_strategy_bundle(
                         initial_equity_usd: strategy.starting_balance_usd,
                         target_venue,
                         cross_spread: strategy.cross_spread,
+                        max_symbol_exposure: total_notional,
                         max_order_notional: total_notional,
                     },
                 },

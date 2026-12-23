@@ -2,16 +2,20 @@
 
 use super::GbdtWickSymbolPrecisionConfig;
 use hft_core::{
-    AssetClass, ComplianceContext, HftError, HftResult, OrderType, Price, ProductType, Quantity,
-    Side, Symbol, TimeInForce, Timestamp, VenueId,
+    AssetClass, ComplianceContext, HftError, HftResult, OrderId, OrderType, Price, ProductType,
+    Quantity, Side, Symbol, TimeInForce, Timestamp, VenueId,
 };
-use hft_model_runtime::xs_policy::FrozenXsAllocatorPolicyV1;
-use ports::{AccountView, ExecutionEvent, MarketEvent, OrderIntent, Strategy};
+use hft_model_runtime::xs_policy::{FrozenXsAllocatorPolicyV1, XsRuntimeFeature};
+use ports::{
+    AccountView, ExecutionEvent, LedgerReadView, MarketEvent, OrderIntent, Strategy,
+    StrategyContext,
+};
 use rust_decimal::prelude::{FromPrimitive, ToPrimitive};
 use rust_decimal::Decimal;
-use std::collections::{HashMap, VecDeque};
+use std::collections::{HashMap, HashSet, VecDeque};
 
-const MAX_RETURN_RING_LEN: usize = 72;
+const HOUR_US: u64 = 3_600_000_000;
+const MAX_HOURLY_CLOSE_LEN: usize = 73;
 
 #[derive(Debug, Clone)]
 pub struct XsPolicyStrategyInit {
@@ -21,6 +25,7 @@ pub struct XsPolicyStrategyInit {
     pub initial_equity_usd: f64,
     pub target_venue: VenueId,
     pub cross_spread: bool,
+    pub max_symbol_exposure: Decimal,
     pub max_order_notional: Decimal,
 }
 
@@ -31,8 +36,7 @@ struct SymbolMarketState {
     bid: Option<f64>,
     ask: Option<f64>,
     mid: Option<f64>,
-    last_bar_close: Option<f64>,
-    return_bps_ring: VecDeque<f64>,
+    hourly_closes: VecDeque<(u64, f64)>,
 }
 
 impl SymbolMarketState {
@@ -43,95 +47,116 @@ impl SymbolMarketState {
             bid: None,
             ask: None,
             mid: None,
-            last_bar_close: None,
-            return_bps_ring: VecDeque::with_capacity(MAX_RETURN_RING_LEN),
+            hourly_closes: VecDeque::with_capacity(MAX_HOURLY_CLOSE_LEN),
         }
     }
 
-    fn record_quote(&mut self, bid: f64, ask: f64) {
+    fn record_quote(&mut self, ts_us: Option<Timestamp>, bid: f64, ask: f64) {
         if bid.is_finite() && ask.is_finite() && bid > 0.0 && ask >= bid {
             self.bid = Some(bid);
             self.ask = Some(ask);
-            self.mid = Some(0.5 * (bid + ask));
+            let mid = 0.5 * (bid + ask);
+            self.mid = Some(mid);
+            if let Some(ts) = ts_us {
+                self.record_hourly_price(ts, mid);
+            }
         }
     }
 
-    fn record_price(&mut self, px: f64) {
+    fn record_hourly_price(&mut self, ts_us: Timestamp, px: f64) {
         if !px.is_finite() || px <= 0.0 {
             return;
         }
-        if let Some(prev) = self.last_bar_close {
-            if prev > 0.0 {
-                let ret_bps = 1e4 * (px - prev) / prev;
-                if self.return_bps_ring.len() >= MAX_RETURN_RING_LEN {
-                    self.return_bps_ring.pop_front();
-                }
-                self.return_bps_ring.push_back(ret_bps);
+        self.mid = Some(px);
+        let hour_bucket = ts_us / HOUR_US;
+        if let Some((last_bucket, last_px)) = self.hourly_closes.back_mut() {
+            if hour_bucket == *last_bucket {
+                *last_px = px;
+                return;
+            }
+            if hour_bucket < *last_bucket {
+                return;
             }
         }
-        self.last_bar_close = Some(px);
-        self.mid = Some(px);
+        if self.hourly_closes.len() >= MAX_HOURLY_CLOSE_LEN {
+            self.hourly_closes.pop_front();
+        }
+        self.hourly_closes.push_back((hour_bucket, px));
+    }
+
+    fn horizon_return_bps(&self, hours_back: u64) -> f64 {
+        let Some(&(cur_bucket, cur_px)) = self.hourly_closes.back() else {
+            return 0.0;
+        };
+        if cur_px <= 0.0 {
+            return 0.0;
+        }
+        let target_bucket = cur_bucket.saturating_sub(hours_back);
+        let mut ref_px = None;
+        for &(b, px) in self.hourly_closes.iter().rev() {
+            if b <= target_bucket {
+                ref_px = Some(px);
+                break;
+            }
+        }
+        match ref_px {
+            Some(p0) if p0 > 0.0 => 1e4 * (cur_px - p0) / p0,
+            _ => 0.0,
+        }
     }
 
     fn realized_vol_bps(&self) -> f64 {
-        let n = self.return_bps_ring.len();
-        if n < 2 {
+        if self.hourly_closes.len() < 3 {
             return 35.0;
         }
-        let mean = self.return_bps_ring.iter().sum::<f64>() / (n as f64);
-        let var = self
-            .return_bps_ring
+        let mut rets = Vec::with_capacity(self.hourly_closes.len() - 1);
+        let mut prev: Option<(u64, f64)> = None;
+        for &(b, px) in &self.hourly_closes {
+            if let Some((pb, ppx)) = prev {
+                let dt_hr = b.saturating_sub(pb).max(1) as f64;
+                if ppx > 0.0 {
+                    rets.push((1e4 * (px - ppx) / ppx) / dt_hr.sqrt());
+                }
+            }
+            prev = Some((b, px));
+        }
+        if rets.len() < 2 {
+            return 35.0;
+        }
+        let mean = rets.iter().sum::<f64>() / (rets.len() as f64);
+        let var = rets
             .iter()
             .map(|r| {
                 let d = *r - mean;
                 d * d
             })
             .sum::<f64>()
-            / ((n - 1) as f64);
+            / ((rets.len() - 1) as f64);
         var.sqrt().max(12.0)
     }
 
-    fn build_feature_vector(&self, dim: usize) -> Vec<f64> {
-        let mut feats = vec![0.0_f64; dim];
-        let n = self.return_bps_ring.len();
-        if n == 0 {
-            return feats;
-        }
-        let sum_all: f64 = self.return_bps_ring.iter().sum();
-        let last_1 = *self.return_bps_ring.back().unwrap_or(&0.0);
-        let tail_4: f64 = self.return_bps_ring.iter().rev().take(4).sum();
-        let tail_12: f64 = self.return_bps_ring.iter().rev().take(12).sum();
-        let rv = self.realized_vol_bps();
-        let spread_bps = match (self.bid, self.ask, self.mid) {
+    fn spread_bps(&self) -> f64 {
+        match (self.bid, self.ask, self.mid) {
             (Some(b), Some(a), Some(m)) if m > 0.0 && a >= b => 1e4 * (a - b) / m,
             _ => 0.0,
-        };
-        let basis = [
-            last_1 / rv,
-            tail_4 / rv,
-            tail_12 / rv,
-            sum_all / rv,
-            spread_bps,
-        ];
-        for (i, slot) in feats.iter_mut().enumerate() {
-            if i < basis.len() {
-                *slot = basis[i].clamp(-4.0, 4.0);
-            }
         }
-        feats
     }
 }
 
 pub struct XsPolicyShadowStrategy {
     name: String,
     policy: FrozenXsAllocatorPolicyV1,
+    parsed_features: Vec<XsRuntimeFeature>,
     states: Vec<SymbolMarketState>,
     index_by_symbol: HashMap<Symbol, usize>,
     initial_equity_usd: f64,
     target_venue: VenueId,
     cross_spread: bool,
+    max_symbol_exposure: f64,
     max_order_notional: f64,
     last_rebalance_ts_us: Option<Timestamp>,
+    open_orders: HashMap<OrderId, Symbol>,
+    pending_cancels: Vec<OrderId>,
 }
 
 impl XsPolicyShadowStrategy {
@@ -139,6 +164,10 @@ impl XsPolicyShadowStrategy {
         init.policy
             .validate()
             .map_err(|err| HftError::Config(format!("invalid XsPolicy bundle: {err}")))?;
+        let parsed_features = init
+            .policy
+            .parsed_features()
+            .map_err(|err| HftError::Config(format!("unsupported XsPolicy feature: {err}")))?;
         if init.precisions.len() < 2 {
             return Err(HftError::Config(
                 "XsPolicy requires at least 2 symbols".to_string(),
@@ -155,33 +184,102 @@ impl XsPolicyShadowStrategy {
             }
             states.push(SymbolMarketState::new(prec));
         }
+        let fallback_eq = init.initial_equity_usd.max(1.0);
+        let max_symbol_exposure = init
+            .max_symbol_exposure
+            .to_f64()
+            .filter(|v| v.is_finite() && *v > 0.0)
+            .unwrap_or(fallback_eq);
         let max_order_notional = init
             .max_order_notional
             .to_f64()
             .filter(|v| v.is_finite() && *v > 0.0)
-            .unwrap_or(init.initial_equity_usd);
+            .unwrap_or(max_symbol_exposure);
         Ok(Self {
             name: init.name,
             policy: init.policy,
+            parsed_features,
             states,
             index_by_symbol,
-            initial_equity_usd: init.initial_equity_usd.max(1.0),
+            initial_equity_usd: fallback_eq,
             target_venue: init.target_venue,
             cross_spread: init.cross_spread,
+            max_symbol_exposure,
             max_order_notional,
             last_rebalance_ts_us: None,
+            open_orders: HashMap::new(),
+            pending_cancels: Vec::new(),
         })
     }
 
     fn effective_equity_usd(&self, account: &AccountView) -> f64 {
-        let cash = account.cash_balance.to_f64().unwrap_or(0.0);
-        let upnl = account.unrealized_pnl.to_f64().unwrap_or(0.0);
-        let acct_eq = cash + upnl;
+        let acct_eq = account.equity().to_f64().unwrap_or(0.0);
         if acct_eq.is_finite() && acct_eq > 1.0 {
             acct_eq
         } else {
             self.initial_equity_usd
         }
+    }
+
+    fn build_cross_sectional_features(&self, rv_bps: &[f64]) -> Vec<Vec<f64>> {
+        let n_syms = self.states.len();
+        let n_feats = self.parsed_features.len();
+        let mut matrix = vec![vec![0.0_f64; n_feats]; n_syms];
+
+        for (fi, &spec) in self.parsed_features.iter().enumerate() {
+            let mut raw_col = vec![0.0_f64; n_syms];
+            let is_cs = matches!(
+                spec,
+                XsRuntimeFeature::CsRet1h
+                    | XsRuntimeFeature::CsRet4h
+                    | XsRuntimeFeature::CsRet12h
+                    | XsRuntimeFeature::CsRet24h
+                    | XsRuntimeFeature::CsRet72h
+            );
+            for (si, st) in self.states.iter().enumerate() {
+                let rv = rv_bps[si].max(12.0);
+                raw_col[si] = match spec {
+                    XsRuntimeFeature::CsRet1h | XsRuntimeFeature::TsRet1h => {
+                        st.horizon_return_bps(1) / rv
+                    }
+                    XsRuntimeFeature::CsRet4h | XsRuntimeFeature::TsRet4h => {
+                        st.horizon_return_bps(4) / rv
+                    }
+                    XsRuntimeFeature::CsRet12h | XsRuntimeFeature::TsRet12h => {
+                        st.horizon_return_bps(12) / rv
+                    }
+                    XsRuntimeFeature::CsRet24h | XsRuntimeFeature::TsRet24h => {
+                        st.horizon_return_bps(24) / rv
+                    }
+                    XsRuntimeFeature::CsRet72h | XsRuntimeFeature::TsRet72h => {
+                        st.horizon_return_bps(72) / rv
+                    }
+                    XsRuntimeFeature::Rv72hBps => rv,
+                    XsRuntimeFeature::SpreadBps => st.spread_bps(),
+                };
+            }
+            if is_cs && n_syms > 1 {
+                let mean = raw_col.iter().sum::<f64>() / (n_syms as f64);
+                let var = raw_col
+                    .iter()
+                    .map(|v| {
+                        let d = *v - mean;
+                        d * d
+                    })
+                    .sum::<f64>()
+                    / (n_syms as f64);
+                let sd = var.sqrt();
+                for (si, &v) in raw_col.iter().enumerate() {
+                    let z = if sd > 1e-6 { (v - mean) / sd } else { 0.0 };
+                    matrix[si][fi] = z.clamp(-4.0, 4.0);
+                }
+            } else {
+                for (si, &v) in raw_col.iter().enumerate() {
+                    matrix[si][fi] = v.clamp(-4.0, 4.0);
+                }
+            }
+        }
+        matrix
     }
 
     fn quantize_step_floor(raw: f64, step: f64) -> f64 {
@@ -206,10 +304,11 @@ impl XsPolicyShadowStrategy {
             .map(Price)
     }
 
-    pub fn evaluate_rebalance(
+    pub fn evaluate_rebalance_with_ledger(
         &mut self,
         timestamp: Timestamp,
         account: &AccountView,
+        ledger: Option<&dyn LedgerReadView>,
     ) -> Vec<OrderIntent> {
         if self.states.iter().any(|st| st.mid.is_none()) {
             return Vec::new();
@@ -226,11 +325,25 @@ impl XsPolicyShadowStrategy {
         }
         self.last_rebalance_ts_us = Some(timestamp);
 
+        // Cancel any resting PostOnly orders from prior rebalances and withhold new orders on those
+        // symbols until cancellation settles so stacked multi-round limit orders never over-fill.
+        let mut busy_symbols: HashSet<Symbol> = HashSet::new();
+        for (oid, sym) in &self.open_orders {
+            self.pending_cancels.push(oid.clone());
+            busy_symbols.insert(sym.clone());
+        }
+        if let Some(lview) = ledger {
+            for st in &self.states {
+                if lview.has_open_order_for_strategy_symbol(&self.name, &st.symbol) {
+                    busy_symbols.insert(st.symbol.clone());
+                }
+            }
+        }
+
         let equity_usd = self.effective_equity_usd(account);
-        let feat_dim = self.policy.feature_names.len();
-        let mut features = Vec::with_capacity(self.states.len());
         let mut rv_bps = Vec::with_capacity(self.states.len());
         let mut current_weights = Vec::with_capacity(self.states.len());
+        let mut current_notionals = Vec::with_capacity(self.states.len());
 
         for st in &self.states {
             let mid = st.mid.unwrap_or(0.0);
@@ -239,16 +352,18 @@ impl XsPolicyShadowStrategy {
                 .get(&st.symbol)
                 .and_then(|p| p.quantity.0.to_f64())
                 .unwrap_or(0.0);
-            let cur_w = if equity_usd > 0.0 && mid > 0.0 {
-                (pos_qty * mid) / equity_usd
+            let cur_notional = if mid > 0.0 { pos_qty * mid } else { 0.0 };
+            let cur_w = if equity_usd > 0.0 {
+                cur_notional / equity_usd
             } else {
                 0.0
             };
-            features.push(st.build_feature_vector(feat_dim));
             rv_bps.push(st.realized_vol_bps());
             current_weights.push(cur_w);
+            current_notionals.push(cur_notional);
         }
 
+        let features = self.build_cross_sectional_features(&rv_bps);
         let Ok(scores) = self.policy.predict_blended_scores(&features) else {
             return Vec::new();
         };
@@ -261,13 +376,18 @@ impl XsPolicyShadowStrategy {
 
         let mut intents = Vec::new();
         for (idx, st) in self.states.iter().enumerate() {
+            if busy_symbols.contains(&st.symbol) {
+                continue;
+            }
             let mid = st.mid.unwrap_or(0.0);
             if mid <= 0.0 {
                 continue;
             }
-            let delta_w = decision.weights[idx] - current_weights[idx];
-            let delta_usd =
-                (delta_w * equity_usd).clamp(-self.max_order_notional, self.max_order_notional);
+            // Clamp cumulative target single-symbol exposure to the signed envelope's max_symbol_exposure
+            let target_notional = (decision.weights[idx] * equity_usd)
+                .clamp(-self.max_symbol_exposure, self.max_symbol_exposure);
+            let delta_usd = (target_notional - current_notionals[idx])
+                .clamp(-self.max_order_notional, self.max_order_notional);
             if delta_usd.abs() < st.precision.min_notional_value {
                 continue;
             }
@@ -321,19 +441,23 @@ impl XsPolicyShadowStrategy {
 }
 
 impl Strategy for XsPolicyShadowStrategy {
+    fn drain_cancel_requests(&mut self) -> Vec<OrderId> {
+        std::mem::take(&mut self.pending_cancels)
+    }
+
     fn on_market_event(&mut self, event: &MarketEvent, _account: &AccountView) -> Vec<OrderIntent> {
         match event {
             MarketEvent::Quote(q) => {
                 if let Some(&idx) = self.index_by_symbol.get(&q.symbol) {
                     if let (Some(b), Some(a)) = (q.bid.price.0.to_f64(), q.ask.price.0.to_f64()) {
-                        self.states[idx].record_quote(b, a);
+                        self.states[idx].record_quote(Some(q.timestamp), b, a);
                     }
                 }
             }
             MarketEvent::Bar(bar) => {
                 if let Some(&idx) = self.index_by_symbol.get(&bar.symbol) {
                     if let Some(c) = bar.close.0.to_f64() {
-                        self.states[idx].record_price(c);
+                        self.states[idx].record_hourly_price(bar.close_time, c);
                     }
                 }
             }
@@ -341,7 +465,7 @@ impl Strategy for XsPolicyShadowStrategy {
                 if let Some(&idx) = self.index_by_symbol.get(&tr.symbol) {
                     if let Some(px) = tr.price.0.to_f64() {
                         if self.states[idx].mid.is_none() {
-                            self.states[idx].mid = Some(px);
+                            self.states[idx].record_hourly_price(tr.timestamp, px);
                         }
                     }
                 }
@@ -352,7 +476,7 @@ impl Strategy for XsPolicyShadowStrategy {
                         if let (Some(b), Some(a)) =
                             (best_b.price.0.to_f64(), best_a.price.0.to_f64())
                         {
-                            self.states[idx].record_quote(b, a);
+                            self.states[idx].record_quote(Some(snap.timestamp), b, a);
                         }
                     }
                 }
@@ -377,6 +501,26 @@ impl Strategy for XsPolicyShadowStrategy {
         Vec::new()
     }
 
+    fn on_market_event_with_context(
+        &mut self,
+        event: &MarketEvent,
+        context: &StrategyContext<'_>,
+    ) -> Vec<OrderIntent> {
+        // Update canonical BBO from the engine-maintained L2 book on Snapshot and incremental Update events
+        if let Some(book) = context.book {
+            if let Some(&idx) = self.index_by_symbol.get(book.symbol) {
+                if let (Some(best_b), Some(best_a)) =
+                    (book.bid_prices.first(), book.ask_prices.first())
+                {
+                    if let (Some(b), Some(a)) = (best_b.0.to_f64(), best_a.0.to_f64()) {
+                        self.states[idx].record_quote(Some(book.timestamp), b, a);
+                    }
+                }
+            }
+        }
+        self.on_market_event(event, context.account)
+    }
+
     fn clock_interval_micros(&self) -> Option<u64> {
         Some(
             self.policy
@@ -387,15 +531,43 @@ impl Strategy for XsPolicyShadowStrategy {
     }
 
     fn on_clock(&mut self, timestamp: Timestamp, account: &AccountView) -> Vec<OrderIntent> {
-        self.evaluate_rebalance(timestamp, account)
+        self.evaluate_rebalance_with_ledger(timestamp, account, None)
+    }
+
+    fn on_clock_with_ledger(
+        &mut self,
+        timestamp: Timestamp,
+        ledger: &dyn LedgerReadView,
+    ) -> Vec<OrderIntent> {
+        self.evaluate_rebalance_with_ledger(timestamp, ledger.account(), Some(ledger))
     }
 
     fn on_execution_event(
         &mut self,
-        _event: &ExecutionEvent,
+        event: &ExecutionEvent,
         _account: &AccountView,
     ) -> Vec<OrderIntent> {
+        match event {
+            ExecutionEvent::OrderNew {
+                order_id,
+                symbol,
+                strategy_id,
+                ..
+            } if strategy_id == &self.name => {
+                self.open_orders.insert(order_id.clone(), symbol.clone());
+            }
+            ExecutionEvent::OrderCompleted { order_id, .. }
+            | ExecutionEvent::OrderCanceled { order_id, .. }
+            | ExecutionEvent::OrderReject { order_id, .. } => {
+                self.open_orders.remove(order_id);
+            }
+            _ => {}
+        }
         Vec::new()
+    }
+
+    fn observe_execution_state(&mut self, event: &ExecutionEvent, account: &AccountView) {
+        let _ = self.on_execution_event(event, account);
     }
 
     fn name(&self) -> &str {
@@ -404,5 +576,225 @@ impl Strategy for XsPolicyShadowStrategy {
 
     fn as_any(&self) -> &dyn std::any::Any {
         self
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use hft_core::MarketDataTimestamps;
+    use hft_model_runtime::xs_policy::{
+        XsCostAwareOptimizerConfigV1, XsReturnCalibratorV1, XS_ALLOCATOR_POLICY_SCHEMA_V1,
+    };
+    use ports::{AggregatedBar, BookLevel, BookUpdate, L2BookView, Position};
+
+    fn test_policy() -> FrozenXsAllocatorPolicyV1 {
+        FrozenXsAllocatorPolicyV1 {
+            schema_version: XS_ALLOCATOR_POLICY_SCHEMA_V1.to_string(),
+            policy_id: "xs-test-v1".to_string(),
+            policy_sha256: "a".repeat(64),
+            feature_names: vec![
+                "cs_ret_1h".to_string(),
+                "cs_ret_4h".to_string(),
+                "spread_bps".to_string(),
+            ],
+            horizons_hours: vec![4, 12],
+            horizon_blend_weights: vec![0.4, 0.6],
+            linear_weights: vec![vec![15.0, 25.0], vec![20.0, 35.0], vec![-0.1, -0.1]],
+            calibrator: XsReturnCalibratorV1 {
+                effective_slope_step_bps: 2.0,
+                residual_mad_bps: 10.0,
+                max_abs_mu_bps: 200.0,
+                funding_already_deducted_in_target: true,
+            },
+            optimizer: XsCostAwareOptimizerConfigV1 {
+                rebalance_interval_millis: 3_600_000,
+                one_way_cost_bps: 2.0,
+                risk_aversion: 0.002,
+                uncertainty_aversion: 0.1,
+                turnover_amortization: 0.5,
+                max_symbol_weight: 0.30,
+                max_gross_leverage: 1.0,
+                no_trade_deadband: 0.001,
+            },
+        }
+    }
+
+    fn test_precisions() -> Vec<GbdtWickSymbolPrecisionConfig> {
+        vec![
+            GbdtWickSymbolPrecisionConfig {
+                symbol: "BTCUSDT".to_string(),
+                tick_size: 0.1,
+                qty_step: 0.01,
+                min_order_qty: 0.01,
+                min_notional_value: 5.0,
+            },
+            GbdtWickSymbolPrecisionConfig {
+                symbol: "ETHUSDT".to_string(),
+                tick_size: 0.1,
+                qty_step: 0.01,
+                min_order_qty: 0.01,
+                min_notional_value: 5.0,
+            },
+        ]
+    }
+
+    #[test]
+    fn hourly_buckets_canonical_l2_bbo_equity_cap_and_resting_cancel_invariants_hold() {
+        let mut strat = XsPolicyShadowStrategy::new(XsPolicyStrategyInit {
+            name: "xs-shadow-test".to_string(),
+            policy: test_policy(),
+            precisions: test_precisions(),
+            initial_equity_usd: 1000.0,
+            target_venue: VenueId::BYBIT_LINEAR,
+            cross_spread: false,
+            max_symbol_exposure: Decimal::from(100),
+            max_order_notional: Decimal::from(100),
+        })
+        .unwrap();
+
+        let acct_initial = AccountView {
+            cash_balance: Decimal::from(1000),
+            ..AccountView::default()
+        };
+
+        // Feed 5 hours of 1-minute bars: BTC rises +8%, ETH drops -8% across true UTC hour buckets
+        let base_ts = 1_765_000_000_000_000_u64;
+        for min_i in 0..=300_u64 {
+            let ts = base_ts + min_i * 60_000_000;
+            let btc_px = 100.0 * (1.0 + 0.08 * (min_i as f64 / 300.0));
+            let eth_px = 100.0 * (1.0 - 0.08 * (min_i as f64 / 300.0));
+            for (sym, px) in [("BTCUSDT", btc_px), ("ETHUSDT", eth_px)] {
+                let p = Price(Decimal::from_f64(px).unwrap());
+                let bar = MarketEvent::Bar(AggregatedBar {
+                    symbol: Symbol::new(sym),
+                    interval_ms: 60_000,
+                    open_time: ts.saturating_sub(60_000_000),
+                    close_time: ts,
+                    open: p,
+                    high: p,
+                    low: p,
+                    close: p,
+                    volume: Quantity(Decimal::ONE),
+                    quote_volume: None,
+                    trade_count: 1,
+                    source_venue: Some(VenueId::BYBIT_LINEAR),
+                    timestamps: MarketDataTimestamps::default(),
+                });
+                strat.on_market_event(&bar, &acct_initial);
+            }
+        }
+
+        // Verify canonical L2 book update via on_market_event_with_context updates BBO on MarketEvent::Update
+        let end_ts = base_ts + 300 * 60_000_000;
+        for (sym, b_px, a_px) in [("BTCUSDT", 107.9, 108.1), ("ETHUSDT", 91.9, 92.1)] {
+            let sym_obj = Symbol::new(sym);
+            let bids = [Price(Decimal::from_f64(b_px).unwrap())];
+            let asks = [Price(Decimal::from_f64(a_px).unwrap())];
+            let qtys = [Quantity(Decimal::TEN)];
+            let book = L2BookView {
+                symbol: &sym_obj,
+                venue: VenueId::BYBIT_LINEAR,
+                timestamp: end_ts,
+                sequence: 1,
+                bid_prices: &bids,
+                bid_quantities: &qtys,
+                ask_prices: &asks,
+                ask_quantities: &qtys,
+                is_synthetic: false,
+            };
+            let upd = MarketEvent::Update(BookUpdate {
+                symbol: sym_obj.clone(),
+                timestamp: end_ts,
+                bids: vec![BookLevel {
+                    price: bids[0],
+                    quantity: qtys[0],
+                }],
+                asks: vec![BookLevel {
+                    price: asks[0],
+                    quantity: qtys[0],
+                }],
+                first_sequence: Some(1),
+                sequence: 1,
+                is_snapshot: false,
+                source_venue: Some(VenueId::BYBIT_LINEAR),
+                timestamps: MarketDataTimestamps::default(),
+                is_synthetic: false,
+            });
+            let ctx = StrategyContext {
+                account: &acct_initial,
+                book: Some(book),
+                ledger: None,
+            };
+            strat.on_market_event_with_context(&upd, &ctx);
+        }
+
+        // Round 1 rebalance emits PostOnly orders bounded by max_symbol_exposure = $100
+        let intents_r1 = strat.on_clock(end_ts, &acct_initial);
+        assert_eq!(intents_r1.len(), 2);
+        let btc_intent = intents_r1
+            .iter()
+            .find(|i| i.symbol.as_str() == "BTCUSDT")
+            .unwrap();
+        assert_eq!(btc_intent.side, Side::Buy);
+        assert_eq!(
+            btc_intent.price,
+            Some(Price(Decimal::from_f64(107.9).unwrap()))
+        );
+        let notional_r1 =
+            btc_intent.quantity.0.to_f64().unwrap() * btc_intent.price.unwrap().0.to_f64().unwrap();
+        assert!(notional_r1 <= 100.0 + 1e-6);
+
+        // Register unfilled resting PostOnly order on ETHUSDT, while BTCUSDT already filled $100 position
+        // (cash drops from 1000 -> 892, position cost = 108 -> AccountView::equity() == 1000!)
+        strat.observe_execution_state(
+            &ExecutionEvent::OrderNew {
+                order_id: OrderId("ord-eth-resting-1".to_string()),
+                client_order_id: None,
+                account_id: None,
+                symbol: Symbol::new("ETHUSDT"),
+                side: Side::Sell,
+                quantity: Quantity(Decimal::ONE),
+                requested_price: Some(Price(Decimal::from_f64(92.1).unwrap())),
+                arrival_price: None,
+                timestamp: end_ts + 1000,
+                venue: Some(VenueId::BYBIT_LINEAR),
+                strategy_id: "xs-shadow-test".to_string(),
+            },
+            &acct_initial,
+        );
+
+        let mut acct_after_btc_fill = AccountView {
+            cash_balance: Decimal::from(892),
+            ..AccountView::default()
+        };
+        acct_after_btc_fill.positions.insert(
+            Symbol::new("BTCUSDT"),
+            Position {
+                symbol: Symbol::new("BTCUSDT"),
+                quantity: Quantity(Decimal::ONE),
+                avg_price: Price(Decimal::from(108)),
+                unrealized_pnl: Decimal::ZERO,
+                realized_pnl: Decimal::ZERO,
+            },
+        );
+        assert!((strat.effective_equity_usd(&acct_after_btc_fill) - 1000.0).abs() < 1e-6);
+
+        // Round 2 (+1h):
+        // - BTCUSDT already holds $108 >= $100 max_symbol_exposure -> MUST NOT buy more BTCUSDT!
+        // - ETHUSDT has resting order ord-eth-resting-1 -> queues cancel and withholds duplicate ETH order!
+        let intents_r2 = strat.on_clock(end_ts + HOUR_US + 1_000, &acct_after_btc_fill);
+        let cancels = strat.drain_cancel_requests();
+        assert_eq!(cancels, vec![OrderId("ord-eth-resting-1".to_string())]);
+        assert!(
+            intents_r2
+                .iter()
+                .all(|i| !(i.symbol.as_str() == "BTCUSDT" && i.side == Side::Buy)),
+            "cumulative max_symbol_exposure exceeded on round 2: {intents_r2:?}"
+        );
+        assert!(
+            intents_r2.iter().all(|i| i.symbol.as_str() != "ETHUSDT"),
+            "submitted duplicate order while resting order cancellation pending: {intents_r2:?}"
+        );
     }
 }

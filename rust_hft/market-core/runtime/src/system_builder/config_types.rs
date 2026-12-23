@@ -430,6 +430,7 @@ pub enum StrategyParams {
         target_venue: VenueId,
         #[serde(default)]
         cross_spread: bool,
+        max_symbol_exposure: Decimal,
         max_order_notional: Decimal,
     },
 }

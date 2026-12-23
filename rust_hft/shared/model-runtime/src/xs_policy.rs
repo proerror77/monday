@@ -24,6 +24,8 @@ pub enum XsPolicyError {
     InvalidIdentity,
     #[error("invalid xs allocator feature or horizon specification")]
     InvalidFeatureOrHorizonSpec,
+    #[error("unsupported xs runtime feature name")]
+    UnsupportedRuntimeFeature,
     #[error("xs return calibrator must confirm funding_already_deducted_in_target=true")]
     FundingDeductionContractMissing,
     #[error("invalid xs return calibrator parameters")]
@@ -32,6 +34,42 @@ pub enum XsPolicyError {
     InvalidOptimizerConfig,
     #[error("runtime symbol/feature slice dimension mismatch")]
     DimensionMismatch,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum XsRuntimeFeature {
+    CsRet1h,
+    CsRet4h,
+    CsRet12h,
+    CsRet24h,
+    CsRet72h,
+    TsRet1h,
+    TsRet4h,
+    TsRet12h,
+    TsRet24h,
+    TsRet72h,
+    Rv72hBps,
+    SpreadBps,
+}
+
+impl XsRuntimeFeature {
+    pub fn parse(name: &str) -> Result<Self, XsPolicyError> {
+        match name {
+            "cs_ret_1h" => Ok(Self::CsRet1h),
+            "cs_ret_4h" => Ok(Self::CsRet4h),
+            "cs_ret_12h" => Ok(Self::CsRet12h),
+            "cs_ret_24h" => Ok(Self::CsRet24h),
+            "cs_ret_72h" => Ok(Self::CsRet72h),
+            "ts_ret_1h" => Ok(Self::TsRet1h),
+            "ts_ret_4h" => Ok(Self::TsRet4h),
+            "ts_ret_12h" => Ok(Self::TsRet12h),
+            "ts_ret_24h" => Ok(Self::TsRet24h),
+            "ts_ret_72h" => Ok(Self::TsRet72h),
+            "rv_72h_bps" | "rv_bps" => Ok(Self::Rv72hBps),
+            "spread_bps" => Ok(Self::SpreadBps),
+            _ => Err(XsPolicyError::UnsupportedRuntimeFeature),
+        }
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -189,6 +227,7 @@ impl FrozenXsAllocatorPolicyV1 {
             if name.trim().is_empty() || !feat_set.insert(name.as_str()) {
                 return Err(XsPolicyError::InvalidFeatureOrHorizonSpec);
             }
+            XsRuntimeFeature::parse(name)?;
         }
         let mut prev_h = 0_u32;
         for &h in &self.horizons_hours {
@@ -221,6 +260,13 @@ impl FrozenXsAllocatorPolicyV1 {
         self.calibrator.validate()?;
         self.optimizer.validate()?;
         Ok(())
+    }
+
+    pub fn parsed_features(&self) -> Result<Vec<XsRuntimeFeature>, XsPolicyError> {
+        self.feature_names
+            .iter()
+            .map(|n| XsRuntimeFeature::parse(n))
+            .collect()
     }
 
     pub fn predict_blended_scores(
@@ -539,7 +585,7 @@ mod tests {
             schema_version: XS_ALLOCATOR_POLICY_SCHEMA_V1.to_string(),
             policy_id: "r28-xs-ridge-cv-v1".to_string(),
             policy_sha256: "a".repeat(64),
-            feature_names: vec!["cs_ret_24h".to_string(), "cs_funding_z".to_string()],
+            feature_names: vec!["cs_ret_24h".to_string(), "spread_bps".to_string()],
             horizons_hours: vec![4, 12, 24],
             horizon_blend_weights: vec![0.0, 0.4, 0.6],
             linear_weights: vec![vec![0.5, 1.0, 1.5], vec![-0.2, -0.5, -0.8]],
@@ -595,12 +641,19 @@ mod tests {
     }
 
     #[test]
-    fn calibrator_rejects_missing_funding_deduction_contract() {
+    fn calibrator_rejects_missing_funding_deduction_contract_and_unsupported_features() {
         let mut policy = sample_policy();
         policy.calibrator.funding_already_deducted_in_target = false;
         assert_eq!(
             policy.validate(),
             Err(XsPolicyError::FundingDeductionContractMissing)
+        );
+
+        let mut bad_feat = sample_policy();
+        bad_feat.feature_names[1] = "cs_funding_z_unwired".to_string();
+        assert_eq!(
+            bad_feat.validate(),
+            Err(XsPolicyError::UnsupportedRuntimeFeature)
         );
     }
 }
