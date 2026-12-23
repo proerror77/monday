@@ -350,6 +350,7 @@ pub fn build_monday_v3_batches(input: &ProjectionBuildInput<'_>) -> Result<Built
                 &away_inst_id,
                 &home_inst_id,
                 away_valid_mid,
+                g.kalshi_away_rules_text.as_deref(),
             ),
             (
                 &g.home_team,
@@ -357,12 +358,13 @@ pub fn build_monday_v3_batches(input: &ProjectionBuildInput<'_>) -> Result<Built
                 &home_inst_id,
                 &away_inst_id,
                 home_valid_mid,
+                g.kalshi_home_rules_text.as_deref(),
             ),
         ];
 
-        for (team, side, inst_id, peer_inst_id, valid_poly_mid) in sides {
+        for (team, side, inst_id, peer_inst_id, valid_poly_mid, side_kalshi_rules) in sides {
             let rules_digest = sha256_jcs_value(&json!({
-                "kalshi_rules_primary": g.kalshi_rules_text,
+                "kalshi_outcome_rules": side_kalshi_rules,
                 "outcome_team": team,
                 "polymarket_description": g.poly_rules_text,
                 "rules_verdict_sha256": g.rule_verdict.rules_sha256,

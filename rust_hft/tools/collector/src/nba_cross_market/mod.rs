@@ -314,7 +314,8 @@ mod tests {
             poly_slug: "nba-det-atl-2026-12-23".to_owned(),
             kalshi_event_ticker: Some("KXNBAGAME-26DEC23DETATL".to_owned()),
             poly_rules_text: "Includes overtime.".to_owned(),
-            kalshi_rules_text: Some("Includes overtime.".to_owned()),
+            kalshi_away_rules_text: Some("Includes overtime.".to_owned()),
+            kalshi_home_rules_text: Some("Includes overtime.".to_owned()),
             clock_window: ClockSafetyWindow::PreGameSafe,
             poly_venue_settled: false,
             poly_accepting_orders: true,
@@ -651,7 +652,8 @@ mod tests {
                 poly_slug: "nba-lal-sac-2026-12-23".to_owned(),
                 kalshi_event_ticker: Some("KXNBAGAME-26DEC23LALSAC".to_owned()),
                 poly_rules_text: "Includes overtime.".to_owned(),
-                kalshi_rules_text: Some("Includes overtime.".to_owned()),
+                kalshi_away_rules_text: Some("Includes overtime.".to_owned()),
+                kalshi_home_rules_text: Some("Includes overtime.".to_owned()),
                 clock_window: ClockSafetyWindow::PreGameSafe,
                 poly_venue_settled: false,
                 poly_accepting_orders: true,
@@ -785,7 +787,14 @@ mod tests {
             home_team: "SAC".to_owned(),
             away_mid: Some(0.50),
             home_mid: Some(0.50),
-            rules_primary: "Includes overtime.".to_owned(),
+            away_rules_text: Some(
+                "If Los Angeles wins the Pro Basketball game, then the market resolves to Yes."
+                    .to_owned(),
+            ),
+            home_rules_text: Some(
+                "If Sacramento wins the Pro Basketball game, then the market resolves to Yes."
+                    .to_owned(),
+            ),
         };
         let espn = EspnGameAnchor {
             away_team: "LAL".to_owned(),
@@ -972,7 +981,13 @@ mod tests {
             home_team: "SAC".to_owned(),
             away_mid: Some(0.75),
             home_mid: Some(0.25),
-            rules_primary: "Settles on regulation only (excluding overtime).".to_owned(),
+            away_rules_text: Some(
+                "If Los Angeles wins the Pro Basketball game, then the market resolves to Yes."
+                    .to_owned(),
+            ),
+            home_rules_text: Some(
+                "Settles on regulation only (excluding overtime).".to_owned(),
+            ),
         };
         let kalshi_verdict = verify_rule_alignment("Includes overtime.", Some(&bad_kalshi));
         assert!(!kalshi_verdict.passed);
@@ -980,6 +995,28 @@ mod tests {
         assert_eq!(
             kalshi_verdict.block_reason.as_deref(),
             Some("kalshi_excludes_overtime")
+        );
+
+        let empty_poly_verdict = verify_rule_alignment("   ", None);
+        assert!(!empty_poly_verdict.passed);
+        assert!(!empty_poly_verdict.poly_includes_overtime);
+        assert_eq!(
+            empty_poly_verdict.block_reason.as_deref(),
+            Some("missing_polymarket_rules_text")
+        );
+
+        let missing_kalshi_rule_game = KalshiNbaGame {
+            away_rules_text: Some("Includes overtime.".to_owned()),
+            home_rules_text: None,
+            ..bad_kalshi.clone()
+        };
+        let missing_k_verdict =
+            verify_rule_alignment("Includes overtime.", Some(&missing_kalshi_rule_game));
+        assert!(!missing_k_verdict.passed);
+        assert!(!missing_k_verdict.kalshi_aligned);
+        assert_eq!(
+            missing_k_verdict.block_reason.as_deref(),
+            Some("missing_kalshi_rules_text")
         );
 
         // 5. Incremental top-up after $100 historical fill when raw Kelly strengthens to $150 records $50 (no double deduction!)
@@ -1011,7 +1048,8 @@ mod tests {
         let strong_kalshi = KalshiNbaGame {
             away_mid: Some(0.75),
             home_mid: Some(0.25),
-            rules_primary: "Includes overtime.".to_owned(),
+            away_rules_text: Some("Includes overtime.".to_owned()),
+            home_rules_text: Some("Includes overtime.".to_owned()),
             ..bad_kalshi
         };
         let strong_espn = EspnGameAnchor {

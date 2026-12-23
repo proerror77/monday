@@ -56,31 +56,64 @@ pub fn classify_clock_window(
     ClockSafetyWindow::PreGameSafe
 }
 
+fn verify_kalshi_outcome_rule(rule_opt: Option<&str>) -> std::result::Result<(), &'static str> {
+    let Some(trimmed) = rule_opt.map(str::trim).filter(|s| !s.is_empty()) else {
+        return Err("missing_kalshi_rules_text");
+    };
+    let low = trimmed.to_ascii_lowercase();
+    if low.contains("regulation only")
+        || low.contains("excluding overtime")
+        || low.contains("excludes overtime")
+    {
+        return Err("kalshi_excludes_overtime");
+    }
+    let has_positive_settlement_clause = low.contains("overtime")
+        || low.contains("official final")
+        || (low.contains("wins") && low.contains("resolves to yes"));
+    if !has_positive_settlement_clause {
+        return Err("unverified_kalshi_settlement_rule");
+    }
+    Ok(())
+}
+
 /// Verifies settlement rule parity between Polymarket NBA game winner contracts and Kalshi KXNBAGAME,
-/// returning a content-addressed SHA-256 digest of the actual rule texts.
+/// returning a content-addressed SHA-256 digest of the actual per-outcome rule texts.
 pub fn verify_rule_alignment(
     poly_description: &str,
     kalshi_game: Option<&KalshiNbaGame>,
 ) -> RuleAlignmentVerdict {
     let rules_sha256 = sha256_jcs_value(&json!({
-        "kalshi_rules_primary": kalshi_game.map(|kg| kg.rules_primary.as_str()),
+        "kalshi_away_rules": kalshi_game.and_then(|kg| kg.away_rules_text.as_deref()),
+        "kalshi_home_rules": kalshi_game.and_then(|kg| kg.home_rules_text.as_deref()),
         "polymarket_description": poly_description,
     }));
-    let desc_low = poly_description.to_ascii_lowercase();
+
+    let kalshi_check = match kalshi_game {
+        Some(kg) => verify_kalshi_outcome_rule(kg.away_rules_text.as_deref())
+            .and_then(|()| verify_kalshi_outcome_rule(kg.home_rules_text.as_deref())),
+        None => Ok(()),
+    };
+    let kalshi_aligned = kalshi_check.is_ok();
+
+    let poly_trimmed = poly_description.trim();
+    if poly_trimmed.is_empty() {
+        return RuleAlignmentVerdict {
+            passed: false,
+            poly_includes_overtime: false,
+            kalshi_aligned,
+            rules_sha256,
+            postponement_clause_note:
+                "Polymarket rule description is missing or empty; settlement parity unverified"
+                    .to_owned(),
+            block_reason: Some("missing_polymarket_rules_text".to_owned()),
+        };
+    }
+
+    let desc_low = poly_trimmed.to_ascii_lowercase();
     let explicitly_excludes_ot = desc_low.contains("regulation only")
         || desc_low.contains("excluding overtime")
         || desc_low.contains("excludes overtime");
-    let poly_includes_overtime = !explicitly_excludes_ot;
-
-    let kalshi_excludes_ot = kalshi_game.is_some_and(|kg| {
-        let k_low = kg.rules_primary.to_ascii_lowercase();
-        k_low.contains("regulation only")
-            || k_low.contains("excluding overtime")
-            || k_low.contains("excludes overtime")
-    });
-    let kalshi_aligned = !kalshi_excludes_ot;
-
-    if !poly_includes_overtime {
+    if explicitly_excludes_ot {
         return RuleAlignmentVerdict {
             passed: false,
             poly_includes_overtime: false,
@@ -92,17 +125,29 @@ pub fn verify_rule_alignment(
             block_reason: Some("polymarket_excludes_overtime".to_owned()),
         };
     }
+    if !desc_low.contains("overtime") {
+        return RuleAlignmentVerdict {
+            passed: false,
+            poly_includes_overtime: false,
+            kalshi_aligned,
+            rules_sha256,
+            postponement_clause_note:
+                "Polymarket rule text lacks explicit overtime confirmation; settlement parity unverified"
+                    .to_owned(),
+            block_reason: Some("unverified_polymarket_overtime_rule".to_owned()),
+        };
+    }
 
-    if !kalshi_aligned {
+    if let Err(kalshi_err) = kalshi_check {
         return RuleAlignmentVerdict {
             passed: false,
             poly_includes_overtime: true,
             kalshi_aligned: false,
             rules_sha256,
-            postponement_clause_note:
-                "Kalshi rule text excludes overtime; cross-venue settlement parity broken"
-                    .to_owned(),
-            block_reason: Some("kalshi_excludes_overtime".to_owned()),
+            postponement_clause_note: format!(
+                "Kalshi outcome settlement rules failed verification ({kalshi_err})"
+            ),
+            block_reason: Some(kalshi_err.to_owned()),
         };
     }
 
@@ -112,7 +157,7 @@ pub fn verify_rule_alignment(
         kalshi_aligned: true,
         rules_sha256,
         postponement_clause_note:
-            "Both venues include overtime; single-venue Polymarket execution avoids cross-venue postponement capital lock"
+            "Both venues verified for full-game winner parity; single-venue Polymarket execution avoids cross-venue postponement capital lock"
                 .to_owned(),
         block_reason: None,
     }
@@ -179,7 +224,9 @@ pub struct GameScanReport {
     #[serde(default)]
     pub poly_rules_text: String,
     #[serde(default)]
-    pub kalshi_rules_text: Option<String>,
+    pub kalshi_away_rules_text: Option<String>,
+    #[serde(default)]
+    pub kalshi_home_rules_text: Option<String>,
     pub clock_window: ClockSafetyWindow,
     #[serde(default)]
     pub poly_venue_settled: bool,
@@ -621,7 +668,8 @@ pub fn evaluate_aligned_game(
         poly_slug: poly.slug.clone(),
         kalshi_event_ticker: kalshi.map(|k| k.event_ticker.clone()),
         poly_rules_text: poly.description.clone(),
-        kalshi_rules_text: kalshi.map(|k| k.rules_primary.clone()),
+        kalshi_away_rules_text: kalshi.and_then(|k| k.away_rules_text.clone()),
+        kalshi_home_rules_text: kalshi.and_then(|k| k.home_rules_text.clone()),
         clock_window,
         poly_venue_settled: poly.poly_venue_settled,
         poly_accepting_orders: poly.poly_accepting_orders,

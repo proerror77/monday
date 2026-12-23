@@ -184,7 +184,7 @@ fn default_accepting_orders() -> bool {
     true
 }
 
-/// Kalshi `KXNBAGAME` anchor midpoints and settlement rule text for one NBA matchup.
+/// Kalshi `KXNBAGAME` anchor midpoints and per-outcome settlement rule texts for one NBA matchup.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct KalshiNbaGame {
     pub event_ticker: String,
@@ -192,7 +192,8 @@ pub struct KalshiNbaGame {
     pub home_team: String,
     pub away_mid: Option<f64>,
     pub home_mid: Option<f64>,
-    pub rules_primary: String,
+    pub away_rules_text: Option<String>,
+    pub home_rules_text: Option<String>,
 }
 
 /// ESPN game state, vig-free sportsbook consensus probabilities, BPI projections, and Out counts.
@@ -679,7 +680,7 @@ impl NbaMarketDataClient {
             team: String,
             market_ticker: String,
             fallback_mid: Option<f64>,
-            rules_primary: String,
+            rules_text: Option<String>,
         }
 
         let mut pending = Vec::new();
@@ -711,23 +712,19 @@ impl NbaMarketDataClient {
                     continue;
                 }
                 let fallback_mid = parse_kalshi_nested_mid(m);
-                let rules_primary = m
-                    .get("rules_primary")
-                    .and_then(Value::as_str)
-                    .unwrap_or_default()
-                    .to_owned();
+                let rules_text = extract_kalshi_market_rules_text(m);
                 pending.push(PendingKalshiMarket {
                     pair: (away_team.clone(), home_team.clone()),
                     event_ticker: ev_ticker.to_owned(),
                     team,
                     market_ticker: mkt_ticker.to_owned(),
                     fallback_mid,
-                    rules_primary,
+                    rules_text,
                 });
             }
         }
 
-        let fetched: Vec<(PendingKalshiMarket, Option<f64>)> = stream::iter(pending)
+        let mut fetched: Vec<(PendingKalshiMarket, Option<f64>)> = stream::iter(pending)
             .map(|item| async move {
                 let ob_url = format!(
                     "https://api.elections.kalshi.com/trade-api/v2/markets/{}/orderbook",
@@ -742,6 +739,7 @@ impl NbaMarketDataClient {
             .buffer_unordered(8)
             .collect()
             .await;
+        fetched.sort_by(|a, b| a.0.market_ticker.cmp(&b.0.market_ticker));
 
         let mut map: HashMap<(String, String), KalshiNbaGame> = HashMap::new();
         for (item, mid) in fetched {
@@ -751,15 +749,15 @@ impl NbaMarketDataClient {
                 home_team: item.pair.1.clone(),
                 away_mid: None,
                 home_mid: None,
-                rules_primary: item.rules_primary.clone(),
+                away_rules_text: None,
+                home_rules_text: None,
             });
-            if entry.rules_primary.is_empty() && !item.rules_primary.is_empty() {
-                entry.rules_primary = item.rules_primary;
-            }
             if item.team == entry.away_team {
                 entry.away_mid = mid;
+                entry.away_rules_text = item.rules_text;
             } else if item.team == entry.home_team {
                 entry.home_mid = mid;
+                entry.home_rules_text = item.rules_text;
             }
         }
         Ok(map)
@@ -1020,6 +1018,23 @@ pub fn parse_polymarket_book(raw: &Value) -> Option<OutcomeOrderBook> {
     let bids = parse_side(raw.get("bids"));
     let asks = parse_side(raw.get("asks"));
     Some(OutcomeOrderBook::from_unsorted_levels(token_id, bids, asks))
+}
+
+pub fn extract_kalshi_market_rules_text(mkt: &Value) -> Option<String> {
+    let primary = mkt
+        .get("rules_primary")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())?;
+    let secondary = mkt
+        .get("rules_secondary")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty());
+    match secondary {
+        Some(sec) => Some(format!("{primary}\n{sec}")),
+        None => Some(primary.to_owned()),
+    }
 }
 
 fn parse_kalshi_nested_mid(mkt: &Value) -> Option<f64> {
