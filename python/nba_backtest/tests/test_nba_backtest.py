@@ -187,6 +187,7 @@ class TestShadowSettlement(unittest.TestCase):
                     away_team="LAL",
                     home_team="BOS",
                     winner_team="LAL",
+                    settled_utc_ms=1_797_812_000_000,
                     espn_verified=True,
                     poly_verified=True,
                 )
@@ -195,7 +196,70 @@ class TestShadowSettlement(unittest.TestCase):
             self.assertEqual(report["settled_trade_count"], 1)
             self.assertEqual(report["wins"], 1)
             self.assertAlmostEqual(report["total_realized_pnl_usd"], 50.0, places=4)
+            self.assertEqual(report["max_drawdown_pct"], 0.0)
+            self.assertEqual(report["equity_curve_order"], "settled_utc_ms")
             self.assertGreater(report["forecast_metrics"]["brier_skill_vs_poly"], 0.0)
+
+            # Mismatched ledger `last_applied_frame_sha256` vs verified snapshot chain must fail closed!
+            bad_ledger = dict(ledger)
+            bad_ledger["last_applied_frame_sha256"] = "f" * 64
+            (state_dir / "shadow_ledger.json").write_text(json.dumps(bad_ledger), encoding="utf-8")
+            with self.assertRaises(ValueError):
+                settle_shadow_state_dir(state_dir, outcomes=outcomes, spec=spec)
+            (state_dir / "shadow_ledger.json").write_text(json.dumps(ledger), encoding="utf-8")
+
+            # Complementary positions in the same game aggregate into ONE settlement event (0% drawdown, not fake 1.96%!)
+            hedged_ledger = dict(ledger)
+            hedged_ledger["filled_positions"] = [
+                {
+                    "quote_key": "nba-lal-bos-2026-12-20:LAL",
+                    "poly_slug": "nba-lal-bos-2026-12-20",
+                    "team": "LAL",
+                    "token_id": "tok-lal",
+                    "fill_mode": "maker_zero_fee_bid",
+                    "entry_price": 0.50,
+                    "fee_per_share": 0.0,
+                    "notional_usd": 100.0,
+                    "fair_prob_l2": 0.55,
+                    "filled_utc_ms": 1_797_800_000_000,
+                    "realized_pnl_usd": None,
+                },
+                {
+                    "quote_key": "nba-lal-bos-2026-12-20:BOS",
+                    "poly_slug": "nba-lal-bos-2026-12-20",
+                    "team": "BOS",
+                    "token_id": "tok-bos",
+                    "fill_mode": "maker_zero_fee_bid",
+                    "entry_price": 0.50,
+                    "fee_per_share": 0.0,
+                    "notional_usd": 100.0,
+                    "fair_prob_l2": 0.45,
+                    "filled_utc_ms": 1_797_801_000_000,
+                    "realized_pnl_usd": None,
+                },
+            ]
+            (state_dir / "shadow_ledger.json").write_text(json.dumps(hedged_ledger), encoding="utf-8")
+            hedged_report = settle_shadow_state_dir(state_dir, outcomes=outcomes, spec=spec)
+            self.assertEqual(hedged_report["settled_game_count"], 1)
+            self.assertAlmostEqual(hedged_report["total_realized_pnl_usd"], 0.0, places=4)
+            self.assertEqual(hedged_report["max_drawdown_pct"], 0.0)
+
+            # Missing settled_utc_ms fails closed on drawdown (None instead of fill-order artifact)
+            no_ts_outcomes = {
+                "nba-lal-bos-2026-12-20": GameOutcome(
+                    poly_slug="nba-lal-bos-2026-12-20",
+                    date_iso="2026-12-20",
+                    away_team="LAL",
+                    home_team="BOS",
+                    winner_team="LAL",
+                    settled_utc_ms=None,
+                    espn_verified=True,
+                    poly_verified=True,
+                )
+            }
+            no_ts_report = settle_shadow_state_dir(state_dir, outcomes=no_ts_outcomes, spec=spec)
+            self.assertIsNone(no_ts_report["max_drawdown_pct"])
+            self.assertEqual(no_ts_report["equity_curve_order"], "unavailable_missing_settled_utc_ms")
 
             # Tamper with snapshots.jsonl -> fail closed immediately!
             tampered = dict(frame1)
@@ -249,6 +313,41 @@ class TestShadowSettlement(unittest.TestCase):
         self.assertEqual(resolved, {})
         self.assertTrue(any("venue_winner_disagreement" in i["reason"] for i in issues))
 
+    def test_unclosed_polymarket_stays_unsettled_even_when_espn_is_final(self) -> None:
+        def fake_fetch(url: str) -> object:
+            if "espn.com" in url:
+                return {
+                    "events": [
+                        {
+                            "competitions": [
+                                {
+                                    "status": {"type": {"completed": True, "state": "post"}},
+                                    "competitors": [
+                                        {"homeAway": "away", "team": {"abbreviation": "WSH"}, "score": "102"},
+                                        {"homeAway": "home", "team": {"abbreviation": "BKN"}, "score": "105"},
+                                    ],
+                                }
+                            ]
+                        }
+                    ]
+                }
+            # Gamma market is not yet closed -> must NOT settle fail-open!
+            return [{"markets": [{"closed": False, "outcomes": ["Wizards", "Nets"], "outcomePrices": ["0.01", "0.99"]}]}]
+
+        resolved, issues = resolve_live_outcomes_for_games(
+            [
+                {
+                    "poly_slug": "nba-was-bkn-2026-12-20",
+                    "date_iso": "2026-12-20",
+                    "away_team": "WAS",
+                    "home_team": "BKN",
+                }
+            ],
+            fetch_fn=fake_fetch,
+        )
+        self.assertEqual(resolved, {})
+        self.assertTrue(any(i["reason"] == "polymarket_final_unverified" for i in issues))
+
 
 class TestHistoricalTradeOnlyBacktest(unittest.TestCase):
     def test_pit_violation_raises_and_valid_dataset_evaluates_with_control_arm(self) -> None:
@@ -264,7 +363,8 @@ class TestHistoricalTradeOnlyBacktest(unittest.TestCase):
                     "poly_trade_ts": 1_797_639_700,
                     "kalshi_candle_end_ts": 1_797_639_600,
                     "winner_team": "LAL",
-                    "poly_volume_usd": 50_000.0,
+                    "poly_final_volume_usd_non_pit": 50_000.0,
+                    "poly_pre_tipoff_point_count": 60,
                     "poly_away_last_trade": 0.45,
                     "kalshi_away_mid": 0.58,
                     "espn_closing_away_prob_non_pit": 0.57,
@@ -278,7 +378,8 @@ class TestHistoricalTradeOnlyBacktest(unittest.TestCase):
                     "poly_trade_ts": 1_797_726_100,
                     "kalshi_candle_end_ts": 1_797_726_000,
                     "winner_team": "DEN",
-                    "poly_volume_usd": 60_000.0,
+                    "poly_final_volume_usd_non_pit": 60_000.0,
+                    "poly_pre_tipoff_point_count": 60,
                     "poly_away_last_trade": 0.52,
                     "kalshi_away_mid": 0.48,
                     "espn_closing_away_prob_non_pit": 0.47,

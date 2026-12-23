@@ -8,11 +8,12 @@ log-loss, and maker/taker attribution.
 
 from __future__ import annotations
 
+import datetime as dt
+import http.client
 import json
 import math
-import urllib.error
+import ssl
 import urllib.parse
-import urllib.request
 from dataclasses import asdict, dataclass
 from pathlib import Path
 from typing import Any
@@ -86,16 +87,51 @@ def nba_team_code_from_label(label: str) -> str | None:
     return None
 
 
+def _parse_iso_to_utc_ms(raw: str | None) -> int | None:
+    if not raw:
+        return None
+    text = raw.strip()
+    if text.endswith("Z"):
+        text = text[:-1] + "+00:00"
+    try:
+        parsed = dt.datetime.fromisoformat(text)
+    except ValueError:
+        return None
+    if parsed.tzinfo is None:
+        parsed = parsed.replace(tzinfo=dt.timezone.utc)
+    return int(parsed.timestamp() * 1000)
+
+
 def fetch_json_https(url: str, timeout_secs: float = 15.0) -> Any:
     parsed = urllib.parse.urlparse(url)
-    if parsed.scheme != "https" or parsed.hostname not in ALLOWED_PUBLIC_HOSTS:
+    host = parsed.hostname
+    if parsed.scheme != "https" or host not in ALLOWED_PUBLIC_HOSTS:
         raise ValueError(f"Refusing non-allowlisted or non-HTTPS URL: {url}")
-    req = urllib.request.Request(
-        url,
-        headers={"User-Agent": "monday-nba-backtest/1.0", "Accept": "application/json"},
+    if parsed.username or parsed.password:
+        raise ValueError("Refusing URL with embedded credentials")
+    path = parsed.path or "/"
+    if parsed.query:
+        path = f"{path}?{parsed.query}"
+    conn = http.client.HTTPSConnection(
+        host,
+        port=parsed.port or 443,
+        timeout=timeout_secs,
+        context=ssl.create_default_context(),
     )
-    with urllib.request.urlopen(req, timeout=timeout_secs) as resp:
-        return json.loads(resp.read().decode("utf-8"))
+    try:
+        conn.request(
+            "GET",
+            path,
+            headers={"User-Agent": "monday-nba-backtest/1.0", "Accept": "application/json"},
+        )
+        resp = conn.getresponse()
+        body = resp.read()
+        if resp.status < 200 or resp.status >= 300:
+            snippet = body.decode("utf-8", "replace")[:200]
+            raise RuntimeError(f"HTTPS GET {host}{path} failed ({resp.status}): {snippet}")
+        return json.loads(body.decode("utf-8"))
+    finally:
+        conn.close()
 
 
 @dataclass(frozen=True)
@@ -107,6 +143,7 @@ class GameOutcome:
     winner_team: str
     away_score: int | None = None
     home_score: int | None = None
+    settled_utc_ms: int | None = None
     espn_verified: bool = False
     poly_verified: bool = False
     kalshi_verified: bool = False
@@ -175,6 +212,9 @@ def load_outcomes_json(outcomes_path: Path) -> dict[str, GameOutcome]:
             winner_team=normalize_espn_team_abbr(str(row["winner_team"])),
             away_score=row.get("away_score"),
             home_score=row.get("home_score"),
+            settled_utc_ms=(
+                int(row["settled_utc_ms"]) if row.get("settled_utc_ms") is not None else None
+            ),
             espn_verified=bool(row.get("espn_verified", False)),
             poly_verified=bool(row.get("poly_verified", False)),
             kalshi_verified=bool(row.get("kalshi_verified", False)),
@@ -188,8 +228,10 @@ def load_outcomes_json(outcomes_path: Path) -> dict[str, GameOutcome]:
     return out
 
 
-def parse_polymarket_gamma_winner(event_payload: dict[str, Any]) -> str | None:
-    """Extract resolved winner 3-letter team code from closed Polymarket Gamma event."""
+def parse_polymarket_gamma_resolution(
+    event_payload: dict[str, Any],
+) -> tuple[str | None, int | None]:
+    """Extract (winner_team, closed_utc_ms) from a closed Polymarket Gamma NBA event."""
     markets = event_payload.get("markets") or []
     for mkt in markets:
         if not mkt.get("closed"):
@@ -216,11 +258,20 @@ def parse_polymarket_gamma_winner(event_payload: dict[str, Any]) -> str | None:
             p1 = float(raw_prices[1])
         except (TypeError, ValueError):
             continue
+        closed_ms = _parse_iso_to_utc_ms(
+            mkt.get("closedTime") or mkt.get("endDate") or event_payload.get("closedTime")
+        )
         if p0 >= 0.99 and p1 <= 0.01:
-            return team0
+            return team0, closed_ms
         if p1 >= 0.99 and p0 <= 0.01:
-            return team1
-    return None
+            return team1, closed_ms
+    return None, None
+
+
+def parse_polymarket_gamma_winner(event_payload: dict[str, Any]) -> str | None:
+    """Extract resolved winner 3-letter team code from closed Polymarket Gamma event."""
+    winner, _ = parse_polymarket_gamma_resolution(event_payload)
+    return winner
 
 
 def resolve_live_outcomes_for_games(
@@ -298,19 +349,30 @@ def resolve_live_outcomes_for_games(
         espn_rec = espn_by_date_pair.get((date_iso, away, home))
 
         poly_winner: str | None = None
+        poly_closed_ms: int | None = None
+        gamma_failed = False
         try:
             gamma = fetch_fn(
                 f"https://gamma-api.polymarket.com/events?slug={urllib.parse.quote(slug)}"
             )
             if isinstance(gamma, list) and gamma:
-                poly_winner = parse_polymarket_gamma_winner(gamma[0])
+                poly_winner, poly_closed_ms = parse_polymarket_gamma_resolution(gamma[0])
         except Exception as exc:
+            gamma_failed = True
             issues.append({"poly_slug": slug, "reason": f"gamma_fetch_failed:{exc}"})
 
         if espn_rec is None and poly_winner is None:
-            issues.append({"poly_slug": slug, "reason": "not_yet_settled"})
+            if not gamma_failed:
+                issues.append({"poly_slug": slug, "reason": "not_yet_settled"})
             continue
-        if espn_rec is not None and poly_winner is not None and espn_rec["winner"] != poly_winner:
+        if espn_rec is None:
+            issues.append({"poly_slug": slug, "reason": "espn_final_unverified"})
+            continue
+        if poly_winner is None:
+            if not gamma_failed:
+                issues.append({"poly_slug": slug, "reason": "polymarket_final_unverified"})
+            continue
+        if espn_rec["winner"] != poly_winner:
             issues.append(
                 {
                     "poly_slug": slug,
@@ -319,9 +381,6 @@ def resolve_live_outcomes_for_games(
                     ),
                 }
             )
-            continue
-        if espn_rec is None:
-            issues.append({"poly_slug": slug, "reason": "espn_final_unverified"})
             continue
 
         resolved[slug] = GameOutcome(
@@ -332,8 +391,9 @@ def resolve_live_outcomes_for_games(
             winner_team=espn_rec["winner"],
             away_score=espn_rec["away_score"],
             home_score=espn_rec["home_score"],
+            settled_utc_ms=poly_closed_ms,
             espn_verified=True,
-            poly_verified=(poly_winner == espn_rec["winner"]),
+            poly_verified=True,
             status="final",
         )
     return resolved, issues
@@ -449,6 +509,14 @@ def settle_shadow_state_dir(
         raise FileNotFoundError(f"Missing shadow_ledger.json: {ledger_path}")
     ledger = json.loads(ledger_path.read_text(encoding="utf-8"))
 
+    latest_frame_sha = frames[-1]["frame_sha256"]
+    ledger_frame_sha = ledger.get("last_applied_frame_sha256")
+    if ledger_frame_sha != latest_frame_sha:
+        raise ValueError(
+            "shadow_ledger.json last_applied_frame_sha256 does not match verified "
+            f"snapshots.jsonl tail: ledger={ledger_frame_sha}, snapshots={latest_frame_sha}"
+        )
+
     # Collect latest `pre_game_safe` game report per slug for Brier/calibration attribution.
     latest_pregame_by_slug: dict[str, dict[str, Any]] = {}
     for frame in frames:
@@ -462,13 +530,7 @@ def settle_shadow_state_dir(
     settled_positions: list[dict[str, Any]] = []
     unsettled_positions: list[dict[str, Any]] = []
     by_mode: dict[str, dict[str, float | int]] = {}
-
-    nav = cfg.reference_capital_usd
-    peak_nav = nav
-    max_drawdown_pct = 0.0
-    equity_curve: list[dict[str, Any]] = [
-        {"step": 0, "nav_usd": round(nav, 2), "drawdown_pct": 0.0}
-    ]
+    settled_by_game: dict[str, dict[str, Any]] = {}
 
     for pos in filled_positions:
         slug = str(pos.get("poly_slug", ""))
@@ -498,22 +560,28 @@ def settle_shadow_state_dir(
             float(bucket["realized_pnl_usd"]) + float(settled["realized_pnl_usd"]), 4
         )
 
-        nav += float(settled["realized_pnl_usd"])
-        if nav > peak_nav:
-            peak_nav = nav
-        dd_pct = ((peak_nav - nav) / peak_nav) * 100.0 if peak_nav > 0 else 0.0
-        if dd_pct > max_drawdown_pct:
-            max_drawdown_pct = dd_pct
-        equity_curve.append(
+        event_agg = settled_by_game.setdefault(
+            slug,
             {
-                "step": len(settled_positions),
-                "quote_key": settled["quote_key"],
-                "filled_utc_ms": settled["filled_utc_ms"],
-                "won": settled["won"],
-                "realized_pnl_usd": settled["realized_pnl_usd"],
-                "nav_usd": round(nav, 4),
-                "drawdown_pct": round(dd_pct, 4),
-            }
+                "poly_slug": slug,
+                "date_iso": outcome.date_iso,
+                "winner_team": outcome.winner_team,
+                "settled_utc_ms": outcome.settled_utc_ms,
+                "position_count": 0,
+                "notional_usd": 0.0,
+                "fee_usd": 0.0,
+                "realized_pnl_usd": 0.0,
+            },
+        )
+        event_agg["position_count"] = int(event_agg["position_count"]) + 1
+        event_agg["notional_usd"] = round(
+            float(event_agg["notional_usd"]) + float(settled["notional_usd"]), 4
+        )
+        event_agg["fee_usd"] = round(
+            float(event_agg["fee_usd"]) + float(settled["fee_usd"]), 4
+        )
+        event_agg["realized_pnl_usd"] = round(
+            float(event_agg["realized_pnl_usd"]) + float(settled["realized_pnl_usd"]), 4
         )
 
     total_notional = round(sum(float(p["notional_usd"]) for p in settled_positions), 4)
@@ -521,6 +589,46 @@ def settle_shadow_state_dir(
     total_pnl = round(sum(float(p["realized_pnl_usd"]) for p in settled_positions), 4)
     wins = sum(1 for p in settled_positions if p["won"])
     settled_count = len(settled_positions)
+
+    # Aggregate realized NAV and drawdown strictly by game settlement event.
+    # If any settled game lacks a verified `settled_utc_ms`, refuse to fabricate
+    # settlement-time drawdown from fill order (fail closed -> `max_drawdown_pct: None`).
+    game_events = list(settled_by_game.values())
+    all_have_settlement_time = all(ev["settled_utc_ms"] is not None for ev in game_events)
+    if all_have_settlement_time:
+        game_events.sort(key=lambda ev: (int(ev["settled_utc_ms"]), str(ev["poly_slug"])))
+        nav = cfg.reference_capital_usd
+        peak_nav = nav
+        max_drawdown_pct: float | None = 0.0
+        equity_curve: list[dict[str, Any]] = [
+            {"step": 0, "nav_usd": round(nav, 4), "drawdown_pct": 0.0}
+        ]
+        for idx, ev in enumerate(game_events, start=1):
+            nav += float(ev["realized_pnl_usd"])
+            if nav > peak_nav:
+                peak_nav = nav
+            dd_pct = ((peak_nav - nav) / peak_nav) * 100.0 if peak_nav > 0 else 0.0
+            assert max_drawdown_pct is not None
+            if dd_pct > max_drawdown_pct:
+                max_drawdown_pct = dd_pct
+            equity_curve.append(
+                {
+                    "step": idx,
+                    "poly_slug": ev["poly_slug"],
+                    "settled_utc_ms": ev["settled_utc_ms"],
+                    "position_count": ev["position_count"],
+                    "realized_pnl_usd": ev["realized_pnl_usd"],
+                    "nav_usd": round(nav, 4),
+                    "drawdown_pct": round(dd_pct, 4),
+                }
+            )
+        equity_curve_order = "settled_utc_ms"
+    else:
+        game_events.sort(key=lambda ev: (str(ev["date_iso"]), str(ev["poly_slug"])))
+        nav = round(cfg.reference_capital_usd + total_pnl, 4)
+        max_drawdown_pct = None
+        equity_curve = []
+        equity_curve_order = "unavailable_missing_settled_utc_ms"
 
     cancel_reasons: dict[str, int] = {}
     for ev in ledger.get("canceled_quotes") or []:
@@ -534,10 +642,11 @@ def settle_shadow_state_dir(
         "execution_mode": cfg.execution_mode,
         "data_fidelity": "RECORDED_L2_SHADOW_REPLAY",
         "frame_count": len(frames),
-        "latest_frame_sha256": frames[-1]["frame_sha256"],
+        "latest_frame_sha256": latest_frame_sha,
         "reference_capital_usd": cfg.reference_capital_usd,
         "ending_nav_usd": round(nav, 4),
         "settled_trade_count": settled_count,
+        "settled_game_count": len(game_events),
         "unsettled_trade_count": len(unsettled_positions),
         "open_maker_quote_count": len(ledger.get("open_maker_quotes") or {}),
         "wins": wins,
@@ -550,10 +659,12 @@ def settle_shadow_state_dir(
             round((total_pnl / total_notional) * 100.0, 4) if total_notional > 0 else None
         ),
         "return_on_capital_pct": round((total_pnl / cfg.reference_capital_usd) * 100.0, 4),
-        "max_drawdown_pct": round(max_drawdown_pct, 4),
+        "max_drawdown_pct": round(max_drawdown_pct, 4) if max_drawdown_pct is not None else None,
+        "equity_curve_order": equity_curve_order,
         "by_fill_mode": by_mode,
         "cancel_reason_counts": cancel_reasons,
         "forecast_metrics": forecast,
+        "game_settlement_events": game_events,
         "settled_positions": settled_positions,
         "unsettled_positions": unsettled_positions,
         "unresolved_outcome_issues": unresolved_issues or [],

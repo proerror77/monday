@@ -328,7 +328,7 @@ def _process_single_historical_game(
         "away_score": away_score,
         "home_score": home_score,
         "winner_team": espn_winner,
-        "poly_volume_usd": round(mkt_meta["volume_usd"], 2),
+        "poly_final_volume_usd_non_pit": round(mkt_meta["volume_usd"], 2),
         **poly_snap,
         "kalshi_event_ticker": (
             kalshi_snap["kalshi_event_ticker"] if kalshi_snap else None
@@ -570,10 +570,13 @@ def _simulate_taker_arm(
     for r in rows:
         p_poly_away = r.get("poly_away_last_trade")
         p_kalshi_away = r.get("kalshi_away_mid")
-        vol = float(r.get("poly_volume_usd") or 0.0)
         if not (is_valid_prob(p_poly_away) and is_valid_prob(p_kalshi_away)):
             continue
-        if vol < spec.min_game_volume_usd:
+        # Do not filter strict-PIT decisions using post-game cumulative Gamma volume.
+        # Only PIT pre-tipoff observations (`poly_pre_tipoff_point_count` when present) may gate eligibility.
+        if r.get("poly_pre_tipoff_point_count") is not None and int(
+            r["poly_pre_tipoff_point_count"]
+        ) < 1:
             continue
 
         candidates: list[tuple[float, dict[str, Any]]] = []
