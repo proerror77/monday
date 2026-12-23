@@ -325,9 +325,11 @@ def extract_dead_ball_checkpoints(
             continue
 
         # Compute net scoring run over the preceding 180 seconds of game clock using verified scores only.
+        # Only default to (0, 0) when `target_prev_elapsed == 0` (opening 3 minutes of Q1);
+        # otherwise require an observed prior play at or before `target_prev_elapsed` or leave `None`.
         target_prev_elapsed = max(0, pl["elapsed_game_s"] - 180)
-        base_away = 0
-        base_home = 0
+        base_away: int | None = 0 if target_prev_elapsed == 0 else None
+        base_home: int | None = 0 if target_prev_elapsed == 0 else None
         for prev in parsed_plays[: idx + 1]:
             if prev["elapsed_game_s"] is None:
                 continue
@@ -337,8 +339,14 @@ def extract_dead_ball_checkpoints(
                     base_home = prev["home_score"]
             else:
                 break
-        run_away = pl["away_score"] - base_away
-        run_home = pl["home_score"] - base_home
+        if base_away is not None and base_home is not None:
+            run_away: int | None = pl["away_score"] - base_away
+            run_home: int | None = pl["home_score"] - base_home
+            run_net: int | None = run_away - run_home
+        else:
+            run_away = None
+            run_home = None
+            run_net = None
 
         checkpoints.append(
             {
@@ -350,7 +358,7 @@ def extract_dead_ball_checkpoints(
                 "score_diff": pl["away_score"] - pl["home_score"],
                 "run_last_3m_away": run_away,
                 "run_last_3m_home": run_home,
-                "run_last_3m_net": run_away - run_home,
+                "run_last_3m_net": run_net,
                 "checkpoint_wallclock_s": pl["wallclock_s"],
                 "next_play_wallclock_s": next_live_wc,
                 "stoppage_secs": stoppage_secs,
@@ -777,7 +785,8 @@ def _simulate_inplay_arm(
             int(r["secs_remaining"]),
             spec=spec,
         )
-        run_net = int(r.get("run_last_3m_net", 0))
+        raw_run_net = r.get("run_last_3m_net")
+        run_net: int | None = int(raw_run_net) if raw_run_net is not None else None
 
         candidates: list[tuple[float, dict[str, Any]]] = []
         for is_away, team in ((True, r["away_team"]), (False, r["home_team"])):
@@ -789,7 +798,9 @@ def _simulate_inplay_arm(
                 else None
             )
             # Team-specific trailing 3m run: negative means opponent just went on a big run (fade target!)
-            team_run = run_net if is_away else -run_net
+            team_run: int | None = (
+                (run_net if is_away else -run_net) if run_net is not None else None
+            )
 
             entry_ask = min(0.99, p_poly + slip_prob)
             if not is_valid_prob(entry_ask):
@@ -822,7 +833,9 @@ def _simulate_inplay_arm(
                 # scoring-run overreaction fades; direction attributed in report).
                 fair_p = p_stern
                 net_edge = fair_p - eff_cost
-                run_or_half = (r["regime"] == "halftime") or (team_run <= -spec.min_run_fade_pts)
+                run_or_half = (r["regime"] == "halftime") or (
+                    team_run is not None and team_run <= -spec.min_run_fade_pts
+                )
                 triggered = run_or_half and (net_edge >= spec.min_stern_taker_edge_prob)
             else:
                 raise ValueError(f"Unknown in-play arm: {arm_name}")

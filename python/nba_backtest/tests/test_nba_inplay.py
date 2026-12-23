@@ -140,6 +140,37 @@ class TestSternAndDeadBallExtraction(unittest.TestCase):
         ]
         self.assertEqual(extract_dead_ball_checkpoints(plays_missing_score), [])
 
+        # Case 3: truncated Q3 play log lacking a 3-minute lookback baseline -> run_last_3m_net must be None (not 0-0)!
+        plays_truncated = [
+            {
+                "wallclock": "2026-12-20T20:40:00Z",
+                "period": {"number": 3},
+                "clock": {"displayValue": "11:00"},
+                "awayScore": 60,
+                "homeScore": 80,
+                "type": {"text": "Jump Shot"},
+            },
+            {
+                "wallclock": "2026-12-20T20:43:00Z",
+                "period": {"number": 3},
+                "clock": {"displayValue": "9:00"},
+                "awayScore": 70,
+                "homeScore": 80,
+                "type": {"text": "Full Timeout"},
+            },
+            {
+                "wallclock": "2026-12-20T20:46:00Z",
+                "period": {"number": 3},
+                "clock": {"displayValue": "8:45"},
+                "awayScore": 70,
+                "homeScore": 82,
+                "type": {"text": "Driving Layup"},
+            },
+        ]
+        cps_trunc = extract_dead_ball_checkpoints(plays_truncated)
+        self.assertEqual(len(cps_trunc), 1)
+        self.assertIsNone(cps_trunc[0]["run_last_3m_net"])
+
 
 class TestInPlayBacktest(unittest.TestCase):
     def test_backtest_evaluates_arms_and_rejects_pit_violations(self) -> None:
