@@ -210,7 +210,7 @@ pub fn evaluate_outcome_weak_signals(
     let poly_mid = input.book.mid_price();
     let poly_top3_bid_usd = round2(input.book.top_n_bid_usd(3));
     let poly_top3_ask_usd = round2(input.book.top_n_ask_usd(3));
-    let poly_ask_levels: Vec<BookLevel> = input.book.asks.iter().take(16).cloned().collect();
+    let poly_ask_levels: Vec<BookLevel> = input.book.asks.clone();
 
     if !input.book.has_valid_two_sided_book() {
         return OutcomeDecisionReport {
@@ -785,7 +785,7 @@ fn build_rejected_from_metrics(
         poly_mid: input.book.mid_price().map(round4),
         poly_top3_bid_usd: round2(input.book.top_n_bid_usd(3)),
         poly_top3_ask_usd: round2(input.book.top_n_ask_usd(3)),
-        poly_ask_levels: input.book.asks.iter().take(16).cloned().collect(),
+        poly_ask_levels: input.book.asks.clone(),
         kalshi_mid: input.kalshi_mid.map(round6),
         sportsbook_prob: input.sportsbook_prob.map(round6),
         bpi_prob: input.bpi_prob.map(round6),

@@ -4,10 +4,10 @@
 use std::collections::{BTreeMap, BTreeSet};
 use std::fs::{self, OpenOptions};
 use std::io::{BufRead, BufReader, Write};
-use std::path::Path;
+use std::path::{Path, PathBuf};
 
 use anyhow::{bail, Context, Result};
-use hft_fs_safety::{write_json_atomic, WritePolicy};
+use hft_fs_safety::{ensure_real_directory, write_json_atomic, WritePolicy};
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 
@@ -223,9 +223,9 @@ pub fn reconcile_shadow_ledger(
                             let current_resting_usd = round2(existing.notional_usd - fill_usd);
                             if current_resting_usd < 0.01 {
                                 ledger.open_maker_quotes.remove(&quote_key);
-                                continue;
-                            }
-                            if let Some(open_mut) = ledger.open_maker_quotes.get_mut(&quote_key) {
+                            } else if let Some(open_mut) =
+                                ledger.open_maker_quotes.get_mut(&quote_key)
+                            {
                                 open_mut.notional_usd = current_resting_usd;
                                 open_mut.updated_utc_ms = now_utc_ms;
                             }
@@ -234,18 +234,20 @@ pub fn reconcile_shadow_ledger(
                 }
 
                 // 3. Adverse anchor shift cancels any remaining resting Maker quote before toxic fill.
-                let fair_now = side.fair_prob_l2.unwrap_or(0.0);
-                if fair_now < existing.bid_price + 0.003 {
-                    ledger.open_maker_quotes.remove(&quote_key);
-                    ledger.canceled_quotes.push(CanceledQuoteEvent {
-                        quote_key,
-                        reason: format!(
-                            "adverse_anchor_drop:fair={fair_now:.4}<bid={:.4}+0.003",
-                            existing.bid_price
-                        ),
-                        canceled_utc_ms: now_utc_ms,
-                    });
-                    continue;
+                if ledger.open_maker_quotes.contains_key(&quote_key) {
+                    let fair_now = side.fair_prob_l2.unwrap_or(0.0);
+                    if fair_now < existing.bid_price + 0.003 {
+                        ledger.open_maker_quotes.remove(&quote_key);
+                        ledger.canceled_quotes.push(CanceledQuoteEvent {
+                            quote_key,
+                            reason: format!(
+                                "adverse_anchor_drop:fair={fair_now:.4}<bid={:.4}+0.003",
+                                existing.bid_price
+                            ),
+                            canceled_utc_ms: now_utc_ms,
+                        });
+                        continue;
+                    }
                 }
             }
 
@@ -368,6 +370,42 @@ fn build_residual_ask_book(
     OutcomeOrderBook::from_unsorted_levels(token_id, Vec::new(), residual_asks)
 }
 
+/// Exclusive OS file-descriptor lock enforcing single-writer ownership over `state_dir`.
+#[derive(Debug)]
+pub struct StateDirWriterLock {
+    state_dir: PathBuf,
+    _file: fs::File,
+}
+
+impl StateDirWriterLock {
+    pub fn try_acquire(state_dir: &Path) -> Result<Self> {
+        ensure_real_directory(state_dir)
+            .with_context(|| format!("failed validating state_dir {}", state_dir.display()))?;
+        let lock_path = state_dir.join(".writer.lock");
+        let file = OpenOptions::new()
+            .create(true)
+            .read(true)
+            .write(true)
+            .truncate(false)
+            .open(&lock_path)
+            .with_context(|| format!("failed opening state_dir lock {}", lock_path.display()))?;
+        fs4::FileExt::try_lock(&file).map_err(|err| {
+            anyhow::anyhow!(
+                "refusing concurrent writer on state_dir {}: exclusive lock busy ({err})",
+                state_dir.display()
+            )
+        })?;
+        Ok(Self {
+            state_dir: state_dir.to_path_buf(),
+            _file: file,
+        })
+    }
+
+    pub fn state_dir(&self) -> &Path {
+        &self.state_dir
+    }
+}
+
 pub fn load_shadow_ledger(state_dir: &Path) -> Result<ShadowLedger> {
     let path = state_dir.join("shadow_ledger.json");
     if !path.exists() {
@@ -380,16 +418,26 @@ pub fn load_shadow_ledger(state_dir: &Path) -> Result<ShadowLedger> {
 }
 
 /// Loads `shadow_ledger.json` and replays any persisted `snapshots.jsonl` frames not yet recorded
-/// in `last_applied_frame_sha256` so sizing sees exact current per-game exposure.
-pub fn load_replayed_shadow_ledger(
-    state_dir: &Path,
+/// in `last_applied_frame_sha256` under an already-held exclusive `StateDirWriterLock`.
+pub fn load_replayed_shadow_ledger_locked(
+    lock: &StateDirWriterLock,
     spec: &NbaCrossMarketSpec,
 ) -> Result<ShadowLedger> {
+    let state_dir = lock.state_dir();
     let mut ledger = load_shadow_ledger(state_dir)?;
     let snapshots_path = state_dir.join("snapshots.jsonl");
     let existing_frames = read_verified_frames(&snapshots_path)?;
     replay_unapplied_frames(&mut ledger, &existing_frames, spec)?;
     Ok(ledger)
+}
+
+/// Convenience wrapper acquiring a temporary exclusive `StateDirWriterLock` before reading/replaying.
+pub fn load_replayed_shadow_ledger(
+    state_dir: &Path,
+    spec: &NbaCrossMarketSpec,
+) -> Result<ShadowLedger> {
+    let lock = StateDirWriterLock::try_acquire(state_dir)?;
+    load_replayed_shadow_ledger_locked(&lock, spec)
 }
 
 fn round2(v: f64) -> f64 {
@@ -400,8 +448,19 @@ fn round2_floor(v: f64) -> f64 {
     ((v * 100.0) + 1e-9).floor() / 100.0
 }
 
-/// Appends a JCS SHA-256 hash-chained `ScanFrame` to `snapshots.jsonl`, replays any
-/// crash-interrupted persisted frames missing from `shadow_ledger.json`, and atomically updates the ledger.
+/// Appends a JCS SHA-256 hash-chained `ScanFrame` under an already-held exclusive `StateDirWriterLock`.
+pub fn persist_scan_frame_and_ledger_locked(
+    lock: &StateDirWriterLock,
+    date_iso: &str,
+    spec: &NbaCrossMarketSpec,
+    games: Vec<GameScanReport>,
+    now_utc_ms: i64,
+) -> Result<(ScanFrame, ShadowLedger, usize)> {
+    persist_frame_internal(lock, date_iso, spec, games, None, now_utc_ms)
+}
+
+/// Acquires an exclusive `StateDirWriterLock`, appends a JCS SHA-256 hash-chained `ScanFrame` to
+/// `snapshots.jsonl`, replays any unapplied frames, and atomically updates `shadow_ledger.json`.
 pub fn persist_scan_frame_and_ledger(
     state_dir: &Path,
     date_iso: &str,
@@ -409,13 +468,13 @@ pub fn persist_scan_frame_and_ledger(
     games: Vec<GameScanReport>,
     now_utc_ms: i64,
 ) -> Result<(ScanFrame, ShadowLedger, usize)> {
-    persist_frame_internal(state_dir, date_iso, spec, games, None, now_utc_ms)
+    let lock = StateDirWriterLock::try_acquire(state_dir)?;
+    persist_scan_frame_and_ledger_locked(&lock, date_iso, spec, games, now_utc_ms)
 }
 
-/// Appends a fail-closed acquisition-error frame to `snapshots.jsonl` and cancels all resting
-/// `open_maker_quotes` in `shadow_ledger.json` when any upstream market feed fails mid-cycle.
-pub fn persist_acquisition_failure_cancel(
-    state_dir: &Path,
+/// Appends a fail-closed acquisition-error frame under an already-held exclusive `StateDirWriterLock`.
+pub fn persist_acquisition_failure_cancel_locked(
+    lock: &StateDirWriterLock,
     date_iso: &str,
     spec: &NbaCrossMarketSpec,
     error_summary: &str,
@@ -423,21 +482,32 @@ pub fn persist_acquisition_failure_cancel(
 ) -> Result<usize> {
     let summary: String = error_summary.chars().take(240).collect();
     let (_frame, ledger, _count) =
-        persist_frame_internal(state_dir, date_iso, spec, Vec::new(), Some(summary), now_utc_ms)?;
+        persist_frame_internal(lock, date_iso, spec, Vec::new(), Some(summary), now_utc_ms)?;
     Ok(ledger.canceled_quotes.len())
 }
 
-fn persist_frame_internal(
+/// Acquires an exclusive `StateDirWriterLock`, appends a fail-closed acquisition-error frame to
+/// `snapshots.jsonl`, and cancels all resting `open_maker_quotes` in `shadow_ledger.json`.
+pub fn persist_acquisition_failure_cancel(
     state_dir: &Path,
+    date_iso: &str,
+    spec: &NbaCrossMarketSpec,
+    error_summary: &str,
+    now_utc_ms: i64,
+) -> Result<usize> {
+    let lock = StateDirWriterLock::try_acquire(state_dir)?;
+    persist_acquisition_failure_cancel_locked(&lock, date_iso, spec, error_summary, now_utc_ms)
+}
+
+fn persist_frame_internal(
+    lock: &StateDirWriterLock,
     date_iso: &str,
     spec: &NbaCrossMarketSpec,
     games: Vec<GameScanReport>,
     acquisition_error: Option<String>,
     now_utc_ms: i64,
 ) -> Result<(ScanFrame, ShadowLedger, usize)> {
-    fs::create_dir_all(state_dir)
-        .with_context(|| format!("failed creating state_dir {}", state_dir.display()))?;
-
+    let state_dir = lock.state_dir();
     let snapshots_path = state_dir.join("snapshots.jsonl");
     let existing_frames = read_verified_frames(&snapshots_path)?;
     let prior_count = existing_frames.len();

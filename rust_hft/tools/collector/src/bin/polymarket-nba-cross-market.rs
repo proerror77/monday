@@ -11,8 +11,8 @@ use hft_collector::nba_cross_market::{
         FoundryTargetConfig, ProjectionBuildInput, DEFAULT_MAX_STALE_MS,
     },
     ledger::{
-        load_replayed_shadow_ledger, persist_acquisition_failure_cancel,
-        persist_scan_frame_and_ledger,
+        load_replayed_shadow_ledger_locked, persist_acquisition_failure_cancel_locked,
+        persist_scan_frame_and_ledger_locked, StateDirWriterLock,
     },
     market_data::NbaMarketDataClient,
     model::{evaluate_aligned_game, AlignedGameInput, GameScanReport},
@@ -179,6 +179,7 @@ async fn execute_single_scan(
     client: &NbaMarketDataClient,
     spec: &NbaCrossMarketSpec,
     args: &ScanArgs,
+    state_lock: &StateDirWriterLock,
 ) -> Result<CliRunSummary> {
     let bound_code_digest = if args.push_foundry {
         Some(resolve_verified_code_digest(option_env!(
@@ -197,8 +198,8 @@ async fn execute_single_scan(
         Ok(fetched) => fetched,
         Err(fetch_err) => {
             let (failure_utc_ms, _) = boundary_utc_now();
-            persist_acquisition_failure_cancel(
-                &args.state_dir,
+            persist_acquisition_failure_cancel_locked(
+                state_lock,
                 &date_iso,
                 spec,
                 &format!("{fetch_err:#}"),
@@ -213,7 +214,7 @@ async fn execute_single_scan(
         }
     };
     let (captured_utc_ms, _) = boundary_utc_now();
-    let current_ledger = load_replayed_shadow_ledger(&args.state_dir, spec)?;
+    let current_ledger = load_replayed_shadow_ledger_locked(state_lock, spec)?;
 
     let mut reports = Vec::with_capacity(poly_games.len());
     for pg in &poly_games {
@@ -244,8 +245,8 @@ async fn execute_single_scan(
 
     print_scan_table(&date_iso, &reports);
 
-    let (frame, ledger, frame_count) = persist_scan_frame_and_ledger(
-        &args.state_dir,
+    let (frame, ledger, frame_count) = persist_scan_frame_and_ledger_locked(
+        state_lock,
         &date_iso,
         spec,
         reports,
@@ -395,17 +396,33 @@ async fn main() {
 
     match cli.command {
         Command::Scan(args) => {
-            if let Err(err) = execute_single_scan(&client, &spec, &args).await {
+            let state_lock = match StateDirWriterLock::try_acquire(&args.state_dir) {
+                Ok(lock) => lock,
+                Err(err) => {
+                    eprintln!("polymarket-nba-cross-market state_dir lock failed: {err:#}");
+                    std::process::exit(1);
+                }
+            };
+            if let Err(err) = execute_single_scan(&client, &spec, &args, &state_lock).await {
                 eprintln!("polymarket-nba-cross-market scan failed: {err:#}");
                 std::process::exit(1);
             }
         }
         Command::Daemon(daemon_args) => {
+            let state_lock = match StateDirWriterLock::try_acquire(&daemon_args.scan.state_dir) {
+                Ok(lock) => lock,
+                Err(err) => {
+                    eprintln!("polymarket-nba-cross-market daemon state_dir lock failed: {err:#}");
+                    std::process::exit(1);
+                }
+            };
             let interval = Duration::from_secs(daemon_args.interval_secs.max(15));
             let mut cycle = 0usize;
             loop {
                 cycle += 1;
-                if let Err(err) = execute_single_scan(&client, &spec, &daemon_args.scan).await {
+                if let Err(err) =
+                    execute_single_scan(&client, &spec, &daemon_args.scan, &state_lock).await
+                {
                     eprintln!("daemon cycle {cycle} error: {err:#}");
                 }
                 if daemon_args.max_cycles > 0 && cycle >= daemon_args.max_cycles {

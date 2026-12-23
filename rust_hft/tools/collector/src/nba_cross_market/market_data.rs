@@ -36,6 +36,8 @@ pub struct OutcomeOrderBook {
 }
 
 impl OutcomeOrderBook {
+    pub const MAX_NORMALIZED_LEVELS: usize = 512;
+
     pub fn from_unsorted_levels(
         token_id: impl Into<String>,
         mut bids: Vec<BookLevel>,
@@ -57,10 +59,28 @@ impl OutcomeOrderBook {
         });
         bids.sort_by(|a, b| b.price.total_cmp(&a.price));
         asks.sort_by(|a, b| a.price.total_cmp(&b.price));
+
+        let coalesce = |levels: Vec<BookLevel>| -> Vec<BookLevel> {
+            let mut merged: Vec<BookLevel> = Vec::with_capacity(levels.len());
+            for lvl in levels {
+                if let Some(last) = merged.last_mut() {
+                    if (last.price - lvl.price).abs() < 1e-12 {
+                        last.size_shares += lvl.size_shares;
+                        continue;
+                    }
+                }
+                merged.push(lvl);
+                if merged.len() >= Self::MAX_NORMALIZED_LEVELS {
+                    break;
+                }
+            }
+            merged
+        };
+
         Self {
             token_id: token_id.into(),
-            bids,
-            asks,
+            bids: coalesce(bids),
+            asks: coalesce(asks),
         }
     }
 

@@ -24,7 +24,7 @@ mod tests {
     };
     use super::ledger::{
         load_replayed_shadow_ledger, persist_acquisition_failure_cancel,
-        persist_scan_frame_and_ledger, reconcile_shadow_ledger, ShadowLedger,
+        persist_scan_frame_and_ledger, reconcile_shadow_ledger, ShadowLedger, StateDirWriterLock,
     };
     use super::market_data::{
         devig_two_way_moneylines, enrich_espn_anchor_from_summary,
@@ -1388,5 +1388,142 @@ mod tests {
                 Some(&json!("open"))
             );
         }
+
+        // 10. Deep 17th-rung ask book (0.30..=0.45 x 1 share + 0.46 x 1000 shares) executes identically in model and ledger
+        let mut deep_asks: Vec<BookLevel> = (30..=45)
+            .map(|cents| BookLevel {
+                price: f64::from(cents) / 100.0,
+                size_shares: 1.0,
+            })
+            .collect();
+        deep_asks.push(BookLevel {
+            price: 0.46,
+            size_shares: 1_000.0,
+        });
+        let deep_rung_poly = PolymarketNbaGame {
+            away_book: OutcomeOrderBook::from_unsorted_levels(
+                "lal-tok",
+                vec![BookLevel {
+                    price: 0.29,
+                    size_shares: 500.0,
+                }],
+                deep_asks,
+            ),
+            ..two_rung_poly.clone()
+        };
+        let deep_rung_scan = evaluate_aligned_game(
+            &AlignedGameInput {
+                poly: &deep_rung_poly,
+                kalshi: Some(&surge_kalshi),
+                espn: None,
+                away_out_count: Some(0),
+                home_out_count: Some(0),
+                existing_filled_game_usd: 0.0,
+                existing_away_filled_usd: 0.0,
+                existing_home_filled_usd: 0.0,
+                existing_away_open_usd: 0.0,
+                existing_home_open_usd: 0.0,
+                now_utc_ms: now_ms + 30_000,
+            },
+            &spec,
+        );
+        assert_eq!(
+            deep_rung_scan.away_report.action,
+            ExecutionAction::TakerShockSnipe
+        );
+        let expected_deep_usd = deep_rung_scan.away_report.recommended_usd;
+        assert!(expected_deep_usd > 30.0);
+        let mut deep_ledger = ShadowLedger::default();
+        reconcile_shadow_ledger(
+            &mut deep_ledger,
+            std::slice::from_ref(&deep_rung_scan),
+            &spec,
+            now_ms + 30_000,
+        );
+        assert_eq!(deep_ledger.filled_positions.len(), 1);
+        assert!((deep_ledger.filled_positions[0].notional_usd - expected_deep_usd).abs() < 1e-6);
+
+        // 11. Full $50 Maker fill does NOT skip residual Taker recommendation in the same cycle
+        let mut full_maker_then_taker = ShadowLedger::default();
+        full_maker_then_taker.open_maker_quotes.insert(
+            "nba-lal-sac-2026-12-23:LAL".to_owned(),
+            super::ledger::OpenMakerQuote {
+                quote_key: "nba-lal-sac-2026-12-23:LAL".to_owned(),
+                poly_slug: "nba-lal-sac-2026-12-23".to_owned(),
+                team: "LAL".to_owned(),
+                token_id: "lal-tok".to_owned(),
+                bid_price: 0.62,
+                notional_usd: 50.0,
+                fair_prob_at_quote: 0.64,
+                created_utc_ms: now_ms,
+                updated_utc_ms: now_ms,
+            },
+        );
+        let full_maker_scan = evaluate_aligned_game(
+            &AlignedGameInput {
+                poly: &two_rung_poly,
+                kalshi: Some(&surge_kalshi),
+                espn: None,
+                away_out_count: Some(0),
+                home_out_count: Some(0),
+                existing_filled_game_usd: 0.0,
+                existing_away_filled_usd: 0.0,
+                existing_home_filled_usd: 0.0,
+                existing_away_open_usd: 50.0,
+                existing_home_open_usd: 0.0,
+                now_utc_ms: now_ms + 30_000,
+            },
+            &spec,
+        );
+        assert!(full_maker_scan.away_report.recommended_usd > 100.0);
+        reconcile_shadow_ledger(
+            &mut full_maker_then_taker,
+            std::slice::from_ref(&full_maker_scan),
+            &spec,
+            now_ms + 30_000,
+        );
+        assert!(full_maker_then_taker.open_maker_quotes.is_empty());
+        assert_eq!(full_maker_then_taker.filled_positions.len(), 2);
+        assert_eq!(
+            full_maker_then_taker.filled_positions[0].fill_mode,
+            "maker_zero_fee_bid"
+        );
+        assert!((full_maker_then_taker.filled_positions[0].notional_usd - 50.0).abs() < 1e-6);
+        assert_eq!(
+            full_maker_then_taker.filled_positions[1].fill_mode,
+            "taker_shock_snipe"
+        );
+        assert!(full_maker_then_taker.filled_positions[1].notional_usd > 50.0);
+
+        // 12. Exclusive `StateDirWriterLock` rejects a second concurrent writer on the same `state_dir`
+        let lock_dir = tempdir().expect("lock tempdir");
+        let held_lock = StateDirWriterLock::try_acquire(lock_dir.path()).expect("first writer lock");
+        assert!(
+            StateDirWriterLock::try_acquire(lock_dir.path()).is_err(),
+            "second concurrent writer lock must fail closed"
+        );
+        assert!(
+            persist_scan_frame_and_ledger(
+                lock_dir.path(),
+                "2026-12-23",
+                &spec,
+                Vec::new(),
+                now_ms
+            )
+            .is_err(),
+            "concurrent persist_scan_frame_and_ledger must fail while lock is held"
+        );
+        drop(held_lock);
+        assert!(
+            persist_scan_frame_and_ledger(
+                lock_dir.path(),
+                "2026-12-23",
+                &spec,
+                Vec::new(),
+                now_ms
+            )
+            .is_ok(),
+            "writer succeeds cleanly after previous lock drops"
+        );
     }
 }
