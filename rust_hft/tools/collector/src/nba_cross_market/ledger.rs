@@ -495,6 +495,14 @@ impl StateDirWriterLock {
     }
 }
 
+impl Drop for StateDirWriterLock {
+    fn drop(&mut self) {
+        // Explicitly issue LOCK_UN before closing `_file` so concurrent child-process `fork()`
+        // calls in sibling threads cannot keep the kernel `flock` alive via inherited open file descriptions.
+        let _ = fs4::FileExt::unlock(&self._file);
+    }
+}
+
 pub fn load_shadow_ledger(state_dir: &Path) -> Result<ShadowLedger> {
     let path = state_dir.join("shadow_ledger.json");
     if !path.exists() {

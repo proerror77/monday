@@ -29,8 +29,9 @@ mod tests {
     use super::market_data::{
         devig_two_way_moneylines, enrich_espn_anchor_from_summary,
         extract_polymarket_moneyline_tokens, nba_team_code_from_label,
-        parse_espn_injuries_payload, parse_kalshi_orderbook_mid, parse_polymarket_book, BookLevel,
-        EspnGameAnchor, EspnNbaContext, KalshiNbaGame, OutcomeOrderBook, PolymarketNbaGame,
+        parse_espn_injuries_payload, parse_espn_scoreboard_event, parse_kalshi_orderbook_mid,
+        parse_polymarket_book, BookLevel, EspnGameAnchor, EspnNbaContext, KalshiNbaGame,
+        OutcomeOrderBook, PolymarketNbaGame,
     };
     use super::model::{
         classify_clock_window, evaluate_aligned_game, evaluate_outcome_weak_signals,
@@ -2084,33 +2085,39 @@ mod tests {
             "{\"😀\":2,\"\u{E000}\":1}"
         );
 
-        // Cross-language verification against Node.js V8 ECMAScript JSON.stringify + UTF-16 sort
-        let sample = json!({
-            "edge_1e6": 0.000001,
-            "edge_1e7": 0.0000001,
-            "neg_edge": -0.000042,
-            "int_float": 150.0,
-            "big_20": 1e20,
-            "big_21": 1e21,
-            "mid": 0.593132
+        // RFC 8785 §3.2.2.3 / Appendix B IEEE-754 raw JSON input -> canonical JCS table
+        let rfc8785_numbers: serde_json::Value = serde_json::from_str(
+            "[333333333.33333329, 1E30, 4.50, 2e-3, 0.000000000000000000000000001]",
+        )
+        .expect("parse RFC 8785 Appendix B vector");
+        assert_eq!(
+            canonical_jcs_string(&rfc8785_numbers),
+            "[333333333.3333333,1e+30,4.5,0.002,1e-27]"
+        );
+
+        // 1b. Missing or null ESPN `/status/type/state` must NOT default to `"pre"` (must trigger `UnknownClock`)
+        let missing_state_event = json!({
+            "date": "2026-12-24T02:00Z",
+            "competitions": [{
+                "date": "2026-12-24T02:00Z",
+                "competitors": [
+                    {"homeAway": "away", "team": {"abbreviation": "LAL"}},
+                    {"homeAway": "home", "team": {"abbreviation": "SAC"}}
+                ]
+            }]
         });
-        let rust_jcs = canonical_jcs_string(&sample);
-        if let Ok(output) = std::process::Command::new("node")
-            .arg("-e")
-            .arg(
-                "const v = JSON.parse(process.argv[1]); \
-                 const keys = Object.keys(v).sort(); \
-                 const sorted = {}; for (const k of keys) sorted[k] = v[k]; \
-                 process.stdout.write(JSON.stringify(sorted));",
-            )
-            .arg(&rust_jcs)
-            .output()
-        {
-            if output.status.success() {
-                let js_jcs = String::from_utf8(output.stdout).expect("valid utf8 from node");
-                assert_eq!(rust_jcs, js_jcs, "Rust JCS must match ECMAScript V8 output");
-            }
-        }
+        let parsed_missing_state =
+            parse_espn_scoreboard_event(&missing_state_event).expect("parsed teams and date");
+        assert_eq!(parsed_missing_state.state, "");
+        assert_eq!(
+            classify_clock_window(
+                Some(parsed_missing_state.state.as_str()),
+                parsed_missing_state.tipoff_utc_ms,
+                1_798_060_800_000,
+                180
+            ),
+            ClockSafetyWindow::UnknownClock
+        );
 
         // 2. Truncated HTTP 200 response body from Foundry must fail closed (never unwrap_or_default -> Ok({}))
         let tmp_dir = tempdir().expect("tempdir");

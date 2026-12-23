@@ -1125,7 +1125,7 @@ pub fn parse_kalshi_orderbook_mid(ob_json: &Value) -> Option<f64> {
     }
 }
 
-fn parse_espn_scoreboard_event(ev: &Value) -> Option<EspnGameAnchor> {
+pub fn parse_espn_scoreboard_event(ev: &Value) -> Option<EspnGameAnchor> {
     let comp = ev.get("competitions")?.as_array()?.first()?;
     let competitors = comp.get("competitors")?.as_array()?;
     let mut away_team = None;
@@ -1144,11 +1144,14 @@ fn parse_espn_scoreboard_event(ev: &Value) -> Option<EspnGameAnchor> {
     }
     let away_team = away_team?;
     let home_team = home_team?;
+    // Never default a missing, null, or non-string state to `"pre"`: preserve empty/unknown state
+    // so `classify_clock_window` fails closed into `ClockSafetyWindow::UnknownClock`.
     let state = ev
         .pointer("/status/type/state")
+        .or_else(|| comp.pointer("/status/type/state"))
         .and_then(Value::as_str)
-        .unwrap_or("pre")
-        .to_owned();
+        .map(|s| s.trim().to_owned())
+        .unwrap_or_default();
     let tipoff_utc_ms =
         parse_iso_timestamp_ms(comp.get("date")).or_else(|| parse_iso_timestamp_ms(ev.get("date")));
 
