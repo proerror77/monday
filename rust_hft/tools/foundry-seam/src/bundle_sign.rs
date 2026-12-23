@@ -7,11 +7,11 @@ use crate::SeamError;
 use chrono::{DateTime, Utc};
 use ed25519_dalek::{Signature, Signer, SigningKey, VerifyingKey};
 use hft_fs_safety::{read_bound_regular, write_atomic_replace, write_json_atomic, WritePolicy};
-use hft_governance_contracts::runtime_bundle::RuntimeBundle;
+use hft_governance_contracts::runtime_bundle::{RuntimeArtifact, RuntimeBundle};
 use hft_governance_contracts::{
-    deployment_scope_hash, sign_envelope, verify_envelope, DeploymentEnvelope, GovernanceError,
-    RuntimeApprovalEvidence, RuntimeEnvelopePolicy, SignedDeploymentEnvelope,
-    VerifiedDeploymentEnvelope,
+    deployment_scope_hash, sign_envelope, verify_envelope, AllowedIntentType, ApprovalClass,
+    DeploymentEnvelope, GovernanceError, RuntimeApprovalEvidence, RuntimeEnvelopePolicy,
+    SignedDeploymentEnvelope, VerifiedDeploymentEnvelope,
 };
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
@@ -226,8 +226,8 @@ pub fn verify_bundle_attestation(
         .ok_or(GovernanceError::UnknownSigningKey)?;
     let sig_bytes = hex::decode(&attestation.signature_hex)
         .map_err(|_| GovernanceError::InvalidSignatureEncoding)?;
-    let sig = Signature::from_slice(&sig_bytes)
-        .map_err(|_| GovernanceError::InvalidSignatureEncoding)?;
+    let sig =
+        Signature::from_slice(&sig_bytes).map_err(|_| GovernanceError::InvalidSignatureEncoding)?;
     key.verify_strict(bundle.bundle_hash.as_bytes(), &sig)
         .map_err(|_| GovernanceError::InvalidSignature)?;
     Ok(())
@@ -293,16 +293,19 @@ pub fn verify_deployment_envelope_file(
     let signed: SignedDeploymentEnvelope = serde_json::from_slice(&env_bytes)?;
     let trusted_keys = load_trusted_verifying_keys(&req.trusted_keys_path)?;
 
-    let (verified_env, policy_checked): (VerifiedDeploymentEnvelope, bool) =
-        if let Some(policy_path) = req.policy_path.as_deref() {
-            let policy_bytes = read_bound_regular(policy_path, MAX_CONTRACT_BYTES)?;
-            let doc: PolicyFileDocument = serde_json::from_slice(&policy_bytes)?;
-            if doc.runtime_paused {
-                return Err(SeamError::Validation(
-                    "runtime policy indicates runtime_paused=true".to_string(),
-                ));
-            }
-            let runtime_config_hash = req
+    let (verified_env, policy_checked): (VerifiedDeploymentEnvelope, bool) = if let Some(
+        policy_path,
+    ) =
+        req.policy_path.as_deref()
+    {
+        let policy_bytes = read_bound_regular(policy_path, MAX_CONTRACT_BYTES)?;
+        let doc: PolicyFileDocument = serde_json::from_slice(&policy_bytes)?;
+        if doc.runtime_paused {
+            return Err(SeamError::Validation(
+                "runtime policy indicates runtime_paused=true".to_string(),
+            ));
+        }
+        let runtime_config_hash = req
                 .runtime_config_hash
                 .clone()
                 .or(doc.runtime_config_hash)
@@ -312,7 +315,7 @@ pub fn verify_deployment_envelope_file(
                             .to_string(),
                     )
                 })?;
-            let risk_policy_hash = req
+        let risk_policy_hash = req
                 .risk_policy_hash
                 .clone()
                 .or(doc.risk_policy_hash)
@@ -322,25 +325,25 @@ pub fn verify_deployment_envelope_file(
                             .to_string(),
                     )
                 })?;
-            let policy = RuntimeEnvelopePolicy {
-                account_id: doc.account_id,
-                venue: doc.venue,
-                allowed_instruments: doc.allowed_instruments,
-                allowed_intent_types: doc.allowed_intent_types,
-                runtime_config_hash,
-                risk_policy_hash,
-                max_notional: doc.max_notional,
-                max_symbol_exposure: doc.max_symbol_exposure,
-                max_order_size: doc.max_order_size,
-                max_slippage_bps: doc.max_slippage_bps,
-                approvals: doc.approvals,
-            };
-            let verified = verify_envelope(&signed, &trusted_keys, &policy, req.now, |_| false)?;
-            (verified, true)
-        } else {
-            let verified = verify_envelope_signature_only(&signed, &trusted_keys, req.now)?;
-            (verified, false)
+        let policy = RuntimeEnvelopePolicy {
+            account_id: doc.account_id,
+            venue: doc.venue,
+            allowed_instruments: doc.allowed_instruments,
+            allowed_intent_types: doc.allowed_intent_types,
+            runtime_config_hash,
+            risk_policy_hash,
+            max_notional: doc.max_notional,
+            max_symbol_exposure: doc.max_symbol_exposure,
+            max_order_size: doc.max_order_size,
+            max_slippage_bps: doc.max_slippage_bps,
+            approvals: doc.approvals,
         };
+        let verified = verify_envelope(&signed, &trusted_keys, &policy, req.now, |_| false)?;
+        (verified, true)
+    } else {
+        let verified = verify_envelope_signature_only(&signed, &trusted_keys, req.now)?;
+        (verified, false)
+    };
 
     let bundle_checked = if let Some(b_path) = req.bundle_path.as_deref() {
         let bundle_bytes = read_bound_regular(b_path, MAX_CONTRACT_BYTES)?;
@@ -378,6 +381,62 @@ fn verify_bundle_envelope_binding(
             "strategy bundle does not match deployment envelope (bundle_id, bundle_hash, or asset_revision_id)"
                 .to_string(),
         ));
+    }
+    if let RuntimeArtifact::XsPolicy { strategy } = &bundle.artifact {
+        if matches!(
+            envelope.approval_class,
+            ApprovalClass::HumanApprovedLiveSmall | ApprovalClass::SameClassAutoLiveSmall
+        ) || envelope
+            .allowed_intent_types
+            .contains(&AllowedIntentType::StartLiveSmall)
+        {
+            return Err(SeamError::Validation(
+                "XsPolicy runtime bundle cannot bind to LiveSmall approval_class or StartLiveSmall intent"
+                    .to_string(),
+            ));
+        }
+        if !envelope
+            .allowed_intent_types
+            .contains(&AllowedIntentType::LoadAllocatorPolicy)
+            || envelope
+                .allowed_intent_types
+                .contains(&AllowedIntentType::LoadFactor)
+            || envelope
+                .allowed_intent_types
+                .contains(&AllowedIntentType::LoadModel)
+            || envelope
+                .allowed_intent_types
+                .contains(&AllowedIntentType::LoadProbabilityReversal)
+        {
+            return Err(SeamError::Validation(
+                "XsPolicy deployment envelope requires LoadAllocatorPolicy and forbids other artifact load intents"
+                    .to_string(),
+            ));
+        }
+        if !envelope.venue.eq_ignore_ascii_case(&strategy.venue) {
+            return Err(SeamError::Validation(format!(
+                "XsPolicy venue '{}' does not match deployment envelope venue '{}'",
+                strategy.venue, envelope.venue
+            )));
+        }
+        if envelope.instruments != strategy.symbols {
+            return Err(SeamError::Validation(
+                "XsPolicy symbols must match deployment envelope instruments in exact order"
+                    .to_string(),
+            ));
+        }
+        let max_gross_notional =
+            strategy.starting_balance_usd * strategy.policy.optimizer.max_gross_leverage;
+        let max_sym_notional =
+            strategy.starting_balance_usd * strategy.policy.optimizer.max_symbol_weight;
+        if envelope.max_notional > max_gross_notional + 1e-9
+            || envelope.max_symbol_exposure > max_sym_notional + 1e-9
+        {
+            return Err(SeamError::Validation(
+                "XsPolicy deployment envelope notional/symbol limits cannot exceed strategy starting_balance_usd * optimizer leverage/weight caps"
+                    .to_string(),
+            ));
+        }
     }
     Ok(())
 }

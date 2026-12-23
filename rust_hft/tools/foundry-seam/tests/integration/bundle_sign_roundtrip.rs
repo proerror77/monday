@@ -7,10 +7,15 @@ use hft_foundry_seam::bundle_sign::{
 use hft_foundry_seam::exporter::load_trusted_verifying_keys;
 use hft_governance_contracts::runtime_bundle::{
     RuntimeArtifact, RuntimeBundle, RuntimeGbdtWickStrategy, RuntimeSymbolPrecision,
+    RuntimeXsPolicyStrategy,
 };
 use hft_governance_contracts::{
     deployment_scope_hash, verify_envelope, AllowedIntentType, ApprovalClass, DeploymentEnvelope,
     RuntimeApprovalEvidence, RuntimeEnvelopePolicy, SignedDeploymentEnvelope,
+};
+use hft_model_runtime::xs_policy::{
+    FrozenXsAllocatorPolicyV1, XsCostAwareOptimizerConfigV1, XsReturnCalibratorV1,
+    XS_ALLOCATOR_POLICY_SCHEMA_V1,
 };
 use serde_json::json;
 use std::fs;
@@ -615,5 +620,260 @@ fn gbdt_wick_bundle_sign_cli_and_verify_roundtrip_paper_and_shadow() {
         bundle_path: Some(tampered_bundle_path),
         now: ts("2026-12-08T12:00:00Z"),
     })
+    .is_err());
+}
+
+#[test]
+fn xs_policy_bundle_sign_cli_roundtrip_and_fail_closed_envelope_binding() {
+    let temp = TempDir::new().expect("tempdir");
+    let root = temp.path();
+
+    let priv_key_path = root.join("xs-signer.hex");
+    let pub_keys_path = root.join("trusted-keys.json");
+    generate_keypair("xs-key-1", &priv_key_path, Some(&pub_keys_path)).expect("keygen");
+
+    let symbols = vec!["BTCUSDT".to_string(), "ETHUSDT".to_string()];
+    let symbol_precisions = symbols
+        .iter()
+        .map(|symbol| RuntimeSymbolPrecision {
+            symbol: symbol.clone(),
+            tick_size: 0.1,
+            qty_step: 0.001,
+            min_order_qty: 0.001,
+            min_notional_value: 5.0,
+        })
+        .collect();
+    let policy = FrozenXsAllocatorPolicyV1 {
+        schema_version: XS_ALLOCATOR_POLICY_SCHEMA_V1.to_string(),
+        policy_id: "r28-purged-cv-ridge-v1".to_string(),
+        policy_sha256: "9".repeat(64),
+        feature_names: vec![
+            "cs_ret_1h".to_string(),
+            "cs_ret_4h".to_string(),
+            "ts_ret_24h".to_string(),
+        ],
+        horizons_hours: vec![4, 12, 24],
+        horizon_blend_weights: vec![0.25, 0.50, 0.25],
+        linear_weights: vec![
+            vec![0.5, 0.25, -0.1],
+            vec![0.3, 0.4, 0.2],
+            vec![-0.2, 0.1, 0.3],
+        ],
+        calibrator: XsReturnCalibratorV1 {
+            effective_slope_step_bps: 12.0,
+            residual_mad_bps: 35.0,
+            max_abs_mu_bps: 120.0,
+            funding_already_deducted_in_target: true,
+        },
+        optimizer: XsCostAwareOptimizerConfigV1 {
+            rebalance_interval_millis: 4 * 3_600_000,
+            one_way_cost_bps: 3.0,
+            risk_aversion: 0.0025,
+            uncertainty_aversion: 0.25,
+            turnover_amortization: 0.50,
+            max_symbol_weight: 0.50,
+            max_gross_leverage: 1.0,
+            no_trade_deadband: 0.002,
+        },
+    };
+    let raw_bundle = RuntimeBundle {
+        schema_version: "monday.runtime_bundle.v1".to_string(),
+        source_bundle_hash: "a".repeat(64),
+        bundle_id: "bundle:r28-xs-policy-v1".to_string(),
+        candidate_id: "sv:r28-xs-policy-v1".to_string(),
+        candidate_content_hash: "b".repeat(64),
+        dataset_manifest_id: hft_model_runtime::ManifestId::new("ds-bybit-183d-xs-202612").unwrap(),
+        evaluator_version: "sealed-holdout-v5".to_string(),
+        evaluation_protocol_hash: "c".repeat(64),
+        evaluator_config_hash: "d".repeat(64),
+        evaluation_metrics_hash: "e".repeat(64),
+        sealed_evaluation_hash: "f".repeat(64),
+        artifact: RuntimeArtifact::XsPolicy {
+            strategy: Box::new(RuntimeXsPolicyStrategy {
+                study_id: "foundry-r28-xs-dl-4h-v1".to_string(),
+                precommit_id: "bybit-xs-policy-precommit:foundry-r28-xs-dl-4h-v1".to_string(),
+                venue: "bybit".to_string(),
+                market: "linear".to_string(),
+                symbols: symbols.clone(),
+                symbol_precisions,
+                starting_balance_usd: 1_000.0,
+                cross_spread: false,
+                policy,
+            }),
+        },
+        bundle_hash: String::new(),
+        created_at: ts("2026-12-23T00:00:00Z"),
+    };
+
+    let raw_bundle_path = root.join("raw-xs-bundle.json");
+    let sealed_bundle_path = root.join("xs-bundle.json");
+    let attestation_path = root.join("xs-bundle.sig.json");
+    fs::write(
+        &raw_bundle_path,
+        serde_json::to_vec_pretty(&raw_bundle).expect("json"),
+    )
+    .expect("write raw xs bundle");
+
+    let sealed_out = seal_runtime_bundle(
+        &raw_bundle_path,
+        &sealed_bundle_path,
+        Some(&priv_key_path),
+        Some("xs-key-1"),
+        Some(&attestation_path),
+    )
+    .expect("seal xs bundle");
+    let sealed_bundle: RuntimeBundle =
+        serde_json::from_slice(&fs::read(&sealed_bundle_path).expect("read")).expect("parse");
+    assert_eq!(sealed_bundle.bundle_hash, sealed_out.bundle_hash);
+
+    let runtime_config_hash = "1".repeat(64);
+    let risk_policy_hash = "2".repeat(64);
+    let base_shadow_env = DeploymentEnvelope {
+        deployment_id: "dep-xs-shadow-1".to_string(),
+        asset_revision_id: sealed_bundle.candidate_id.clone(),
+        promotion_id: "promo-xs-1".to_string(),
+        promotion_manifest_hash: "3".repeat(64),
+        bundle_id: sealed_bundle.bundle_id.clone(),
+        bundle_hash: sealed_bundle.bundle_hash.clone(),
+        runtime_config_hash: runtime_config_hash.clone(),
+        risk_policy_hash: risk_policy_hash.clone(),
+        account_id: "bybit_xs_shadow".to_string(),
+        venue: "bybit".to_string(),
+        instruments: symbols.clone(),
+        allowed_intent_types: vec![
+            AllowedIntentType::LoadAllocatorPolicy,
+            AllowedIntentType::StartShadow,
+        ],
+        max_notional: 1_000.0,
+        max_symbol_exposure: 500.0,
+        max_order_size: 10.0,
+        max_slippage_bps: 15.0,
+        valid_from: ts("2026-12-23T00:00:00Z"),
+        expires_at: ts("2026-12-24T00:00:00Z"),
+        nonce: "nonce-xs-shadow-1".to_string(),
+        approval_class: ApprovalClass::Shadow,
+        approval_signatures: vec!["appr-xs-shadow-1".to_string()],
+        payload_hash: String::new(),
+    };
+    let scope_hash = deployment_scope_hash(&base_shadow_env).expect("scope hash");
+    let unsigned_path = root.join("xs-shadow.unsigned.json");
+    let signed_path = root.join("xs-shadow.signed.json");
+    fs::write(
+        &unsigned_path,
+        serde_json::to_vec_pretty(&base_shadow_env).expect("json"),
+    )
+    .expect("write unsigned");
+
+    sign_deployment_envelope_file(
+        &unsigned_path,
+        &priv_key_path,
+        "xs-key-1",
+        &signed_path,
+        Some(&sealed_bundle_path),
+    )
+    .expect("sign valid XsPolicy shadow envelope");
+
+    let policy_path = root.join("xs-policy.json");
+    let policy_doc = PolicyFileDocument {
+        account_id: "bybit_xs_shadow".to_string(),
+        venue: "bybit".to_string(),
+        allowed_instruments: symbols.clone(),
+        allowed_intent_types: vec![
+            AllowedIntentType::LoadAllocatorPolicy,
+            AllowedIntentType::StartShadow,
+        ],
+        runtime_config_hash: Some(runtime_config_hash),
+        risk_policy_hash: Some(risk_policy_hash),
+        max_notional: 1_000.0,
+        max_symbol_exposure: 500.0,
+        max_order_size: 20.0,
+        max_slippage_bps: 15.0,
+        approvals: vec![RuntimeApprovalEvidence {
+            approval_id: "appr-xs-shadow-1".to_string(),
+            approval_class: ApprovalClass::Shadow,
+            subject_id: "promo-xs-1".to_string(),
+            scope_hash,
+            signer_id: "risk-officer-1".to_string(),
+            valid_from: ts("2026-12-23T00:00:00Z"),
+            expires_at: ts("2026-12-24T00:00:00Z"),
+            revoked_at: None,
+        }],
+        runtime_paused: false,
+    };
+    fs::write(
+        &policy_path,
+        serde_json::to_vec_pretty(&policy_doc).unwrap(),
+    )
+    .unwrap();
+
+    let verify_out = verify_deployment_envelope_file(&VerifyEnvelopeRequest {
+        envelope_path: signed_path,
+        trusted_keys_path: pub_keys_path,
+        policy_path: Some(policy_path),
+        runtime_config_hash: None,
+        risk_policy_hash: None,
+        bundle_path: Some(sealed_bundle_path.clone()),
+        now: ts("2026-12-23T12:00:00Z"),
+    })
+    .expect("verify valid XsPolicy shadow envelope");
+    assert!(verify_out.verified && verify_out.policy_checked && verify_out.bundle_checked);
+
+    // Fail-closed 1: LiveSmall approval / StartLiveSmall MUST be rejected for XsPolicy!
+    let mut live_env = base_shadow_env.clone();
+    live_env.approval_class = ApprovalClass::HumanApprovedLiveSmall;
+    live_env.allowed_intent_types = vec![
+        AllowedIntentType::LoadAllocatorPolicy,
+        AllowedIntentType::StartLiveSmall,
+    ];
+    let live_unsigned = root.join("xs-live.unsigned.json");
+    fs::write(
+        &live_unsigned,
+        serde_json::to_vec_pretty(&live_env).unwrap(),
+    )
+    .unwrap();
+    assert!(sign_deployment_envelope_file(
+        &live_unsigned,
+        &priv_key_path,
+        "xs-key-1",
+        &root.join("xs-live.signed.json"),
+        Some(&sealed_bundle_path),
+    )
+    .is_err());
+
+    // Fail-closed 2: LoadModel instead of LoadAllocatorPolicy MUST be rejected!
+    let mut wrong_intent_env = base_shadow_env.clone();
+    wrong_intent_env.allowed_intent_types =
+        vec![AllowedIntentType::LoadModel, AllowedIntentType::StartShadow];
+    let wrong_intent_unsigned = root.join("xs-wrong-intent.unsigned.json");
+    fs::write(
+        &wrong_intent_unsigned,
+        serde_json::to_vec_pretty(&wrong_intent_env).unwrap(),
+    )
+    .unwrap();
+    assert!(sign_deployment_envelope_file(
+        &wrong_intent_unsigned,
+        &priv_key_path,
+        "xs-key-1",
+        &root.join("xs-wrong-intent.signed.json"),
+        Some(&sealed_bundle_path),
+    )
+    .is_err());
+
+    // Fail-closed 3: Loosening envelope max_notional above strategy.risk.max_portfolio_notional MUST be rejected!
+    let mut loose_risk_env = base_shadow_env;
+    loose_risk_env.max_notional = 2_500.0;
+    let loose_unsigned = root.join("xs-loose.unsigned.json");
+    fs::write(
+        &loose_unsigned,
+        serde_json::to_vec_pretty(&loose_risk_env).unwrap(),
+    )
+    .unwrap();
+    assert!(sign_deployment_envelope_file(
+        &loose_unsigned,
+        &priv_key_path,
+        "xs-key-1",
+        &root.join("xs-loose.signed.json"),
+        Some(&sealed_bundle_path),
+    )
     .is_err());
 }
