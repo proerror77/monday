@@ -273,6 +273,13 @@ impl XsPolicyShadowStrategy {
                     let z = if sd > 1e-6 { (v - mean) / sd } else { 0.0 };
                     matrix[si][fi] = z.clamp(-4.0, 4.0);
                 }
+            } else if matches!(
+                spec,
+                XsRuntimeFeature::Rv72hBps | XsRuntimeFeature::SpreadBps
+            ) {
+                for (si, &v) in raw_col.iter().enumerate() {
+                    matrix[si][fi] = v.clamp(0.0, 10_000.0);
+                }
             } else {
                 for (si, &v) in raw_col.iter().enumerate() {
                     matrix[si][fi] = v.clamp(-4.0, 4.0);
@@ -596,11 +603,17 @@ mod tests {
             feature_names: vec![
                 "cs_ret_1h".to_string(),
                 "cs_ret_4h".to_string(),
+                "rv_72h_bps".to_string(),
                 "spread_bps".to_string(),
             ],
             horizons_hours: vec![4, 12],
             horizon_blend_weights: vec![0.4, 0.6],
-            linear_weights: vec![vec![15.0, 25.0], vec![20.0, 35.0], vec![-0.1, -0.1]],
+            linear_weights: vec![
+                vec![15.0, 25.0],
+                vec![20.0, 35.0],
+                vec![0.05, 0.05],
+                vec![-0.1, -0.1],
+            ],
             calibrator: XsReturnCalibratorV1 {
                 effective_slope_step_bps: 2.0,
                 residual_mad_bps: 10.0,
@@ -728,6 +741,11 @@ mod tests {
             };
             strat.on_market_event_with_context(&upd, &ctx);
         }
+
+        // Verify rv_72h_bps preserves raw bps (>= 12.0) without being clamped to 4.0
+        let rv_vec: Vec<f64> = strat.states.iter().map(|s| s.realized_vol_bps()).collect();
+        let feat_mat = strat.build_cross_sectional_features(&rv_vec);
+        assert!(feat_mat[0][2] >= 12.0 && feat_mat[1][2] >= 12.0);
 
         // Round 1 rebalance emits PostOnly orders bounded by max_symbol_exposure = $100
         let intents_r1 = strat.on_clock(end_ts, &acct_initial);

@@ -949,6 +949,13 @@ fn xs_policy_execution_contract(
 
     venue.simulate_execution = true;
     venue.execution_mode = Some("Paper".to_string());
+
+    let starting_balance = positive_decimal("starting_balance_usd", strategy.starting_balance_usd)?;
+    config.risk.starting_balance = Some(starting_balance);
+    if let Some(enhanced) = config.risk.enhanced.as_mut() {
+        enhanced.starting_balance = Some(starting_balance);
+    }
+
     Ok(target_venue)
 }
 

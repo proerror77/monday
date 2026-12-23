@@ -1594,6 +1594,10 @@ fn xs_allocator_policy_multi_symbol_bybit_shadow_activates_and_blocks_live_small
         runtime::StrategyType::XsPolicy
     ));
     assert!(active_config.venues[0].simulate_execution);
+    assert_eq!(
+        active_config.risk.starting_balance,
+        Some(rust_decimal::Decimal::from(1000))
+    );
 
     // 2. Ambiguous mixed artifact intents ([LoadModel, LoadAllocatorPolicy, StartShadow]) fail closed
     let mut mixed = unsigned.clone();
