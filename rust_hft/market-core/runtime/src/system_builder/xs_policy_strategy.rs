@@ -329,6 +329,7 @@ pub struct XsPolicyShadowStrategy {
     open_orders: HashMap<OrderId, Symbol>,
     canceling_orders: HashSet<OrderId>,
     rebalance_awaiting_cancels: bool,
+    capacity_release_pending: Option<(Timestamp, Decimal)>,
     last_reduce_only_intents: HashSet<(Symbol, bool, Decimal)>,
     pending_cancels: Vec<OrderId>,
 }
@@ -409,6 +410,7 @@ impl XsPolicyShadowStrategy {
             open_orders: HashMap::new(),
             canceling_orders: HashSet::new(),
             rebalance_awaiting_cancels: false,
+            capacity_release_pending: None,
             last_reduce_only_intents: HashSet::new(),
             pending_cancels: Vec::new(),
         })
@@ -721,26 +723,179 @@ impl XsPolicyShadowStrategy {
         Some(intents)
     }
 
-    fn flush_pending_cancel_rebalance(
+    fn has_pending_round(&self) -> bool {
+        self.rebalance_awaiting_cancels || self.capacity_release_pending.is_some()
+    }
+
+    fn current_portfolio_gross_exposure_decimal(&self, account: &AccountView) -> Decimal {
+        let mut total = Decimal::ZERO;
+        for (sym, pos) in &account.positions {
+            let book_val = (pos.avg_price.0 * pos.quantity.0 + pos.unrealized_pnl).abs();
+            let mid_val = self
+                .index_by_symbol
+                .get(sym)
+                .and_then(|&idx| self.states[idx].mid)
+                .filter(|m| *m > Decimal::ZERO)
+                .map_or(Decimal::ZERO, |m| pos.quantity.0.abs() * m);
+            total += book_val.max(mid_val);
+        }
+        total
+    }
+
+    fn solve_and_stage_rebalance_orders(
+        &mut self,
+        timestamp: Timestamp,
+        account: &AccountView,
+    ) -> Option<Vec<OrderIntent>> {
+        let eval_min = Some(timestamp / MINUTE_US);
+        let mut intents = self.compute_full_portfolio_orders(eval_min, account)?;
+
+        if let Some(port_cap_dec) = self.max_portfolio_notional.and_then(decimal_from_clean_f64) {
+            let existing_gross_dec = self.current_portfolio_gross_exposure_decimal(account);
+            let non_reduce_notional: Decimal = intents
+                .iter()
+                .filter(|i| !self.intent_is_reduce_only(i))
+                .map(|i| i.quantity.0 * i.price.map_or(Decimal::ZERO, |p| p.0))
+                .sum();
+
+            if non_reduce_notional > Decimal::ZERO
+                && existing_gross_dec + non_reduce_notional > port_cap_dec
+            {
+                let mut phase1_reduce = Vec::new();
+                let mut phase1_keys = HashSet::new();
+                for intent in &intents {
+                    let is_buy = matches!(intent.side, Side::Buy);
+                    if self.intent_is_reduce_only(intent) {
+                        phase1_keys.insert((intent.symbol.clone(), is_buy, intent.quantity.0));
+                        phase1_reduce.push(intent.clone());
+                        continue;
+                    }
+                    // If an intent flips an existing position across zero, slice its strictly
+                    // position-closing portion as Phase 1 reduce-only to free portfolio capacity.
+                    let cur_qty_dec = account
+                        .positions
+                        .get(&intent.symbol)
+                        .map(|p| p.quantity.0)
+                        .unwrap_or(Decimal::ZERO);
+                    let flips_across_zero = (cur_qty_dec > Decimal::ZERO
+                        && intent.side == Side::Sell
+                        && intent.quantity.0 > cur_qty_dec)
+                        || (cur_qty_dec < Decimal::ZERO
+                            && intent.side == Side::Buy
+                            && intent.quantity.0 > cur_qty_dec.abs());
+                    if flips_across_zero {
+                        if let (Some(&idx), Some(limit_px)) = (
+                            self.index_by_symbol.get(&intent.symbol),
+                            intent.price.map(|p| p.0),
+                        ) {
+                            let st = &self.states[idx];
+                            let mut close_raw = cur_qty_dec.abs();
+                            if let Some(max_qty) = self.max_order_quantity {
+                                close_raw = close_raw.min(max_qty);
+                            }
+                            let close_qty =
+                                Self::quantize_step_floor_decimal(close_raw, st.step_dec)
+                                    .normalize();
+                            let qty_f64 = close_qty.to_f64().unwrap_or(0.0);
+                            let notional_f64 = (close_qty * limit_px).to_f64().unwrap_or(0.0);
+                            if close_qty > Decimal::ZERO
+                                && qty_f64 >= st.precision.min_order_qty
+                                && notional_f64 >= st.precision.min_notional_value
+                            {
+                                let mut close_intent = intent.clone();
+                                close_intent.quantity = Quantity(close_qty);
+                                phase1_keys.insert((intent.symbol.clone(), is_buy, close_qty));
+                                phase1_reduce.push(close_intent);
+                            }
+                        }
+                    }
+                }
+                if !phase1_reduce.is_empty() {
+                    self.last_reduce_only_intents = phase1_keys;
+                    self.capacity_release_pending = Some((timestamp, existing_gross_dec));
+                    return Some(phase1_reduce);
+                }
+
+                // When no trim order meets min_notional (e.g. $0.90 mark-to-market drift above cap),
+                // scale non-reduce orders into remaining portfolio headroom so none get rejected.
+                let headroom = (port_cap_dec - existing_gross_dec).max(Decimal::ZERO);
+                let scale = headroom / non_reduce_notional;
+                let mut scaled_intents = Vec::with_capacity(intents.len());
+                for mut intent in intents {
+                    if self.intent_is_reduce_only(&intent) {
+                        scaled_intents.push(intent);
+                        continue;
+                    }
+                    let Some(&idx) = self.index_by_symbol.get(&intent.symbol) else {
+                        continue;
+                    };
+                    let st = &self.states[idx];
+                    let Some(px) = intent.price.map(|p| p.0) else {
+                        continue;
+                    };
+                    let q =
+                        Self::quantize_step_floor_decimal(intent.quantity.0 * scale, st.step_dec)
+                            .normalize();
+                    let q_f64 = q.to_f64().unwrap_or(0.0);
+                    let n_f64 = (q * px).to_f64().unwrap_or(0.0);
+                    if q > Decimal::ZERO
+                        && q_f64 >= st.precision.min_order_qty
+                        && n_f64 >= st.precision.min_notional_value
+                    {
+                        intent.quantity = Quantity(q);
+                        scaled_intents.push(intent);
+                    }
+                }
+                intents = scaled_intents;
+            }
+        }
+
+        self.capacity_release_pending = None;
+        self.last_rebalance_ts_us = Some(timestamp);
+        Some(intents)
+    }
+
+    fn flush_pending_round(
         &mut self,
         timestamp: Timestamp,
         account: &AccountView,
         ledger: Option<&dyn LedgerReadView>,
     ) -> Vec<OrderIntent> {
-        if !self.rebalance_awaiting_cancels {
-            return Vec::new();
+        if self.rebalance_awaiting_cancels {
+            if !self.active_busy_symbols(ledger).is_empty() {
+                self.queue_all_open_order_cancels();
+                return Vec::new();
+            }
+            self.rebalance_awaiting_cancels = false;
+            return self
+                .solve_and_stage_rebalance_orders(timestamp, account)
+                .unwrap_or_default();
         }
-        if !self.active_busy_symbols(ledger).is_empty() {
-            self.queue_all_open_order_cancels();
-            return Vec::new();
+        if let Some((started_ts, prev_gross_dec)) = self.capacity_release_pending {
+            let interval_us = self
+                .policy
+                .optimizer
+                .rebalance_interval_millis
+                .saturating_mul(1_000);
+            if !self.active_busy_symbols(ledger).is_empty() {
+                if timestamp.saturating_sub(started_ts) >= interval_us {
+                    self.capacity_release_pending = None;
+                    self.queue_all_open_order_cancels();
+                    self.rebalance_awaiting_cancels = true;
+                }
+                return Vec::new();
+            }
+            let now_gross_dec = self.current_portfolio_gross_exposure_decimal(account);
+            if now_gross_dec < prev_gross_dec {
+                self.capacity_release_pending = None;
+                return self
+                    .solve_and_stage_rebalance_orders(timestamp, account)
+                    .unwrap_or_default();
+            }
+            self.capacity_release_pending = None;
+            self.last_rebalance_ts_us = Some(timestamp);
         }
-        let eval_min = Some(timestamp / MINUTE_US);
-        let Some(intents) = self.compute_full_portfolio_orders(eval_min, account) else {
-            return Vec::new();
-        };
-        self.rebalance_awaiting_cancels = false;
-        self.last_rebalance_ts_us = Some(timestamp);
-        intents
+        Vec::new()
     }
 
     pub fn evaluate_rebalance_with_ledger(
@@ -754,8 +909,8 @@ impl XsPolicyShadowStrategy {
             .optimizer
             .rebalance_interval_millis
             .saturating_mul(1_000);
-        if self.rebalance_awaiting_cancels {
-            return self.flush_pending_cancel_rebalance(timestamp, account, ledger);
+        if self.has_pending_round() {
+            return self.flush_pending_round(timestamp, account, ledger);
         }
         if let Some(prev_ts) = self.last_rebalance_ts_us {
             if timestamp.saturating_sub(prev_ts) < interval_us {
@@ -771,13 +926,8 @@ impl XsPolicyShadowStrategy {
             return Vec::new();
         }
 
-        let eval_min = Some(timestamp / MINUTE_US);
-        let Some(intents) = self.compute_full_portfolio_orders(eval_min, account) else {
-            return Vec::new();
-        };
-
-        self.last_rebalance_ts_us = Some(timestamp);
-        intents
+        self.solve_and_stage_rebalance_orders(timestamp, account)
+            .unwrap_or_default()
     }
 
     fn record_execution_event(&mut self, event: &ExecutionEvent) -> Option<Timestamp> {
@@ -909,13 +1059,13 @@ impl Strategy for XsPolicyShadowStrategy {
 
     fn on_market_event(&mut self, event: &MarketEvent, account: &AccountView) -> Vec<OrderIntent> {
         let ev_ts = self.ingest_market_event(event);
-        if !self.rebalance_awaiting_cancels {
+        if !self.has_pending_round() {
             return Vec::new();
         }
         let Some(ts) = ev_ts.or_else(|| self.latest_known_timestamp()) else {
             return Vec::new();
         };
-        self.flush_pending_cancel_rebalance(ts, account, None)
+        self.flush_pending_round(ts, account, None)
     }
 
     fn on_market_event_with_context(
@@ -943,7 +1093,7 @@ impl Strategy for XsPolicyShadowStrategy {
             }
         }
         let ev_ts = self.ingest_market_event(event);
-        if !self.rebalance_awaiting_cancels {
+        if !self.has_pending_round() {
             return Vec::new();
         }
         let Some(ts) = ev_ts
@@ -952,7 +1102,7 @@ impl Strategy for XsPolicyShadowStrategy {
         else {
             return Vec::new();
         };
-        self.flush_pending_cancel_rebalance(ts, context.account, context.ledger)
+        self.flush_pending_round(ts, context.account, context.ledger)
     }
 
     fn clock_interval_micros(&self) -> Option<u64> {
@@ -983,13 +1133,13 @@ impl Strategy for XsPolicyShadowStrategy {
         account: &AccountView,
     ) -> Vec<OrderIntent> {
         let ev_ts = self.record_execution_event(event);
-        if !self.rebalance_awaiting_cancels {
+        if !self.has_pending_round() {
             return Vec::new();
         }
         let Some(ts) = ev_ts.or_else(|| self.latest_known_timestamp()) else {
             return Vec::new();
         };
-        self.flush_pending_cancel_rebalance(ts, account, None)
+        self.flush_pending_round(ts, account, None)
     }
 
     fn observe_execution_state(&mut self, event: &ExecutionEvent, _account: &AccountView) {
@@ -1353,28 +1503,69 @@ mod tests {
             book: Some(post_cancel_book),
             ledger: None,
         };
-        let deferred_intents =
+        let deferred_phase1 =
             strat.on_market_event_with_context(&post_cancel_upd, &post_cancel_ctx);
-        assert!(
-            deferred_intents
-                .iter()
-                .all(|i| !(i.symbol.as_str() == "BTCUSDT" && i.side == Side::Buy)),
-            "cumulative max_symbol_exposure exceeded on post-cancel rebalance: {deferred_intents:?}"
+        // Because BTCUSDT appreciated to $108.5 while max_portfolio_notional=$200, Phase 1 first
+        // emits the reduce-only BTCUSDT Sell trim order before opening ETHUSDT ($108.5+$99.8>$200).
+        assert_eq!(deferred_phase1.len(), 1, "{deferred_phase1:?}");
+        assert_eq!(deferred_phase1[0].symbol.as_str(), "BTCUSDT");
+        assert_eq!(deferred_phase1[0].side, Side::Sell);
+        assert!(strat.intent_is_reduce_only(&deferred_phase1[0]));
+
+        // Settle the BTCUSDT reduce-only trim (1.0 -> 0.93 BTC) -> Phase 2 immediately emits ETHUSDT Sell
+        // sized within remaining portfolio headroom ($100.905 + $98.928 <= $200.0)!
+        strat.observe_execution_state(
+            &ExecutionEvent::OrderNew {
+                order_id: OrderId("ord-btc-trim-1".to_string()),
+                client_order_id: None,
+                account_id: None,
+                symbol: Symbol::new("BTCUSDT"),
+                side: Side::Sell,
+                quantity: deferred_phase1[0].quantity,
+                requested_price: deferred_phase1[0].price,
+                arrival_price: None,
+                timestamp: cancel_ack_ts + 200,
+                venue: Some(VenueId::BYBIT_LINEAR),
+                strategy_id: "xs-shadow-test".to_string(),
+            },
+            &acct_after_btc_fill,
         );
-        for btc_trim in deferred_intents
-            .iter()
-            .filter(|i| i.symbol.as_str() == "BTCUSDT")
-        {
-            assert!(strat.intent_is_reduce_only(btc_trim));
-        }
-        assert!(
-            deferred_intents
-                .iter()
-                .any(|i| i.symbol.as_str() == "ETHUSDT" && i.side == Side::Sell),
-            "missing post-cancel ETHUSDT Sell order: {deferred_intents:?}"
+        acct_after_btc_fill
+            .positions
+            .get_mut(&Symbol::new("BTCUSDT"))
+            .unwrap()
+            .quantity = Quantity(Decimal::ONE - deferred_phase1[0].quantity.0);
+        strat.observe_execution_state(
+            &ExecutionEvent::OrderCompleted {
+                order_id: OrderId("ord-btc-trim-1".to_string()),
+                final_price: Price(Decimal::from_str("108.6").unwrap()),
+                total_filled: deferred_phase1[0].quantity,
+                timestamp: cancel_ack_ts + 300,
+            },
+            &acct_after_btc_fill,
         );
+        let post_trim_book = L2BookView {
+            symbol: &eth_sym,
+            venue: VenueId::BYBIT_LINEAR,
+            timestamp: cancel_ack_ts + 400,
+            sequence: 3,
+            bid_prices: &eth_bids,
+            bid_quantities: &eth_qtys,
+            ask_prices: &eth_asks,
+            ask_quantities: &eth_qtys,
+            is_synthetic: false,
+        };
+        let post_trim_ctx = StrategyContext {
+            account: &acct_after_btc_fill,
+            book: Some(post_trim_book),
+            ledger: None,
+        };
+        let deferred_phase2 = strat.on_market_event_with_context(&post_cancel_upd, &post_trim_ctx);
+        assert_eq!(deferred_phase2.len(), 1, "{deferred_phase2:?}");
+        assert_eq!(deferred_phase2[0].symbol.as_str(), "ETHUSDT");
+        assert_eq!(deferred_phase2[0].side, Side::Sell);
         // Subsequent tick in the same round must NOT emit another duplicate order
-        let repeat_intents = strat.on_market_event_with_context(&post_cancel_upd, &post_cancel_ctx);
+        let repeat_intents = strat.on_market_event_with_context(&post_cancel_upd, &post_trim_ctx);
         assert!(repeat_intents.is_empty(), "{repeat_intents:?}");
 
         // Delayed Bar check: a newer Quote at 13:00:10 (mid 110.0) must NEVER be regressed by a
@@ -1477,6 +1668,194 @@ mod tests {
         assert!(
             total_gross_notional <= Decimal::from(100),
             "summed IOC legs exceeded max_portfolio_notional=$100: {total_gross_notional} ({intents:?})"
+        );
+    }
+
+    #[test]
+    fn two_phase_portfolio_rotation_releases_reduce_only_capacity_before_opening_new_leg() {
+        let precisions = vec![
+            GbdtWickSymbolPrecisionConfig {
+                symbol: "BTCUSDT".to_string(),
+                tick_size: 0.1,
+                qty_step: 0.01,
+                min_order_qty: 0.01,
+                min_notional_value: 5.0,
+            },
+            GbdtWickSymbolPrecisionConfig {
+                symbol: "ETHUSDT".to_string(),
+                tick_size: 0.1,
+                qty_step: 0.01,
+                min_order_qty: 0.01,
+                min_notional_value: 5.0,
+            },
+            GbdtWickSymbolPrecisionConfig {
+                symbol: "SOLUSDT".to_string(),
+                tick_size: 0.1,
+                qty_step: 0.01,
+                min_order_qty: 0.01,
+                min_notional_value: 5.0,
+            },
+        ];
+        let mut strat = XsPolicyShadowStrategy::new(XsPolicyStrategyInit {
+            name: "xs-rotation-test".to_string(),
+            policy: test_policy(),
+            precisions,
+            initial_equity_usd: 1000.0,
+            target_venue: VenueId::BYBIT_LINEAR,
+            cross_spread: true,
+            max_symbol_exposure: Decimal::from(100),
+            max_order_notional: Decimal::from(100),
+            max_portfolio_notional: Some(Decimal::from(200)),
+            max_order_quantity: None,
+        })
+        .unwrap();
+
+        // Current portfolio is at 100% of $200 gross cap: BTC +$100, ETH -$100, SOL $0.
+        // Alpha rotates long leg from BTC (flat 100) to SOL (+12%), keeping ETH (-12%) short,
+        // so target is [0, -100, +100].
+        let mut acct = AccountView {
+            cash_balance: Decimal::from(1000),
+            ..AccountView::default()
+        };
+        acct.positions.insert(
+            Symbol::new("BTCUSDT"),
+            Position {
+                symbol: Symbol::new("BTCUSDT"),
+                quantity: Quantity(Decimal::ONE),
+                avg_price: Price(Decimal::from(100)),
+                unrealized_pnl: Decimal::ZERO,
+                realized_pnl: Decimal::ZERO,
+            },
+        );
+        acct.positions.insert(
+            Symbol::new("ETHUSDT"),
+            Position {
+                symbol: Symbol::new("ETHUSDT"),
+                quantity: Quantity(Decimal::from(-1)),
+                avg_price: Price(Decimal::from(100)),
+                unrealized_pnl: Decimal::ZERO,
+                realized_pnl: Decimal::ZERO,
+            },
+        );
+
+        let base_ts = 1_765_200_000_000_000_u64;
+        let full_72h_mins = 72 * 60_u64;
+        for min_i in 0..=full_72h_mins {
+            let ts = base_ts + min_i * MINUTE_US;
+            let frac = min_i as f64 / (full_72h_mins as f64);
+            let btc_px = 100.0 + 0.05 * ((min_i % 2) as f64);
+            let eth_px = 100.0 * (1.0 - 0.12 * frac);
+            let sol_px = 100.0 * (1.0 + 0.12 * frac);
+            for (sym, px) in [
+                ("BTCUSDT", btc_px),
+                ("ETHUSDT", eth_px),
+                ("SOLUSDT", sol_px),
+            ] {
+                let p = Price(Decimal::from_f64(px).unwrap());
+                let bar = MarketEvent::Bar(AggregatedBar {
+                    symbol: Symbol::new(sym),
+                    interval_ms: 60_000,
+                    open_time: ts.saturating_sub(MINUTE_US),
+                    close_time: ts,
+                    open: p,
+                    high: p,
+                    low: p,
+                    close: p,
+                    volume: Quantity(Decimal::ONE),
+                    quote_volume: None,
+                    trade_count: 1,
+                    source_venue: Some(VenueId::BYBIT_LINEAR),
+                    timestamps: MarketDataTimestamps::default(),
+                });
+                strat.on_market_event(&bar, &acct);
+            }
+        }
+        let end_ts = base_ts + full_72h_mins * MINUTE_US;
+        for (sym, b, a) in [
+            ("BTCUSDT", 99.9, 100.1),
+            ("ETHUSDT", 87.9, 88.1),
+            ("SOLUSDT", 111.9, 112.1),
+        ] {
+            let q = MarketEvent::Quote(ports::TopOfBook {
+                symbol: Symbol::new(sym),
+                timestamp: end_ts,
+                bid: BookLevel {
+                    price: Price(Decimal::from_f64(b).unwrap()),
+                    quantity: Quantity(Decimal::TEN),
+                },
+                ask: BookLevel {
+                    price: Price(Decimal::from_f64(a).unwrap()),
+                    quantity: Quantity(Decimal::TEN),
+                },
+                sequence: 1,
+                source_venue: Some(VenueId::BYBIT_LINEAR),
+                timestamps: MarketDataTimestamps::default(),
+            });
+            strat.on_market_event(&q, &acct);
+        }
+
+        // Phase 1: only reduce-only closing/trimming leg(s) emit while gross=$200 is at the $200 cap
+        let phase1 = strat.on_clock(end_ts, &acct);
+        assert!(!phase1.is_empty(), "expected Phase 1 reduce-only order");
+        assert!(
+            phase1.iter().all(|i| strat.intent_is_reduce_only(i)),
+            "Phase 1 emitted non-reduce-only expansion leg before capacity release: {phase1:?}"
+        );
+        assert!(
+            phase1.iter().all(|i| i.symbol.as_str() != "SOLUSDT"),
+            "SOLUSDT opening leg must wait for BTCUSDT reduction to fill: {phase1:?}"
+        );
+
+        // Register & complete BTCUSDT reduce-only fill -> gross drops from $200 to ~$88
+        strat.observe_execution_state(
+            &ExecutionEvent::OrderNew {
+                order_id: OrderId("ord-btc-reduce-1".to_string()),
+                client_order_id: None,
+                account_id: None,
+                symbol: Symbol::new("BTCUSDT"),
+                side: Side::Sell,
+                quantity: phase1[0].quantity,
+                requested_price: phase1[0].price,
+                arrival_price: None,
+                timestamp: end_ts + 500,
+                venue: Some(VenueId::BYBIT_LINEAR),
+                strategy_id: "xs-rotation-test".to_string(),
+            },
+            &acct,
+        );
+        acct.positions.remove(&Symbol::new("BTCUSDT"));
+        strat.observe_execution_state(
+            &ExecutionEvent::OrderCompleted {
+                order_id: OrderId("ord-btc-reduce-1".to_string()),
+                final_price: Price(Decimal::from_str("99.9").unwrap()),
+                total_filled: phase1[0].quantity,
+                timestamp: end_ts + 1_500,
+            },
+            &acct,
+        );
+
+        // Phase 2 immediately triggers on the next market tick (without waiting 1h) and opens SOLUSDT Buy!
+        let tick = MarketEvent::Quote(ports::TopOfBook {
+            symbol: Symbol::new("SOLUSDT"),
+            timestamp: end_ts + 2_000,
+            bid: BookLevel {
+                price: Price(Decimal::from_str("111.9").unwrap()),
+                quantity: Quantity(Decimal::TEN),
+            },
+            ask: BookLevel {
+                price: Price(Decimal::from_str("112.1").unwrap()),
+                quantity: Quantity(Decimal::TEN),
+            },
+            sequence: 2,
+            source_venue: Some(VenueId::BYBIT_LINEAR),
+            timestamps: MarketDataTimestamps::default(),
+        });
+        let phase2 = strat.on_market_event(&tick, &acct);
+        assert!(
+            phase2
+                .iter()
+                .any(|i| i.symbol.as_str() == "SOLUSDT" && i.side == Side::Buy),
+            "expected Phase 2 SOLUSDT opening Buy leg after capacity release: {phase2:?}"
         );
     }
 }

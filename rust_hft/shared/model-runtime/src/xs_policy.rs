@@ -386,31 +386,27 @@ impl FrozenXsAllocatorPolicyV1 {
             max_g,
         };
         let all_free = vec![true; n];
-        let mut w = qp.solve(&all_free, &w_hold);
+        let w_raw_opt = qp.solve(&all_free, &w_hold);
+        let deadband = self.optimizer.no_trade_deadband.max(0.0);
+        let w = enforce_deadband_with_solver(&w_raw_opt, &w_hold, deadband, |mask| {
+            qp.solve(mask, &w_hold)
+        });
 
-        if self.optimizer.no_trade_deadband > 0.0 {
-            let mut free_mask = vec![true; n];
-            let mut any_pinned = false;
-            for i in 0..n {
-                if (w[i] - w_hold[i]).abs() < self.optimizer.no_trade_deadband {
-                    free_mask[i] = false;
-                    any_pinned = true;
-                }
-            }
-            if any_pinned {
-                w = qp.solve(&free_mask, &w_hold);
-            }
-        }
-
-        let w_exit = project_dollar_neutral_general_box(&vec![0.0_f64; n], &lb, &ub, max_g);
-        let w_reduce_raw: Vec<f64> = w_hold.iter().map(|x| 0.5 * *x).collect();
-        let w_reduce = project_dollar_neutral_general_box(&w_reduce_raw, &lb, &ub, max_g);
-        let w_partial_raw: Vec<f64> = w_hold
+        let w_exit_raw = project_dollar_neutral_general_box(&vec![0.0_f64; n], &lb, &ub, max_g);
+        let w_exit =
+            enforce_deadband_neutral_projection(&w_exit_raw, &w_hold, deadband, &lb, &ub, max_g);
+        let w_reduce_seed: Vec<f64> = w_hold.iter().map(|x| 0.5 * *x).collect();
+        let w_reduce_raw = project_dollar_neutral_general_box(&w_reduce_seed, &lb, &ub, max_g);
+        let w_reduce =
+            enforce_deadband_neutral_projection(&w_reduce_raw, &w_hold, deadband, &lb, &ub, max_g);
+        let w_partial_seed: Vec<f64> = w_hold
             .iter()
             .zip(w.iter())
             .map(|(a, b)| 0.5 * (*a + *b))
             .collect();
-        let w_partial = project_dollar_neutral_general_box(&w_partial_raw, &lb, &ub, max_g);
+        let w_partial_raw = project_dollar_neutral_general_box(&w_partial_seed, &lb, &ub, max_g);
+        let w_partial =
+            enforce_deadband_neutral_projection(&w_partial_raw, &w_hold, deadband, &lb, &ub, max_g);
 
         let candidates = [
             (XsRebalanceAction::HoldCurrent, w_hold),
@@ -547,6 +543,69 @@ fn build_per_asset_weight_bounds(
         }
     }
     (lb, ub)
+}
+
+fn enforce_deadband_with_solver<F>(
+    initial: &[f64],
+    w_hold: &[f64],
+    deadband: f64,
+    mut solve_with_mask: F,
+) -> Vec<f64>
+where
+    F: FnMut(&[bool]) -> Vec<f64>,
+{
+    if deadband <= 0.0 {
+        return initial.to_vec();
+    }
+    let n = initial.len();
+    let mut free_mask = vec![true; n];
+    let mut current = initial.to_vec();
+    for _ in 0..=n {
+        let mut newly_pinned = false;
+        for i in 0..n {
+            if free_mask[i] && (current[i] - w_hold[i]).abs() + 1e-12 < deadband {
+                free_mask[i] = false;
+                newly_pinned = true;
+            }
+        }
+        if !newly_pinned {
+            return current;
+        }
+        if !free_mask.iter().any(|&f| f) {
+            return w_hold.to_vec();
+        }
+        current = solve_with_mask(&free_mask);
+    }
+    current
+}
+
+fn enforce_deadband_neutral_projection(
+    cand: &[f64],
+    w_hold: &[f64],
+    deadband: f64,
+    lb: &[f64],
+    ub: &[f64],
+    max_g: f64,
+) -> Vec<f64> {
+    if deadband <= 0.0 {
+        return cand.to_vec();
+    }
+    let n = cand.len();
+    let unit_q = vec![1.0_f64; n];
+    let zero_unc = vec![0.0_f64; n];
+    enforce_deadband_with_solver(cand, w_hold, deadband, |free_mask| {
+        let qp = JointL1QpProblem {
+            mu_bps: cand,
+            q_diag: &unit_q,
+            w0: cand,
+            eff_cost: 0.0,
+            unc_pen: &zero_unc,
+            lb,
+            ub,
+            max_g,
+        };
+        qp.solve(free_mask, w_hold)
+    })
 }
 
 fn project_dollar_neutral_general_box(
@@ -1078,5 +1137,17 @@ mod tests {
             (qty_capped.weights[1] + 0.02).abs() < 1e-9,
             "{qty_capped:?}"
         );
+
+        // Unified no_trade_deadband across all candidate actions: when optimal delta (0.03) and
+        // ReduceExposure delta (0.04) are both below deadband (0.05), ReduceExposure must NOT
+        // bypass deadband and generate sub-deadband churn.
+        policy.optimizer.no_trade_deadband = 0.05;
+        let deadband_hold = policy
+            .optimize_target_weights(&[0.05, -0.05], &[20.0, 20.0], &[0.08, -0.08])
+            .unwrap();
+        assert_eq!(deadband_hold.action, XsRebalanceAction::HoldCurrent);
+        assert!((deadband_hold.weights[0] - 0.08).abs() < 1e-12);
+        assert!((deadband_hold.weights[1] + 0.08).abs() < 1e-12);
+        assert!(deadband_hold.turnover < 1e-12);
     }
 }
