@@ -496,6 +496,44 @@ fn prox_two_point_l1_scalar(v: f64, w0: f64, tau_turn: f64, tau_unc: f64) -> f64
     best_x
 }
 
+fn clip_soft_threshold(u: f64, tau: f64, cap: f64) -> f64 {
+    let shrunk = if u > tau {
+        u - tau
+    } else if u < -tau {
+        u + tau
+    } else {
+        0.0
+    };
+    shrunk.clamp(-cap, cap)
+}
+
+fn solve_zero_sum_shift(z: &[f64], tau: f64, cap: f64) -> f64 {
+    let mut min_z = f64::INFINITY;
+    let mut max_z = f64::NEG_INFINITY;
+    for &v in z {
+        min_z = min_z.min(v);
+        max_z = max_z.max(v);
+    }
+    let mut lo = min_z - tau - cap - 1.0;
+    let mut hi = max_z + tau + cap + 1.0;
+    for _ in 0..64 {
+        let mid = 0.5 * (lo + hi);
+        let sum: f64 = z
+            .iter()
+            .map(|&zi| clip_soft_threshold(zi - mid, tau, cap))
+            .sum();
+        if sum > 0.0 {
+            lo = mid;
+        } else {
+            hi = mid;
+        }
+        if (hi - lo) <= 1e-14 {
+            break;
+        }
+    }
+    0.5 * (lo + hi)
+}
+
 pub fn project_dollar_neutral_capped_box(
     w_raw: &[f64],
     max_weight: f64,
@@ -505,73 +543,62 @@ pub fn project_dollar_neutral_capped_box(
     if n < 2 || max_weight <= 0.0 || max_gross_leverage <= 0.0 {
         return vec![0.0; n];
     }
-    let mut w: Vec<f64> = w_raw
+    let z: Vec<f64> = w_raw
         .iter()
         .map(|x| if x.is_finite() { *x } else { 0.0 })
         .collect();
-    let max_leg = 0.5 * max_gross_leverage;
+    if z.iter().all(|v| v.abs() <= 1e-13) {
+        return vec![0.0; n];
+    }
 
-    for _ in 0..12 {
-        let mean = w.iter().sum::<f64>() / (n as f64);
-        for val in &mut w {
-            *val = (*val - mean).clamp(-max_weight, max_weight);
-        }
-        let sp: f64 = w.iter().filter(|&&x| x > 1e-12).sum();
-        let sn: f64 = w.iter().filter(|&&x| x < -1e-12).map(|x| -*x).sum();
-        if sp <= 1e-12 || sn <= 1e-12 {
-            if w.iter().all(|x| x.abs() <= 1e-11) {
-                return vec![0.0; n];
-            }
-            continue;
-        }
-        let target_leg = sp.min(sn).min(max_leg);
-        if target_leg <= 1e-11 {
-            return vec![0.0; n];
-        }
-        if sp > target_leg + 1e-12 {
-            let scale = target_leg / sp;
+    // 1. Test tau = 0 (exact Euclidean projection onto {sum(w)=0, |w_i| <= max_weight})
+    let nu0 = solve_zero_sum_shift(&z, 0.0, max_weight);
+    let mut w: Vec<f64> = z
+        .iter()
+        .map(|&zi| clip_soft_threshold(zi - nu0, 0.0, max_weight))
+        .collect();
+    let l1_0: f64 = w.iter().map(|v| v.abs()).sum();
+    if l1_0 <= 1e-12 {
+        return vec![0.0; n];
+    }
+    if l1_0 <= max_gross_leverage + 1e-12 {
+        let residual_mean = w.iter().sum::<f64>() / (n as f64);
+        if residual_mean.abs() > 1e-14 {
             for val in &mut w {
-                if *val > 1e-12 {
-                    *val *= scale;
-                }
+                *val = (*val - residual_mean).clamp(-max_weight, max_weight);
             }
         }
-        if sn > target_leg + 1e-12 {
-            let scale = target_leg / sn;
-            for val in &mut w {
-                if *val < -1e-12 {
-                    *val *= scale;
-                }
-            }
+        return w;
+    }
+
+    // 2. Exact KKT dual bisection on L1 soft-threshold multiplier tau > 0 such that sum(|w_i|) == max_gross_leverage
+    let max_abs_z = z.iter().map(|v| v.abs()).fold(0.0_f64, f64::max);
+    let mut tau_lo = 0.0_f64;
+    let mut tau_hi = 2.0 * max_abs_z + max_weight + 1.0;
+    for _ in 0..60 {
+        let tau_mid = 0.5 * (tau_lo + tau_hi);
+        let nu = solve_zero_sum_shift(&z, tau_mid, max_weight);
+        let l1: f64 = z
+            .iter()
+            .map(|&zi| clip_soft_threshold(zi - nu, tau_mid, max_weight).abs())
+            .sum();
+        if l1 > max_gross_leverage {
+            tau_lo = tau_mid;
+        } else {
+            tau_hi = tau_mid;
         }
-        for val in &mut w {
-            *val = val.clamp(-max_weight, max_weight);
-        }
-        let sum_w: f64 = w.iter().sum();
-        let max_abs: f64 = w.iter().map(|x| x.abs()).fold(0.0, f64::max);
-        let gross: f64 = w.iter().map(|x| x.abs()).sum();
-        if sum_w.abs() <= 1e-10
-            && max_abs <= max_weight + 1e-10
-            && gross <= max_gross_leverage + 1e-10
-        {
+        if (tau_hi - tau_lo) <= 1e-14 {
             break;
         }
     }
-
-    let sp: f64 = w.iter().filter(|&&x| x > 1e-12).sum();
-    let sn: f64 = w.iter().filter(|&&x| x < -1e-12).map(|x| -*x).sum();
-    let leg = sp.min(sn).min(max_leg);
-    if sp <= 1e-12 || sn <= 1e-12 || leg <= 1e-11 {
+    let tau_star = 0.5 * (tau_lo + tau_hi);
+    let nu_star = solve_zero_sum_shift(&z, tau_star, max_weight);
+    w = z
+        .iter()
+        .map(|&zi| clip_soft_threshold(zi - nu_star, tau_star, max_weight))
+        .collect();
+    if w.iter().map(|v| v.abs()).sum::<f64>() <= 1e-11 {
         return vec![0.0; n];
-    }
-    for val in &mut w {
-        if *val > 1e-12 {
-            *val *= leg / sp;
-        } else if *val < -1e-12 {
-            *val *= leg / sn;
-        } else {
-            *val = 0.0;
-        }
     }
     w
 }
@@ -655,5 +682,26 @@ mod tests {
             bad_feat.validate(),
             Err(XsPolicyError::UnsupportedRuntimeFeature)
         );
+    }
+
+    #[test]
+    fn exact_euclidean_projection_reaches_boundary_optimum_on_three_asset_cap_case() {
+        let mut policy = sample_policy();
+        policy.calibrator.effective_slope_step_bps = 1.0;
+        policy.optimizer.rebalance_interval_millis = 3_600_000;
+        policy.optimizer.one_way_cost_bps = 0.0;
+        policy.optimizer.risk_aversion = 0.0025;
+        policy.optimizer.uncertainty_aversion = 0.0;
+        policy.optimizer.max_symbol_weight = 0.5;
+        policy.optimizer.max_gross_leverage = 1.0;
+        policy.optimizer.no_trade_deadband = 0.0;
+
+        let decision = policy
+            .optimize_target_weights(&[2.0, 0.1, -2.1], &[20.0, 20.0, 20.0], &[0.0, 0.0, 0.0])
+            .unwrap();
+        assert!((decision.weights[0] - 0.5).abs() < 1e-6, "{decision:?}");
+        assert!(decision.weights[1].abs() < 1e-6, "{decision:?}");
+        assert!((decision.weights[2] + 0.5).abs() < 1e-6, "{decision:?}");
+        assert!((decision.objective_bps - 1.8).abs() < 1e-5, "{decision:?}");
     }
 }

@@ -10,12 +10,13 @@ use ports::{
     AccountView, ExecutionEvent, LedgerReadView, MarketEvent, OrderIntent, Strategy,
     StrategyContext,
 };
-use rust_decimal::prelude::{FromPrimitive, ToPrimitive};
+use rust_decimal::prelude::ToPrimitive;
 use rust_decimal::Decimal;
 use std::collections::{HashMap, HashSet, VecDeque};
+use std::str::FromStr;
 
-const HOUR_US: u64 = 3_600_000_000;
-const MAX_HOURLY_CLOSE_LEN: usize = 73;
+const MINUTE_US: u64 = 60_000_000;
+const MAX_MINUTE_CLOSE_LEN: usize = 72 * 60 + 2;
 
 #[derive(Debug, Clone)]
 pub struct XsPolicyStrategyInit {
@@ -33,92 +34,140 @@ pub struct XsPolicyStrategyInit {
 struct SymbolMarketState {
     symbol: Symbol,
     precision: GbdtWickSymbolPrecisionConfig,
-    bid: Option<f64>,
-    ask: Option<f64>,
-    mid: Option<f64>,
-    hourly_closes: VecDeque<(u64, f64)>,
+    tick_dec: Decimal,
+    step_dec: Decimal,
+    bid: Option<Decimal>,
+    ask: Option<Decimal>,
+    mid: Option<Decimal>,
+    minute_closes: VecDeque<(u64, f64)>,
+}
+
+fn decimal_from_clean_f64(value: f64) -> Option<Decimal> {
+    if !value.is_finite() || value <= 0.0 {
+        return None;
+    }
+    Decimal::from_str(&format!("{value}")).ok()
 }
 
 impl SymbolMarketState {
-    fn new(precision: GbdtWickSymbolPrecisionConfig) -> Self {
-        Self {
+    fn new(precision: GbdtWickSymbolPrecisionConfig) -> HftResult<Self> {
+        let tick_dec = decimal_from_clean_f64(precision.tick_size)
+            .ok_or_else(|| HftError::Config("invalid XsPolicy tick_size".to_string()))?;
+        let step_dec = decimal_from_clean_f64(precision.qty_step)
+            .ok_or_else(|| HftError::Config("invalid XsPolicy qty_step".to_string()))?;
+        Ok(Self {
             symbol: Symbol::new(&precision.symbol),
             precision,
+            tick_dec,
+            step_dec,
             bid: None,
             ask: None,
             mid: None,
-            hourly_closes: VecDeque::with_capacity(MAX_HOURLY_CLOSE_LEN),
-        }
+            minute_closes: VecDeque::with_capacity(128),
+        })
     }
 
-    fn record_quote(&mut self, ts_us: Option<Timestamp>, bid: f64, ask: f64) {
-        if bid.is_finite() && ask.is_finite() && bid > 0.0 && ask >= bid {
+    fn mid_f64(&self) -> Option<f64> {
+        self.mid
+            .and_then(|d| d.to_f64())
+            .filter(|v| v.is_finite() && *v > 0.0)
+    }
+
+    fn record_quote_decimal(&mut self, ts_us: Option<Timestamp>, bid: Decimal, ask: Decimal) {
+        if bid > Decimal::ZERO && ask >= bid {
             self.bid = Some(bid);
             self.ask = Some(ask);
-            let mid = 0.5 * (bid + ask);
+            let mid = (bid + ask) / Decimal::from(2);
             self.mid = Some(mid);
-            if let Some(ts) = ts_us {
-                self.record_hourly_price(ts, mid);
+            if let (Some(ts), Some(mid_f)) = (ts_us, mid.to_f64()) {
+                self.record_timed_price(ts, mid_f);
             }
         }
     }
 
-    fn record_hourly_price(&mut self, ts_us: Timestamp, px: f64) {
-        if !px.is_finite() || px <= 0.0 {
+    fn record_timed_price(&mut self, ts_us: Timestamp, px_dec_or_f64: f64) {
+        if !px_dec_or_f64.is_finite() || px_dec_or_f64 <= 0.0 {
             return;
         }
-        self.mid = Some(px);
-        let hour_bucket = ts_us / HOUR_US;
-        if let Some((last_bucket, last_px)) = self.hourly_closes.back_mut() {
-            if hour_bucket == *last_bucket {
-                *last_px = px;
+        if let Some(d) = decimal_from_clean_f64(px_dec_or_f64) {
+            self.mid = Some(d);
+        }
+        let min_bucket = ts_us / MINUTE_US;
+        if let Some((last_bucket, last_px)) = self.minute_closes.back_mut() {
+            if min_bucket == *last_bucket {
+                *last_px = px_dec_or_f64;
                 return;
             }
-            if hour_bucket < *last_bucket {
+            if min_bucket < *last_bucket {
                 return;
             }
         }
-        if self.hourly_closes.len() >= MAX_HOURLY_CLOSE_LEN {
-            self.hourly_closes.pop_front();
+        if self.minute_closes.len() >= MAX_MINUTE_CLOSE_LEN {
+            self.minute_closes.pop_front();
         }
-        self.hourly_closes.push_back((hour_bucket, px));
+        self.minute_closes.push_back((min_bucket, px_dec_or_f64));
+    }
+
+    fn price_at_or_before_minute(&self, target_min: u64) -> Option<(u64, f64)> {
+        for &(b, px) in self.minute_closes.iter().rev() {
+            if b <= target_min {
+                return Some((b, px));
+            }
+        }
+        None
     }
 
     fn horizon_return_bps(&self, hours_back: u64) -> f64 {
-        let Some(&(cur_bucket, cur_px)) = self.hourly_closes.back() else {
+        let Some(&(cur_min, cur_px)) = self.minute_closes.back() else {
             return 0.0;
         };
         if cur_px <= 0.0 {
             return 0.0;
         }
-        let target_bucket = cur_bucket.saturating_sub(hours_back);
-        let mut ref_px = None;
-        for &(b, px) in self.hourly_closes.iter().rev() {
-            if b <= target_bucket {
-                ref_px = Some(px);
-                break;
-            }
+        let required_mins = hours_back.saturating_mul(60);
+        if cur_min < required_mins {
+            return 0.0;
         }
-        match ref_px {
-            Some(p0) if p0 > 0.0 => 1e4 * (cur_px - p0) / p0,
+        let target_min = cur_min - required_mins;
+        match self.price_at_or_before_minute(target_min) {
+            Some((_, p0)) if p0 > 0.0 => 1e4 * (cur_px - p0) / p0,
             _ => 0.0,
         }
     }
 
     fn realized_vol_bps(&self) -> f64 {
-        if self.hourly_closes.len() < 3 {
+        let Some(&(cur_min, _)) = self.minute_closes.back() else {
+            return 35.0;
+        };
+        let mut hourly_pts = Vec::with_capacity(73);
+        let mut step = 0_u64;
+        while step <= 72 {
+            let mins_back = step * 60;
+            if cur_min < mins_back {
+                break;
+            }
+            let target_min = cur_min - mins_back;
+            if let Some((b, px)) = self.price_at_or_before_minute(target_min) {
+                if hourly_pts.last().is_none_or(|&(prev_b, _)| b < prev_b) {
+                    hourly_pts.push((b, px));
+                }
+            } else {
+                break;
+            }
+            step += 1;
+        }
+        hourly_pts.reverse();
+        if hourly_pts.len() < 3 {
             return 35.0;
         }
-        let mut rets = Vec::with_capacity(self.hourly_closes.len() - 1);
-        let mut prev: Option<(u64, f64)> = None;
-        for &(b, px) in &self.hourly_closes {
-            if let Some((pb, ppx)) = prev {
-                let dt_hr = b.saturating_sub(pb).max(1) as f64;
-                if ppx > 0.0 {
-                    rets.push((1e4 * (px - ppx) / ppx) / dt_hr.sqrt());
-                }
+        let mut rets = Vec::with_capacity(hourly_pts.len() - 1);
+        for pair in hourly_pts.windows(2) {
+            let (b0, p0) = pair[0];
+            let (b1, p1) = pair[1];
+            let dt_hr = ((b1.saturating_sub(b0)).max(1) as f64) / 60.0;
+            if p0 > 0.0 && dt_hr > 0.0 {
+                rets.push((1e4 * (p1 - p0) / p0) / dt_hr.sqrt());
             }
-            prev = Some((b, px));
         }
         if rets.len() < 2 {
             return 35.0;
@@ -137,7 +186,9 @@ impl SymbolMarketState {
 
     fn spread_bps(&self) -> f64 {
         match (self.bid, self.ask, self.mid) {
-            (Some(b), Some(a), Some(m)) if m > 0.0 && a >= b => 1e4 * (a - b) / m,
+            (Some(b), Some(a), Some(m)) if m > Decimal::ZERO && a >= b => {
+                ((a - b) / m).to_f64().unwrap_or(0.0) * 1e4
+            }
             _ => 0.0,
         }
     }
@@ -182,7 +233,7 @@ impl XsPolicyShadowStrategy {
                     "duplicate symbol in XsPolicy precisions".to_string(),
                 ));
             }
-            states.push(SymbolMarketState::new(prec));
+            states.push(SymbolMarketState::new(prec)?);
         }
         let fallback_eq = init.initial_equity_usd.max(1.0);
         let max_symbol_exposure = init
@@ -289,26 +340,30 @@ impl XsPolicyShadowStrategy {
         matrix
     }
 
-    fn quantize_step_floor(raw: f64, step: f64) -> f64 {
-        if !raw.is_finite() || raw <= 0.0 || !step.is_finite() || step <= 0.0 {
-            return 0.0;
+    fn quantize_step_floor_decimal(raw_qty: Decimal, step: Decimal) -> Decimal {
+        if raw_qty <= Decimal::ZERO || step <= Decimal::ZERO {
+            return Decimal::ZERO;
         }
-        (raw / step).floor() * step
+        (raw_qty / step).floor() * step
     }
 
-    fn quantize_price(raw_px: f64, tick: f64, is_buy: bool) -> Option<Price> {
-        if !raw_px.is_finite() || raw_px <= 0.0 || !tick.is_finite() || tick <= 0.0 {
+    fn quantize_price_decimal(
+        raw_px: Decimal,
+        tick: Decimal,
+        is_buy: bool,
+        cross_spread: bool,
+    ) -> Option<Price> {
+        if raw_px <= Decimal::ZERO || tick <= Decimal::ZERO {
             return None;
         }
-        let ticks = if is_buy {
+        let round_down = if cross_spread { !is_buy } else { is_buy };
+        let ticks = if round_down {
             (raw_px / tick).floor()
         } else {
             (raw_px / tick).ceil()
         };
         let px = (ticks * tick).max(tick);
-        Decimal::from_f64(px)
-            .filter(|d| *d > Decimal::ZERO)
-            .map(Price)
+        Some(Price(px.normalize()))
     }
 
     pub fn evaluate_rebalance_with_ledger(
@@ -353,7 +408,7 @@ impl XsPolicyShadowStrategy {
         let mut current_notionals = Vec::with_capacity(self.states.len());
 
         for st in &self.states {
-            let mid = st.mid.unwrap_or(0.0);
+            let mid = st.mid_f64().unwrap_or(0.0);
             let pos_qty = account
                 .positions
                 .get(&st.symbol)
@@ -386,10 +441,9 @@ impl XsPolicyShadowStrategy {
             if busy_symbols.contains(&st.symbol) {
                 continue;
             }
-            let mid = st.mid.unwrap_or(0.0);
-            if mid <= 0.0 {
+            let Some(mid_dec) = st.mid.filter(|d| *d > Decimal::ZERO) else {
                 continue;
-            }
+            };
             // Clamp cumulative target single-symbol exposure to the signed envelope's max_symbol_exposure
             let target_notional = (decision.weights[idx] * equity_usd)
                 .clamp(-self.max_symbol_exposure, self.max_symbol_exposure);
@@ -398,32 +452,36 @@ impl XsPolicyShadowStrategy {
             if delta_usd.abs() < st.precision.min_notional_value {
                 continue;
             }
+            let Some(abs_delta_dec) = decimal_from_clean_f64(delta_usd.abs()) else {
+                continue;
+            };
             let is_buy = delta_usd > 0.0;
-            let ref_px = if self.cross_spread {
+            let ref_px_dec = if self.cross_spread {
                 if is_buy {
-                    st.ask.unwrap_or(mid)
+                    st.ask.unwrap_or(mid_dec)
                 } else {
-                    st.bid.unwrap_or(mid)
+                    st.bid.unwrap_or(mid_dec)
                 }
             } else if is_buy {
-                st.bid.unwrap_or(mid)
+                st.bid.unwrap_or(mid_dec)
             } else {
-                st.ask.unwrap_or(mid)
+                st.ask.unwrap_or(mid_dec)
             };
-            let Some(limit_price) = Self::quantize_price(ref_px, st.precision.tick_size, is_buy)
+            let Some(limit_price) =
+                Self::quantize_price_decimal(ref_px_dec, st.tick_dec, is_buy, self.cross_spread)
             else {
                 continue;
             };
-            let raw_qty = delta_usd.abs() / ref_px.max(1e-12);
-            let q_qty = Self::quantize_step_floor(raw_qty, st.precision.qty_step);
-            if q_qty < st.precision.min_order_qty
-                || (q_qty * ref_px) < st.precision.min_notional_value
+            let raw_qty_dec = abs_delta_dec / limit_price.0;
+            let dec_qty = Self::quantize_step_floor_decimal(raw_qty_dec, st.step_dec).normalize();
+            let qty_f64 = dec_qty.to_f64().unwrap_or(0.0);
+            let notional_f64 = (dec_qty * limit_price.0).to_f64().unwrap_or(0.0);
+            if dec_qty <= Decimal::ZERO
+                || qty_f64 < st.precision.min_order_qty
+                || notional_f64 < st.precision.min_notional_value
             {
                 continue;
             }
-            let Some(dec_qty) = Decimal::from_f64(q_qty).filter(|d| *d > Decimal::ZERO) else {
-                continue;
-            };
             let tif = if self.cross_spread {
                 TimeInForce::IOC
             } else {
@@ -456,23 +514,27 @@ impl Strategy for XsPolicyShadowStrategy {
         match event {
             MarketEvent::Quote(q) => {
                 if let Some(&idx) = self.index_by_symbol.get(&q.symbol) {
-                    if let (Some(b), Some(a)) = (q.bid.price.0.to_f64(), q.ask.price.0.to_f64()) {
-                        self.states[idx].record_quote(Some(q.timestamp), b, a);
-                    }
+                    self.states[idx].record_quote_decimal(
+                        Some(q.timestamp),
+                        q.bid.price.0,
+                        q.ask.price.0,
+                    );
                 }
             }
             MarketEvent::Bar(bar) => {
                 if let Some(&idx) = self.index_by_symbol.get(&bar.symbol) {
+                    self.states[idx].mid = Some(bar.close.0);
                     if let Some(c) = bar.close.0.to_f64() {
-                        self.states[idx].record_hourly_price(bar.close_time, c);
+                        self.states[idx].record_timed_price(bar.close_time, c);
                     }
                 }
             }
             MarketEvent::Trade(tr) => {
                 if let Some(&idx) = self.index_by_symbol.get(&tr.symbol) {
-                    if let Some(px) = tr.price.0.to_f64() {
-                        if self.states[idx].mid.is_none() {
-                            self.states[idx].record_hourly_price(tr.timestamp, px);
+                    if self.states[idx].mid.is_none() {
+                        self.states[idx].mid = Some(tr.price.0);
+                        if let Some(px) = tr.price.0.to_f64() {
+                            self.states[idx].record_timed_price(tr.timestamp, px);
                         }
                     }
                 }
@@ -480,11 +542,11 @@ impl Strategy for XsPolicyShadowStrategy {
             MarketEvent::Snapshot(snap) => {
                 if let Some(&idx) = self.index_by_symbol.get(&snap.symbol) {
                     if let (Some(best_b), Some(best_a)) = (snap.bids.first(), snap.asks.first()) {
-                        if let (Some(b), Some(a)) =
-                            (best_b.price.0.to_f64(), best_a.price.0.to_f64())
-                        {
-                            self.states[idx].record_quote(Some(snap.timestamp), b, a);
-                        }
+                        self.states[idx].record_quote_decimal(
+                            Some(snap.timestamp),
+                            best_b.price.0,
+                            best_a.price.0,
+                        );
                     }
                 }
             }
@@ -519,9 +581,7 @@ impl Strategy for XsPolicyShadowStrategy {
                 if let (Some(best_b), Some(best_a)) =
                     (book.bid_prices.first(), book.ask_prices.first())
                 {
-                    if let (Some(b), Some(a)) = (best_b.0.to_f64(), best_a.0.to_f64()) {
-                        self.states[idx].record_quote(Some(book.timestamp), b, a);
-                    }
+                    self.states[idx].record_quote_decimal(Some(book.timestamp), best_b.0, best_a.0);
                 }
             }
         }
@@ -594,6 +654,8 @@ mod tests {
         XsCostAwareOptimizerConfigV1, XsReturnCalibratorV1, XS_ALLOCATOR_POLICY_SCHEMA_V1,
     };
     use ports::{AggregatedBar, BookLevel, BookUpdate, L2BookView, Position};
+
+    use rust_decimal::prelude::FromPrimitive;
 
     fn test_policy() -> FrozenXsAllocatorPolicyV1 {
         FrozenXsAllocatorPolicyV1 {
@@ -801,7 +863,7 @@ mod tests {
         // Round 2 (+1h):
         // - BTCUSDT already holds $108 >= $100 max_symbol_exposure -> MUST NOT buy more BTCUSDT!
         // - ETHUSDT has resting order ord-eth-resting-1 -> queues cancel and withholds duplicate ETH order!
-        let intents_r2 = strat.on_clock(end_ts + HOUR_US + 1_000, &acct_after_btc_fill);
+        let intents_r2 = strat.on_clock(end_ts + 60 * MINUTE_US + 1_000, &acct_after_btc_fill);
         let cancels = strat.drain_cancel_requests();
         assert_eq!(cancels, vec![OrderId("ord-eth-resting-1".to_string())]);
         assert!(
@@ -814,5 +876,32 @@ mod tests {
             intents_r2.iter().all(|i| i.symbol.as_str() != "ETHUSDT"),
             "submitted duplicate order while resting order cancellation pending: {intents_r2:?}"
         );
+
+        // Exact full 60-minute window return check (12:30 -> 90, 12:59 -> 100, 13:30 -> 110 => +2222.22 bps, NOT +1000 bps)
+        let mut st_win = SymbolMarketState::new(GbdtWickSymbolPrecisionConfig {
+            symbol: "BTCUSDT".to_string(),
+            tick_size: 0.1,
+            qty_step: 0.01,
+            min_order_qty: 0.01,
+            min_notional_value: 5.0,
+        })
+        .unwrap();
+        let t_1200 = 1_765_022_400_000_000_u64;
+        st_win.record_timed_price(t_1200 + 30 * MINUTE_US, 90.0);
+        st_win.record_timed_price(t_1200 + 59 * MINUTE_US, 100.0);
+        st_win.record_timed_price(t_1200 + 90 * MINUTE_US, 110.0);
+        assert!((st_win.horizon_return_bps(1) - 2222.222222).abs() < 1e-3);
+
+        // Exact Decimal tick quantization preserves aligned 100.1 on tick 0.1 without IEEE-754 drift to 100.0
+        let ask_100_1 = Decimal::from_str("100.1").unwrap();
+        let tick_0_1 = Decimal::from_str("0.1").unwrap();
+        let q_ioc_buy =
+            XsPolicyShadowStrategy::quantize_price_decimal(ask_100_1, tick_0_1, true, true)
+                .unwrap();
+        let q_post_buy =
+            XsPolicyShadowStrategy::quantize_price_decimal(ask_100_1, tick_0_1, true, false)
+                .unwrap();
+        assert_eq!(q_ioc_buy.0, ask_100_1);
+        assert_eq!(q_post_buy.0, ask_100_1);
     }
 }
