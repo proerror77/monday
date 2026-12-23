@@ -1,0 +1,676 @@
+//! Pure-Rust Polymarket NBA Live L2 Orderbook Tape Recorder & In-Play Dead-Ball Shadow
+//! State Machine (`SHADOW_ONLY_ZERO_REAL_MONEY`).
+//!
+//! Records full top-N Polymarket Protocol V2 L2 order books alongside Kalshi anchors and
+//! ESPN live clock/score state into an RFC-8785 JCS SHA-256 hash-chained `l2_tape.jsonl`,
+//! and drives a deterministic read-only Shadow state machine (`inplay_shadow_state.json`)
+//! for pre-game passive zero-fee dip-buy limit quotes and dead-ball intermission monitoring.
+
+use std::collections::BTreeMap;
+use std::fs::{self, File, OpenOptions};
+use std::io::{BufRead, BufReader, Write};
+use std::path::{Path, PathBuf};
+
+use anyhow::{bail, Context, Result};
+use hft_fs_safety::{ensure_real_directory, write_json_atomic, WritePolicy};
+use serde::{Deserialize, Serialize};
+use serde_json::{json, Value};
+
+use super::market_data::{
+    BookLevel, EspnGameAnchor, EspnLiveGameStatus, KalshiNbaGame, OutcomeOrderBook,
+    PolymarketNbaGame,
+};
+use super::spec::{sha256_jcs_value, EXECUTION_MODE};
+
+pub const L2_TAPE_SCHEMA_VERSION: &str = "monday.nba_l2_inplay_tape.v1";
+pub const DEFAULT_L2_TAPE_DEPTH: usize = 20;
+
+/// Deterministic in-play Shadow state machine phase for one NBA game.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum InPlayShadowPhase {
+    PreGameObserving,
+    TipoffFreezeCancel,
+    InPlayLiveActive,
+    InPlayDeadBallIntermission,
+    PostGameSettled,
+    FailClosedBlocked,
+}
+
+impl InPlayShadowPhase {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::PreGameObserving => "pre_game_observing",
+            Self::TipoffFreezeCancel => "tipoff_freeze_cancel",
+            Self::InPlayLiveActive => "in_play_live_active",
+            Self::InPlayDeadBallIntermission => "in_play_dead_ball_intermission",
+            Self::PostGameSettled => "post_game_settled",
+            Self::FailClosedBlocked => "fail_closed_blocked",
+        }
+    }
+}
+
+/// Checks whether an ESPN live game status explicitly represents a scheduled dead-ball
+/// intermission (end of Q1, halftime, or end of Q3) with zero clock remaining.
+pub fn is_verified_scheduled_intermission(live: &EspnLiveGameStatus) -> bool {
+    let name_up = live.status_name.trim().to_ascii_uppercase();
+    let detail_low = live.status_detail.trim().to_ascii_lowercase();
+    let period_ok = matches!(live.period, Some(1..=3));
+    if name_up == "STATUS_HALFTIME" || detail_low == "halftime" {
+        return true;
+    }
+    if name_up == "STATUS_END_PERIOD" && period_ok {
+        return true;
+    }
+    let clock_zero = live.clock_secs.is_some_and(|c| c <= 0.05)
+        || live
+            .display_clock
+            .as_deref()
+            .is_some_and(|d| matches!(d.trim(), "0.0" | "0:00" | "00:00"));
+    period_ok
+        && clock_zero
+        && (detail_low.contains("end of 1st")
+            || detail_low.contains("end of 2nd")
+            || detail_low.contains("end of 3rd")
+            || detail_low.contains("halftime"))
+}
+
+/// Fail-closed classifier mapping live Polymarket + ESPN state into `InPlayShadowPhase`.
+pub fn classify_inplay_shadow_phase(
+    poly: &PolymarketNbaGame,
+    espn: Option<&EspnGameAnchor>,
+    now_utc_ms: i64,
+    tipoff_freeze_seconds: i64,
+) -> InPlayShadowPhase {
+    if poly.poly_venue_settled {
+        return InPlayShadowPhase::PostGameSettled;
+    }
+    let away_crossed = matches!(
+        (poly.away_book.best_bid(), poly.away_book.best_ask()),
+        (Some(b), Some(a)) if b >= a
+    );
+    let home_crossed = matches!(
+        (poly.home_book.best_bid(), poly.home_book.best_ask()),
+        (Some(b), Some(a)) if b >= a
+    );
+    if away_crossed || home_crossed || !poly.poly_accepting_orders {
+        return InPlayShadowPhase::FailClosedBlocked;
+    }
+
+    let Some(anchor) = espn else {
+        return InPlayShadowPhase::FailClosedBlocked;
+    };
+    let state_low = anchor.state.trim().to_ascii_lowercase();
+    match state_low.as_str() {
+        "post" => InPlayShadowPhase::PostGameSettled,
+        "in" => {
+            if anchor
+                .live_status
+                .as_ref()
+                .is_some_and(is_verified_scheduled_intermission)
+            {
+                InPlayShadowPhase::InPlayDeadBallIntermission
+            } else {
+                InPlayShadowPhase::InPlayLiveActive
+            }
+        }
+        "pre" => {
+            let tipoff_ms = anchor.tipoff_utc_ms.or(poly.start_time_utc_ms);
+            let Some(tip) = tipoff_ms else {
+                return InPlayShadowPhase::FailClosedBlocked;
+            };
+            let secs_to_tip = (tip - now_utc_ms) / 1_000;
+            if secs_to_tip <= 0 {
+                InPlayShadowPhase::InPlayLiveActive
+            } else if secs_to_tip <= tipoff_freeze_seconds {
+                InPlayShadowPhase::TipoffFreezeCancel
+            } else {
+                InPlayShadowPhase::PreGameObserving
+            }
+        }
+        _ => InPlayShadowPhase::FailClosedBlocked,
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct OutcomeL2DepthSnapshot {
+    pub token_id: String,
+    pub best_bid: Option<f64>,
+    pub best_ask: Option<f64>,
+    pub mid_price: Option<f64>,
+    pub spread_bps: Option<f64>,
+    pub crossed: bool,
+    pub top3_bid_usd: f64,
+    pub top3_ask_usd: f64,
+    pub total_bid_usd: f64,
+    pub total_ask_usd: f64,
+    pub bids: Vec<BookLevel>,
+    pub asks: Vec<BookLevel>,
+}
+
+impl OutcomeL2DepthSnapshot {
+    pub fn from_book(book: &OutcomeOrderBook, max_levels: usize) -> Self {
+        let best_bid = book.best_bid();
+        let best_ask = book.best_ask();
+        let crossed = matches!((best_bid, best_ask), (Some(b), Some(a)) if b >= a);
+        let mid_price = book.mid_price();
+        let spread_bps = match (best_bid, best_ask) {
+            (Some(b), Some(a)) if a > b => Some(((a - b) * 10_000.0 * 100.0).round() / 100.0),
+            _ => None,
+        };
+        let total_bid_usd: f64 = book.bids.iter().map(|l| l.price * l.size_shares).sum();
+        let total_ask_usd = book.total_ask_usd();
+        Self {
+            token_id: book.token_id.clone(),
+            best_bid,
+            best_ask,
+            mid_price,
+            spread_bps,
+            crossed,
+            top3_bid_usd: round2(book.top_n_bid_usd(3)),
+            top3_ask_usd: round2(book.top_n_ask_usd(3)),
+            total_bid_usd: round2(total_bid_usd),
+            total_ask_usd: round2(total_ask_usd),
+            bids: book.bids.iter().take(max_levels).cloned().collect(),
+            asks: book.asks.iter().take(max_levels).cloned().collect(),
+        }
+    }
+
+    /// Returns visible USD notional offered on the ask side strictly at or below `max_ask_price`.
+    pub fn ask_usd_at_or_below(&self, max_ask_price: f64) -> f64 {
+        if self.crossed || !max_ask_price.is_finite() {
+            return 0.0;
+        }
+        self.asks
+            .iter()
+            .filter(|lvl| lvl.price <= max_ask_price + 1e-9)
+            .map(|lvl| lvl.price * lvl.size_shares)
+            .sum()
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct NbaL2GameTapeRecord {
+    pub date_iso: String,
+    pub poly_slug: String,
+    pub kalshi_event_ticker: Option<String>,
+    pub away_team: String,
+    pub home_team: String,
+    pub phase: InPlayShadowPhase,
+    pub espn_state: Option<String>,
+    pub live_status: Option<EspnLiveGameStatus>,
+    pub kalshi_away_mid: Option<f64>,
+    pub kalshi_home_mid: Option<f64>,
+    pub away_l2: OutcomeL2DepthSnapshot,
+    pub home_l2: OutcomeL2DepthSnapshot,
+}
+
+impl NbaL2GameTapeRecord {
+    pub fn build(
+        poly: &PolymarketNbaGame,
+        kalshi: Option<&KalshiNbaGame>,
+        espn: Option<&EspnGameAnchor>,
+        now_utc_ms: i64,
+        tipoff_freeze_seconds: i64,
+        max_levels: usize,
+    ) -> Self {
+        let phase = classify_inplay_shadow_phase(poly, espn, now_utc_ms, tipoff_freeze_seconds);
+        Self {
+            date_iso: poly.date_iso.clone(),
+            poly_slug: poly.slug.clone(),
+            kalshi_event_ticker: kalshi.map(|k| k.event_ticker.clone()),
+            away_team: poly.away_team.clone(),
+            home_team: poly.home_team.clone(),
+            phase,
+            espn_state: espn.map(|e| e.state.clone()),
+            live_status: espn.and_then(|e| e.live_status.clone()),
+            kalshi_away_mid: kalshi.and_then(|k| k.away_mid),
+            kalshi_home_mid: kalshi.and_then(|k| k.home_mid),
+            away_l2: OutcomeL2DepthSnapshot::from_book(&poly.away_book, max_levels),
+            home_l2: OutcomeL2DepthSnapshot::from_book(&poly.home_book, max_levels),
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct NbaL2TapeFrame {
+    pub schema_version: String,
+    pub execution_mode: String,
+    pub date_iso: String,
+    pub captured_utc_ms: i64,
+    pub prev_frame_sha256: String,
+    pub frame_sha256: String,
+    pub games: Vec<NbaL2GameTapeRecord>,
+}
+
+/// Shadow passive zero-fee limit bid resting for a predicted favorite during trailing dips.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct ShadowDipLimitQuote {
+    pub quote_key: String,
+    pub poly_slug: String,
+    pub team: String,
+    pub token_id: String,
+    pub limit_bid_price: f64,
+    pub notional_usd: f64,
+    pub allow_inplay_dip_fill: bool,
+    pub armed_utc_ms: i64,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct ShadowInPlayFill {
+    pub quote_key: String,
+    pub poly_slug: String,
+    pub team: String,
+    pub token_id: String,
+    pub fill_price: f64,
+    pub fee_per_share: f64,
+    pub notional_usd: f64,
+    pub visible_ask_depth_usd: f64,
+    pub phase_at_fill: InPlayShadowPhase,
+    pub filled_utc_ms: i64,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct PhaseTransitionEvent {
+    pub poly_slug: String,
+    pub from_phase: Option<InPlayShadowPhase>,
+    pub to_phase: InPlayShadowPhase,
+    pub observed_utc_ms: i64,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct ShadowCancelEvent {
+    pub quote_key: String,
+    pub reason: String,
+    pub canceled_utc_ms: i64,
+}
+
+/// Deterministic read-only In-Play Shadow State Machine (`SHADOW_ONLY_ZERO_REAL_MONEY`).
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+pub struct InPlayShadowStateMachine {
+    pub last_frame_sha256: String,
+    pub frame_count: usize,
+    pub game_phases: BTreeMap<String, InPlayShadowPhase>,
+    pub resting_dip_quotes: BTreeMap<String, ShadowDipLimitQuote>,
+    pub shadow_fills: Vec<ShadowInPlayFill>,
+    pub cancel_events: Vec<ShadowCancelEvent>,
+    pub recent_transitions: Vec<PhaseTransitionEvent>,
+}
+
+const MAX_RECENT_TRANSITIONS: usize = 256;
+
+impl InPlayShadowStateMachine {
+    /// Arms a passive zero-fee Shadow dip-buy limit quote (strictly Shadow; no real order).
+    pub fn arm_dip_quote(&mut self, quote: ShadowDipLimitQuote) -> Result<()> {
+        if !quote.limit_bid_price.is_finite()
+            || quote.limit_bid_price <= 0.01
+            || quote.limit_bid_price >= 0.99
+        {
+            bail!("Invalid ShadowDipLimitQuote limit_bid_price");
+        }
+        if !quote.notional_usd.is_finite() || quote.notional_usd <= 0.0 {
+            bail!("Invalid ShadowDipLimitQuote notional_usd");
+        }
+        self.resting_dip_quotes
+            .insert(quote.quote_key.clone(), quote);
+        Ok(())
+    }
+
+    /// Reconciles one verified `NbaL2TapeFrame` into phase transitions, strict L2 trade-through
+    /// Shadow fills (zero maker fee), and fail-closed cancellations.
+    pub fn reconcile_frame(&mut self, frame: &NbaL2TapeFrame) {
+        let mut seen_slugs = std::collections::BTreeSet::new();
+
+        for g in &frame.games {
+            seen_slugs.insert(g.poly_slug.clone());
+            let prev = self.game_phases.insert(g.poly_slug.clone(), g.phase);
+            if prev != Some(g.phase) {
+                self.recent_transitions.push(PhaseTransitionEvent {
+                    poly_slug: g.poly_slug.clone(),
+                    from_phase: prev,
+                    to_phase: g.phase,
+                    observed_utc_ms: frame.captured_utc_ms,
+                });
+                if self.recent_transitions.len() > MAX_RECENT_TRANSITIONS {
+                    let excess = self.recent_transitions.len() - MAX_RECENT_TRANSITIONS;
+                    self.recent_transitions.drain(0..excess);
+                }
+            }
+
+            let matching_keys: Vec<String> = self
+                .resting_dip_quotes
+                .values()
+                .filter(|q| q.poly_slug == g.poly_slug)
+                .map(|q| q.quote_key.clone())
+                .collect();
+
+            for qk in matching_keys {
+                let Some(q) = self.resting_dip_quotes.get(&qk).cloned() else {
+                    continue;
+                };
+                match g.phase {
+                    InPlayShadowPhase::PostGameSettled | InPlayShadowPhase::FailClosedBlocked => {
+                        self.resting_dip_quotes.remove(&qk);
+                        self.cancel_events.push(ShadowCancelEvent {
+                            quote_key: qk,
+                            reason: format!("phase_{}", g.phase.as_str()),
+                            canceled_utc_ms: frame.captured_utc_ms,
+                        });
+                    }
+                    InPlayShadowPhase::TipoffFreezeCancel if !q.allow_inplay_dip_fill => {
+                        self.resting_dip_quotes.remove(&qk);
+                        self.cancel_events.push(ShadowCancelEvent {
+                            quote_key: qk,
+                            reason: "tipoff_freeze_cancel".to_owned(),
+                            canceled_utc_ms: frame.captured_utc_ms,
+                        });
+                    }
+                    InPlayShadowPhase::InPlayLiveActive if !q.allow_inplay_dip_fill => {
+                        self.resting_dip_quotes.remove(&qk);
+                        self.cancel_events.push(ShadowCancelEvent {
+                            quote_key: qk,
+                            reason: "inplay_live_blocked".to_owned(),
+                            canceled_utc_ms: frame.captured_utc_ms,
+                        });
+                    }
+                    InPlayShadowPhase::PreGameObserving
+                    | InPlayShadowPhase::TipoffFreezeCancel
+                    | InPlayShadowPhase::InPlayLiveActive
+                    | InPlayShadowPhase::InPlayDeadBallIntermission => {
+                        let book = if q.team == g.away_team {
+                            &g.away_l2
+                        } else if q.team == g.home_team {
+                            &g.home_l2
+                        } else {
+                            continue;
+                        };
+                        // Strict L2 1-cent trade-through fill: best ask <= limit - 0.01 AND
+                        // visible ask depth at/below limit - 0.01 covers the quote's notional.
+                        let trade_through_px = q.limit_bid_price - 0.01;
+                        if !book.crossed
+                            && trade_through_px > 0.0
+                            && book
+                                .best_ask
+                                .is_some_and(|ask| ask <= trade_through_px + 1e-9)
+                        {
+                            let avail_usd = book.ask_usd_at_or_below(trade_through_px);
+                            if avail_usd + 1e-6 >= q.notional_usd {
+                                self.resting_dip_quotes.remove(&qk);
+                                self.shadow_fills.push(ShadowInPlayFill {
+                                    quote_key: q.quote_key,
+                                    poly_slug: q.poly_slug,
+                                    team: q.team,
+                                    token_id: q.token_id,
+                                    fill_price: q.limit_bid_price,
+                                    fee_per_share: 0.0,
+                                    notional_usd: q.notional_usd,
+                                    visible_ask_depth_usd: round2(avail_usd),
+                                    phase_at_fill: g.phase,
+                                    filled_utc_ms: frame.captured_utc_ms,
+                                });
+                            }
+                        }
+                    }
+                }
+            }
+        }
+
+        // Cancel quotes for games that vanished from the live feed (fail-closed)
+        let vanished: Vec<String> = self
+            .resting_dip_quotes
+            .values()
+            .filter(|q| !seen_slugs.contains(&q.poly_slug))
+            .map(|q| q.quote_key.clone())
+            .collect();
+        for qk in vanished {
+            self.resting_dip_quotes.remove(&qk);
+            self.cancel_events.push(ShadowCancelEvent {
+                quote_key: qk,
+                reason: "vanished_from_feed".to_owned(),
+                canceled_utc_ms: frame.captured_utc_ms,
+            });
+        }
+
+        self.last_frame_sha256 = frame.frame_sha256.clone();
+        self.frame_count += 1;
+    }
+
+    pub fn cancel_all_on_error(&mut self, reason: &str, now_utc_ms: i64) {
+        let keys: Vec<String> = self.resting_dip_quotes.keys().cloned().collect();
+        for qk in keys {
+            self.resting_dip_quotes.remove(&qk);
+            self.cancel_events.push(ShadowCancelEvent {
+                quote_key: qk,
+                reason: reason.to_owned(),
+                canceled_utc_ms: now_utc_ms,
+            });
+        }
+    }
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct TapeVerificationSummary {
+    pub schema_version: &'static str,
+    pub execution_mode: &'static str,
+    pub tape_path: PathBuf,
+    pub frame_count: usize,
+    pub unique_games: usize,
+    pub intermission_observations: usize,
+    pub live_active_observations: usize,
+    pub pregame_observations: usize,
+    pub tail_frame_sha256: String,
+    pub state_machine_synced: bool,
+    pub shadow_fills_count: usize,
+    pub resting_dip_quotes_count: usize,
+}
+
+fn compute_tape_frame_hash(frame: &NbaL2TapeFrame) -> Result<String> {
+    let mut val = serde_json::to_value(frame)?;
+    if let Value::Object(ref mut m) = val {
+        m.remove("frame_sha256");
+    }
+    Ok(sha256_jcs_value(&val))
+}
+
+struct TapeDirLock {
+    file: File,
+}
+
+impl Drop for TapeDirLock {
+    fn drop(&mut self) {
+        let _ = fs4::FileExt::unlock(&self.file);
+    }
+}
+
+fn acquire_tape_lock(tape_dir: &Path) -> Result<TapeDirLock> {
+    ensure_real_directory(tape_dir)
+        .with_context(|| format!("failed ensuring L2 tape directory {}", tape_dir.display()))?;
+    let lock_path = tape_dir.join(".l2_tape.lock");
+    let file = OpenOptions::new()
+        .create(true)
+        .read(true)
+        .write(true)
+        .truncate(false)
+        .open(&lock_path)
+        .with_context(|| format!("failed opening L2 tape lock {}", lock_path.display()))?;
+    fs4::FileExt::try_lock(&file)
+        .with_context(|| format!("another writer holds L2 tape lock {}", lock_path.display()))?;
+    Ok(TapeDirLock { file })
+}
+
+/// Verifies the full RFC-8785 JCS SHA-256 hash chain of `l2_tape.jsonl` fail-closed.
+pub fn verify_l2_tape_chain(tape_dir: &Path) -> Result<(TapeVerificationSummary, Vec<NbaL2TapeFrame>)> {
+    let tape_path = tape_dir.join("l2_tape.jsonl");
+    if !tape_path.exists() {
+        bail!("Missing l2_tape.jsonl in {}", tape_dir.display());
+    }
+    let file = File::open(&tape_path)
+        .with_context(|| format!("failed opening {}", tape_path.display()))?;
+    let reader = BufReader::new(file);
+
+    let mut expected_prev = "0".repeat(64);
+    let mut frames = Vec::new();
+    let mut unique_games = std::collections::BTreeSet::new();
+    let mut intermission_obs = 0usize;
+    let mut live_obs = 0usize;
+    let mut pregame_obs = 0usize;
+
+    for (idx, line_res) in reader.lines().enumerate() {
+        let line = line_res.with_context(|| format!("failed reading line {} of l2_tape.jsonl", idx + 1))?;
+        let trimmed = line.trim();
+        if trimmed.is_empty() {
+            continue;
+        }
+        let frame: NbaL2TapeFrame = serde_json::from_str(trimmed)
+            .with_context(|| format!("invalid JSON at line {} of l2_tape.jsonl", idx + 1))?;
+        if frame.schema_version != L2_TAPE_SCHEMA_VERSION {
+            bail!(
+                "Unsupported L2 tape schema_version '{}' at line {}",
+                frame.schema_version,
+                idx + 1
+            );
+        }
+        if frame.execution_mode != EXECUTION_MODE {
+            bail!(
+                "Invalid execution_mode '{}' at line {}",
+                frame.execution_mode,
+                idx + 1
+            );
+        }
+        if frame.prev_frame_sha256 != expected_prev {
+            bail!(
+                "L2 tape hash-chain break at line {}: expected prev {}, got {}",
+                idx + 1,
+                expected_prev,
+                frame.prev_frame_sha256
+            );
+        }
+        let actual_hash = compute_tape_frame_hash(&frame)?;
+        if actual_hash != frame.frame_sha256 {
+            bail!(
+                "L2 tape SHA-256 tamper detected at line {}: expected {}, got {}",
+                idx + 1,
+                actual_hash,
+                frame.frame_sha256
+            );
+        }
+        for g in &frame.games {
+            unique_games.insert(g.poly_slug.clone());
+            match g.phase {
+                InPlayShadowPhase::InPlayDeadBallIntermission => intermission_obs += 1,
+                InPlayShadowPhase::InPlayLiveActive => live_obs += 1,
+                InPlayShadowPhase::PreGameObserving => pregame_obs += 1,
+                _ => {}
+            }
+        }
+        expected_prev = frame.frame_sha256.clone();
+        frames.push(frame);
+    }
+
+    if frames.is_empty() {
+        bail!("Empty l2_tape.jsonl in {}", tape_dir.display());
+    }
+
+    let state_path = tape_dir.join("inplay_shadow_state.json");
+    let (state_synced, fills_cnt, resting_cnt) = if state_path.exists() {
+        let state: InPlayShadowStateMachine = serde_json::from_str(&fs::read_to_string(&state_path)?)?;
+        (
+            state.last_frame_sha256 == expected_prev,
+            state.shadow_fills.len(),
+            state.resting_dip_quotes.len(),
+        )
+    } else {
+        (false, 0, 0)
+    };
+
+    Ok((
+        TapeVerificationSummary {
+            schema_version: L2_TAPE_SCHEMA_VERSION,
+            execution_mode: EXECUTION_MODE,
+            tape_path,
+            frame_count: frames.len(),
+            unique_games: unique_games.len(),
+            intermission_observations: intermission_obs,
+            live_active_observations: live_obs,
+            pregame_observations: pregame_obs,
+            tail_frame_sha256: expected_prev,
+            state_machine_synced: state_synced,
+            shadow_fills_count: fills_cnt,
+            resting_dip_quotes_count: resting_cnt,
+        },
+        frames,
+    ))
+}
+
+/// Appends one verified L2 orderbook tape frame to `l2_tape.jsonl` and atomically updates
+/// `inplay_shadow_state.json` under an exclusive file lock.
+pub fn persist_l2_tape_frame(
+    tape_dir: &Path,
+    date_iso: &str,
+    captured_utc_ms: i64,
+    games: Vec<NbaL2GameTapeRecord>,
+) -> Result<(NbaL2TapeFrame, InPlayShadowStateMachine)> {
+    let _lock = acquire_tape_lock(tape_dir)?;
+    let tape_path = tape_dir.join("l2_tape.jsonl");
+    let state_path = tape_dir.join("inplay_shadow_state.json");
+
+    let (prev_hash, mut state) = if tape_path.exists() && fs::metadata(&tape_path)?.len() > 0 {
+        let (summary, frames) = verify_l2_tape_chain(tape_dir)?;
+        let mut sm = if state_path.exists() {
+            let loaded: InPlayShadowStateMachine =
+                serde_json::from_str(&fs::read_to_string(&state_path)?)?;
+            if loaded.last_frame_sha256 == summary.tail_frame_sha256 {
+                loaded
+            } else {
+                let mut replayed = InPlayShadowStateMachine::default();
+                for f in &frames {
+                    replayed.reconcile_frame(f);
+                }
+                replayed
+            }
+        } else {
+            let mut replayed = InPlayShadowStateMachine::default();
+            for f in &frames {
+                replayed.reconcile_frame(f);
+            }
+            replayed
+        };
+        if sm.last_frame_sha256.is_empty() {
+            sm.last_frame_sha256 = summary.tail_frame_sha256.clone();
+        }
+        (summary.tail_frame_sha256, sm)
+    } else {
+        ("0".repeat(64), InPlayShadowStateMachine::default())
+    };
+
+    let mut frame = NbaL2TapeFrame {
+        schema_version: L2_TAPE_SCHEMA_VERSION.to_owned(),
+        execution_mode: EXECUTION_MODE.to_owned(),
+        date_iso: date_iso.to_owned(),
+        captured_utc_ms,
+        prev_frame_sha256: prev_hash,
+        frame_sha256: String::new(),
+        games,
+    };
+    frame.frame_sha256 = compute_tape_frame_hash(&frame)?;
+
+    let mut fh = OpenOptions::new()
+        .create(true)
+        .append(true)
+        .open(&tape_path)
+        .with_context(|| format!("failed opening {} for append", tape_path.display()))?;
+    writeln!(fh, "{}", serde_json::to_string(&frame)?)
+        .with_context(|| format!("failed writing L2 tape frame to {}", tape_path.display()))?;
+    fh.sync_all()
+        .with_context(|| format!("failed fsyncing {}", tape_path.display()))?;
+
+    state.reconcile_frame(&frame);
+    write_json_atomic(&state_path, &json!(state), WritePolicy::default())
+        .with_context(|| format!("failed writing {}", state_path.display()))?;
+
+    Ok((frame, state))
+}
+
+fn round2(v: f64) -> f64 {
+    (v * 100.0).round() / 100.0
+}

@@ -11,6 +11,9 @@ use hft_collector::nba_cross_market::{
         FoundryPushReceipt, FoundryTargetConfig, ProjectionBuildInput, ShadowEtlReceipt,
         DEFAULT_MAX_STALE_MS,
     },
+    l2_inplay_tape::{
+        persist_l2_tape_frame, verify_l2_tape_chain, NbaL2GameTapeRecord, DEFAULT_L2_TAPE_DEPTH,
+    },
     ledger::{
         load_replayed_shadow_ledger_locked, persist_acquisition_failure_cancel_locked,
         persist_scan_frame_and_ledger_locked, StateDirWriterLock,
@@ -41,10 +44,19 @@ struct Cli {
 
 #[derive(Debug, Subcommand)]
 enum Command {
-    /// Run a single read-only cross-market NBA scan and optionally push to MondayV3 3.5.9.
+    /// Run a single read-only cross-market NBA scan and optionally push to MondayV3 3.7.0.
     Scan(ScanArgs),
     /// Run periodic read-only cross-market NBA scans until SIGINT/SIGTERM or `--max-cycles`.
     Daemon(DaemonArgs),
+    /// Verify RFC-8785 JCS SHA-256 hash chain and Shadow state summary of a recorded L2 tape dir.
+    VerifyTape(VerifyTapeArgs),
+}
+
+#[derive(Debug, Clone, Args)]
+struct VerifyTapeArgs {
+    /// Directory containing `l2_tape.jsonl` and `inplay_shadow_state.json`.
+    #[arg(long)]
+    tape_dir: PathBuf,
 }
 
 #[derive(Debug, Clone, Args)]
@@ -66,6 +78,11 @@ struct ScanArgs {
     /// Defaults to `<state_dir>/shadow-etl` when `--push-foundry` is enabled.
     #[arg(long)]
     etl_dir: Option<PathBuf>,
+
+    /// Optional directory for full top-20 Polymarket L2 orderbook tape (`l2_tape.jsonl`) and
+    /// live in-play dead-ball Shadow state machine (`inplay_shadow_state.json`).
+    #[arg(long)]
+    record_l2_tape: Option<PathBuf>,
 
     /// MDN Foundry base URL (HTTPS or loopback HTTP).
     #[arg(long, default_value = "http://127.0.0.1:4780")]
@@ -114,6 +131,7 @@ struct CliRunSummary {
     actionable_signals: usize,
     open_maker_quotes: usize,
     filled_positions: usize,
+    l2_tape_frame_sha256: Option<String>,
     shadow_etl_receipt: Option<ShadowEtlReceipt>,
     foundry_push: Option<FoundryPushReceipt>,
 }
@@ -261,6 +279,37 @@ async fn execute_single_scan(
         captured_utc_ms,
     )?;
 
+    let l2_tape_frame_sha256 = if let Some(tape_dir) = &args.record_l2_tape {
+        let tape_records: Vec<NbaL2GameTapeRecord> = poly_games
+            .iter()
+            .map(|pg| {
+                let pair = (pg.away_team.clone(), pg.home_team.clone());
+                let kg = kalshi_by_pair.get(&pair);
+                let eg = espn_ctx.games_by_pair.get(&pair);
+                NbaL2GameTapeRecord::build(
+                    pg,
+                    kg,
+                    eg,
+                    captured_utc_ms,
+                    spec.tipoff_freeze_seconds,
+                    DEFAULT_L2_TAPE_DEPTH,
+                )
+            })
+            .collect();
+        let (tape_frame, tape_state) =
+            persist_l2_tape_frame(tape_dir, &date_iso, captured_utc_ms, tape_records)?;
+        println!(
+            "L2 tape recorded: games={} frame={} fills={} resting_dip_quotes={}",
+            tape_frame.games.len(),
+            &tape_frame.frame_sha256[0..16],
+            tape_state.shadow_fills.len(),
+            tape_state.resting_dip_quotes.len(),
+        );
+        Some(tape_frame.frame_sha256)
+    } else {
+        None
+    };
+
     let game_count = frame.games.len();
     let actionable_signals = count_actionable_signals(&frame.games);
     let open_maker_quotes = ledger.open_maker_quotes.len();
@@ -334,6 +383,7 @@ async fn execute_single_scan(
         actionable_signals,
         open_maker_quotes,
         filled_positions,
+        l2_tape_frame_sha256,
         shadow_etl_receipt,
         foundry_push,
     };
@@ -465,6 +515,19 @@ async fn main() {
                 }
             }
         }
+        Command::VerifyTape(vt_args) => match verify_l2_tape_chain(&vt_args.tape_dir) {
+            Ok((summary, _)) => match serde_json::to_string_pretty(&summary) {
+                Ok(s) => println!("{s}"),
+                Err(err) => {
+                    eprintln!("failed serializing tape summary: {err:#}");
+                    std::process::exit(1);
+                }
+            },
+            Err(err) => {
+                eprintln!("L2 tape verification failed: {err:#}");
+                std::process::exit(1);
+            }
+        },
     }
 }
 
@@ -486,15 +549,32 @@ mod tests {
             "--push-foundry",
             "--token-file",
             "/tmp/operator.tok",
+            "--record-l2-tape",
+            "/tmp/nba-l2-tape",
         ])
         .expect("valid scan args");
         match cli.command {
             Command::Scan(args) => {
                 assert_eq!(args.date.as_deref(), Some("2026-12-23"));
                 assert_eq!(args.state_dir, PathBuf::from("/tmp/nba-rust-shadow"));
+                assert_eq!(args.record_l2_tape, Some(PathBuf::from("/tmp/nba-l2-tape")));
                 assert!(args.push_foundry);
             }
-            Command::Daemon(_) => panic!("expected Scan"),
+            Command::Daemon(_) | Command::VerifyTape(_) => panic!("expected Scan"),
+        }
+
+        let vt = Cli::try_parse_from([
+            "polymarket-nba-cross-market",
+            "verify-tape",
+            "--tape-dir",
+            "/tmp/nba-l2-tape",
+        ])
+        .expect("valid verify-tape args");
+        match vt.command {
+            Command::VerifyTape(args) => {
+                assert_eq!(args.tape_dir, PathBuf::from("/tmp/nba-l2-tape"));
+            }
+            Command::Scan(_) | Command::Daemon(_) => panic!("expected VerifyTape"),
         }
 
         assert!(validate_date_iso("2026-12-23").is_ok());

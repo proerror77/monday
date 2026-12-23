@@ -6,6 +6,7 @@
 //! plus native TimeSeries points into MDN Foundry `MondayV3 3.5.9` (`executable = false`).
 
 pub mod foundry_v3;
+pub mod l2_inplay_tape;
 pub mod ledger;
 pub mod market_data;
 pub mod model;
@@ -106,6 +107,7 @@ mod tests {
             home_sportsbook_prob: None,
             away_bpi_prob: None,
             home_bpi_prob: None,
+            live_status: None,
         };
         enrich_espn_anchor_from_summary(
             &mut anchor,
@@ -892,6 +894,7 @@ mod tests {
             home_sportsbook_prob: Some(0.50),
             away_bpi_prob: Some(0.50),
             home_bpi_prob: Some(0.50),
+            live_status: None,
         };
 
         let shared_report = evaluate_aligned_game(
@@ -2488,5 +2491,165 @@ mod tests {
             settled_bal_row.pointer("/properties/available/amount"),
             Some(&json!("5097.5"))
         );
+    }
+
+    #[test]
+    fn l2_tape_recorder_hash_chain_and_inplay_shadow_state_machine_enforces_strict_trade_through() {
+        use super::l2_inplay_tape::{
+            classify_inplay_shadow_phase, is_verified_scheduled_intermission,
+            persist_l2_tape_frame, verify_l2_tape_chain, InPlayShadowPhase,
+            InPlayShadowStateMachine, NbaL2GameTapeRecord, ShadowDipLimitQuote,
+            DEFAULT_L2_TAPE_DEPTH,
+        };
+        use super::market_data::EspnLiveGameStatus;
+
+        let now_ms = 1_798_000_000_000i64;
+        let sb_ev = json!({
+            "date": "2026-12-23T23:00:00Z",
+            "status": {
+                "period": 2,
+                "clock": 0.0,
+                "displayClock": "0.0",
+                "type": { "state": "in", "name": "STATUS_HALFTIME", "shortDetail": "Halftime" }
+            },
+            "competitions": [{
+                "date": "2026-12-23T23:00:00Z",
+                "competitors": [
+                    { "homeAway": "away", "score": "54", "team": { "abbreviation": "BOS" } },
+                    { "homeAway": "home", "score": "60", "team": { "abbreviation": "ORL" } }
+                ]
+            }]
+        });
+        let ht_espn = parse_espn_scoreboard_event(&sb_ev).expect("parse halftime ESPN");
+        let live_st = ht_espn.live_status.as_ref().expect("live_status");
+        assert_eq!(live_st.away_score, Some(54));
+        assert_eq!(live_st.home_score, Some(60));
+        assert!(is_verified_scheduled_intermission(live_st));
+
+        // Live mid-quarter play must NOT be classified as a dead-ball intermission
+        let live_play_st = EspnLiveGameStatus {
+            period: Some(2),
+            clock_secs: Some(312.0),
+            display_clock: Some("5:12".to_owned()),
+            status_name: "STATUS_IN_PROGRESS".to_owned(),
+            status_detail: "5:12 - 2nd".to_owned(),
+            away_score: Some(42),
+            home_score: Some(45),
+        };
+        assert!(!is_verified_scheduled_intermission(&live_play_st));
+
+        let make_poly = |away_ask: f64, away_ask_shares: f64, crossed: bool| PolymarketNbaGame {
+            date_iso: "2026-12-23".to_owned(),
+            away_team: "BOS".to_owned(),
+            home_team: "ORL".to_owned(),
+            slug: "nba-bos-orl-2026-12-23".to_owned(),
+            title: "BOS @ ORL".to_owned(),
+            description: "Official NBA final score including overtime.".to_owned(),
+            volume_24h_usd: Some(50_000.0),
+            start_time_utc_ms: Some(now_ms + 3_600_000),
+            poly_venue_settled: false,
+            poly_accepting_orders: true,
+            away_token_id: "bos-tok".to_owned(),
+            home_token_id: "orl-tok".to_owned(),
+            away_book: OutcomeOrderBook::from_unsorted_levels(
+                "bos-tok",
+                vec![BookLevel {
+                    price: if crossed { away_ask + 0.02 } else { away_ask - 0.01 },
+                    size_shares: 500.0,
+                }],
+                vec![BookLevel {
+                    price: away_ask,
+                    size_shares: away_ask_shares,
+                }],
+            ),
+            home_book: OutcomeOrderBook::from_unsorted_levels(
+                "orl-tok",
+                vec![BookLevel {
+                    price: 0.48,
+                    size_shares: 500.0,
+                }],
+                vec![BookLevel {
+                    price: 0.50,
+                    size_shares: 500.0,
+                }],
+            ),
+        };
+
+        let poly_ht = make_poly(0.50, 500.0, false);
+        assert_eq!(
+            classify_inplay_shadow_phase(&poly_ht, Some(&ht_espn), now_ms, 180),
+            InPlayShadowPhase::InPlayDeadBallIntermission
+        );
+        let poly_crossed = make_poly(0.50, 500.0, true);
+        assert_eq!(
+            classify_inplay_shadow_phase(&poly_crossed, Some(&ht_espn), now_ms, 180),
+            InPlayShadowPhase::FailClosedBlocked
+        );
+
+        // Persist 2 hash-chained L2 tape frames and verify tamper detection
+        let td = tempdir().expect("tape tempdir");
+        let rec1 = NbaL2GameTapeRecord::build(
+            &make_poly(0.55, 500.0, false),
+            None,
+            Some(&ht_espn),
+            now_ms,
+            180,
+            DEFAULT_L2_TAPE_DEPTH,
+        );
+        let (f1, _) = persist_l2_tape_frame(td.path(), "2026-12-23", now_ms, vec![rec1])
+            .expect("persist frame 1");
+        let rec2 = NbaL2GameTapeRecord::build(
+            &make_poly(0.49, 500.0, false),
+            None,
+            Some(&ht_espn),
+            now_ms + 15_000,
+            180,
+            DEFAULT_L2_TAPE_DEPTH,
+        );
+        let (f2, _) = persist_l2_tape_frame(td.path(), "2026-12-23", now_ms + 15_000, vec![rec2])
+            .expect("persist frame 2");
+        assert_eq!(f2.prev_frame_sha256, f1.frame_sha256);
+
+        let (summary, frames) = verify_l2_tape_chain(td.path()).expect("verify tape chain");
+        assert_eq!(summary.frame_count, 2);
+        assert_eq!(summary.unique_games, 1);
+        assert_eq!(summary.intermission_observations, 2);
+        assert!(summary.state_machine_synced);
+
+        // State machine passive dip-bid test: limit=0.50 requires ask<=0.49 AND visible depth>=$100
+        let mut sm = InPlayShadowStateMachine::default();
+        sm.arm_dip_quote(ShadowDipLimitQuote {
+            quote_key: "nba-bos-orl-2026-12-23:BOS".to_owned(),
+            poly_slug: "nba-bos-orl-2026-12-23".to_owned(),
+            team: "BOS".to_owned(),
+            token_id: "bos-tok".to_owned(),
+            limit_bid_price: 0.50,
+            notional_usd: 100.0,
+            allow_inplay_dip_fill: true,
+            armed_utc_ms: now_ms,
+        })
+        .expect("arm dip quote");
+        // Frame 1 has ask=0.55 -> must NOT fill
+        sm.reconcile_frame(&frames[0]);
+        assert_eq!(sm.shadow_fills.len(), 0);
+        assert_eq!(sm.resting_dip_quotes.len(), 1);
+        // Frame 2 has ask=0.49 x 500 shares ($245 depth >= $100) -> strict 1c trade-through zero-fee fill!
+        sm.reconcile_frame(&frames[1]);
+        assert_eq!(sm.shadow_fills.len(), 1);
+        assert_eq!(sm.resting_dip_quotes.len(), 0);
+        assert_eq!(sm.shadow_fills[0].fill_price, 0.50);
+        assert_eq!(sm.shadow_fills[0].fee_per_share, 0.0);
+        assert_eq!(
+            sm.shadow_fills[0].phase_at_fill,
+            InPlayShadowPhase::InPlayDeadBallIntermission
+        );
+
+        // Tampering with l2_tape.jsonl must fail closed
+        let tape_path = td.path().join("l2_tape.jsonl");
+        let corrupted = fs::read_to_string(&tape_path)
+            .expect("read tape")
+            .replace("nba-bos-orl-2026-12-23", "nba-tampered-2026-12-23");
+        fs::write(&tape_path, corrupted).expect("write tampered tape");
+        assert!(verify_l2_tape_chain(td.path()).is_err());
     }
 }
