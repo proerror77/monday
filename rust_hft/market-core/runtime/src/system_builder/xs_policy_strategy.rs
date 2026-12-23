@@ -269,10 +269,14 @@ fn upsert_hourly_scalar(buf: &mut VecDeque<(u64, f64)>, hour_bucket: u64, val: f
     }
 }
 
-fn lookup_hourly_at_or_before(buf: &VecDeque<(u64, f64)>, target_hour: u64) -> Option<f64> {
+fn lookup_hourly_fresh_at_or_before(
+    buf: &VecDeque<(u64, f64)>,
+    target_hour: u64,
+    max_age_hours: u64,
+) -> Option<f64> {
     for &(h, v) in buf.iter().rev() {
         if h <= target_hour {
-            return Some(v);
+            return (target_hour.saturating_sub(h) <= max_age_hours).then_some(v);
         }
     }
     None
@@ -941,7 +945,7 @@ impl SymbolMarketState {
         fund_cum_24 = fund_cum_24.clamp(-150.0, 150.0);
         fund_cum_72 = fund_cum_72.clamp(-400.0, 400.0);
 
-        let prem_bps = lookup_hourly_at_or_before(&self.hourly_prem_bps, cur_hour)
+        let prem_bps = lookup_hourly_fresh_at_or_before(&self.hourly_prem_bps, cur_hour, 12)
             .unwrap_or(0.0)
             .clamp(-150.0, 150.0);
         let mut prem_sum = 0.0_f64;
@@ -959,13 +963,13 @@ impl SymbolMarketState {
         };
         let prem_diff24 = prem_bps - prem_ma24;
 
-        let oi_now = lookup_hourly_at_or_before(&self.hourly_oi_usd, cur_hour);
+        let oi_now = lookup_hourly_fresh_at_or_before(&self.hourly_oi_usd, cur_hour, 1);
         let oi_log_ret = |hrs: u64, clip: f64| -> f64 {
             match (
                 oi_now,
                 cur_hour
                     .checked_sub(hrs)
-                    .and_then(|th| lookup_hourly_at_or_before(&self.hourly_oi_usd, th)),
+                    .and_then(|th| lookup_hourly_fresh_at_or_before(&self.hourly_oi_usd, th, 1)),
             ) {
                 (Some(o1), Some(o0)) if o1 > 0.0 && o0 > 0.0 => {
                     (1e4 * (o1 / o0).ln()).clamp(-clip, clip)
@@ -1142,13 +1146,11 @@ impl SymbolMarketState {
     }
 
     fn has_fresh_oi_lookback(&self, cur_hour: u64, hours_back: u64) -> bool {
-        let fresh_now = self
-            .hourly_oi_usd
-            .back()
-            .is_some_and(|&(h, o)| cur_hour >= h && cur_hour.saturating_sub(h) <= 12 && o > 0.0);
+        let fresh_now = lookup_hourly_fresh_at_or_before(&self.hourly_oi_usd, cur_hour, 1)
+            .is_some_and(|o| o > 0.0);
         let has_past = cur_hour
             .checked_sub(hours_back)
-            .and_then(|th| lookup_hourly_at_or_before(&self.hourly_oi_usd, th))
+            .and_then(|th| lookup_hourly_fresh_at_or_before(&self.hourly_oi_usd, th, 1))
             .is_some_and(|o0| o0 > 0.0);
         fresh_now && has_past
     }
@@ -1189,7 +1191,10 @@ impl SymbolMarketState {
 #[derive(Debug, Clone, Copy, Default)]
 struct XsFeatureStreamRequirements {
     ret_168h: bool,
-    oi_max_lookback_hours: Option<u64>,
+    btc_benchmark: bool,
+    oi_ret_4h: bool,
+    oi_ret_24h: bool,
+    oi_ret_72h: bool,
     funding_max_lookback_hours: Option<u64>,
     premium_max_lookback_hours: Option<u64>,
     peer_price: bool,
@@ -1207,18 +1212,12 @@ impl XsFeatureStreamRequirements {
             if let XsRuntimeFeature::Factor { signal, .. } = f {
                 match signal {
                     XsFactorSignal::LogRet168h => reqs.ret_168h = true,
-                    XsFactorSignal::OiRet4h => {
-                        reqs.oi_max_lookback_hours =
-                            Some(reqs.oi_max_lookback_hours.unwrap_or(0).max(4));
-                    }
-                    XsFactorSignal::OiRet24h | XsFactorSignal::OiXRet24h => {
-                        reqs.oi_max_lookback_hours =
-                            Some(reqs.oi_max_lookback_hours.unwrap_or(0).max(24));
-                    }
-                    XsFactorSignal::OiRet72h => {
-                        reqs.oi_max_lookback_hours =
-                            Some(reqs.oi_max_lookback_hours.unwrap_or(0).max(72));
-                    }
+                    XsFactorSignal::RelBtc4h
+                    | XsFactorSignal::RelBtc24h
+                    | XsFactorSignal::RelBtc72h => reqs.btc_benchmark = true,
+                    XsFactorSignal::OiRet4h => reqs.oi_ret_4h = true,
+                    XsFactorSignal::OiRet24h | XsFactorSignal::OiXRet24h => reqs.oi_ret_24h = true,
+                    XsFactorSignal::OiRet72h => reqs.oi_ret_72h = true,
                     XsFactorSignal::FundLastBps => {
                         reqs.funding_max_lookback_hours =
                             Some(reqs.funding_max_lookback_hours.unwrap_or(0));
@@ -1313,6 +1312,18 @@ impl XsPolicyShadowStrategy {
             states.push(SymbolMarketState::new(prec)?);
         }
         let btc_index = index_by_symbol.get(&Symbol::new("BTCUSDT")).copied();
+        let needs_btc = stream_reqs.btc_benchmark
+            || init
+                .policy
+                .optimizer
+                .btc_beta_risk_multiplier
+                .is_some_and(|m| m > 0.0);
+        if needs_btc && btc_index.is_none() {
+            return Err(HftError::Config(
+                "XsPolicy requesting BTC-relative features or BTC-beta covariance requires BTCUSDT in universe"
+                    .to_string(),
+            ));
+        }
         let fallback_eq = init.initial_equity_usd.max(1.0);
         let max_symbol_exposure = init
             .max_symbol_exposure
@@ -1387,6 +1398,17 @@ impl XsPolicyShadowStrategy {
 
     fn are_required_streams_ready(&self, eval_min: Option<u64>) -> bool {
         let reqs = self.stream_reqs;
+        if reqs.btc_benchmark {
+            let Some(bi) = self.btc_index else {
+                return false;
+            };
+            if self.states[bi].log_return_bps(eval_min, 4, 1_500.0).is_none()
+                || self.states[bi].log_return_bps(eval_min, 24, 2_500.0).is_none()
+                || self.states[bi].log_return_bps(eval_min, 72, 3_500.0).is_none()
+            {
+                return false;
+            }
+        }
         for st in &self.states {
             let Some((cur_min, _)) = st.current_fresh_price(eval_min) else {
                 return false;
@@ -1395,10 +1417,13 @@ impl XsPolicyShadowStrategy {
             if reqs.ret_168h && st.log_return_bps(eval_min, 168, 5_000.0).is_none() {
                 return false;
             }
-            if reqs
-                .oi_max_lookback_hours
-                .is_some_and(|oi_hrs| !st.has_fresh_oi_lookback(cur_hour, oi_hrs))
-            {
+            if reqs.oi_ret_4h && !st.has_fresh_oi_lookback(cur_hour, 4) {
+                return false;
+            }
+            if reqs.oi_ret_24h && !st.has_fresh_oi_lookback(cur_hour, 24) {
+                return false;
+            }
+            if reqs.oi_ret_72h && !st.has_fresh_oi_lookback(cur_hour, 72) {
                 return false;
             }
             if reqs
@@ -4119,5 +4144,93 @@ mod tests {
                 }
             }
         }
+
+        // BTC-relative features (`ts_r28_rel_btc_4h`) without `BTCUSDT` in universe MUST fail closed at init!
+        let mut pol_no_btc = test_policy();
+        pol_no_btc.feature_names = vec!["ts_r28_rel_btc_4h".to_string()];
+        pol_no_btc.linear_weights = vec![vec![1.0, 1.0]];
+        let eth_sol_precs = vec![
+            GbdtWickSymbolPrecisionConfig {
+                symbol: "ETHUSDT".to_string(),
+                tick_size: 0.1,
+                qty_step: 0.01,
+                min_order_qty: 0.01,
+                min_notional_value: 5.0,
+            },
+            GbdtWickSymbolPrecisionConfig {
+                symbol: "SOLUSDT".to_string(),
+                tick_size: 0.01,
+                qty_step: 0.1,
+                min_order_qty: 0.1,
+                min_notional_value: 5.0,
+            },
+        ];
+        assert!(
+            XsPolicyShadowStrategy::new(XsPolicyStrategyInit {
+                name: "xs_missing_btc".to_string(),
+                policy: pol_no_btc,
+                precisions: eth_sol_precs,
+                initial_equity_usd: 1_000.0,
+                target_venue: VenueId::BYBIT_LINEAR,
+                cross_spread: false,
+                max_symbol_exposure: Decimal::from(300),
+                max_order_notional: Decimal::from(300),
+                max_portfolio_notional: Some(Decimal::from(1_000)),
+                max_order_quantity: None,
+                max_position_quantity: None,
+            })
+            .is_err(),
+            "BTC-relative feature policy without BTCUSDT benchmark must fail closed"
+        );
+
+        // OI lookback endpoint older than 1h (e.g. only hour 0 and hour 100 observed for `r28_oi_ret_4h`)
+        // MUST fail closed instead of forward-filling a 100-hour OI change into `r28_oi_ret_4h`!
+        let mut pol_oi4 = test_policy();
+        pol_oi4.feature_names = vec!["raw_r28_oi_ret_4h".to_string()];
+        pol_oi4.linear_weights = vec![vec![1.0, 1.0]];
+        let mut strat_oi4 = XsPolicyShadowStrategy::new(XsPolicyStrategyInit {
+            name: "xs_oi4_stale_endpoint".to_string(),
+            policy: pol_oi4,
+            precisions: test_precisions(),
+            initial_equity_usd: 1_000.0,
+            target_venue: VenueId::BYBIT_LINEAR,
+            cross_spread: false,
+            max_symbol_exposure: Decimal::from(300),
+            max_order_notional: Decimal::from(300),
+            max_portfolio_notional: Some(Decimal::from(1_000)),
+            max_order_quantity: None,
+            max_position_quantity: None,
+        })
+        .unwrap();
+        for m in 0..=(100 * 60_u64) {
+            let ts = base_ts + m * MINUTE_US;
+            feed_minute_bar(&mut strat_oi4, &acct, ts, 50_000.0, 2_500.0);
+            if m == 0 || m == 100 * 60 {
+                for (sym, px) in [("BTCUSDT", 50_000.0), ("ETHUSDT", 2_500.0)] {
+                    strat_oi4.on_market_event(
+                        &MarketEvent::TickerMeta(ports::TickerMetaEvent {
+                            symbol: Symbol::new(sym),
+                            timestamp: ts,
+                            open_interest_usd: Some(if m == 0 { 1.0e8 } else { 1.2e8 }),
+                            mark_price: Some(Price(Decimal::from_f64(px).unwrap())),
+                            index_price: Some(Price(Decimal::from_f64(px).unwrap())),
+                            funding_rate: Some(1.0e-4),
+                            next_funding_time_ms: Some(1_780_400_000_000),
+                            funding_interval_hours: Some(8.0),
+                            turnover_24h_usd: Some(1.0e8),
+                            source_venue: Some(VenueId::BYBIT_LINEAR),
+                            timestamps: MarketDataTimestamps::default(),
+                        }),
+                        &acct,
+                    );
+                }
+            }
+        }
+        assert!(
+            strat_oi4
+                .build_cross_sectional_features(Some((base_ts + 100 * 60 * MINUTE_US) / MINUTE_US), &rv)
+                .is_none(),
+            "stale 100h-old OI endpoint must not satisfy 4h OI return lookback"
+        );
     }
 }
