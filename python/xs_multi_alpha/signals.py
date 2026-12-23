@@ -597,7 +597,6 @@ def _compute_full_market_oi_mom_result(
             vol14 is None
             or vol14 <= 1e-5
             or r30 is None
-            or r7 is None
             or coi7 is None
             or coi1 is None
             or fr3 is None

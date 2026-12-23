@@ -5374,6 +5374,24 @@ class TestXsMultiAlpha(unittest.TestCase):
         self.assertNotIn("CROWDUSDT", chosen_longs)
         self.assertNotIn("WILDVOLUSDT", chosen_longs)
 
+        # Frozen sibling profiles (where long_r7_floor is None) keep universe eligibility even if close[-8] is NaN!
+        s40 = {f"CLEAN{i:02d}USDT": series[f"CLEAN{i:02d}USDT"] for i in range(40)}
+        c0 = list(s40["CLEAN00USDT"].close)
+        c0[-8] = float("nan")
+        s40["CLEAN00USDT"] = DailySeries(
+            symbol="CLEAN00USDT",
+            day_ts_ms=s40["CLEAN00USDT"].day_ts_ms,
+            high=s40["CLEAN00USDT"].high,
+            close=tuple(c0),
+            oi_contracts=s40["CLEAN00USDT"].oi_contracts,
+            fr_bybit_daily=s40["CLEAN00USDT"].fr_bybit_daily,
+            fr_binance_daily=s40["CLEAN00USDT"].fr_binance_daily,
+            turnover_usd=s40["CLEAN00USDT"].turnover_usd,
+            premium_daily=s40["CLEAN00USDT"].premium_daily,
+        )
+        res_v1_nan = compute_target_weights(s40, StrategyProfile.FULL_MARKET_OI_MOM_V1, apply_deadband=False)
+        self.assertEqual(res_v1_nan.valid_symbol_count, 40)
+
         # 3) Sleeve A -12% intraday long hard stop fires on Sleeve A longs (-12.5% from day_ref_price),
         #    while Sleeve B breakout runners (in breakout_positions) use -20% peak trail and are NOT cut at -13%!
         from python.xs_multi_alpha.risk import BreakoutPositionState
