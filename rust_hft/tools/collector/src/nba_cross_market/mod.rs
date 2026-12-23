@@ -2526,6 +2526,30 @@ mod tests {
         assert_eq!(live_st.home_score, Some(60));
         assert!(is_verified_scheduled_intermission(live_st));
 
+        // Field-level fallback: empty outer `status: {}` must fall back to `competitions[0].status`
+        let fallback_ev = json!({
+            "date": "2026-12-23T23:00:00Z",
+            "status": {},
+            "competitions": [{
+                "date": "2026-12-23T23:00:00Z",
+                "status": {
+                    "period": 1,
+                    "clock": 0.0,
+                    "displayClock": "0.0",
+                    "type": { "state": "in", "name": "STATUS_END_PERIOD", "shortDetail": "End of 1st" }
+                },
+                "competitors": [
+                    { "homeAway": "away", "score": "28", "team": { "abbreviation": "BOS" } },
+                    { "homeAway": "home", "score": "31", "team": { "abbreviation": "ORL" } }
+                ]
+            }]
+        });
+        let fb_espn = parse_espn_scoreboard_event(&fallback_ev).expect("parse fallback ESPN");
+        assert_eq!(fb_espn.state, "in");
+        assert!(is_verified_scheduled_intermission(
+            fb_espn.live_status.as_ref().expect("fallback live_status")
+        ));
+
         // Live mid-quarter play must NOT be classified as a dead-ball intermission
         let live_play_st = EspnLiveGameStatus {
             period: Some(2),

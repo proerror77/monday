@@ -1170,31 +1170,36 @@ pub fn parse_espn_scoreboard_event(ev: &Value) -> Option<EspnGameAnchor> {
     let home_team = home_team?;
     // Never default a missing, null, or non-string state to `"pre"`: preserve empty/unknown state
     // so `classify_clock_window` fails closed into `ClockSafetyWindow::UnknownClock`.
-    let status_obj = ev.get("status").or_else(|| comp.get("status"));
-    let state = status_obj
-        .and_then(|s| s.pointer("/type/state"))
+    // Keep field-level fallback from event-level `/status/...` to `competitions[0]/status/...`
+    // so an empty/null outer `status` never masks a valid competition-level status.
+    let status_ptr = |subpath: &str| -> Option<&Value> {
+        ev.pointer(subpath)
+            .filter(|v| !v.is_null())
+            .or_else(|| comp.pointer(subpath).filter(|v| !v.is_null()))
+    };
+    let state = status_ptr("/status/type/state")
         .and_then(Value::as_str)
         .map(|s| s.trim().to_owned())
         .unwrap_or_default();
-    let live_status = status_obj.map(|st| {
-        let period = st
-            .get("period")
+    let has_status_obj = [ev.get("status"), comp.get("status")]
+        .into_iter()
+        .flatten()
+        .any(|v| v.as_object().is_some_and(|m| !m.is_empty()));
+    let live_status = has_status_obj.then(|| {
+        let period = status_ptr("/status/period")
             .and_then(Value::as_u64)
             .and_then(|n| u32::try_from(n).ok());
-        let clock_secs = parse_f64_flexible(st.get("clock"));
-        let display_clock = st
-            .get("displayClock")
+        let clock_secs = parse_f64_flexible(status_ptr("/status/clock"));
+        let display_clock = status_ptr("/status/displayClock")
             .and_then(Value::as_str)
             .map(|s| s.trim().to_owned())
             .filter(|s| !s.is_empty());
-        let status_name = st
-            .pointer("/type/name")
+        let status_name = status_ptr("/status/type/name")
             .and_then(Value::as_str)
             .map(|s| s.trim().to_owned())
             .unwrap_or_default();
-        let status_detail = st
-            .pointer("/type/shortDetail")
-            .or_else(|| st.pointer("/type/detail"))
+        let status_detail = status_ptr("/status/type/shortDetail")
+            .or_else(|| status_ptr("/status/type/detail"))
             .and_then(Value::as_str)
             .map(|s| s.trim().to_owned())
             .unwrap_or_default();
