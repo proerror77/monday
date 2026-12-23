@@ -9,6 +9,7 @@ pub mod binance_usdm_reference;
 pub mod binance_usdm_reference_artifact;
 pub mod binance_usdm_reference_collector;
 pub mod binance_usdm_reference_upload;
+pub mod nba_cross_market;
 pub mod polymarket_evidence_artifact;
 pub mod polymarket_history;
 pub mod polymarket_live_recorder;
