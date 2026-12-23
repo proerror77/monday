@@ -95,6 +95,11 @@ class BreakoutPositionState:
     entry_oi_chg_7d: float = 0.0
     entry_prem_24h_bps: float = 0.0
     pending_exit_reason: Optional[str] = None
+    bar_peak_price: float = 0.0
+
+    def __post_init__(self) -> None:
+        if self.bar_peak_price <= 0.0:
+            self.bar_peak_price = self.entry_price if self.entry_price > 0.0 else self.peak_price
 
 
 @dataclass
@@ -268,6 +273,57 @@ def _parse_iso_utc(ts: str) -> datetime.datetime:
     return dt.astimezone(datetime.timezone.utc)
 
 
+def _evaluate_breakout_position_exit_detailed(
+    bp: BreakoutPositionState,
+    bars_1h: Sequence[Tuple[int, float, float]],
+    live_mid: Optional[float],
+    now_ms: int,
+    params: DualSleeveBreakoutOverlayParams,
+) -> Tuple[float, float, Optional[str]]:
+    """Return (overall_peak, closed_bar_peak, exit_reason) keeping live peak separate from historical bar baseline."""
+    hist_peak = (
+        bp.bar_peak_price
+        if bp.bar_peak_price > 0.0
+        else (bp.entry_price if bp.entry_price > 0.0 else bp.peak_price)
+    )
+    overall_peak = max(bp.peak_price, hist_peak)
+    has_live = live_mid is not None and math.isfinite(live_mid) and live_mid > 0.0
+    if bp.pending_exit_reason is not None:
+        return (
+            (max(overall_peak, float(live_mid)) if has_live else overall_peak),
+            hist_peak,
+            bp.pending_exit_reason,
+        )
+
+    for _ts, h, l in sorted(bars_1h, key=lambda x: x[0]):
+        if _ts <= bp.last_evaluated_1h_bar_ms:
+            continue
+        if not (math.isfinite(h) and math.isfinite(l) and h > 0.0 and l > 0.0):
+            continue
+        if l <= bp.sl_price:
+            return overall_peak, hist_peak, "hard_sl_10pct"
+        # Check historical bar low ONLY against hist_peak (closed bars strictly prior to _ts),
+        # never against an intra-hour live quote observed later in the same hour (e.g. 08:59 live=149 vs 08:01 low=100).
+        if l <= hist_peak * (1.0 - params.trailing_stop_pct):
+            return overall_peak, hist_peak, "trailing_stop_20pct"
+        if h > hist_peak:
+            hist_peak = h
+        if hist_peak > overall_peak:
+            overall_peak = hist_peak
+
+    if has_live:
+        mid_val = float(live_mid)
+        if mid_val <= bp.sl_price:
+            return overall_peak, hist_peak, "hard_sl_10pct"
+        if mid_val > overall_peak:
+            overall_peak = mid_val
+        if mid_val <= overall_peak * (1.0 - params.trailing_stop_pct):
+            return overall_peak, hist_peak, "trailing_stop_20pct"
+    if now_ms >= bp.deadline_ms:
+        return overall_peak, hist_peak, "max_hold_168h"
+    return overall_peak, hist_peak, None
+
+
 def evaluate_breakout_position_exit(
     bp: BreakoutPositionState,
     bars_1h: Sequence[Tuple[int, float, float]],
@@ -276,36 +332,10 @@ def evaluate_breakout_position_exit(
     params: DualSleeveBreakoutOverlayParams,
 ) -> Tuple[float, Optional[str]]:
     """Evaluate hard SL (-10%), trailing stop (-20% from peak), and 168h max hold chronologically."""
-    peak = bp.peak_price
-    has_live = live_mid is not None and math.isfinite(live_mid) and live_mid > 0.0
-    if bp.pending_exit_reason is not None:
-        return (max(peak, float(live_mid)) if has_live else peak), bp.pending_exit_reason
-
-    for _ts, h, l in sorted(bars_1h, key=lambda x: x[0]):
-        if _ts <= bp.last_evaluated_1h_bar_ms:
-            continue
-        if not (math.isfinite(h) and math.isfinite(l) and h > 0.0 and l > 0.0):
-            continue
-        if l <= bp.sl_price:
-            return peak, "hard_sl_10pct"
-        # Check bar low against peak entering this 1h bar first; 1h OHLC cannot prove
-        # intra-hour high preceded intra-hour low (e.g. monotonic 100 -> 150 pump).
-        if l <= peak * (1.0 - params.trailing_stop_pct):
-            return peak, "trailing_stop_20pct"
-        if h > peak:
-            peak = h
-
-    if has_live:
-        mid_val = float(live_mid)
-        if mid_val <= bp.sl_price:
-            return peak, "hard_sl_10pct"
-        if mid_val > peak:
-            peak = mid_val
-        if mid_val <= peak * (1.0 - params.trailing_stop_pct):
-            return peak, "trailing_stop_20pct"
-    if now_ms >= bp.deadline_ms:
-        return peak, "max_hold_168h"
-    return peak, None
+    overall_peak, _hist_peak, reason = _evaluate_breakout_position_exit_detailed(
+        bp, bars_1h, live_mid, now_ms, params
+    )
+    return overall_peak, reason
 
 
 class RiskGuard:
@@ -764,10 +794,11 @@ class RiskGuard:
                 )
                 valid = _valid_bbo(sym)
                 mid_opt: Optional[float] = 0.5 * (valid[0] + valid[1]) if valid is not None else None
-                new_peak, exit_reason = evaluate_breakout_position_exit(
+                new_peak, new_bar_peak, exit_reason = _evaluate_breakout_position_exit_detailed(
                     bp, bars_1h, mid_opt, eff_now_ms, bo_params
                 )
                 bp.peak_price = new_peak
+                bp.bar_peak_price = new_bar_peak
                 if bars_1h:
                     max_bar_ts = max(
                         (

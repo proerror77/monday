@@ -5112,7 +5112,7 @@ class TestXsMultiAlpha(unittest.TestCase):
                         peak_price=100.0,
                         sl_price=90.0,
                         opened_at_ms=1000,
-                        deadline_ms=999_999_999_999,
+                        deadline_ms=int(self.now.timestamp() * 1000) + 168 * ONE_H_MS,
                         last_peak_check_ms=2000,
                     )
                 },
@@ -5201,6 +5201,65 @@ class TestXsMultiAlpha(unittest.TestCase):
         self.assertEqual(d_pass2.action, "single_coin_stop")
         self.assertEqual(d_pass2.triggered_symbols, ("BUSDT",))
         self.assertIsNone(st_idem.breakout_positions["AUSDT"].pending_exit_reason)
+
+        # (j) Two-tick live vs historical peak isolation:
+        #     08:59 monitor sees live=149 (no closed 08:00 bar yet -> peak_price=149, bar_peak_price stays 100);
+        #     09:01 monitor evaluates closed 08:00 bar (high=150, low=100) with live=149 -> NO false stop!
+        with tempfile.TemporaryDirectory() as td_2tick:
+            st_2t = RuntimeState(
+                mode=ExecutionMode.SHADOW.value,
+                profile=prof.value,
+                equity_usd=100.0,
+                peak_equity_usd=100.0,
+                day_peak_equity_usd=100.0,
+                positions={"PUMPUSDT": PositionState("PUMPUSDT", "PUMPUSDT", 0.20, 100.0, 100.0, 100.0)},
+                breakout_positions={
+                    "PUMPUSDT": BreakoutPositionState(
+                        symbol="PUMPUSDT",
+                        bybit_symbol="PUMPUSDT",
+                        qty=0.20,
+                        entry_price=100.0,
+                        peak_price=100.0,
+                        sl_price=90.0,
+                        opened_at_ms=1000,
+                        deadline_ms=int(self.now.timestamp() * 1000) + 168 * ONE_H_MS,
+                        last_peak_check_ms=2000,
+                    )
+                },
+            )
+            with open(os.path.join(td_2tick, "state.json"), "w", encoding="utf-8") as f:
+                json.dump(st_2t.to_dict(), f)
+            # Tick 1 (08:59): live_mid=149, no closed 1h bar yet
+            m_0859 = run_monitor_cycle(
+                state_dir=td_2tick,
+                mode=ExecutionMode.SHADOW,
+                profile=prof,
+                live_bbo={"PUMPUSDT": (148.95, 149.05)},
+                now_utc=self.now,
+                funding_rates_since_last={"PUMPUSDT": 0.0},
+                closed_1h_bars_by_sym={},
+            )
+            self.assertEqual(m_0859["action"], "ok")
+            with open(os.path.join(td_2tick, "state.json"), "r", encoding="utf-8") as f:
+                st_after_0859 = RuntimeState.from_dict(json.load(f))
+            self.assertAlmostEqual(st_after_0859.breakout_positions["PUMPUSDT"].peak_price, 149.0)
+            self.assertAlmostEqual(st_after_0859.breakout_positions["PUMPUSDT"].bar_peak_price, 100.0)
+            # Tick 2 (09:01): closed 08:00 bar (high=150, low=100) arrives while live_mid=149 -> MUST stay open!
+            m_0901 = run_monitor_cycle(
+                state_dir=td_2tick,
+                mode=ExecutionMode.SHADOW,
+                profile=prof,
+                live_bbo={"PUMPUSDT": (148.95, 149.05)},
+                now_utc=self.now + datetime.timedelta(minutes=2),
+                funding_rates_since_last={"PUMPUSDT": 0.0},
+                closed_1h_bars_by_sym={"PUMPUSDT": ((2000, 150.0, 100.0),)},
+            )
+            self.assertEqual(m_0901["action"], "ok")
+            with open(os.path.join(td_2tick, "state.json"), "r", encoding="utf-8") as f:
+                st_after_0901 = RuntimeState.from_dict(json.load(f))
+            self.assertIn("PUMPUSDT", st_after_0901.breakout_positions)
+            self.assertAlmostEqual(st_after_0901.breakout_positions["PUMPUSDT"].peak_price, 150.0)
+            self.assertAlmostEqual(st_after_0901.breakout_positions["PUMPUSDT"].bar_peak_price, 150.0)
 
 
 if __name__ == "__main__":
