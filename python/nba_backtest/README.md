@@ -23,6 +23,15 @@ trade-only backtesting (`SHADOW_ONLY_ZERO_REAL_MONEY`).
      tiers (`50/100/150 bps` slippage + V2 fees) against an unguided raw-Kalshi
      control arm. Never fabricates L2 depth or Maker queue fills.
 
+3. **Live In-Play Dead-Ball Backtest (`fetch-inplay` + `backtest-inplay`)**
+   - Extracts stopped-clock NBA checkpoints (`halftime`, `quarter_break`, `timeout`)
+     from ESPN Play-by-Play UTC `wallclock` timestamps and aligns Polymarket 1-minute
+     `prices-history` and Kalshi 1-minute candlesticks strictly inside the dead-ball
+     window (`checkpoint_wallclock_s + 60 <= ts <= next_play_wallclock_s - 60`).
+   - Evaluates Stern (1994) + Gabel & Redner (2012) win probability, live Kalshi + L2
+     shrinkage, scoring-run/halftime overreaction fade, and an unguided raw-Kalshi
+     control arm on chronological game-disjoint splits (`INPLAY_1M_BARS_NO_L2_DEPTH`).
+
 ## Usage
 
 ```bash
@@ -32,6 +41,10 @@ python3 -m python.nba_backtest.cli settle --state-dir /path/to/nba-state --fetch
 # 2. Fetch real historical finalized NBA games (strict PIT pre-tipoff)
 python3 -m python.nba_backtest.cli fetch-history --start-date 2026-12-13 --end-date 2026-12-22 --out /tmp/nba-history.jsonl
 
-# 3. Run chronological trade-only backtest with slippage stress & control arm
+# 3. Run chronological trade-only pre-game backtest with slippage stress & control arm
 python3 -m python.nba_backtest.cli backtest-history --dataset /tmp/nba-history.jsonl --slippage-bps 50,100,150 --output-json /tmp/nba-bt.json
+
+# 4. Fetch & backtest live in-play NBA dead-ball checkpoints (halftime/quarter-break/timeout)
+python3 -m python.nba_backtest.cli fetch-inplay --start-date 2026-12-10 --end-date 2026-12-22 --out /tmp/nba-inplay.jsonl
+python3 -m python.nba_backtest.cli backtest-inplay --dataset /tmp/nba-inplay.jsonl --slippage-bps 0,50,100,150 --output-json /tmp/nba-inplay-bt.json
 ```
