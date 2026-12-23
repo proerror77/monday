@@ -13,6 +13,7 @@ from python.nba_backtest.historical import (
 )
 from python.nba_backtest.settlement import (
     GameOutcome,
+    compute_forecast_metrics,
     resolve_live_outcomes_for_games,
     settle_shadow_state_dir,
     settle_single_position,
@@ -261,6 +262,29 @@ class TestShadowSettlement(unittest.TestCase):
             self.assertIsNone(no_ts_report["max_drawdown_pct"])
             self.assertEqual(no_ts_report["equity_curve_order"], "unavailable_missing_settled_utc_ms")
 
+            # Pending offline outcomes must NOT settle positions or score forecast metrics!
+            pending_outcomes = {
+                "nba-lal-bos-2026-12-20": GameOutcome(
+                    poly_slug="nba-lal-bos-2026-12-20",
+                    date_iso="2026-12-20",
+                    away_team="LAL",
+                    home_team="BOS",
+                    winner_team="LAL",
+                    settled_utc_ms=1_797_812_000_000,
+                    espn_verified=True,
+                    poly_verified=True,
+                    status="pending",
+                )
+            }
+            pending_report = settle_shadow_state_dir(
+                state_dir, outcomes=pending_outcomes, spec=spec
+            )
+            self.assertEqual(pending_report["settled_trade_count"], 0)
+            self.assertEqual(pending_report["unsettled_trade_count"], 2)
+            self.assertEqual(
+                pending_report["forecast_metrics"]["settled_pregame_games"], 0
+            )
+
             # Tamper with snapshots.jsonl -> fail closed immediately!
             tampered = dict(frame1)
             tampered["date_iso"] = "2026-12-21"
@@ -312,6 +336,26 @@ class TestShadowSettlement(unittest.TestCase):
         )
         self.assertEqual(resolved, {})
         self.assertTrue(any("venue_winner_disagreement" in i["reason"] for i in issues))
+
+    def test_brier_skill_uses_strictly_paired_games_only(self) -> None:
+        latest = {
+            "g1": {
+                "away_team": "LAL",
+                "away_report": {"poly_mid": 0.8, "fair_prob_l2": 0.6},
+            },
+            "g2": {
+                "away_team": "OKC",
+                "away_report": {"poly_mid": 0.1, "fair_prob_l2": None},
+            },
+        }
+        outcomes = {
+            "g1": GameOutcome("g1", "2026-12-20", "LAL", "BOS", "LAL", status="final"),
+            "g2": GameOutcome("g2", "2026-12-20", "OKC", "DEN", "OKC", status="final"),
+        }
+        metrics = compute_forecast_metrics(latest, outcomes)
+        self.assertEqual(metrics["paired_l2_vs_poly_n"], 1)
+        # Only g1 is paired: poly Brier=(0.8-1)^2=0.04, l2 Brier=(0.6-1)^2=0.16 -> skill=-3.0
+        self.assertAlmostEqual(metrics["brier_skill_vs_poly"], -3.0, places=6)
 
     def test_unclosed_polymarket_stays_unsettled_even_when_espn_is_final(self) -> None:
         def fake_fetch(url: str) -> object:
@@ -400,6 +444,16 @@ class TestHistoricalTradeOnlyBacktest(unittest.TestCase):
             self.assertEqual(l2_50["arm"], "l2_shrinkage_taker")
             self.assertEqual(l2_50["trades"], 1)
             self.assertGreater(l2_50["total_pnl_usd"], 0.0)
+
+            # Missing kalshi_candle_end_ts with a valid kalshi_away_mid must fail closed!
+            records_missing_kts = [dict(r) for r in records]
+            records_missing_kts[0]["kalshi_candle_end_ts"] = None
+            ds_path.write_text(
+                "\n".join(json.dumps(r) for r in records_missing_kts) + "\n",
+                encoding="utf-8",
+            )
+            with self.assertRaises(ValueError):
+                run_historical_trade_only_backtest(ds_path)
 
             # Inject a trade 10s before tipoff (violating 180s freeze cutoff) -> must fail closed!
             records[0]["poly_trade_ts"] = records[0]["tipoff_utc_s"] - 10

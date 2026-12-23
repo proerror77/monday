@@ -9,11 +9,11 @@ log-loss, and maker/taker attribution.
 from __future__ import annotations
 
 import datetime as dt
-import http.client
 import json
 import math
 import ssl
 import urllib.parse
+import urllib.request
 from dataclasses import asdict, dataclass
 from pathlib import Path
 from typing import Any
@@ -102,6 +102,20 @@ def _parse_iso_to_utc_ms(raw: str | None) -> int | None:
     return int(parsed.timestamp() * 1000)
 
 
+_TLS_CONTEXT = ssl.create_default_context()
+
+
+def _build_https_only_opener() -> urllib.request.OpenerDirector:
+    """Build a strict HTTPS-only OpenerDirector (no FileHandler, HTTPHandler, or FTPHandler)."""
+    opener = urllib.request.OpenerDirector()
+    opener.add_handler(urllib.request.HTTPSHandler(context=_TLS_CONTEXT))
+    opener.add_handler(urllib.request.HTTPErrorProcessor())
+    return opener
+
+
+_HTTPS_OPENER = _build_https_only_opener()
+
+
 def fetch_json_https(url: str, timeout_secs: float = 15.0) -> Any:
     parsed = urllib.parse.urlparse(url)
     host = parsed.hostname
@@ -109,29 +123,12 @@ def fetch_json_https(url: str, timeout_secs: float = 15.0) -> Any:
         raise ValueError(f"Refusing non-allowlisted or non-HTTPS URL: {url}")
     if parsed.username or parsed.password:
         raise ValueError("Refusing URL with embedded credentials")
-    path = parsed.path or "/"
-    if parsed.query:
-        path = f"{path}?{parsed.query}"
-    conn = http.client.HTTPSConnection(
-        host,
-        port=parsed.port or 443,
-        timeout=timeout_secs,
-        context=ssl.create_default_context(),
+    req = urllib.request.Request(
+        url,
+        headers={"User-Agent": "monday-nba-backtest/1.0", "Accept": "application/json"},
     )
-    try:
-        conn.request(
-            "GET",
-            path,
-            headers={"User-Agent": "monday-nba-backtest/1.0", "Accept": "application/json"},
-        )
-        resp = conn.getresponse()
-        body = resp.read()
-        if resp.status < 200 or resp.status >= 300:
-            snippet = body.decode("utf-8", "replace")[:200]
-            raise RuntimeError(f"HTTPS GET {host}{path} failed ({resp.status}): {snippet}")
-        return json.loads(body.decode("utf-8"))
-    finally:
-        conn.close()
+    with _HTTPS_OPENER.open(req, timeout=timeout_secs) as resp:
+        return json.loads(resp.read().decode("utf-8"))
 
 
 @dataclass(frozen=True)
@@ -455,9 +452,11 @@ def compute_forecast_metrics(
         "bpi_prob": [],
     }
     matched_games = 0
+    paired_l2: list[tuple[float, float]] = []
+    paired_poly: list[tuple[float, float]] = []
     for slug, game_report in sorted(latest_pregame_by_slug.items()):
         outcome = outcomes.get(slug)
-        if outcome is None:
+        if outcome is None or outcome.status != "final":
             continue
         away_rep = game_report.get("away_report") or {}
         away_team = normalize_espn_team_abbr(str(game_report.get("away_team", "")))
@@ -469,6 +468,16 @@ def compute_forecast_metrics(
             val = away_rep.get(key)
             if isinstance(val, (int, float)) and is_valid_prob(float(val)):
                 series[key].append((float(val), y_away))
+        l2_raw = away_rep.get("fair_prob_l2")
+        poly_raw = away_rep.get("poly_mid")
+        if (
+            isinstance(l2_raw, (int, float))
+            and isinstance(poly_raw, (int, float))
+            and is_valid_prob(float(l2_raw))
+            and is_valid_prob(float(poly_raw))
+        ):
+            paired_l2.append((float(l2_raw), y_away))
+            paired_poly.append((float(poly_raw), y_away))
 
     summary: dict[str, Any] = {"settled_pregame_games": matched_games, "models": {}}
     for key, pairs in series.items():
@@ -483,11 +492,18 @@ def compute_forecast_metrics(
             "log_loss": round(ll_val, 6),
         }
 
-    b_model = summary["models"]["fair_prob_l2"]["brier"]
-    b_poly = summary["models"]["poly_mid"]["brier"]
-    if b_model is not None and b_poly is not None and b_poly > 0:
-        summary["brier_skill_vs_poly"] = round(1.0 - (b_model / b_poly), 6)
+    summary["paired_l2_vs_poly_n"] = len(paired_l2)
+    if paired_l2:
+        b_model = sum(_brier(p, y) for p, y in paired_l2) / len(paired_l2)
+        b_poly = sum(_brier(p, y) for p, y in paired_poly) / len(paired_poly)
+        summary["paired_l2_brier"] = round(b_model, 6)
+        summary["paired_poly_brier"] = round(b_poly, 6)
+        summary["brier_skill_vs_poly"] = (
+            round(1.0 - (b_model / b_poly), 6) if b_poly > 0 else None
+        )
     else:
+        summary["paired_l2_brier"] = None
+        summary["paired_poly_brier"] = None
         summary["brier_skill_vs_poly"] = None
     return summary
 
@@ -532,9 +548,15 @@ def settle_shadow_state_dir(
     by_mode: dict[str, dict[str, float | int]] = {}
     settled_by_game: dict[str, dict[str, Any]] = {}
 
+    final_outcomes = {
+        slug: out
+        for slug, out in outcomes.items()
+        if out.status == "final" and out.winner_team in (out.away_team, out.home_team)
+    }
+
     for pos in filled_positions:
         slug = str(pos.get("poly_slug", ""))
-        outcome = outcomes.get(slug)
+        outcome = final_outcomes.get(slug)
         if outcome is None:
             unsettled_positions.append(dict(pos))
             continue
@@ -635,7 +657,7 @@ def settle_shadow_state_dir(
         reason = str(ev.get("reason", "unknown"))
         cancel_reasons[reason] = cancel_reasons.get(reason, 0) + 1
 
-    forecast = compute_forecast_metrics(latest_pregame_by_slug, outcomes)
+    forecast = compute_forecast_metrics(latest_pregame_by_slug, final_outcomes)
 
     report_body = {
         "schema_version": "monday.nba_shadow_settlement_report.v1",

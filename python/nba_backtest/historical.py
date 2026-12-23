@@ -686,8 +686,22 @@ def run_historical_trade_only_backtest(
                     f"PIT violation at line {line_no} ({rec.get('poly_slug')}): "
                     f"poly_trade_ts={rec['poly_trade_ts']} > cutoff={cutoff_ts}"
                 )
+            k_mid = rec.get("kalshi_away_mid")
             k_ts = rec.get("kalshi_candle_end_ts")
-            if k_ts is not None and int(k_ts) > cutoff_ts:
+            if is_valid_prob(k_mid):
+                if k_ts is None:
+                    pit_violations += 1
+                    raise ValueError(
+                        f"PIT violation at line {line_no} ({rec.get('poly_slug')}): "
+                        "kalshi_away_mid present without kalshi_candle_end_ts"
+                    )
+                if int(k_ts) > cutoff_ts:
+                    pit_violations += 1
+                    raise ValueError(
+                        f"PIT violation at line {line_no} ({rec.get('poly_slug')}): "
+                        f"kalshi_candle_end_ts={k_ts} > cutoff={cutoff_ts}"
+                    )
+            elif k_ts is not None and int(k_ts) > cutoff_ts:
                 pit_violations += 1
                 raise ValueError(
                     f"PIT violation at line {line_no} ({rec.get('poly_slug')}): "
