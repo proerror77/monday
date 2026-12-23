@@ -80,6 +80,10 @@ name = "polymarket-market-recorder"
 path = "src/bin/polymarket-market-recorder.rs"
 
 [[bin]]
+name = "polymarket-nba-cross-market"
+path = "src/bin/polymarket-nba-cross-market.rs"
+
+[[bin]]
 name = "binance-usdm-reference-collector"
 path = "src/bin/binance-usdm-reference-collector.rs"
 

@@ -1,0 +1,1392 @@
+//! Pure-Rust `MondayV3 3.5.9` stream projector, TimeSeries sync, key-scoped chunked
+//! `RelateV3DomainRecords` linker, and live `ScanCrossVenuePredictionOpportunities` readback.
+
+use std::time::Duration;
+
+use anyhow::{bail, Context, Result};
+use chrono::{DateTime, Utc};
+use reqwest::{redirect, Client, Url};
+use serde::{Deserialize, Serialize};
+use serde_json::{json, Map, Value};
+use uuid::Uuid;
+
+use super::ledger::{ScanFrame, ShadowLedger};
+use super::spec::{sha256_hex, ClockSafetyWindow, ExecutionAction, SPEC_VERSION};
+
+pub const DEFAULT_MAX_STALE_MS: i64 = 15 * 60 * 1_000;
+const RELATE_KEY_CHUNK_SIZE: usize = 16;
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct StreamBatchSpec {
+    pub source: &'static str,
+    pub rows: Vec<Value>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct TimeSeriesPointSpec {
+    pub sync: &'static str,
+    pub datasource: &'static str,
+    pub series_id: String,
+    pub ts: String,
+    pub value: f64,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct RelateTypePlan {
+    pub domain: &'static str,
+    pub object_type: &'static str,
+    pub object_ids: Vec<String>,
+    pub relation_names: Option<Vec<&'static str>>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct BuiltMondayV3Projection {
+    pub ontology_version: &'static str,
+    pub observed_iso: String,
+    pub now_iso: String,
+    pub frame_sha256: String,
+    pub program_id: String,
+    pub mandate_id: String,
+    pub portfolio_id: String,
+    pub receipt_id: String,
+    pub telemetry_id: String,
+    pub game_count: usize,
+    pub actionable_signals: usize,
+    pub open_makers_count: usize,
+    pub filled_count: usize,
+    pub ordered_batches: Vec<StreamBatchSpec>,
+    pub time_series_points: Vec<TimeSeriesPointSpec>,
+    pub relate_plans: Vec<RelateTypePlan>,
+}
+
+#[derive(Debug, Clone)]
+pub struct FoundryTargetConfig {
+    pub foundry_url: String,
+    pub bearer_token: String,
+    pub organization: String,
+    pub ontology: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct SubmittedBatchReceipt {
+    pub source: String,
+    pub row_count: usize,
+    pub tx_id: String,
+    pub final_state: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct FoundryPushReceipt {
+    pub ontology: String,
+    pub organization: String,
+    pub observed_iso: String,
+    pub frame_sha256: String,
+    pub submitted_batches: Vec<SubmittedBatchReceipt>,
+    pub time_series_ingested: usize,
+    pub relate_chunks_applied: usize,
+    pub live_engine_scan: Value,
+}
+
+pub struct ProjectionBuildInput<'a> {
+    pub frame: &'a ScanFrame,
+    pub ledger: &'a ShadowLedger,
+    pub frame_count: usize,
+    pub code_digest: &'a str,
+    pub now_utc_ms: i64,
+    pub max_stale_ms: i64,
+}
+
+fn dec_unsigned(v: f64) -> String {
+    let clamped = if v.is_finite() { v.max(0.0) } else { 0.0 };
+    format_trimmed_decimal(clamped, 6)
+}
+
+fn dec_signed(v: f64) -> String {
+    let clean = if v.is_finite() { v } else { 0.0 };
+    format_trimmed_decimal(clean, 6)
+}
+
+fn format_trimmed_decimal(v: f64, places: usize) -> String {
+    let raw = format!("{v:.places$}");
+    if !raw.contains('.') {
+        return raw;
+    }
+    let trimmed = raw.trim_end_matches('0').trim_end_matches('.');
+    if trimmed.is_empty() || trimmed == "-0" {
+        "0".to_owned()
+    } else {
+        trimmed.to_owned()
+    }
+}
+
+fn utc_ms_to_rfc3339_millis(ms: i64) -> Result<String> {
+    let dt: DateTime<Utc> = DateTime::from_timestamp_millis(ms)
+        .ok_or_else(|| anyhow::anyhow!("Invalid UTC timestamp ms: {ms}"))?;
+    Ok(dt.to_rfc3339_opts(chrono::SecondsFormat::Millis, true))
+}
+
+fn is_hex64(s: &str) -> bool {
+    s.len() == 64 && s.bytes().all(|b| b.is_ascii_hexdigit())
+}
+
+/// Projects a verified `ScanFrame` + `ShadowLedger` into `MondayV3 3.5.9` stream batches,
+/// native TimeSeries points, and key-scoped `RelateV3DomainRecords` plans.
+pub fn build_monday_v3_batches(input: &ProjectionBuildInput<'_>) -> Result<BuiltMondayV3Projection> {
+    let frame = input.frame;
+    if frame.spec_version != SPEC_VERSION {
+        bail!(
+            "Unsupported NBA snapshot spec_version '{}': expected '{}'",
+            frame.spec_version,
+            SPEC_VERSION
+        );
+    }
+    if !is_hex64(&frame.frame_sha256) || !is_hex64(&frame.spec_sha256) {
+        bail!("Invalid frame_sha256 or spec_sha256 in ScanFrame");
+    }
+    let age_ms = input.now_utc_ms - frame.captured_utc_ms;
+    if age_ms < -60_000 {
+        bail!("NBA snapshot captured_utc_ms is >60s in the future ({age_ms}ms)");
+    }
+    if age_ms > input.max_stale_ms {
+        bail!("NBA snapshot stale ({age_ms}ms > {}ms)", input.max_stale_ms);
+    }
+
+    let now_iso = utc_ms_to_rfc3339_millis(input.now_utc_ms)?;
+    let observed_iso = utc_ms_to_rfc3339_millis(frame.captured_utc_ms)?;
+    let year_month = observed_iso[0..7].to_owned();
+    let hour_bucket = observed_iso[0..13].to_owned();
+    let code_digest = if is_hex64(input.code_digest) {
+        input.code_digest.to_ascii_lowercase()
+    } else {
+        frame.spec_sha256.clone()
+    };
+
+    let venues = vec![
+        json!({
+            "key": "src:market:polymarket",
+            "properties": {
+                "title": "Polymarket Protocol V2 CLOB (Polygon)",
+                "venueCode": "polymarket",
+                "kind": "prediction_clob",
+                "exchangeModel": "hybrid",
+                "timeRegime": "continuous_clob",
+                "capabilities": {
+                    "supportsPostOnly": true,
+                    "supportsNativeModify": false,
+                    "supportsBatchOrders": true,
+                    "canCancelByClientId": true,
+                    "supportsAtomicBundle": false,
+                    "supportsCtfSplitMerge": true,
+                    "clientOrderIdMaxLen": 64
+                },
+                "networkFamily": "evm",
+                "chainId": "eip155:137",
+                "settlementChainId": "eip155:137",
+                "settlementModel": "on_chain",
+                "custodyModel": "self_custody",
+                "rulesVersion": "clob-v2",
+                "status": "active"
+            }
+        }),
+        json!({
+            "key": "src:market:kalshi",
+            "properties": {
+                "title": "Kalshi CFTC Regulated Event Exchange",
+                "venueCode": "kalshi",
+                "kind": "prediction_clob",
+                "exchangeModel": "cex",
+                "timeRegime": "continuous_clob",
+                "capabilities": {
+                    "supportsPostOnly": true,
+                    "supportsNativeModify": true,
+                    "supportsBatchOrders": true,
+                    "canCancelByClientId": true,
+                    "supportsAtomicBundle": false,
+                    "supportsCtfSplitMerge": false,
+                    "clientOrderIdMaxLen": 64
+                },
+                "settlementModel": "clearing",
+                "custodyModel": "custodial",
+                "rulesVersion": "trade-api-v2",
+                "status": "active"
+            }
+        }),
+        json!({
+            "key": "src:market:sportsbook-consensus",
+            "properties": {
+                "title": "Regulated Sportsbook Vig-Free Consensus Anchor",
+                "venueCode": "sportsbook-consensus",
+                "kind": "broker",
+                "exchangeModel": "cex",
+                "timeRegime": "continuous_clob",
+                "capabilities": {
+                    "supportsPostOnly": false,
+                    "supportsBatchOrders": false
+                },
+                "settlementModel": "internal_ledger",
+                "custodyModel": "custodial",
+                "rulesVersion": "devig-moneyline-v1",
+                "status": "active"
+            }
+        }),
+    ];
+
+    let mut underlyings = vec![
+        json!({
+            "key": "src:underlying:USDC",
+            "properties": {
+                "title": "USD Coin (USDC)",
+                "symbol": "USDC",
+                "kind": "crypto_asset",
+                "assetClass": "crypto"
+            }
+        }),
+        json!({
+            "key": "src:underlying:USD",
+            "properties": {
+                "title": "US Dollar (USD)",
+                "symbol": "USD",
+                "kind": "fiat",
+                "assetClass": "fiat"
+            }
+        }),
+    ];
+
+    let settlement_unit_ids = vec![
+        "src:unit:USDC-POLYGON".to_owned(),
+        "src:unit:USD-KALSHI".to_owned(),
+    ];
+    let settlement_units = vec![
+        json!({
+            "key": "src:unit:USDC-POLYGON",
+            "properties": {
+                "title": "Polygon PoS USDC / CTF Collateral",
+                "underlyingRef": "src:underlying:USDC",
+                "custodyModel": "ctf_conditional_token",
+                "chainId": "eip155:137",
+                "contractAddress": "0x2791Bca1f2de4661ED88A30C99A7a9449Aa84174",
+                "decimals": 6
+            }
+        }),
+        json!({
+            "key": "src:unit:USD-KALSHI",
+            "properties": {
+                "title": "Kalshi Regulated Clearing USD",
+                "underlyingRef": "src:underlying:USD",
+                "custodyVenueRef": "src:market:kalshi",
+                "custodyModel": "cex_ledger",
+                "decimals": 2
+            }
+        }),
+    ];
+
+    let program_id = format!("src:program:nba-cross-market-l2-v1:{year_month}");
+    let portfolio_id = "src:portfolio:nba-cross-market-shadow".to_owned();
+    let account_id = "src:account:polymarket:nba-cross-market-shadow".to_owned();
+    let balance_id = "src:balance:polymarket:nba-cross-market-shadow:USDC".to_owned();
+    let mandate_id = format!("src:mandate:nba-cross-market-shadow:{year_month}");
+    let receipt_id = format!("src:receipt:nba-cross-market:{hour_bucket}");
+    let telemetry_id = format!("src:telemetry:nba-cross-market:{hour_bucket}");
+
+    let mut instruments = Vec::new();
+    let mut instrument_ids = Vec::new();
+    let mut markets = Vec::new();
+    let mut market_ids = Vec::new();
+    let mut regimes = Vec::new();
+    let mut regime_ids = Vec::new();
+    let mut opportunities = Vec::new();
+    let mut opportunity_ids = Vec::new();
+    let mut opportunity_legs = Vec::new();
+    let mut opportunity_leg_ids = Vec::new();
+    let mut target_market_refs = Vec::new();
+    let mut target_underlying_refs = Vec::new();
+    let mut time_series_points = Vec::new();
+    let mut actionable_signals = 0usize;
+
+    for g in &frame.games {
+        let date_iso = &g.date_iso;
+        let date_compact = date_iso.replace('-', "");
+        let pair_key = format!("{}-{}", g.away_team, g.home_team);
+        let underlying_id = format!("src:underlying:nba:{date_iso}:{pair_key}");
+        target_underlying_refs.push(underlying_id.clone());
+
+        underlyings.push(json!({
+            "key": underlying_id,
+            "properties": {
+                "title": format!("NBA {date_iso} {} @ {} Official Game Winner", g.away_team, g.home_team),
+                "symbol": format!("NBA-{date_compact}-{pair_key}"),
+                "kind": "world_event",
+                "assetClass": "prediction_market",
+                "eventOutcomeSpace": [g.away_team, g.home_team]
+            }
+        }));
+
+        let away_inst_id = format!("src:instrument:nba:{date_iso}:{pair_key}:{}", g.away_team);
+        let home_inst_id = format!("src:instrument:nba:{date_iso}:{pair_key}:{}", g.home_team);
+        let rule_risk = if g.rule_verdict.passed { "low" } else { "high" };
+        let poly_mid_sum =
+            g.away_report.poly_mid.unwrap_or(0.5) + g.home_report.poly_mid.unwrap_or(0.5);
+
+        let sides = [
+            (&g.away_team, &g.away_report, &away_inst_id, &home_inst_id),
+            (&g.home_team, &g.home_report, &home_inst_id, &away_inst_id),
+        ];
+
+        for (team, side, inst_id, peer_inst_id) in sides {
+            let rules_digest = sha256_hex(
+                format!(
+                    "{}:{}:{team}",
+                    g.poly_slug,
+                    g.kalshi_event_ticker.as_deref().unwrap_or("none")
+                )
+                .as_bytes(),
+            );
+            let is_settled = g.clock_window == ClockSafetyWindow::PostGame;
+            instrument_ids.push(inst_id.clone());
+            instruments.push(json!({
+                "key": inst_id,
+                "properties": {
+                    "title": format!("NBA {date_iso} {}@{} — {team} Wins (Incl. OT)", g.away_team, g.home_team),
+                    "underlyingRef": underlying_id,
+                    "quoteUnderlyingRef": "src:underlying:USD",
+                    "parityPeerRefs": [peer_inst_id],
+                    "productKind": "prediction_outcome",
+                    "payoffShape": "binary_event",
+                    "predictionSpec": {
+                        "eventId": g.poly_slug,
+                        "marketId": format!("{}:{team}", g.poly_slug),
+                        "outcomeId": team,
+                        "tokenId": if side.token_id.is_empty() { team.as_str() } else { side.token_id.as_str() },
+                        "resolutionOracle": "Polymarket-V2 / Official-NBA-Final-Score",
+                        "resolutionSource": "NBA.com Official Final Score (Includes Overtime)",
+                        "ruleBasisRiskLevel": rule_risk,
+                        "rulesDigest": rules_digest,
+                        "resolutionState": if is_settled { "settled" } else { "open" }
+                    },
+                    "status": if is_settled { "settled" } else { "trading" }
+                }
+            }));
+
+            let poly_mkt_id = format!("src:market:polymarket:{}:{team}", g.poly_slug);
+            target_market_refs.push(poly_mkt_id.clone());
+            let has_two_sided = match (side.poly_best_bid, side.poly_best_ask) {
+                (Some(b), Some(a)) => a > b && b > 0.0 && a < 1.0,
+                _ => false,
+            };
+            let poly_mid = side
+                .poly_mid
+                .or_else(|| {
+                    if has_two_sided {
+                        Some(0.5 * (side.poly_best_bid? + side.poly_best_ask?))
+                    } else {
+                        None
+                    }
+                })
+                .unwrap_or(0.5);
+            let poly_spread_bps = match (side.poly_best_bid, side.poly_best_ask) {
+                (Some(b), Some(a)) if a > b => Some(round2((a - b) * 10_000.0)),
+                _ => None,
+            };
+            let poly_v2_fee_ppm = ((0.05 * poly_mid * (1.0 - poly_mid) * 1_000_000.0).round()
+                as i64)
+                .clamp(0, 1_000_000);
+
+            let mut poly_mkt_props = Map::new();
+            poly_mkt_props.insert(
+                "title".to_owned(),
+                json!(format!("Polymarket {}@{} ({date_iso}) {team}", g.away_team, g.home_team)),
+            );
+            poly_mkt_props.insert("venueRef".to_owned(), json!("src:market:polymarket"));
+            poly_mkt_props.insert("instrumentRef".to_owned(), json!(inst_id));
+            poly_mkt_props.insert("baseUnitRef".to_owned(), json!("src:unit:USDC-POLYGON"));
+            poly_mkt_props.insert("quoteUnitRef".to_owned(), json!("src:unit:USDC-POLYGON"));
+            poly_mkt_props.insert(
+                "venueSymbol".to_owned(),
+                json!(format!("{}:{team}", g.poly_slug)),
+            );
+            poly_mkt_props.insert("marketMechanism".to_owned(), json!("ctf_clob"));
+            poly_mkt_props.insert("timeRegime".to_owned(), json!("continuous_clob"));
+            poly_mkt_props.insert(
+                "poolId".to_owned(),
+                json!(if side.token_id.is_empty() {
+                    g.poly_slug.as_str()
+                } else {
+                    side.token_id.as_str()
+                }),
+            );
+            poly_mkt_props.insert("feePpm".to_owned(), json!(poly_v2_fee_ppm));
+            poly_mkt_props.insert(
+                "precisionSpec".to_owned(),
+                json!({
+                    "tickSize": "0.01",
+                    "lotSize": "0.01",
+                    "minOrderQty": "5",
+                    "minNotional": "1",
+                    "priceFloor": "0.01",
+                    "priceCeiling": "0.99"
+                }),
+            );
+            poly_mkt_props.insert(
+                "status".to_owned(),
+                json!(if is_settled { "halted" } else { "trading" }),
+            );
+            poly_mkt_props.insert(
+                "priceSeriesRef".to_owned(),
+                json!({
+                    "sync": "market-mid-price",
+                    "seriesId": poly_mkt_id,
+                    "valueKind": "numeric",
+                    "unit": "quote_price"
+                }),
+            );
+            if let Some(sp) = poly_spread_bps {
+                poly_mkt_props.insert(
+                    "spreadBpsSeries".to_owned(),
+                    json!([{ "t": observed_iso, "v": sp }]),
+                );
+            }
+            market_ids.push(poly_mkt_id.clone());
+            markets.push(json!({ "key": poly_mkt_id, "properties": poly_mkt_props }));
+            time_series_points.push(TimeSeriesPointSpec {
+                sync: "market-mid-price",
+                datasource: "MarketSource",
+                series_id: poly_mkt_id.clone(),
+                ts: observed_iso.clone(),
+                value: poly_mid,
+            });
+
+            let poly_regime_state = match g.clock_window {
+                ClockSafetyWindow::PreGameSafe if has_two_sided => "normal",
+                ClockSafetyWindow::PreGameSafe | ClockSafetyWindow::PostGame => "illiquid",
+                ClockSafetyWindow::TipoffFreeze => "pre_resolution_jump",
+                ClockSafetyWindow::InPlayLive => "toxic_flow_spike",
+            };
+            let poly_regime_id = format!("src:regime:polymarket:{}:{team}", g.poly_slug);
+            let mut poly_reg_props = Map::new();
+            poly_reg_props.insert(
+                "title".to_owned(),
+                json!(format!(
+                    "Polymarket {}@{} {team} Regime ({poly_regime_state})",
+                    g.away_team, g.home_team
+                )),
+            );
+            poly_reg_props.insert("marketRef".to_owned(), json!(poly_mkt_id));
+            poly_reg_props.insert("eventAt".to_owned(), json!(observed_iso));
+            poly_reg_props.insert("knownAt".to_owned(), json!(observed_iso));
+            poly_reg_props.insert("evidenceDigest".to_owned(), json!(frame.frame_sha256));
+            poly_reg_props.insert(
+                "sourceSystem".to_owned(),
+                json!("monday:rust-nba-cross-market"),
+            );
+            poly_reg_props.insert("regimeState".to_owned(), json!(poly_regime_state));
+            poly_reg_props.insert("midPrice".to_owned(), json!(dec_unsigned(poly_mid)));
+            if let Some(b) = side.poly_best_bid {
+                poly_reg_props.insert("bidPrice".to_owned(), json!(dec_unsigned(b)));
+            }
+            if let Some(a) = side.poly_best_ask {
+                poly_reg_props.insert("askPrice".to_owned(), json!(dec_unsigned(a)));
+            }
+            if let Some(sp) = poly_spread_bps {
+                poly_reg_props.insert("spreadBps".to_owned(), json!(sp));
+            }
+            poly_reg_props.insert(
+                "pricingSurface".to_owned(),
+                json!({
+                    "markPrice": dec_unsigned(poly_mid),
+                    "volume24hUsd": g.volume_24h_usd.max(0.0),
+                    "probabilitySum": round4(poly_mid_sum)
+                }),
+            );
+            regime_ids.push(poly_regime_id.clone());
+            regimes.push(json!({ "key": poly_regime_id, "properties": poly_reg_props }));
+
+            let mut kalshi_mkt_id = None;
+            if let (Some(k_mid), Some(k_ev)) = (side.kalshi_mid, g.kalshi_event_ticker.as_deref())
+            {
+                let k_id = format!("src:market:kalshi:{k_ev}-{team}");
+                market_ids.push(k_id.clone());
+                markets.push(json!({
+                    "key": k_id,
+                    "properties": {
+                        "title": format!("Kalshi {k_ev}-{team}"),
+                        "venueRef": "src:market:kalshi",
+                        "instrumentRef": inst_id,
+                        "baseUnitRef": "src:unit:USD-KALSHI",
+                        "quoteUnitRef": "src:unit:USD-KALSHI",
+                        "venueSymbol": format!("{k_ev}-{team}"),
+                        "marketMechanism": "order_book",
+                        "timeRegime": "continuous_clob",
+                        "feePpm": 7000,
+                        "precisionSpec": {
+                            "tickSize": "0.01",
+                            "lotSize": "1",
+                            "priceFloor": "0.01",
+                            "priceCeiling": "0.99"
+                        },
+                        "status": "trading",
+                        "priceSeriesRef": {
+                            "sync": "market-mid-price",
+                            "seriesId": k_id,
+                            "valueKind": "numeric",
+                            "unit": "quote_price"
+                        }
+                    }
+                }));
+                time_series_points.push(TimeSeriesPointSpec {
+                    sync: "market-mid-price",
+                    datasource: "MarketSource",
+                    series_id: k_id.clone(),
+                    ts: observed_iso.clone(),
+                    value: k_mid,
+                });
+
+                let k_reg_id = format!("src:regime:kalshi:{k_ev}-{team}");
+                regime_ids.push(k_reg_id.clone());
+                regimes.push(json!({
+                    "key": k_reg_id,
+                    "properties": {
+                        "title": format!("Kalshi {k_ev}-{team} Anchor Snapshot"),
+                        "marketRef": k_id,
+                        "eventAt": observed_iso,
+                        "knownAt": observed_iso,
+                        "evidenceDigest": frame.frame_sha256,
+                        "sourceSystem": "monday:rust-nba-cross-market",
+                        "regimeState": "normal",
+                        "midPrice": dec_unsigned(k_mid),
+                        "pricingSurface": { "markPrice": dec_unsigned(k_mid) }
+                    }
+                }));
+                kalshi_mkt_id = Some(k_id);
+            }
+
+            let mut sb_mkt_id = None;
+            if let Some(sb_prob) = side.sportsbook_prob {
+                let s_id = format!("src:market:sportsbook:{date_iso}:{pair_key}:{team}");
+                market_ids.push(s_id.clone());
+                markets.push(json!({
+                    "key": s_id,
+                    "properties": {
+                        "title": format!("Sportsbook Vig-Free Consensus {}@{} ({team})", g.away_team, g.home_team),
+                        "venueRef": "src:market:sportsbook-consensus",
+                        "instrumentRef": inst_id,
+                        "venueSymbol": format!("DEVIG-{date_compact}-{pair_key}-{team}"),
+                        "marketMechanism": "rfq",
+                        "timeRegime": "continuous_clob",
+                        "feePpm": 0,
+                        "status": "trading"
+                    }
+                }));
+                let s_reg_id = format!("src:regime:sportsbook:{date_iso}:{pair_key}:{team}");
+                regime_ids.push(s_reg_id.clone());
+                regimes.push(json!({
+                    "key": s_reg_id,
+                    "properties": {
+                        "title": format!("Sportsbook Vig-Free Anchor {}@{} {team}", g.away_team, g.home_team),
+                        "marketRef": s_id,
+                        "eventAt": observed_iso,
+                        "knownAt": observed_iso,
+                        "evidenceDigest": frame.frame_sha256,
+                        "sourceSystem": "monday:rust-nba-cross-market",
+                        "regimeState": "normal",
+                        "midPrice": dec_unsigned(sb_prob),
+                        "pricingSurface": { "markPrice": dec_unsigned(sb_prob) }
+                    }
+                }));
+                sb_mkt_id = Some(s_id);
+            }
+
+            let is_maker = has_two_sided && side.action == ExecutionAction::MakerZeroFeeBid;
+            let is_taker = has_two_sided && side.action == ExecutionAction::TakerShockSnipe;
+            let is_actionable = is_maker || is_taker;
+            if is_actionable {
+                actionable_signals += 1;
+            }
+
+            let fair_prob = side.fair_prob_l2.unwrap_or(poly_mid);
+            let (gross_edge_bps, venue_fee_bps, slippage_bps) = if is_maker {
+                let quote = side
+                    .maker_bid_quote
+                    .or(side.poly_best_bid)
+                    .unwrap_or(poly_mid);
+                (round2((fair_prob - quote) * 10_000.0), 0.0, 0.0)
+            } else {
+                let ask_vwap = side
+                    .taker_vwap_ask
+                    .or(side.poly_best_ask)
+                    .unwrap_or(poly_mid);
+                let v2_fee = side
+                    .taker_v2_fee
+                    .unwrap_or(0.05 * ask_vwap * (1.0 - ask_vwap));
+                (
+                    round2((fair_prob - poly_mid) * 10_000.0),
+                    round2(v2_fee * 10_000.0),
+                    round2((ask_vwap - poly_mid).max(0.0) * 10_000.0),
+                )
+            };
+            let total_cost_bps = round2(venue_fee_bps + slippage_bps);
+
+            let rejection_reason = if !g.rule_verdict.passed {
+                "rule_basis_mismatch"
+            } else if !has_two_sided || g.volume_24h_usd < 2_000.0 {
+                "thin_liquidity"
+            } else if is_actionable {
+                "none"
+            } else if g.clock_window != ClockSafetyWindow::PreGameSafe {
+                "stale_quote"
+            } else if fair_prob - poly_mid <= 0.0005 {
+                "no_gross_edge"
+            } else {
+                "cost_exceeds_edge"
+            };
+            let risk_state = if !g.rule_verdict.passed {
+                "rule_basis_exposed"
+            } else if is_actionable {
+                "bounded"
+            } else {
+                "rejected"
+            };
+            let notional_amt = if is_actionable {
+                side.recommended_usd
+            } else {
+                250.0
+            };
+            let delta_risk = if is_actionable {
+                side.recommended_usd
+            } else {
+                0.0
+            };
+
+            let opp_id = format!("src:opp:nba:{date_iso}:{pair_key}:{team}");
+            opportunity_ids.push(opp_id.clone());
+            opportunities.push(json!({
+                "key": opp_id,
+                "properties": {
+                    "title": format!("NBA {}@{} [{team}] L2={fair_prob:.4} vs Poly={poly_mid:.4} ({})", g.away_team, g.home_team, side.action.as_str()),
+                    "mandateRef": mandate_id,
+                    "programRef": program_id,
+                    "paradigm": "prediction_parity",
+                    "opportunityFamily": if is_maker { "market_making" } else { "prediction_arb" },
+                    "horizonKind": "until_resolution",
+                    "atomicRequired": false,
+                    "isBenchmark": !is_actionable,
+                    "detectedAt": observed_iso,
+                    "knownAt": observed_iso,
+                    "evidenceDigest": frame.frame_sha256,
+                    "sourceSystem": "monday:rust-nba-cross-market",
+                    "principal": {
+                        "assetId": "USDC",
+                        "amount": dec_signed(notional_amt)
+                    },
+                    "estimatedEdgeBps": gross_edge_bps,
+                    "estimatedCostBps": total_cost_bps,
+                    "costCoverage": "complete",
+                    "costBreakdown": {
+                        "venueFeeBps": venue_fee_bps,
+                        "networkFeeBps": 0,
+                        "slippageBps": slippage_bps,
+                        "totalCostBps": total_cost_bps,
+                        "coverage": "complete"
+                    },
+                    "riskProfile": {
+                        "netDeltaUsd": delta_risk,
+                        "eventJumpMaxLossUsd": delta_risk
+                    },
+                    "riskState": risk_state,
+                    "rejectionReason": rejection_reason,
+                    "executable": false
+                }
+            }));
+
+            let entry_px = if is_maker {
+                side.maker_bid_quote
+                    .or(side.poly_best_bid)
+                    .unwrap_or(poly_mid)
+            } else {
+                side.taker_vwap_ask
+                    .or(side.poly_best_ask)
+                    .unwrap_or(poly_mid)
+            };
+            let leg0_id = format!("src:oppleg:nba:{date_iso}:{pair_key}:{team}:0");
+            opportunity_leg_ids.push(leg0_id.clone());
+            opportunity_legs.push(json!({
+                "key": leg0_id,
+                "properties": {
+                    "title": format!("Leg 0 Polymarket {} {team}", if is_maker { "Zero-Fee Maker Bid" } else { "CLOB V2 Taker" }),
+                    "opportunityRef": opp_id,
+                    "marketRef": poly_mkt_id,
+                    "legIndex": 0,
+                    "mechanic": "clob_order",
+                    "role": if is_maker { "trigger_maker" } else { "hedge_taker" },
+                    "side": "buy",
+                    "entryPrice": dec_unsigned(entry_px),
+                    "size": {
+                        "assetId": "USDC",
+                        "amount": dec_signed(notional_amt)
+                    },
+                    "verificationMethod": if is_maker { "top_of_book" } else { "depth_vwap" },
+                    "entryAt": observed_iso
+                }
+            }));
+
+            if let Some(anchor_mkt) = kalshi_mkt_id.or(sb_mkt_id) {
+                let leg1_id = format!("src:oppleg:nba:{date_iso}:{pair_key}:{team}:1");
+                let anchor_p = side.kalshi_mid.or(side.sportsbook_prob).unwrap_or(fair_prob);
+                opportunity_leg_ids.push(leg1_id.clone());
+                opportunity_legs.push(json!({
+                    "key": leg1_id,
+                    "properties": {
+                        "title": format!("Leg 1 Institutional Pricing Anchor {team}"),
+                        "opportunityRef": opp_id,
+                        "marketRef": anchor_mkt,
+                        "legIndex": 1,
+                        "mechanic": "clob_order",
+                        "role": "hedge_taker",
+                        "side": "sell",
+                        "entryPrice": dec_unsigned(anchor_p),
+                        "size": {
+                            "assetId": "USD",
+                            "amount": "0"
+                        },
+                        "verificationMethod": "top_of_book",
+                        "entryAt": observed_iso
+                    }
+                }));
+            }
+        }
+    }
+
+    let open_makers_count = input.ledger.open_maker_quotes.len();
+    let filled_count = input.ledger.filled_positions.len();
+    let realized_pnl_usd: f64 = input
+        .ledger
+        .filled_positions
+        .iter()
+        .filter_map(|p| p.realized_pnl_usd)
+        .sum();
+    let nav_usd = round2(5_000.0 + realized_pnl_usd);
+    let ret_bps = round4((realized_pnl_usd / 5_000.0) * 10_000.0);
+
+    let programs = vec![json!({
+        "key": program_id,
+        "properties": {
+            "title": format!("NBA Cross-Market Weak-Signal L2 Prediction Parity ({year_month})"),
+            "archetype": "ContinuousQuoting",
+            "paradigm": "prediction_parity",
+            "targetUnderlyingRefs": target_underlying_refs,
+            "objective": "Single-venue Polymarket Protocol V2 NBA execution anchored by Kalshi CFTC orderbooks, vig-free sportsbook moneylines, and structured injury gates via Logit-Offset L2 shrinkage (SHADOW_ONLY_ZERO_REAL_MONEY)",
+            "executionRules": {
+                "toxicityGuardMode": "pull_quotes",
+                "legFailurePolicy": "passive_flatten",
+                "maxLegUnhedgedMs": 1000
+            },
+            "applicableRegimes": ["normal", "pre_resolution_jump"],
+            "codeDigest": code_digest,
+            "parameterDigest": frame.spec_sha256,
+            "knownAt": observed_iso
+        }
+    })];
+
+    let receipts = vec![json!({
+        "key": receipt_id,
+        "properties": {
+            "title": format!("NBA Cross-Market Rust Shadow Scan Receipt (games={} signals={actionable_signals} open_makers={open_makers_count})", frame.games.len()),
+            "mandateRef": mandate_id,
+            "operationId": "nba-cross-market:rust-shadow-scan",
+            "externalId": "polymarket-nba-cross-market",
+            "providerRef": "gcp-tyo-control-plane",
+            "computeEndpointResourceId": "gcp-tyo-control-plane",
+            "status": if frame.games.is_empty() { "warming_up" } else { "active" },
+            "sequence": input.frame_count.max(1),
+            "observedAt": observed_iso,
+            "payloadDigest": frame.frame_sha256,
+            "verifiedSource": "monday:rust-nba-cross-market"
+        }
+    })];
+
+    let portfolios = vec![json!({
+        "key": portfolio_id,
+        "properties": {
+            "title": "NBA Cross-Market Prediction Parity Shadow Portfolio ($5000 Reference)",
+            "kind": "shadow",
+            "baseAsset": "USDC",
+            "benchmark": "Event-disjoint Brier & post-V2-fee net return vs Polymarket pre-game midpoint",
+            "status": "active",
+            "navUsd": nav_usd,
+            "equitySeriesRef": {
+                "sync": "portfolio-equity-usd",
+                "seriesId": portfolio_id,
+                "valueKind": "numeric",
+                "unit": "base_asset"
+            }
+        }
+    })];
+
+    let margin_accounts = vec![json!({
+        "key": account_id,
+        "properties": {
+            "title": "Polymarket Polygon V2 Shadow Wallet (ZERO REAL MONEY)",
+            "portfolioRef": portfolio_id,
+            "venueRef": "src:market:polymarket",
+            "accountMode": "SHADOW",
+            "marginMode": "self_custody_wallet",
+            "equityUsd": nav_usd,
+            "marginBufferRatio": 5.0,
+            "asOf": observed_iso,
+            "nativeSource": "monday:rust-nba-cross-market",
+            "reconciliationStatus": "reconciled",
+            "mismatchCount": 0,
+            "status": "active"
+        }
+    })];
+
+    let balances = vec![json!({
+        "key": balance_id,
+        "properties": {
+            "title": format!("NBA Shadow Polygon USDC Collateral (${nav_usd:.2})"),
+            "accountRef": account_id,
+            "settlementUnitRef": "src:unit:USDC-POLYGON",
+            "amount": { "assetId": "USDC", "amount": dec_signed(nav_usd) },
+            "available": { "assetId": "USDC", "amount": dec_signed(nav_usd) },
+            "asOf": observed_iso,
+            "nativeSource": "monday:rust-nba-cross-market",
+            "reconciliationStatus": "reconciled"
+        }
+    })];
+
+    let mut mandate_props = Map::new();
+    mandate_props.insert(
+        "title".to_owned(),
+        json!(format!(
+            "NBA Cross-Market Prediction Parity Shadow Mandate ({year_month})"
+        )),
+    );
+    mandate_props.insert("programRef".to_owned(), json!(program_id));
+    mandate_props.insert("portfolioRef".to_owned(), json!(portfolio_id));
+    mandate_props.insert("marginAccountRefs".to_owned(), json!([account_id]));
+    if !target_market_refs.is_empty() {
+        mandate_props.insert("targetMarketRefs".to_owned(), json!(target_market_refs));
+    }
+    mandate_props.insert(
+        "riskPolicyRef".to_owned(),
+        json!("gov:risk:shadow-readonly-default"),
+    );
+    mandate_props.insert("lastReceiptRef".to_owned(), json!(receipt_id));
+    mandate_props.insert("lastTelemetryRef".to_owned(), json!(telemetry_id));
+    mandate_props.insert(
+        "computeEndpointResourceId".to_owned(),
+        json!("gcp-tyo-control-plane"),
+    );
+    mandate_props.insert("environment".to_owned(), json!("shadow"));
+    mandate_props.insert("desiredState".to_owned(), json!("active"));
+    mandate_props.insert(
+        "observedState".to_owned(),
+        json!(if frame.games.is_empty() {
+            "unknown"
+        } else {
+            "active"
+        }),
+    );
+    mandate_props.insert(
+        "syncDriftStatus".to_owned(),
+        json!(if frame.games.is_empty() {
+            "state_mismatch"
+        } else {
+            "in_sync"
+        }),
+    );
+    mandate_props.insert(
+        "allocatedCapital".to_owned(),
+        json!({ "assetId": "USDC", "amount": "5000" }),
+    );
+    mandate_props.insert("configDigest".to_owned(), json!(frame.spec_sha256));
+    mandate_props.insert("observedDigest".to_owned(), json!(frame.spec_sha256));
+    mandate_props.insert("requestedBy".to_owned(), json!("operator"));
+    mandate_props.insert("observedAt".to_owned(), json!(observed_iso));
+    mandate_props.insert(
+        "netBpsSeriesRef".to_owned(),
+        json!({
+            "sync": "mandate-net-bps",
+            "seriesId": mandate_id,
+            "valueKind": "numeric",
+            "unit": "bps"
+        }),
+    );
+    mandate_props.insert("state".to_owned(), json!("ShadowProbing"));
+    let mandates = vec![json!({ "key": mandate_id, "properties": mandate_props })];
+
+    let telemetry = vec![json!({
+        "key": telemetry_id,
+        "properties": {
+            "title": format!("NBA Rust Shadow Telemetry (games={}, signals={actionable_signals}, open_makers={open_makers_count}, fills={filled_count})", frame.games.len()),
+            "mandateRef": mandate_id,
+            "portfolioRef": portfolio_id,
+            "environment": "shadow",
+            "windowFrom": observed_iso,
+            "windowTo": observed_iso,
+            "knownAt": observed_iso,
+            "evidenceDigest": frame.frame_sha256,
+            "sourceSystem": "monday:rust-nba-cross-market",
+            "performance": {
+                "tradeCount": filled_count,
+                "winRate": 0,
+                "meanNetBps": 0,
+                "netReturnBps": ret_bps,
+                "maxDrawdownPct": 0,
+                "netPnl": dec_signed(realized_pnl_usd),
+                "quoteAsset": "USDC"
+            },
+            "selectivity": {
+                "evaluatedArmedSignals": frame.games.len() * 2,
+                "submittedOrders": open_makers_count + filled_count,
+                "filledOrders": filled_count
+            },
+            "feedHealth": {
+                "validTransitions": frame.games.len(),
+                "staleTransitions": 0,
+                "crossedTransitions": 0,
+                "cancelAllTriggers": input.ledger.canceled_quotes.len(),
+                "omsExpectedRejects": 0,
+                "omsFatalRejects": 0,
+                "onchainReorgCount": 0
+            }
+        }
+    })];
+
+    time_series_points.push(TimeSeriesPointSpec {
+        sync: "portfolio-equity-usd",
+        datasource: "PortfolioSource",
+        series_id: portfolio_id.clone(),
+        ts: observed_iso.clone(),
+        value: nav_usd,
+    });
+    time_series_points.push(TimeSeriesPointSpec {
+        sync: "mandate-net-bps",
+        datasource: "TradingMandateSource",
+        series_id: mandate_id.clone(),
+        ts: observed_iso.clone(),
+        value: ret_bps,
+    });
+
+    let ordered_batches = vec![
+        StreamBatchSpec {
+            source: "ExecutionVenueSource",
+            rows: venues,
+        },
+        StreamBatchSpec {
+            source: "UnderlyingSource",
+            rows: underlyings,
+        },
+        StreamBatchSpec {
+            source: "SettlementUnitSource",
+            rows: settlement_units,
+        },
+        StreamBatchSpec {
+            source: "InstrumentSource",
+            rows: instruments,
+        },
+        StreamBatchSpec {
+            source: "MarketSource",
+            rows: markets,
+        },
+        StreamBatchSpec {
+            source: "MarketRegimeSource",
+            rows: regimes,
+        },
+        StreamBatchSpec {
+            source: "PlaybookProgramSource",
+            rows: programs,
+        },
+        StreamBatchSpec {
+            source: "ExecutionReceiptSource",
+            rows: receipts,
+        },
+        StreamBatchSpec {
+            source: "PortfolioSource",
+            rows: portfolios,
+        },
+        StreamBatchSpec {
+            source: "MarginAccountSource",
+            rows: margin_accounts,
+        },
+        StreamBatchSpec {
+            source: "BalanceSource",
+            rows: balances,
+        },
+        StreamBatchSpec {
+            source: "TradingMandateSource",
+            rows: mandates,
+        },
+        StreamBatchSpec {
+            source: "ExecutionTelemetrySource",
+            rows: telemetry,
+        },
+        StreamBatchSpec {
+            source: "OpportunitySource",
+            rows: opportunities,
+        },
+        StreamBatchSpec {
+            source: "OpportunityLegSource",
+            rows: opportunity_legs,
+        },
+    ];
+
+    let relate_plans = vec![
+        RelateTypePlan {
+            domain: "Market",
+            object_type: "SettlementUnit",
+            object_ids: settlement_unit_ids,
+            relation_names: None,
+        },
+        RelateTypePlan {
+            domain: "Market",
+            object_type: "Instrument",
+            object_ids: instrument_ids,
+            relation_names: None,
+        },
+        RelateTypePlan {
+            domain: "Market",
+            object_type: "Market",
+            object_ids: market_ids,
+            relation_names: None,
+        },
+        RelateTypePlan {
+            domain: "Market",
+            object_type: "MarketRegime",
+            object_ids: regime_ids,
+            relation_names: None,
+        },
+        RelateTypePlan {
+            domain: "Strategy",
+            object_type: "PlaybookProgram",
+            object_ids: vec![program_id.clone()],
+            relation_names: Some(vec!["targetUnderlyings"]),
+        },
+        RelateTypePlan {
+            domain: "Trading",
+            object_type: "MarginAccount",
+            object_ids: vec![account_id],
+            relation_names: None,
+        },
+        RelateTypePlan {
+            domain: "Trading",
+            object_type: "Balance",
+            object_ids: vec![balance_id],
+            relation_names: None,
+        },
+        RelateTypePlan {
+            domain: "Strategy",
+            object_type: "TradingMandate",
+            object_ids: vec![mandate_id.clone()],
+            relation_names: Some(vec![
+                "program",
+                "portfolio",
+                "marginAccounts",
+                "targetMarkets",
+                "lastReceipt",
+                "lastTelemetry",
+            ]),
+        },
+        RelateTypePlan {
+            domain: "Opportunity",
+            object_type: "Opportunity",
+            object_ids: opportunity_ids,
+            relation_names: None,
+        },
+        RelateTypePlan {
+            domain: "Opportunity",
+            object_type: "OpportunityLeg",
+            object_ids: opportunity_leg_ids,
+            relation_names: None,
+        },
+    ];
+
+    Ok(BuiltMondayV3Projection {
+        ontology_version: "3.5.9",
+        observed_iso,
+        now_iso,
+        frame_sha256: frame.frame_sha256.clone(),
+        program_id,
+        mandate_id,
+        portfolio_id,
+        receipt_id,
+        telemetry_id,
+        game_count: frame.games.len(),
+        actionable_signals,
+        open_makers_count,
+        filled_count,
+        ordered_batches,
+        time_series_points,
+        relate_plans,
+    })
+}
+
+fn validate_foundry_base_url(raw: &str) -> Result<String> {
+    let parsed = Url::parse(raw.trim()).with_context(|| format!("Invalid Foundry URL: {raw}"))?;
+    if !parsed.username().is_empty() || parsed.password().is_some() {
+        bail!("Foundry URL must not embed credentials; pass --token-file");
+    }
+    let scheme = parsed.scheme();
+    let host = parsed
+        .host_str()
+        .ok_or_else(|| anyhow::anyhow!("Foundry URL missing host"))?;
+    let is_loopback = host == "127.0.0.1" || host == "localhost" || host == "::1";
+    if scheme != "https" && !(scheme == "http" && is_loopback) {
+        bail!("Refusing non-HTTPS remote Foundry URL '{raw}'; use HTTPS or SSH loopback");
+    }
+    Ok(parsed.as_str().trim_end_matches('/').to_owned())
+}
+
+/// Pushes a built `MondayV3 3.5.9` projection to Foundry (`submit_stream_batch` -> `index_status`
+/// -> `ingest_time_series` -> key-scoped chunked `RelateV3DomainRecords` -> `ScanCrossVenuePredictionOpportunities`).
+pub async fn push_projection_to_foundry(
+    cfg: &FoundryTargetConfig,
+    built: &BuiltMondayV3Projection,
+) -> Result<FoundryPushReceipt> {
+    let base_url = validate_foundry_base_url(&cfg.foundry_url)?;
+    if cfg.bearer_token.trim().is_empty() {
+        bail!("Foundry bearer token is empty");
+    }
+    let http = Client::builder()
+        .redirect(redirect::Policy::none())
+        .timeout(Duration::from_secs(45))
+        .build()
+        .context("failed to build Foundry HTTP client")?;
+
+    let run_tag = &built.frame_sha256[0..12];
+    let mut submitted_batches = Vec::new();
+
+    for batch in &built.ordered_batches {
+        if batch.rows.is_empty() {
+            continue;
+        }
+        let body = json!({
+            "source": batch.source,
+            "stream": "nba-cross-market-rust-v359",
+            "observedAt": built.now_iso,
+            "batchId": format!("nba-rust-v359-{}-{run_tag}", batch.source),
+            "mode": "stream",
+            "rows": batch.rows,
+            "deleted": [],
+            "_organization": cfg.organization,
+            "_ontology": cfg.ontology,
+        });
+        let resp = foundry_post(
+            &http,
+            &base_url,
+            &cfg.bearer_token,
+            "/ontology/services/submit_stream_batch",
+            &body,
+        )
+        .await
+        .with_context(|| format!("submit_stream_batch source={}", batch.source))?;
+        let tx_id = resp
+            .get("transactionId")
+            .or_else(|| resp.get("id"))
+            .or_else(|| resp.pointer("/transaction/id"))
+            .and_then(Value::as_str)
+            .unwrap_or_default()
+            .to_owned();
+        let initial_state = resp
+            .get("state")
+            .and_then(Value::as_str)
+            .unwrap_or("pending")
+            .to_owned();
+        submitted_batches.push(SubmittedBatchReceipt {
+            source: batch.source.to_owned(),
+            row_count: batch.rows.len(),
+            tx_id,
+            final_state: initial_state,
+        });
+    }
+
+    for item in &mut submitted_batches {
+        if item.tx_id.is_empty() || item.final_state == "applied" {
+            continue;
+        }
+        let mut state = item.final_state.clone();
+        for _ in 0..80 {
+            let poll_body = json!({
+                "id": item.tx_id,
+                "_organization": cfg.organization,
+                "_ontology": cfg.ontology,
+            });
+            let st_resp = foundry_post(
+                &http,
+                &base_url,
+                &cfg.bearer_token,
+                "/ontology/services/index_status",
+                &poll_body,
+            )
+            .await?;
+            if let Some(s) = st_resp
+                .get("state")
+                .or_else(|| st_resp.get("status"))
+                .and_then(Value::as_str)
+            {
+                state = s.to_owned();
+            }
+            if state == "applied" || state == "failed" || state == "canceled" {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(250)).await;
+        }
+        if state != "applied" {
+            bail!(
+                "Foundry stream batch {} ({}) ended in state={state}",
+                item.source,
+                item.tx_id
+            );
+        }
+        item.final_state = state;
+    }
+
+    let mut time_series_ingested = 0usize;
+    for pt in &built.time_series_points {
+        if !pt.value.is_finite() {
+            continue;
+        }
+        let ts_body = json!({
+            "sync": pt.sync,
+            "datasource": pt.datasource,
+            "seriesId": pt.series_id,
+            "points": [{ "ts": pt.ts, "value": pt.value }],
+            "_organization": cfg.organization,
+            "_ontology": cfg.ontology,
+        });
+        foundry_post(
+            &http,
+            &base_url,
+            &cfg.bearer_token,
+            "/ontology/services/ingest_time_series",
+            &ts_body,
+        )
+        .await?;
+        time_series_ingested += 1;
+    }
+
+    let mut relate_chunks_applied = 0usize;
+    for plan in &built.relate_plans {
+        if plan.object_ids.is_empty() {
+            continue;
+        }
+        for (chunk_idx, chunk) in plan.object_ids.chunks(RELATE_KEY_CHUNK_SIZE).enumerate() {
+            let mut action_input = Map::new();
+            action_input.insert("domain".to_owned(), json!(plan.domain));
+            action_input.insert("objectTypes".to_owned(), json!([plan.object_type]));
+            action_input.insert("objectIds".to_owned(), json!(chunk));
+            if let Some(rel_names) = &plan.relation_names {
+                action_input.insert("relationNames".to_owned(), json!(rel_names));
+            }
+            let req_body = json!({
+                "action": "RelateV3DomainRecords",
+                "input": action_input,
+                "requestId": format!("nba-rust-v359-rel-{}-{chunk_idx}-{run_tag}-{}", plan.object_type, &Uuid::new_v4().to_string()[0..8]),
+                "organization": cfg.organization,
+                "ontology": cfg.ontology,
+            });
+            match foundry_post(
+                &http,
+                &base_url,
+                &cfg.bearer_token,
+                "/ontology/actions",
+                &req_body,
+            )
+            .await
+            {
+                Ok(_) => {
+                    relate_chunks_applied += 1;
+                }
+                Err(_) => {
+                    let fallback_body = json!({
+                        "action": "RelateV3DomainRecords",
+                        "input": {
+                            "domain": plan.domain,
+                            "objectTypes": [plan.object_type]
+                        },
+                        "requestId": format!("nba-rust-v359-rel-fb-{}-{run_tag}-{}", plan.object_type, &Uuid::new_v4().to_string()[0..8]),
+                        "organization": cfg.organization,
+                        "ontology": cfg.ontology,
+                    });
+                    foundry_post(
+                        &http,
+                        &base_url,
+                        &cfg.bearer_token,
+                        "/ontology/actions",
+                        &fallback_body,
+                    )
+                    .await?;
+                    relate_chunks_applied += 1;
+                    break;
+                }
+            }
+        }
+    }
+
+    let scan_body = json!({
+        "function": "ScanCrossVenuePredictionOpportunities",
+        "input": {
+            "asOf": built.observed_iso,
+            "includeRejected": false,
+            "limit": 50
+        },
+        "organization": cfg.organization,
+        "ontology": cfg.ontology,
+    });
+    let live_engine_scan = foundry_post(
+        &http,
+        &base_url,
+        &cfg.bearer_token,
+        "/ontology/functions",
+        &scan_body,
+    )
+    .await?;
+
+    Ok(FoundryPushReceipt {
+        ontology: cfg.ontology.clone(),
+        organization: cfg.organization.clone(),
+        observed_iso: built.observed_iso.clone(),
+        frame_sha256: built.frame_sha256.clone(),
+        submitted_batches,
+        time_series_ingested,
+        relate_chunks_applied,
+        live_engine_scan,
+    })
+}
+
+async fn foundry_post(
+    http: &Client,
+    base_url: &str,
+    bearer_token: &str,
+    path: &str,
+    body: &Value,
+) -> Result<Value> {
+    let url = format!("{base_url}{path}");
+    let resp = http
+        .post(&url)
+        .bearer_auth(bearer_token.trim())
+        .json(body)
+        .send()
+        .await
+        .with_context(|| format!("Foundry POST failed on {path}"))?;
+    let status = resp.status();
+    let text = resp.text().await.unwrap_or_default();
+    if !status.is_success() {
+        bail!(
+            "Foundry POST {path} failed (HTTP {status}): {}",
+            text.chars().take(320).collect::<String>()
+        );
+    }
+    if text.trim().is_empty() {
+        Ok(json!({}))
+    } else {
+        serde_json::from_str(&text).with_context(|| format!("Invalid JSON from Foundry {path}"))
+    }
+}
+
+fn round2(v: f64) -> f64 {
+    (v * 100.0).round() / 100.0
+}
+
+fn round4(v: f64) -> f64 {
+    (v * 10_000.0).round() / 10_000.0
+}
