@@ -374,9 +374,9 @@ def _calibration_buckets_independent(rows: list[dict[str, Any]]) -> list[dict[st
         return "0.80-1.00"
 
     for r in dedup_rows:
-        p_away = float(r["kalshi_away_mid"])
+        p_away = round(float(r["kalshi_away_mid"]), 6)
         y_away = 1.0 if r["winner_team"] == r["away_team"] else 0.0
-        p_home = 1.0 - p_away
+        p_home = round(1.0 - p_away, 6)
         y_home = 1.0 - y_away
         b_away = _bucket_name(p_away)
         b_home = _bucket_name(p_home)
