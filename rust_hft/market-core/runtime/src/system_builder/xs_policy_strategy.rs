@@ -69,7 +69,7 @@ struct MinuteSample {
     ts_us: Timestamp,
     high: f64,
     low: f64,
-    close: f64,
+    close: Option<f64>,
     bar_turnover_usd: Option<f64>,
     trade_turnover_usd: f64,
 }
@@ -538,14 +538,13 @@ impl SymbolMarketState {
                     last.bar_turnover_usd = Some(btv);
                 }
                 last.trade_turnover_usd += clean_trade_tv;
-                if update_close && ts_us >= last.ts_us {
+                if update_close && (last.close.is_none() || ts_us >= last.ts_us) {
                     last.ts_us = ts_us;
-                    last.close = close_f64;
+                    last.close = Some(close_f64);
                 }
                 return;
             }
             if min_bucket > last.bucket {
-                let fallback_close = if update_close { close_f64 } else { last.close };
                 if self.minute_closes.len() >= MAX_MINUTE_CLOSE_LEN {
                     self.minute_closes.pop_front();
                 }
@@ -554,7 +553,7 @@ impl SymbolMarketState {
                     ts_us,
                     high: hi,
                     low: lo,
-                    close: fallback_close,
+                    close: update_close.then_some(close_f64),
                     bar_turnover_usd: clean_bar_tv,
                     trade_turnover_usd: clean_trade_tv,
                 });
@@ -566,7 +565,7 @@ impl SymbolMarketState {
                 ts_us,
                 high: hi,
                 low: lo,
-                close: close_f64,
+                close: update_close.then_some(close_f64),
                 bar_turnover_usd: clean_bar_tv,
                 trade_turnover_usd: clean_trade_tv,
             });
@@ -584,9 +583,9 @@ impl SymbolMarketState {
                     sample.bar_turnover_usd = Some(btv);
                 }
                 sample.trade_turnover_usd += clean_trade_tv;
-                if update_close && ts_us >= sample.ts_us {
+                if update_close && (sample.close.is_none() || ts_us >= sample.ts_us) {
                     sample.ts_us = ts_us;
-                    sample.close = close_f64;
+                    sample.close = Some(close_f64);
                 }
                 return;
             }
@@ -606,7 +605,7 @@ impl SymbolMarketState {
                 ts_us,
                 high: hi,
                 low: lo,
-                close: close_f64,
+                close: update_close.then_some(close_f64),
                 bar_turnover_usd: clean_bar_tv,
                 trade_turnover_usd: clean_trade_tv,
             },
@@ -717,26 +716,29 @@ impl SymbolMarketState {
     }
 
     fn current_fresh_price(&self, eval_min: Option<u64>) -> Option<(u64, f64)> {
-        let cur = self.minute_closes.back()?;
-        if !cur.close.is_finite() || cur.close <= 0.0 {
-            return None;
-        }
+        let (bucket, px) = self.minute_closes.iter().rev().find_map(|s| {
+            let c = s.close?;
+            (c.is_finite() && c > 0.0).then_some((s.bucket, c))
+        })?;
         if let Some(ev) = eval_min {
-            if ev < cur.bucket || ev.saturating_sub(cur.bucket) > MAX_BUCKET_STALENESS_MINS {
+            if ev < bucket || ev.saturating_sub(bucket) > MAX_BUCKET_STALENESS_MINS {
                 return None;
             }
         }
-        Some((cur.bucket, cur.close))
+        Some((bucket, px))
     }
 
     fn price_at_or_before_minute(&self, target_min: u64) -> Option<(u64, f64)> {
         for sample in self.minute_closes.iter().rev() {
             if sample.bucket <= target_min {
+                let Some(px) = sample.close else {
+                    continue;
+                };
                 if target_min.saturating_sub(sample.bucket) <= MAX_BUCKET_STALENESS_MINS
-                    && sample.close.is_finite()
-                    && sample.close > 0.0
+                    && px.is_finite()
+                    && px > 0.0
                 {
-                    return Some((sample.bucket, sample.close));
+                    return Some((sample.bucket, px));
                 }
                 return None;
             }
@@ -1088,16 +1090,28 @@ impl SymbolMarketState {
         fresh_now && has_past
     }
 
-    fn has_fresh_funding(&self, cur_hour: u64) -> bool {
-        self.hourly_funding
+    fn has_fresh_funding_lookback(&self, cur_hour: u64, hours_back: u64) -> bool {
+        let fresh_now = self
+            .hourly_funding
             .back()
-            .is_some_and(|&(h, _, _)| cur_hour >= h && cur_hour.saturating_sub(h) <= 12)
+            .is_some_and(|&(h, _, _)| cur_hour >= h && cur_hour.saturating_sub(h) <= 12);
+        let has_window = hours_back == 0
+            || cur_hour
+                .checked_sub(hours_back)
+                .is_some_and(|th| self.hourly_funding.front().is_some_and(|&(h0, _, _)| h0 <= th));
+        fresh_now && has_window
     }
 
-    fn has_fresh_premium(&self, cur_hour: u64) -> bool {
-        self.hourly_prem_bps
+    fn has_fresh_premium_lookback(&self, cur_hour: u64, hours_back: u64) -> bool {
+        let fresh_now = self
+            .hourly_prem_bps
             .back()
-            .is_some_and(|&(h, _)| cur_hour >= h && cur_hour.saturating_sub(h) <= 12)
+            .is_some_and(|&(h, _)| cur_hour >= h && cur_hour.saturating_sub(h) <= 12);
+        let has_window = hours_back == 0
+            || cur_hour
+                .checked_sub(hours_back)
+                .is_some_and(|th| self.hourly_prem_bps.front().is_some_and(|&(h0, _)| h0 <= th));
+        fresh_now && has_window
     }
 }
 
@@ -1105,8 +1119,8 @@ impl SymbolMarketState {
 struct XsFeatureStreamRequirements {
     ret_168h: bool,
     oi_max_lookback_hours: Option<u64>,
-    funding: bool,
-    premium: bool,
+    funding_max_lookback_hours: Option<u64>,
+    premium_max_lookback_hours: Option<u64>,
     peer_price: bool,
     peer_spot: bool,
     peer_funding: bool,
@@ -1134,14 +1148,29 @@ impl XsFeatureStreamRequirements {
                         reqs.oi_max_lookback_hours =
                             Some(reqs.oi_max_lookback_hours.unwrap_or(0).max(72));
                     }
-                    XsFactorSignal::FundLastBps
-                    | XsFactorSignal::FundCum24h
-                    | XsFactorSignal::FundCum72h => reqs.funding = true,
-                    XsFactorSignal::PremBps
-                    | XsFactorSignal::PremMa24h
-                    | XsFactorSignal::PremDiff24h => reqs.premium = true,
+                    XsFactorSignal::FundLastBps => {
+                        reqs.funding_max_lookback_hours =
+                            Some(reqs.funding_max_lookback_hours.unwrap_or(0));
+                    }
+                    XsFactorSignal::FundCum24h => {
+                        reqs.funding_max_lookback_hours =
+                            Some(reqs.funding_max_lookback_hours.unwrap_or(0).max(24));
+                    }
+                    XsFactorSignal::FundCum72h => {
+                        reqs.funding_max_lookback_hours =
+                            Some(reqs.funding_max_lookback_hours.unwrap_or(0).max(72));
+                    }
+                    XsFactorSignal::PremBps => {
+                        reqs.premium_max_lookback_hours =
+                            Some(reqs.premium_max_lookback_hours.unwrap_or(0));
+                    }
+                    XsFactorSignal::PremMa24h | XsFactorSignal::PremDiff24h => {
+                        reqs.premium_max_lookback_hours =
+                            Some(reqs.premium_max_lookback_hours.unwrap_or(0).max(24));
+                    }
                     XsFactorSignal::XVenueFundingSpreadBps => {
-                        reqs.funding = true;
+                        reqs.funding_max_lookback_hours =
+                            Some(reqs.funding_max_lookback_hours.unwrap_or(0));
                         reqs.peer_funding = true;
                     }
                     XsFactorSignal::XVenuePriceDevBps => reqs.peer_price = true,
@@ -1301,10 +1330,16 @@ impl XsPolicyShadowStrategy {
             {
                 return false;
             }
-            if reqs.funding && !st.has_fresh_funding(cur_hour) {
+            if reqs
+                .funding_max_lookback_hours
+                .is_some_and(|fund_hrs| !st.has_fresh_funding_lookback(cur_hour, fund_hrs))
+            {
                 return false;
             }
-            if reqs.premium && !st.has_fresh_premium(cur_hour) {
+            if reqs
+                .premium_max_lookback_hours
+                .is_some_and(|prem_hrs| !st.has_fresh_premium_lookback(cur_hour, prem_hrs))
+            {
                 return false;
             }
             if reqs.peer_price && st.peer_venue.fresh_mid(cur_min).is_none() {
@@ -1607,8 +1642,13 @@ impl XsPolicyShadowStrategy {
             if let Some(ts) = st.last_mid_ts_us {
                 latest = Some(latest.map_or(ts, |cur| cur.max(ts)));
             }
-            if let Some(sample) = st.minute_closes.back() {
-                latest = Some(latest.map_or(sample.ts_us, |cur| cur.max(sample.ts_us)));
+            if let Some(ts) = st
+                .minute_closes
+                .iter()
+                .rev()
+                .find_map(|s| s.close.map(|_| s.ts_us))
+            {
+                latest = Some(latest.map_or(ts, |cur| cur.max(ts)));
             }
         }
         latest
@@ -3834,5 +3874,80 @@ mod tests {
         // Inferred 4h target vs 8h peer -> mismatch == 4.0h, hourly funding spread == 0.50 - 0.20 == 0.30 bps/h
         assert!((f_both[0][2] - 4.0).abs() < 1e-6, "expected 4.0h mismatch, got {}", f_both[0][2]);
         assert!((f_both[0][3] - 0.30).abs() < 1e-6, "expected 0.30 bps/h spread, got {}", f_both[0][3]);
+
+        // Trade-only volume updates after Quotes/Bars freeze (> 15m) MUST NOT extend stale close freshness!
+        let stale_ts = base_ts + (72 * 60 + 20) * MINUTE_US;
+        for (sym, px) in [("BTCUSDT", 50_000.0), ("ETHUSDT", 2_500.0)] {
+            let p = Price(Decimal::from_f64(px).unwrap());
+            strat_bars_and_trades.on_market_event(
+                &MarketEvent::Trade(ports::Trade {
+                    symbol: Symbol::new(sym),
+                    timestamp: stale_ts,
+                    price: p,
+                    quantity: Quantity(Decimal::ONE),
+                    side: Side::Buy,
+                    trade_id: format!("stale-tr-{sym}"),
+                    source_venue: Some(VenueId::BYBIT_LINEAR),
+                    timestamps: MarketDataTimestamps::default(),
+                    aggregate: None,
+                }),
+                &acct,
+            );
+        }
+        assert!(
+            strat_bars_and_trades
+                .build_cross_sectional_features(Some(stale_ts / MINUTE_US), &rv)
+                .is_none(),
+            "volume-only Trade events must not refresh stale close prices when Quote/Bar stops"
+        );
+
+        // Cold-start partial funding history (< 24h) MUST fail closed for `r28_fund_cum_24h`!
+        let mut pol_cum24 = test_policy();
+        pol_cum24.feature_names = vec!["raw_r28_fund_cum_24h".to_string()];
+        pol_cum24.linear_weights = vec![vec![1.0, 1.0]];
+        let mut strat_cum24 = XsPolicyShadowStrategy::new(XsPolicyStrategyInit {
+            name: "xs_cum24_coldstart".to_string(),
+            policy: pol_cum24,
+            precisions: test_precisions(),
+            initial_equity_usd: 1_000.0,
+            target_venue: VenueId::BYBIT_LINEAR,
+            cross_spread: false,
+            max_symbol_exposure: Decimal::from(300),
+            max_order_notional: Decimal::from(300),
+            max_portfolio_notional: Some(Decimal::from(1_000)),
+            max_order_quantity: None,
+            max_position_quantity: None,
+        })
+        .unwrap();
+        for m in 0..=(72 * 60_u64) {
+            let ts = base_ts + m * MINUTE_US;
+            feed_minute_bar(&mut strat_cum24, &acct, ts, 50_000.0, 2_500.0);
+        }
+        // Only 1 hour of funding arrives after 72h kline warmup -> insufficient for 24h cumulative funding!
+        let end_72_ts = base_ts + 72 * 60 * MINUTE_US;
+        for (sym, px) in [("BTCUSDT", 50_000.0), ("ETHUSDT", 2_500.0)] {
+            strat_cum24.on_market_event(
+                &MarketEvent::TickerMeta(ports::TickerMetaEvent {
+                    symbol: Symbol::new(sym),
+                    timestamp: end_72_ts,
+                    open_interest_usd: Some(1.0e8),
+                    mark_price: Some(Price(Decimal::from_f64(px).unwrap())),
+                    index_price: Some(Price(Decimal::from_f64(px).unwrap())),
+                    funding_rate: Some(1.0e-4),
+                    next_funding_time_ms: Some(1_780_028_800_000),
+                    funding_interval_hours: Some(8.0),
+                    turnover_24h_usd: Some(1.0e8),
+                    source_venue: Some(VenueId::BYBIT_LINEAR),
+                    timestamps: MarketDataTimestamps::default(),
+                }),
+                &acct,
+            );
+        }
+        assert!(
+            strat_cum24
+                .build_cross_sectional_features(Some(end_72_ts / MINUTE_US), &rv)
+                .is_none(),
+            "single post-warmup funding tick must fail closed when policy requires 24h cumulative funding"
+        );
     }
 }

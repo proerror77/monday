@@ -1210,4 +1210,38 @@ fn xs_policy_bundle_sign_cli_roundtrip_and_fail_closed_envelope_binding() {
         "envelope max_symbol_exposure must enforce mandate max_order_notional=10.0, got {}",
         small_ord_env.envelope.max_symbol_exposure
     );
+
+    // Fail-closed: mandate `allowed_intent_types` omitting required `StartShadow` / `LoadAllocatorPolicy` MUST reject!
+    let unauth_intent_path = root.join("v3-unauth-intent-mandate.json");
+    let mut unauth_intent_mandate = v3_mandate_json.clone();
+    unauth_intent_mandate["xsPolicyAllocatorSpec"]["allowed_intent_types"] =
+        serde_json::json!(["LoadAllocatorPolicy"]);
+    fs::write(
+        &unauth_intent_path,
+        serde_json::to_vec_pretty(&unauth_intent_mandate).unwrap(),
+    )
+    .unwrap();
+    let unauth_intent_cli = std::process::Command::new(env!("CARGO_BIN_EXE_monday-bundle-sign"))
+        .args([
+            "compile-v3-xs-policy-bundle",
+            "--mandate-bundle",
+            unauth_intent_path.to_str().unwrap(),
+            "--policy-bundle",
+            pb_path.to_str().unwrap(),
+            "--allocator-policy",
+            alloc_pol_path.to_str().unwrap(),
+            "--signing-key",
+            priv_key_path.to_str().unwrap(),
+            "--key-id",
+            "xs-key-1",
+            "--bundle-out",
+            root.join("fail-intent-bundle.json").to_str().unwrap(),
+            "--envelope-out",
+            root.join("fail-intent-env.json").to_str().unwrap(),
+            "--now",
+            "2026-12-23T06:00:00Z",
+        ])
+        .output()
+        .expect("run unauthorized allowed_intent_types cli");
+    assert!(!unauth_intent_cli.status.success());
 }

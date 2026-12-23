@@ -41,6 +41,8 @@ pub struct CompiledRuntimeContractView {
     pub allow_live_execution: bool,
     #[serde(default)]
     pub artifact_kind: String,
+    #[serde(default)]
+    pub allowed_intent_types: Vec<String>,
 }
 
 #[derive(Debug, Clone, Deserialize)]
@@ -229,25 +231,57 @@ pub fn compile_v3_xs_policy_bundle(
             mandate.mandate_id, mandate.compatibility_issues
         )));
     }
+    if mandate.mandate_id.trim().is_empty() || mandate.program_id.trim().is_empty() {
+        return Err(SeamError::Validation(
+            "mandate mandateId and programId must be non-empty".to_string(),
+        ));
+    }
     if mandate.rust_execution_archetype != "TargetExposure" {
         return Err(SeamError::Validation(format!(
             "expected TargetExposure archetype for XsPolicy, got '{}'",
             mandate.rust_execution_archetype
         )));
     }
-    let (approval_class, start_intent) = match mandate.environment.as_str() {
-        "shadow" => (ApprovalClass::Shadow, AllowedIntentType::StartShadow),
-        "paper" => (ApprovalClass::Paper, AllowedIntentType::StartPaper),
+    let (approval_class, start_intent, start_intent_str) = match mandate.environment.as_str() {
+        "shadow" => (ApprovalClass::Shadow, AllowedIntentType::StartShadow, "StartShadow"),
+        "paper" => (ApprovalClass::Paper, AllowedIntentType::StartPaper, "StartPaper"),
         other => {
             return Err(SeamError::Validation(format!(
                 "XsPolicy materializer only allows shadow or paper mandates; rejected environment '{other}'"
             )))
         }
     };
-    if mandate.runtime_contract.allow_live_execution {
+    if mandate.runtime_contract.schema_version != "monday.runtime_bundle.v1"
+        || mandate.runtime_contract.environment != mandate.environment
+        || mandate.runtime_contract.artifact_kind != "XsPolicy"
+        || mandate.runtime_contract.allow_live_execution
+    {
         return Err(SeamError::Validation(
-            "XsPolicy mandate cannot set runtimeContract.allowLiveExecution=true".to_string(),
+            "XsPolicy mandate runtimeContract must match monday.runtime_bundle.v1, mandate environment, artifactKind=XsPolicy, and allowLiveExecution=false"
+                .to_string(),
         ));
+    }
+    if !mandate.runtime_contract.allowed_intent_types.is_empty()
+        && (!mandate
+            .runtime_contract
+            .allowed_intent_types
+            .iter()
+            .any(|s| s == "LoadAllocatorPolicy")
+            || !mandate
+                .runtime_contract
+                .allowed_intent_types
+                .iter()
+                .any(|s| s == start_intent_str)
+            || mandate
+                .runtime_contract
+                .allowed_intent_types
+                .iter()
+                .any(|s| s == "StartLiveSmall" || s == "StartLive"))
+    {
+        return Err(SeamError::Validation(format!(
+            "runtimeContract.allowedIntentTypes {:?} does not authorize ['LoadAllocatorPolicy', '{start_intent_str}']",
+            mandate.runtime_contract.allowed_intent_types
+        )));
     }
     if !valid_sha256(&mandate.config_digest) {
         return Err(SeamError::Validation(
@@ -275,6 +309,24 @@ pub fn compile_v3_xs_policy_bundle(
                 .to_string(),
         ));
     }
+    if !xs_spec
+        .allowed_intent_types
+        .iter()
+        .any(|s| s == "LoadAllocatorPolicy")
+        || !xs_spec
+            .allowed_intent_types
+            .iter()
+            .any(|s| s == start_intent_str)
+        || xs_spec
+            .allowed_intent_types
+            .iter()
+            .any(|s| s == "StartLiveSmall" || s == "StartLive")
+    {
+        return Err(SeamError::Validation(format!(
+            "xsPolicyAllocatorSpec.allowed_intent_types {:?} does not authorize ['LoadAllocatorPolicy', '{start_intent_str}']",
+            xs_spec.allowed_intent_types
+        )));
+    }
     let venue = xs_spec
         .venue
         .as_deref()
@@ -285,6 +337,18 @@ pub fn compile_v3_xs_policy_bundle(
         .as_deref()
         .ok_or_else(|| SeamError::Validation("xsPolicyAllocatorSpec missing market".to_string()))?
         .to_string();
+    if !xs_spec.risk.max_portfolio_notional.is_finite()
+        || xs_spec.risk.max_portfolio_notional <= 0.0
+        || !xs_spec.risk.max_symbol_exposure_usd.is_finite()
+        || xs_spec.risk.max_symbol_exposure_usd <= 0.0
+        || !xs_spec.risk.max_slippage_bps.is_finite()
+        || xs_spec.risk.max_slippage_bps < 0.0
+    {
+        return Err(SeamError::Validation(
+            "mandate risk max_portfolio_notional, max_symbol_exposure_usd, and max_slippage_bps must be finite and valid"
+                .to_string(),
+        ));
+    }
     let starting_balance_usd = xs_spec
         .starting_balance_usd
         .unwrap_or(xs_spec.risk.max_portfolio_notional);
