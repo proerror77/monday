@@ -9,11 +9,13 @@ from pathlib import Path
 
 from python.nba_backtest.historical import (
     TRADE_ONLY_FIDELITY,
+    _extract_poly_moneyline_market,
     run_historical_trade_only_backtest,
 )
 from python.nba_backtest.settlement import (
     GameOutcome,
     compute_forecast_metrics,
+    parse_polymarket_gamma_resolution,
     resolve_live_outcomes_for_games,
     settle_shadow_state_dir,
     settle_single_position,
@@ -357,6 +359,39 @@ class TestShadowSettlement(unittest.TestCase):
         # Only g1 is paired: poly Brier=(0.8-1)^2=0.04, l2 Brier=(0.6-1)^2=0.16 -> skill=-3.0
         self.assertAlmostEqual(metrics["brier_skill_vs_poly"], -3.0, places=6)
 
+    def test_gamma_moneyline_filter_and_closed_time_never_fallback_to_end_date(self) -> None:
+        ev = {
+            "markets": [
+                {
+                    "closed": True,
+                    "sportsMarketType": "spreads",
+                    "question": "Spread: Lakers (-4.5)",
+                    "outcomes": ["Lakers", "Celtics"],
+                    "outcomePrices": ["0", "1"],
+                    "clobTokenIds": '["tok-spread-lal", "tok-spread-bos"]',
+                    "conditionId": "0xspread",
+                    "closedTime": "2026-12-21T03:00:00Z",
+                },
+                {
+                    "closed": True,
+                    "sportsMarketType": "moneyline",
+                    "question": "Lakers vs. Celtics",
+                    "outcomes": ["Lakers", "Celtics"],
+                    "outcomePrices": ["1", "0"],
+                    "clobTokenIds": '["tok-ml-lal", "tok-ml-bos"]',
+                    "conditionId": "0xml",
+                    "endDate": "2026-12-21T05:00:00Z",
+                },
+            ]
+        }
+        mkt = _extract_poly_moneyline_market(ev, "LAL", "BOS")
+        assert mkt is not None
+        self.assertEqual(mkt["away_token_id"], "tok-ml-lal")
+        winner, closed_ms = parse_polymarket_gamma_resolution(ev)
+        self.assertEqual(winner, "LAL")
+        # Must NOT fall back to `endDate` when `closedTime` is absent!
+        self.assertIsNone(closed_ms)
+
     def test_unclosed_polymarket_stays_unsettled_even_when_espn_is_final(self) -> None:
         def fake_fetch(url: str) -> object:
             if "espn.com" in url:
@@ -404,6 +439,7 @@ class TestHistoricalTradeOnlyBacktest(unittest.TestCase):
                     "away_team": "LAL",
                     "home_team": "BOS",
                     "tipoff_utc_s": 1_797_640_000,
+                    "settled_utc_ms": 1_797_650_000_000,
                     "poly_trade_ts": 1_797_639_700,
                     "kalshi_candle_end_ts": 1_797_639_600,
                     "winner_team": "LAL",
@@ -444,6 +480,26 @@ class TestHistoricalTradeOnlyBacktest(unittest.TestCase):
             self.assertEqual(l2_50["arm"], "l2_shrinkage_taker")
             self.assertEqual(l2_50["trades"], 1)
             self.assertGreater(l2_50["total_pnl_usd"], 0.0)
+            self.assertEqual(l2_50["max_drawdown_pct"], 0.0)
+            self.assertEqual(l2_50["drawdown_basis"], "settled_utc_ms")
+
+            # Missing settled_utc_ms on traded game must fail closed -> max_drawdown_pct=None
+            records_no_settle = [dict(r) for r in records]
+            records_no_settle[0].pop("settled_utc_ms", None)
+            ds_path.write_text(
+                "\n".join(json.dumps(r) for r in records_no_settle) + "\n",
+                encoding="utf-8",
+            )
+            report_no_settle = run_historical_trade_only_backtest(
+                ds_path, slippage_bps_list=(50,)
+            )
+            self.assertIsNone(
+                report_no_settle["taker_stress_pit_kalshi_only"][0]["max_drawdown_pct"]
+            )
+            self.assertEqual(
+                report_no_settle["taker_stress_pit_kalshi_only"][0]["drawdown_basis"],
+                "unavailable_missing_settled_utc_ms",
+            )
 
             # Missing kalshi_candle_end_ts with a valid kalshi_away_mid must fail closed!
             records_missing_kts = [dict(r) for r in records]

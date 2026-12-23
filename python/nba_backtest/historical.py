@@ -22,8 +22,9 @@ from typing import Any
 
 from .settlement import (
     fetch_json_https,
+    is_full_game_moneyline_market,
     nba_team_code_from_label,
-    parse_polymarket_gamma_winner,
+    parse_polymarket_gamma_resolution,
 )
 from .spec import (
     NbaBacktestSpec,
@@ -72,6 +73,8 @@ def _extract_poly_moneyline_market(
     event_payload: dict[str, Any], away_team: str, home_team: str
 ) -> dict[str, Any] | None:
     for mkt in event_payload.get("markets") or []:
+        if not is_full_game_moneyline_market(mkt):
+            continue
         raw_outcomes = mkt.get("outcomes")
         raw_tokens = mkt.get("clobTokenIds")
         if isinstance(raw_outcomes, str):
@@ -264,7 +267,7 @@ def _process_single_historical_game(
         return None, {"poly_slug": poly_slug, "reason": f"gamma_error:{exc}"}
     if not isinstance(gamma, list) or not gamma:
         return None, {"poly_slug": poly_slug, "reason": "missing_polymarket_event"}
-    poly_winner = parse_polymarket_gamma_winner(gamma[0])
+    poly_winner, poly_closed_ms = parse_polymarket_gamma_resolution(gamma[0])
     if poly_winner is None:
         return None, {"poly_slug": poly_slug, "reason": "polymarket_not_resolved"}
     if poly_winner != espn_winner:
@@ -325,6 +328,7 @@ def _process_single_historical_game(
         "home_team": home_team,
         "tipoff_utc_s": tipoff_ts,
         "pit_cutoff_utc_s": cutoff_ts,
+        "settled_utc_ms": poly_closed_ms,
         "away_score": away_score,
         "home_score": home_score,
         "winner_team": espn_winner,
@@ -562,9 +566,6 @@ def _simulate_taker_arm(
 ) -> dict[str, Any]:
     """Conservative taker-only trade-price diagnostic using strict PIT Kalshi anchor."""
     slip_prob = slippage_bps / 10_000.0
-    nav = spec.reference_capital_usd
-    peak_nav = nav
-    max_dd_pct = 0.0
     trades: list[dict[str, Any]] = []
 
     for r in rows:
@@ -606,6 +607,7 @@ def _simulate_taker_arm(
                             {
                                 "poly_slug": r["poly_slug"],
                                 "date_iso": r["date_iso"],
+                                "settled_utc_ms": r.get("settled_utc_ms"),
                                 "team": team,
                                 "won": (team == r["winner_team"]),
                                 "entry_ask": round(entry_ask, 6),
@@ -630,12 +632,28 @@ def _simulate_taker_arm(
         chosen["fee_usd"] = round(fee_usd, 4)
         trades.append(chosen)
 
-        nav += pnl
-        if nav > peak_nav:
-            peak_nav = nav
-        dd = ((peak_nav - nav) / peak_nav) * 100.0 if peak_nav > 0 else 0.0
-        if dd > max_dd_pct:
-            max_dd_pct = dd
+    # Compute realized max drawdown strictly by verified settlement order (`settled_utc_ms`).
+    # Refuse to fabricate drawdown from tipoff order when any traded game lacks `settled_utc_ms`.
+    if not trades:
+        max_dd_pct: float | None = 0.0
+        drawdown_basis = "settled_utc_ms"
+    elif all(t.get("settled_utc_ms") is not None for t in trades):
+        ordered = sorted(trades, key=lambda t: (int(t["settled_utc_ms"]), str(t["poly_slug"])))
+        nav = spec.reference_capital_usd
+        peak_nav = nav
+        max_dd = 0.0
+        for t in ordered:
+            nav += float(t["pnl_usd"])
+            if nav > peak_nav:
+                peak_nav = nav
+            dd = ((peak_nav - nav) / peak_nav) * 100.0 if peak_nav > 0 else 0.0
+            if dd > max_dd:
+                max_dd = dd
+        max_dd_pct = round(max_dd, 4)
+        drawdown_basis = "settled_utc_ms"
+    else:
+        max_dd_pct = None
+        drawdown_basis = "unavailable_missing_settled_utc_ms"
 
     total_notional = round(sum(t["notional_usd"] for t in trades), 4)
     total_pnl = round(sum(t["pnl_usd"] for t in trades), 4)
@@ -654,7 +672,8 @@ def _simulate_taker_arm(
             round((total_pnl / total_notional) * 100.0, 4) if total_notional > 0 else None
         ),
         "return_on_capital_pct": round((total_pnl / spec.reference_capital_usd) * 100.0, 4),
-        "max_drawdown_pct": round(max_dd_pct, 4),
+        "max_drawdown_pct": max_dd_pct,
+        "drawdown_basis": drawdown_basis,
     }
 
 

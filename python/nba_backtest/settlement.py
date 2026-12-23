@@ -225,13 +225,52 @@ def load_outcomes_json(outcomes_path: Path) -> dict[str, GameOutcome]:
     return out
 
 
+def is_full_game_moneyline_market(mkt: dict[str, Any]) -> bool:
+    """Return True only for a full-game NBA Moneyline market (never spreads, totals, or halves)."""
+    smt = mkt.get("sportsMarketType")
+    if smt is not None and str(smt).strip():
+        return str(smt).strip().lower() == "moneyline"
+    question = str(mkt.get("question") or "").lower()
+    slug = str(mkt.get("slug") or "").lower()
+    group_title = str(mkt.get("groupItemTitle") or "").lower()
+    combined = f"{question} {slug} {group_title}"
+    disallowed = (
+        "spread",
+        "handicap",
+        "o/u",
+        "over/under",
+        "total",
+        "1h",
+        "2h",
+        "first half",
+        "second half",
+        "1st half",
+        "2nd half",
+        "quarter",
+        "1q",
+        "2q",
+        "3q",
+        "4q",
+        "points",
+        "rebounds",
+        "assists",
+    )
+    return not any(tok in combined for tok in disallowed)
+
+
 def parse_polymarket_gamma_resolution(
     event_payload: dict[str, Any],
 ) -> tuple[str | None, int | None]:
-    """Extract (winner_team, closed_utc_ms) from a closed Polymarket Gamma NBA event."""
+    """Extract (winner_team, closed_utc_ms) from a closed full-game Moneyline Polymarket Gamma NBA event.
+
+    Uses only actual `closedTime` (never substituting `endDate`), returning `None` for
+    `closed_utc_ms` when actual settlement time is unavailable.
+    """
     markets = event_payload.get("markets") or []
     for mkt in markets:
         if not mkt.get("closed"):
+            continue
+        if not is_full_game_moneyline_market(mkt):
             continue
         raw_outcomes = mkt.get("outcomes")
         raw_prices = mkt.get("outcomePrices")
@@ -256,7 +295,7 @@ def parse_polymarket_gamma_resolution(
         except (TypeError, ValueError):
             continue
         closed_ms = _parse_iso_to_utc_ms(
-            mkt.get("closedTime") or mkt.get("endDate") or event_payload.get("closedTime")
+            mkt.get("closedTime") or event_payload.get("closedTime")
         )
         if p0 >= 0.99 and p1 <= 0.01:
             return team0, closed_ms
