@@ -11,7 +11,9 @@ use reqwest::{redirect, Client, Url};
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 
-use super::spec::{build_kalshi_nba_event_ticker, normalize_espn_team_abbr};
+use super::spec::{
+    build_kalshi_nba_event_ticker, normalize_espn_team_abbr, polymarket_v2_taker_fee_per_share,
+};
 
 const ALLOWED_PUBLIC_HOSTS: &[&str] = &[
     "gamma-api.polymarket.com",
@@ -25,6 +27,14 @@ const ALLOWED_PUBLIC_HOSTS: &[&str] = &[
 pub struct BookLevel {
     pub price: f64,
     pub size_shares: f64,
+}
+
+/// Share-weighted VWAP and Polymarket V2 fee across an executable ask-depth slice.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct AskSliceExecution {
+    pub total_shares: f64,
+    pub vwap_ask: f64,
+    pub fee_per_share: f64,
 }
 
 /// Normalized binary outcome CLOB order book with bids sorted descending and asks ascending.
@@ -129,23 +139,40 @@ impl OutcomeOrderBook {
             .sum()
     }
 
-    /// Computes executable ask VWAP (`USD / share`) required to buy `target_usd` notional.
+    /// Computes executable ask VWAP (`USD / share`) and exact share-weighted Polymarket V2
+    /// taker fee (`USD / share`) across each consumed ask level for `target_usd` notional.
     /// Returns `None` when cumulative visible ask depth cannot cover `target_usd`.
-    pub fn ask_vwap_for_usd(&self, target_usd: f64) -> Option<f64> {
+    pub fn ask_execution_for_usd(
+        &self,
+        target_usd: f64,
+        fee_rate: f64,
+        fee_exponent: f64,
+    ) -> Option<AskSliceExecution> {
         if !target_usd.is_finite() || target_usd <= 0.0 {
-            return self.best_ask();
+            let ask = self.best_ask()?;
+            let fee = polymarket_v2_taker_fee_per_share(ask, fee_rate, fee_exponent);
+            return Some(AskSliceExecution {
+                total_shares: 0.0,
+                vwap_ask: ask,
+                fee_per_share: fee,
+            });
         }
         let mut remaining_usd = target_usd;
         let mut total_shares = 0.0;
         let mut spent_usd = 0.0;
+        let mut total_fee_usd = 0.0;
         for lvl in &self.asks {
             let rung_usd = lvl.price * lvl.size_shares;
             if rung_usd <= 0.0 {
                 continue;
             }
             let take_usd = remaining_usd.min(rung_usd);
-            total_shares += take_usd / lvl.price;
+            let rung_shares = take_usd / lvl.price;
+            let rung_fee_per_share =
+                polymarket_v2_taker_fee_per_share(lvl.price, fee_rate, fee_exponent);
+            total_shares += rung_shares;
             spent_usd += take_usd;
+            total_fee_usd += rung_shares * rung_fee_per_share;
             remaining_usd -= take_usd;
             if remaining_usd <= 1e-6 {
                 break;
@@ -154,8 +181,19 @@ impl OutcomeOrderBook {
         if remaining_usd > 1e-4 || total_shares <= 0.0 {
             None
         } else {
-            Some(spent_usd / total_shares)
+            Some(AskSliceExecution {
+                total_shares,
+                vwap_ask: spent_usd / total_shares,
+                fee_per_share: total_fee_usd / total_shares,
+            })
         }
+    }
+
+    /// Computes executable ask VWAP (`USD / share`) required to buy `target_usd` notional.
+    /// Returns `None` when cumulative visible ask depth cannot cover `target_usd`.
+    pub fn ask_vwap_for_usd(&self, target_usd: f64) -> Option<f64> {
+        self.ask_execution_for_usd(target_usd, 0.0, 1.0)
+            .map(|exec| exec.vwap_ask)
     }
 }
 
@@ -217,12 +255,14 @@ pub struct EspnNbaContext {
 }
 
 impl EspnNbaContext {
-    /// Returns verified Out count for `team` only when the league-wide ESPN injury feed parsed cleanly.
+    /// Returns verified Out count for `team` only when the league-wide ESPN injury feed parsed
+    /// cleanly AND `team` has an explicit verified injury array entry (never fabricating `0` for
+    /// missing teams).
     pub fn verified_out_count(&self, team: &str) -> Option<u32> {
         if !self.injuries_feed_healthy {
             return None;
         }
-        Some(self.out_counts_by_team.get(team).copied().unwrap_or(0))
+        self.out_counts_by_team.get(team).copied()
     }
 }
 
@@ -782,37 +822,44 @@ impl NbaMarketDataClient {
             }
         }
 
-        let enriched: Vec<EspnGameAnchor> = stream::iter(raw_events)
-            .map(|(ev_id_opt, mut anchor)| async move {
-                if (anchor.away_sportsbook_prob.is_none() || anchor.away_bpi_prob.is_none())
-                    && ev_id_opt.as_deref().is_some_and(|id| !id.is_empty())
-                {
-                    let ev_id = ev_id_opt.expect("checked non-empty event id");
-                    let sum_url = format!(
-                        "https://site.api.espn.com/apis/site/v2/sports/basketball/nba/summary?event={ev_id}"
-                    );
-                    if let Ok(sum_val) = self.get_json(&sum_url).await {
-                        enrich_espn_anchor_from_summary(&mut anchor, &sum_val);
+        let enriched: Vec<(EspnGameAnchor, Option<HashMap<String, u32>>)> =
+            stream::iter(raw_events)
+                .map(|(ev_id_opt, mut anchor)| async move {
+                    let mut summary_injuries = None;
+                    if let Some(ev_id) = ev_id_opt.as_deref().filter(|id| !id.is_empty()) {
+                        let sum_url = format!(
+                            "https://site.api.espn.com/apis/site/v2/sports/basketball/nba/summary?event={ev_id}"
+                        );
+                        if let Ok(sum_val) = self.get_json(&sum_url).await {
+                            enrich_espn_anchor_from_summary(&mut anchor, &sum_val);
+                            summary_injuries = parse_espn_injuries_payload(&sum_val);
+                        }
                     }
-                }
-                anchor
-            })
-            .buffer_unordered(8)
-            .collect()
-            .await;
+                    (anchor, summary_injuries)
+                })
+                .buffer_unordered(8)
+                .collect()
+                .await;
 
-        let mut games_by_pair = HashMap::with_capacity(enriched.len());
-        for anchor in enriched {
-            games_by_pair.insert((anchor.away_team.clone(), anchor.home_team.clone()), anchor);
-        }
-
-        let (out_counts_by_team, injuries_feed_healthy) = match inj_res {
+        let (mut out_counts_by_team, injuries_feed_healthy) = match inj_res {
             Ok(ref inj_val) => match parse_espn_injuries_payload(inj_val) {
                 Some(counts) => (counts, true),
                 None => (HashMap::new(), false),
             },
             Err(_) => (HashMap::new(), false),
         };
+
+        let mut games_by_pair = HashMap::with_capacity(enriched.len());
+        for (anchor, summary_injuries) in enriched {
+            if injuries_feed_healthy {
+                if let Some(per_game_counts) = summary_injuries {
+                    for (team_code, out_cnt) in per_game_counts {
+                        out_counts_by_team.entry(team_code).or_insert(out_cnt);
+                    }
+                }
+            }
+            games_by_pair.insert((anchor.away_team.clone(), anchor.home_team.clone()), anchor);
+        }
 
         Ok(EspnNbaContext {
             games_by_pair,
@@ -822,16 +869,18 @@ impl NbaMarketDataClient {
     }
 }
 
-/// Parses ESPN's league-wide NBA `/injuries` payload. Returns `None` when the top-level
-/// `"injuries"` array is missing, empty, or yields zero recognizable NBA team entries.
+/// Parses an ESPN NBA `/injuries` or `summary` payload fail-closed.
+/// Returns `None` when the top-level `"injuries"` array is missing or empty, or when any
+/// team block lacks a recognizable NBA team identity, lacks an explicit `"injuries"` array,
+/// duplicates a team, or contains an injury entry without an explicit string `"status"`.
 pub fn parse_espn_injuries_payload(inj_val: &Value) -> Option<HashMap<String, u32>> {
     let teams = inj_val.get("injuries")?.as_array()?;
     if teams.is_empty() {
         return None;
     }
-    let mut out_counts_by_team = HashMap::new();
+    let mut out_counts_by_team = HashMap::with_capacity(teams.len());
     for t in teams {
-        let team_code = t
+        let code = t
             .pointer("/team/abbreviation")
             .and_then(Value::as_str)
             .map(normalize_espn_team_abbr)
@@ -840,30 +889,23 @@ pub fn parse_espn_injuries_payload(inj_val: &Value) -> Option<HashMap<String, u3
                     .and_then(Value::as_str)
                     .and_then(nba_team_code_from_label)
                     .map(str::to_owned)
-            });
-        let Some(code) = team_code else {
-            continue;
-        };
-        let out_cnt = t
-            .get("injuries")
-            .and_then(Value::as_array)
-            .map(|list| {
-                list.iter()
-                    .filter(|row| {
-                        row.get("status")
-                            .and_then(Value::as_str)
-                            .is_some_and(|st| st.eq_ignore_ascii_case("out"))
-                    })
-                    .count() as u32
-            })
-            .unwrap_or(0);
-        out_counts_by_team.insert(code, out_cnt);
+            })?;
+        let list = t.get("injuries")?.as_array()?;
+        let mut out_cnt = 0u32;
+        for row in list {
+            let status = row.get("status")?.as_str()?.trim();
+            if status.is_empty() {
+                return None;
+            }
+            if status.eq_ignore_ascii_case("out") {
+                out_cnt += 1;
+            }
+        }
+        if out_counts_by_team.insert(code, out_cnt).is_some() {
+            return None;
+        }
     }
-    if out_counts_by_team.is_empty() {
-        None
-    } else {
-        Some(out_counts_by_team)
-    }
+    Some(out_counts_by_team)
 }
 
 fn parse_json_string_array(val: Option<&Value>) -> Vec<String> {

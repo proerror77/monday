@@ -509,6 +509,34 @@ mod tests {
 
         assert!(parse_espn_injuries_payload(&json!({})).is_none());
         assert!(parse_espn_injuries_payload(&json!({"injuries": []})).is_none());
+        assert!(
+            parse_espn_injuries_payload(&json!({
+                "injuries": [{"displayName": "Los Angeles Lakers"}]
+            }))
+            .is_none(),
+            "missing team injuries array must fail closed"
+        );
+        assert!(
+            parse_espn_injuries_payload(&json!({
+                "injuries": [{"displayName": "Los Angeles Lakers", "injuries": null}]
+            }))
+            .is_none(),
+            "null team injuries field must fail closed"
+        );
+        assert!(
+            parse_espn_injuries_payload(&json!({
+                "injuries": [{"displayName": "Los Angeles Lakers", "injuries": [{}]}]
+            }))
+            .is_none(),
+            "injury row missing status string must fail closed"
+        );
+        assert!(
+            parse_espn_injuries_payload(&json!({
+                "injuries": [{"displayName": "Unknown Expansion Club", "injuries": []}]
+            }))
+            .is_none(),
+            "unrecognized team entry must fail closed"
+        );
         let healthy_payload = json!({
             "injuries": [
                 {"displayName": "Charlotte Hornets", "injuries": [{"status": "Out"}]},
@@ -518,6 +546,19 @@ mod tests {
         let parsed_inj = parse_espn_injuries_payload(&healthy_payload).expect("valid injuries");
         assert_eq!(parsed_inj.get("CHA"), Some(&1));
         assert_eq!(parsed_inj.get("SAC"), Some(&0));
+
+        let partial_healthy_ctx = EspnNbaContext {
+            games_by_pair: std::collections::HashMap::new(),
+            out_counts_by_team: parsed_inj,
+            injuries_feed_healthy: true,
+        };
+        assert_eq!(partial_healthy_ctx.verified_out_count("CHA"), Some(1));
+        assert_eq!(partial_healthy_ctx.verified_out_count("SAC"), Some(0));
+        assert_eq!(
+            partial_healthy_ctx.verified_out_count("LAL"),
+            None,
+            "missing team must never be fabricated as Some(0)"
+        );
 
         let unhealthy_ctx = EspnNbaContext::default();
         assert_eq!(unhealthy_ctx.verified_out_count("LAL"), None);
@@ -1741,5 +1782,57 @@ mod tests {
             "expected $50 top-up on $50 ask depth with $100 prior fill and $150 Kelly target, got {}",
             topup_subprobe_rep.recommended_usd
         );
+
+        // 16. Multi-rung Taker fee computes exact share-weighted per-level V2 fee (not concave f(VWAP))
+        let split_book = OutcomeOrderBook::from_unsorted_levels(
+            "split-fee-tok",
+            vec![BookLevel {
+                price: 0.09,
+                size_shares: 500.0,
+            }],
+            vec![
+                BookLevel {
+                    price: 0.10,
+                    size_shares: 100.0,
+                },
+                BookLevel {
+                    price: 0.90,
+                    size_shares: 100.0,
+                },
+            ],
+        );
+        let split_exec = split_book
+            .ask_execution_for_usd(100.0, 0.05, 1.0)
+            .expect("100 USD covers 100 shares @ 0.10 + 100 shares @ 0.90");
+        assert!((split_exec.vwap_ask - 0.50).abs() < 1e-9);
+        // Per-level fee at 0.10 and 0.90 with rate=0.05, exp=1.0 is 0.0045/sh (vs f(0.50) = 0.0125/sh).
+        assert!(
+            (split_exec.fee_per_share - 0.0045).abs() < 1e-9,
+            "expected share-weighted per-level fee 0.0045, got {}",
+            split_exec.fee_per_share
+        );
+        let mut fee_spec = spec.clone();
+        fee_spec.poly_taker_fee_rate = 0.05;
+        fee_spec.poly_taker_fee_exponent = 1.0;
+        let split_rep = evaluate_outcome_weak_signals(
+            &OutcomeSignalInput {
+                team: "BOS",
+                book: &split_book,
+                kalshi_mid: Some(0.92),
+                sportsbook_prob: Some(0.92),
+                bpi_prob: None,
+                team_out_count: Some(0),
+                opp_out_count: Some(0),
+                volume_24h_usd: Some(25_000.0),
+                existing_side_filled_usd: 0.0,
+                poly_accepting_orders: true,
+                clock_window: ClockSafetyWindow::PreGameSafe,
+                rule_verdict: &passing_rules(),
+            },
+            &fee_spec,
+        );
+        assert_eq!(split_rep.action, ExecutionAction::TakerShockSnipe);
+        assert!((split_rep.recommended_usd - 100.0).abs() < 1e-6);
+        assert_eq!(split_rep.taker_v2_fee, Some(0.0045));
     }
 }

@@ -353,13 +353,22 @@ pub fn evaluate_outcome_weak_signals(
     } else {
         default_probe_notional
     };
-    let probe_vwap_opt = input.book.ask_vwap_for_usd(probe_notional);
-    let taker_vwap = round6(probe_vwap_opt.unwrap_or(ask));
-    let v2_fee = round6(polymarket_v2_taker_fee_per_share(
-        taker_vwap,
+    let (taker_vwap, v2_fee) = if let Some(probe_exec) = input.book.ask_execution_for_usd(
+        probe_notional,
         spec.poly_taker_fee_rate,
         spec.poly_taker_fee_exponent,
-    ));
+    ) {
+        (round6(probe_exec.vwap_ask), round6(probe_exec.fee_per_share))
+    } else {
+        (
+            round6(ask),
+            round6(polymarket_v2_taker_fee_per_share(
+                ask,
+                spec.poly_taker_fee_rate,
+                spec.poly_taker_fee_exponent,
+            )),
+        )
+    };
     let eff_taker_cost = taker_vwap + v2_fee;
     let net_taker_edge = round6(fair_prob - eff_taker_cost);
 
@@ -760,25 +769,29 @@ pub fn verify_taker_at_notional(
     if candidate_usd < 10.0 {
         return None;
     }
-    let raw_vwap = book.ask_vwap_for_usd(candidate_usd)?;
-    let raw_fee = polymarket_v2_taker_fee_per_share(
-        raw_vwap,
+    let raw_exec = book.ask_execution_for_usd(
+        candidate_usd,
         spec.poly_taker_fee_rate,
         spec.poly_taker_fee_exponent,
+    )?;
+    let target_total_usd = compute_fractional_kelly_usd(
+        fair_prob,
+        raw_exec.vwap_ask + raw_exec.fee_per_share,
+        spec,
     );
-    let target_total_usd = compute_fractional_kelly_usd(fair_prob, raw_vwap + raw_fee, spec);
     let incremental_kelly_usd =
         round2_floor((target_total_usd - prior_side_filled_usd.max(0.0)).max(0.0));
     let sized_usd = incremental_kelly_usd.min(round2_floor(candidate_usd));
     if sized_usd < 10.0 {
         return None;
     }
-    let vwap_ask = round6(book.ask_vwap_for_usd(sized_usd)?);
-    let v2_fee = round6(polymarket_v2_taker_fee_per_share(
-        vwap_ask,
+    let sized_exec = book.ask_execution_for_usd(
+        sized_usd,
         spec.poly_taker_fee_rate,
         spec.poly_taker_fee_exponent,
-    ));
+    )?;
+    let vwap_ask = round6(sized_exec.vwap_ask);
+    let v2_fee = round6(sized_exec.fee_per_share);
     let eff_cost = vwap_ask + v2_fee;
     let net_edge = round6(fair_prob - eff_cost);
     if net_edge >= spec.min_net_taker_edge_prob && max_live_anchor >= eff_cost + 0.005 {
@@ -805,14 +818,16 @@ pub fn resolve_verified_taker_with_budget(
     }
     let default_probe_notional = (spec.max_per_game_usd * 0.5).max(25.0);
     let probe_notional = default_probe_notional.min(max_executable_usd);
-    let probe_vwap = book.ask_vwap_for_usd(probe_notional)?;
-    let probe_fee = polymarket_v2_taker_fee_per_share(
-        probe_vwap,
+    let probe_exec = book.ask_execution_for_usd(
+        probe_notional,
         spec.poly_taker_fee_rate,
         spec.poly_taker_fee_exponent,
+    )?;
+    let target_total_usd = compute_fractional_kelly_usd(
+        target.fair_prob,
+        probe_exec.vwap_ask + probe_exec.fee_per_share,
+        spec,
     );
-    let target_total_usd =
-        compute_fractional_kelly_usd(target.fair_prob, probe_vwap + probe_fee, spec);
     let incremental_desired_usd =
         round2_floor((target_total_usd - target.prior_side_filled_usd.max(0.0)).max(0.0));
     let desired_usd = incremental_desired_usd.min(max_executable_usd);
