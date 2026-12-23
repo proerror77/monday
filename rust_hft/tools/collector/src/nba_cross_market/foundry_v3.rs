@@ -10,7 +10,7 @@ use serde::{Deserialize, Serialize};
 use serde_json::{json, Map, Value};
 use uuid::Uuid;
 
-use super::ledger::{ScanFrame, ShadowLedger};
+use super::ledger::{FilledShadowPosition, ScanFrame, ShadowLedger};
 use super::spec::{sha256_jcs_value, ClockSafetyWindow, ExecutionAction, SPEC_VERSION};
 
 pub const DEFAULT_MAX_STALE_MS: i64 = 15 * 60 * 1_000;
@@ -835,8 +835,6 @@ pub fn build_monday_v3_batches(input: &ProjectionBuildInput<'_>) -> Result<Built
         .spec_params
         .as_ref()
         .map_or(5_000.0, |s| s.reference_capital_usd);
-    let nav_usd = round2(ref_cap_usd + realized_pnl_usd);
-    let ret_bps = round4((realized_pnl_usd / ref_cap_usd.max(1.0)) * 10_000.0);
     let open_maker_notional_usd: f64 = input
         .ledger
         .open_maker_quotes
@@ -850,8 +848,24 @@ pub fn build_monday_v3_batches(input: &ProjectionBuildInput<'_>) -> Result<Built
         .filter(|p| p.realized_pnl_usd.is_none())
         .map(|p| p.notional_usd)
         .sum();
-    let available_usd =
-        round2((nav_usd - open_maker_notional_usd - unsettled_filled_notional_usd).max(0.0));
+    // `realized_pnl_usd` on settled positions is net of their entry fees; for still-unsettled fills,
+    // deduct `incurred_fee_usd()` immediately from both NAV and available cash so fees are never omitted
+    // while open nor double-counted once `realized_pnl_usd` becomes `Some(...)`.
+    let unsettled_fee_usd: f64 = input
+        .ledger
+        .filled_positions
+        .iter()
+        .filter(|p| p.realized_pnl_usd.is_none())
+        .map(FilledShadowPosition::incurred_fee_usd)
+        .sum();
+    let net_pnl_after_open_fees_usd = realized_pnl_usd - unsettled_fee_usd;
+    let raw_nav_usd = ref_cap_usd + net_pnl_after_open_fees_usd;
+    let nav_usd = round2(raw_nav_usd.max(0.0));
+    let ret_bps = round4((net_pnl_after_open_fees_usd / ref_cap_usd.max(1.0)) * 10_000.0);
+    let wallet_usdc_usd = round2((raw_nav_usd - unsettled_filled_notional_usd).max(0.0));
+    let available_usd = round2(
+        (raw_nav_usd - open_maker_notional_usd - unsettled_filled_notional_usd).max(0.0),
+    );
 
     let programs = vec![json!({
         "key": program_id,
@@ -927,10 +941,10 @@ pub fn build_monday_v3_batches(input: &ProjectionBuildInput<'_>) -> Result<Built
     let balances = vec![json!({
         "key": balance_id,
         "properties": {
-            "title": format!("NBA Shadow Polygon USDC Collateral (${nav_usd:.2})"),
+            "title": format!("NBA Shadow Polygon USDC Collateral (${wallet_usdc_usd:.2})"),
             "accountRef": account_id,
             "settlementUnitRef": "src:unit:USDC-POLYGON",
-            "amount": { "assetId": "USDC", "amount": dec_signed(nav_usd) },
+            "amount": { "assetId": "USDC", "amount": dec_signed(wallet_usdc_usd) },
             "available": { "assetId": "USDC", "amount": dec_signed(available_usd) },
             "asOf": observed_iso,
             "nativeSource": "monday:rust-nba-cross-market",

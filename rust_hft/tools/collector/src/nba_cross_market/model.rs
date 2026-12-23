@@ -56,18 +56,60 @@ pub fn classify_clock_window(
     ClockSafetyWindow::PreGameSafe
 }
 
+fn contains_explicit_overtime_exclusion(low: &str) -> bool {
+    [
+        "regulation only",
+        "regulation time only",
+        "excluding overtime",
+        "excluding any overtime",
+        "excludes overtime",
+        "excludes any overtime",
+        "not including overtime",
+        "not including any overtime",
+        "does not include overtime",
+        "do not include overtime",
+        "without overtime",
+        "no overtime",
+        "overtime does not count",
+        "overtime do not count",
+        "overtime will not count",
+        "overtime is not included",
+        "overtime not included",
+        "overtime is excluded",
+    ]
+    .iter()
+    .any(|pat| low.contains(pat))
+}
+
+fn contains_affirmative_overtime_inclusion(low: &str) -> bool {
+    if contains_explicit_overtime_exclusion(low) {
+        return false;
+    }
+    [
+        "including overtime",
+        "including any overtime",
+        "includes overtime",
+        "includes any overtime",
+        "inclusive of overtime",
+        "inclusive of any overtime",
+        "overtime included",
+        "overtime is included",
+        "overtime counts",
+        "overtime periods count",
+    ]
+    .iter()
+    .any(|pat| low.contains(pat))
+}
+
 fn verify_kalshi_outcome_rule(rule_opt: Option<&str>) -> std::result::Result<(), &'static str> {
     let Some(trimmed) = rule_opt.map(str::trim).filter(|s| !s.is_empty()) else {
         return Err("missing_kalshi_rules_text");
     };
     let low = trimmed.to_ascii_lowercase();
-    if low.contains("regulation only")
-        || low.contains("excluding overtime")
-        || low.contains("excludes overtime")
-    {
+    if contains_explicit_overtime_exclusion(&low) {
         return Err("kalshi_excludes_overtime");
     }
-    let has_positive_settlement_clause = low.contains("overtime")
+    let has_positive_settlement_clause = contains_affirmative_overtime_inclusion(&low)
         || low.contains("official final")
         || (low.contains("wins") && low.contains("resolves to yes"));
     if !has_positive_settlement_clause {
@@ -110,10 +152,7 @@ pub fn verify_rule_alignment(
     }
 
     let desc_low = poly_trimmed.to_ascii_lowercase();
-    let explicitly_excludes_ot = desc_low.contains("regulation only")
-        || desc_low.contains("excluding overtime")
-        || desc_low.contains("excludes overtime");
-    if explicitly_excludes_ot {
+    if contains_explicit_overtime_exclusion(&desc_low) {
         return RuleAlignmentVerdict {
             passed: false,
             poly_includes_overtime: false,
@@ -125,14 +164,14 @@ pub fn verify_rule_alignment(
             block_reason: Some("polymarket_excludes_overtime".to_owned()),
         };
     }
-    if !desc_low.contains("overtime") {
+    if !contains_affirmative_overtime_inclusion(&desc_low) {
         return RuleAlignmentVerdict {
             passed: false,
             poly_includes_overtime: false,
             kalshi_aligned,
             rules_sha256,
             postponement_clause_note:
-                "Polymarket rule text lacks explicit overtime confirmation; settlement parity unverified"
+                "Polymarket rule text lacks explicit affirmative overtime inclusion; settlement parity unverified"
                     .to_owned(),
             block_reason: Some("unverified_polymarket_overtime_rule".to_owned()),
         };

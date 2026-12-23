@@ -45,7 +45,37 @@ pub struct FilledShadowPosition {
     pub notional_usd: f64,
     pub fair_prob_l2: f64,
     pub filled_utc_ms: i64,
+    /// Net realized PnL in USD upon contract settlement, strictly **net of `incurred_fee_usd()`**
+    /// (`payout_usd - notional_usd - incurred_fee_usd()`). While `None` (unsettled), Foundry cash
+    /// and NAV projections deduct `incurred_fee_usd()` separately so fees are never omitted or double-counted.
     pub realized_pnl_usd: Option<f64>,
+}
+
+impl FilledShadowPosition {
+    /// Returns the USD fee already paid at execution (`shares * fee_per_share`).
+    pub fn incurred_fee_usd(&self) -> f64 {
+        if !self.entry_price.is_finite()
+            || self.entry_price <= 0.0
+            || !self.notional_usd.is_finite()
+            || self.notional_usd <= 0.0
+            || !self.fee_per_share.is_finite()
+            || self.fee_per_share <= 0.0
+        {
+            return 0.0;
+        }
+        (self.notional_usd / self.entry_price) * self.fee_per_share
+    }
+
+    /// Computes terminal net realized PnL (`payout_usd - notional_usd - incurred_fee_usd()`).
+    pub fn compute_settled_net_pnl_usd(&self, outcome_won: bool) -> f64 {
+        let shares = if self.entry_price.is_finite() && self.entry_price > 0.0 {
+            self.notional_usd / self.entry_price
+        } else {
+            0.0
+        };
+        let payout_usd = if outcome_won { shares } else { 0.0 };
+        payout_usd - self.notional_usd - self.incurred_fee_usd()
+    }
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]

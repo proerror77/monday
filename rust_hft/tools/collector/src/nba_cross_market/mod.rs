@@ -1071,6 +1071,28 @@ mod tests {
             Some("missing_kalshi_rules_text")
         );
 
+        for negated_ot in [
+            "Overtime does not count.",
+            "Overtime is not included.",
+            "Not including overtime periods.",
+        ] {
+            let neg_verdict = verify_rule_alignment(negated_ot, None);
+            assert!(
+                !neg_verdict.passed && !neg_verdict.poly_includes_overtime,
+                "negated overtime text must fail closed: {negated_ot}"
+            );
+            assert_eq!(
+                neg_verdict.block_reason.as_deref(),
+                Some("polymarket_excludes_overtime")
+            );
+        }
+        let ambiguous_ot = verify_rule_alignment("See overtime section in rulebook.", None);
+        assert!(!ambiguous_ot.passed && !ambiguous_ot.poly_includes_overtime);
+        assert_eq!(
+            ambiguous_ot.block_reason.as_deref(),
+            Some("unverified_polymarket_overtime_rule")
+        );
+
         // 5. Incremental top-up after $100 historical fill when raw Kelly strengthens to $150 records $50 (no double deduction!)
         let strong_poly = PolymarketNbaGame {
             away_book: OutcomeOrderBook::from_unsorted_levels(
@@ -2348,6 +2370,87 @@ mod tests {
         assert!(
             push_res.is_err(),
             "truncated HTTP 200 body must propagate error instead of succeeding as empty JSON"
+        );
+
+        // 3. Foundry Balance.available & Portfolio.navUsd deduct incurred unsettled Taker V2 fees ($2.50 on $100 @ 0.50 w/ 0.0125/sh fee -> $4,897.50)
+        // and transition cleanly to settled net PnL without double-counting fees.
+        let fee_spec = NbaCrossMarketSpec {
+            reference_capital_usd: 5_000.0,
+            ..Default::default()
+        };
+        let (fee_frame, _, fee_cnt) = persist_scan_frame_and_ledger(
+            tempdir().expect("fee dir").path(),
+            "2026-12-23",
+            &fee_spec,
+            Vec::new(),
+            1_798_060_900_000,
+        )
+        .expect("persist fee frame");
+        let mut unsettled_pos = super::ledger::FilledShadowPosition {
+            quote_key: "nba-lal-sac-2026-12-23:LAL".to_owned(),
+            poly_slug: "nba-lal-sac-2026-12-23".to_owned(),
+            team: "LAL".to_owned(),
+            token_id: "lal-tok".to_owned(),
+            fill_mode: "taker_shock_snipe".to_owned(),
+            entry_price: 0.50,
+            fee_per_share: 0.0125,
+            notional_usd: 100.0,
+            fair_prob_l2: 0.60,
+            filled_utc_ms: 1_798_060_900_000,
+            realized_pnl_usd: None,
+        };
+        assert!((unsettled_pos.incurred_fee_usd() - 2.50).abs() < 1e-9);
+        let mut fee_ledger = ShadowLedger::default();
+        fee_ledger.filled_positions.push(unsettled_pos.clone());
+        let unsettled_proj = build_monday_v3_batches(&ProjectionBuildInput {
+            frame: &fee_frame,
+            ledger: &fee_ledger,
+            frame_count: fee_cnt,
+            code_digest: &"d".repeat(64),
+            now_utc_ms: 1_798_060_905_000,
+            max_stale_ms: 900_000,
+        })
+        .expect("unsettled fee projection");
+        let bal_row = &unsettled_proj
+            .ordered_batches
+            .iter()
+            .find(|b| b.source == "BalanceSource")
+            .expect("BalanceSource")
+            .rows[0];
+        assert_eq!(
+            bal_row.pointer("/properties/available/amount"),
+            Some(&json!("4897.5"))
+        );
+        let port_row = &unsettled_proj
+            .ordered_batches
+            .iter()
+            .find(|b| b.source == "PortfolioSource")
+            .expect("PortfolioSource")
+            .rows[0];
+        assert_eq!(port_row.pointer("/properties/navUsd"), Some(&json!(4997.5)));
+
+        // Settle winning (200 shares * $1.00 = $200 payout => +$97.50 net PnL => $5,097.50 NAV & available, zero double fee!)
+        unsettled_pos.realized_pnl_usd = Some(unsettled_pos.compute_settled_net_pnl_usd(true));
+        assert_eq!(unsettled_pos.realized_pnl_usd, Some(97.5));
+        fee_ledger.filled_positions[0] = unsettled_pos;
+        let settled_proj = build_monday_v3_batches(&ProjectionBuildInput {
+            frame: &fee_frame,
+            ledger: &fee_ledger,
+            frame_count: fee_cnt,
+            code_digest: &"d".repeat(64),
+            now_utc_ms: 1_798_060_910_000,
+            max_stale_ms: 900_000,
+        })
+        .expect("settled fee projection");
+        let settled_bal_row = &settled_proj
+            .ordered_batches
+            .iter()
+            .find(|b| b.source == "BalanceSource")
+            .expect("BalanceSource")
+            .rows[0];
+        assert_eq!(
+            settled_bal_row.pointer("/properties/available/amount"),
+            Some(&json!("5097.5"))
         );
     }
 }
