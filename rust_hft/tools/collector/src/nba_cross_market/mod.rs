@@ -1668,5 +1668,36 @@ mod tests {
         let replayed_orig = load_replayed_shadow_ledger(replay_spec_dir.path(), &stricter_spec)
             .expect("replay with embedded verified spec_params");
         assert_eq!(replayed_orig.filled_positions.len(), 1);
+
+        // 14. Sub-probe ($50 < $75 default probe) visible ask depth still executes valid TakerShockSnipe
+        let fifty_usd_book = OutcomeOrderBook::from_unsorted_levels(
+            "subprobe-tok",
+            vec![BookLevel {
+                price: 0.49,
+                size_shares: 500.0,
+            }],
+            vec![BookLevel {
+                price: 0.50,
+                size_shares: 100.0,
+            }],
+        );
+        let subprobe_rep = evaluate_outcome_weak_signals(
+            &OutcomeSignalInput {
+                team: "BOS",
+                book: &fifty_usd_book,
+                kalshi_mid: Some(0.75),
+                sportsbook_prob: None,
+                bpi_prob: None,
+                team_out_count: Some(0),
+                opp_out_count: Some(0),
+                volume_24h_usd: Some(25_000.0),
+                poly_accepting_orders: true,
+                clock_window: ClockSafetyWindow::PreGameSafe,
+                rule_verdict: &passing_rules(),
+            },
+            &spec,
+        );
+        assert_eq!(subprobe_rep.action, ExecutionAction::TakerShockSnipe);
+        assert!((subprobe_rep.recommended_usd - 50.0).abs() < 1e-6);
     }
 }

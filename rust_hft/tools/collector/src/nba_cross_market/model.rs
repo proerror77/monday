@@ -345,7 +345,13 @@ pub fn evaluate_outcome_weak_signals(
     let shrunk_offset = weighted_residual_sum / (active_weight_sum + spec.l2_ridge_lambda);
     let fair_prob = round6(sigmoid(base_logit + shrunk_offset));
 
-    let probe_notional = (spec.max_per_game_usd * 0.5).max(25.0);
+    let available_ask_usd = round2_floor(input.book.total_ask_usd());
+    let default_probe_notional = (spec.max_per_game_usd * 0.5).max(25.0);
+    let probe_notional = if available_ask_usd >= 10.0 {
+        default_probe_notional.min(available_ask_usd)
+    } else {
+        default_probe_notional
+    };
     let probe_vwap_opt = input.book.ask_vwap_for_usd(probe_notional);
     let taker_vwap = round6(probe_vwap_opt.unwrap_or(ask));
     let v2_fee = round6(polymarket_v2_taker_fee_per_share(
@@ -417,42 +423,40 @@ pub fn evaluate_outcome_weak_signals(
         .chain(input.sportsbook_prob)
         .fold(0.0_f64, f64::max);
 
-    // Tier 1: Taker Shock Snipe (re-verifies visible ask depth, VWAP, V2 fee, and anchor confirmation at final notional)
-    if probe_vwap_opt.is_some() && net_taker_edge >= spec.min_net_taker_edge_prob {
-        if let Some(verified_taker) = resolve_verified_taker_execution(
-            input.book,
-            fair_prob,
-            eff_taker_cost,
-            probe_notional,
-            max_live_anchor,
-            spec,
-        ) {
-            return OutcomeDecisionReport {
-                team: input.team.to_owned(),
-                token_id: input.book.token_id.clone(),
-                poly_best_bid,
-                poly_best_ask,
-                poly_mid: Some(round4(mid)),
-                poly_top3_bid_usd,
-                poly_top3_ask_usd,
-                poly_ask_levels,
-                kalshi_mid: input.kalshi_mid.map(round6),
-                sportsbook_prob: input.sportsbook_prob.map(round6),
-                bpi_prob: input.bpi_prob.map(round6),
-                fair_prob_l2: Some(fair_prob),
-                taker_vwap_ask: Some(verified_taker.vwap_ask),
-                taker_v2_fee: Some(verified_taker.v2_fee),
-                net_taker_edge: Some(verified_taker.net_edge),
-                maker_bid_quote: Some(maker_quote),
-                net_maker_edge: Some(net_maker_edge),
-                action: ExecutionAction::TakerShockSnipe,
-                recommended_usd: verified_taker.notional_usd,
-                reason: format!(
-                    "net_taker_edge={:+.4}>={:.4}",
-                    verified_taker.net_edge, spec.min_net_taker_edge_prob
-                ),
-            };
-        }
+    // Tier 1: Taker Shock Snipe (caps probe and final Kelly notional to visible ask depth and re-verifies VWAP/V2 fee/anchor)
+    if let Some(verified_taker) = resolve_verified_taker_execution(
+        input.book,
+        fair_prob,
+        eff_taker_cost,
+        probe_notional,
+        max_live_anchor,
+        spec,
+    ) {
+        return OutcomeDecisionReport {
+            team: input.team.to_owned(),
+            token_id: input.book.token_id.clone(),
+            poly_best_bid,
+            poly_best_ask,
+            poly_mid: Some(round4(mid)),
+            poly_top3_bid_usd,
+            poly_top3_ask_usd,
+            poly_ask_levels,
+            kalshi_mid: input.kalshi_mid.map(round6),
+            sportsbook_prob: input.sportsbook_prob.map(round6),
+            bpi_prob: input.bpi_prob.map(round6),
+            fair_prob_l2: Some(fair_prob),
+            taker_vwap_ask: Some(verified_taker.vwap_ask),
+            taker_v2_fee: Some(verified_taker.v2_fee),
+            net_taker_edge: Some(verified_taker.net_edge),
+            maker_bid_quote: Some(maker_quote),
+            net_maker_edge: Some(net_maker_edge),
+            action: ExecutionAction::TakerShockSnipe,
+            recommended_usd: verified_taker.notional_usd,
+            reason: format!(
+                "net_taker_edge={:+.4}>={:.4}",
+                verified_taker.net_edge, spec.min_net_taker_edge_prob
+            ),
+        };
     }
 
     // Tier 2: Zero-Fee Passive Maker Bid (requires BOTH net maker edge AND true midpoint alpha)
@@ -801,13 +805,21 @@ fn resolve_verified_taker_execution(
         return Some(verified);
     }
     if desired_usd > probe_notional {
-        return verify_taker_at_notional(
+        if let Some(verified) = verify_taker_at_notional(
             book,
             fair_prob,
             probe_notional.min(available_ask_usd),
             max_live_anchor,
             spec,
-        );
+        ) {
+            return Some(verified);
+        }
+    }
+    if let Some(top_ask) = book.asks.first() {
+        let top_rung_usd = round2_floor(top_ask.price * top_ask.size_shares).min(available_ask_usd);
+        if top_rung_usd >= 10.0 {
+            return verify_taker_at_notional(book, fair_prob, top_rung_usd, max_live_anchor, spec);
+        }
     }
     None
 }
