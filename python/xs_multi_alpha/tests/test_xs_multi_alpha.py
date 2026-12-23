@@ -4894,19 +4894,21 @@ class TestXsMultiAlpha(unittest.TestCase):
             # (b) 1h fetch failure returns None (not empty tuple)
             self.assertIsNone(md_mod.fetch_closed_1h_bars_since("DEMON01USDT", b_last - 2 * ONE_H_MS, now_utc=self.now))
 
-        # (c) Non-retroactive peak reconciliation: peak=100, bars [(105, 100), (150, 145)], live mark=149 -> NO false stop!
+        # (c) Non-retroactive peak reconciliation & monotonic intra-hour pump safety:
+        #     peak=100, sl=90, single 1h pump bar (high=150, low=100), live mark=149 -> NO false stop, peak=150;
+        #     subsequent 1h pullback bar (high=148, low=119 <= 120) -> triggers trailing_stop_20pct!
         st_nr = RuntimeState(
             mode=ExecutionMode.SHADOW.value,
             profile=prof.value,
             equity_usd=100.0,
             peak_equity_usd=100.0,
             day_peak_equity_usd=100.0,
-            positions={"RUNNERUSDT": PositionState("RUNNERUSDT", "RUNNERUSDT", 1.0, 100.0, 100.0, 149.0)},
+            positions={"RUNNERUSDT": PositionState("RUNNERUSDT", "RUNNERUSDT", 0.20, 100.0, 100.0, 149.0)},
             breakout_positions={
                 "RUNNERUSDT": BreakoutPositionState(
                     symbol="RUNNERUSDT",
                     bybit_symbol="RUNNERUSDT",
-                    qty=1.0,
+                    qty=0.20,
                     entry_price=100.0,
                     peak_price=100.0,
                     sl_price=90.0,
@@ -4923,10 +4925,18 @@ class TestXsMultiAlpha(unittest.TestCase):
             st_nr,
             {"RUNNERUSDT": (148.95, 149.05)},
             now_ms=5000,
-            closed_1h_bars_by_sym={"RUNNERUSDT": ((2000, 105.0, 100.0), (3000, 150.0, 145.0))},
+            closed_1h_bars_by_sym={"RUNNERUSDT": ((2000, 105.0, 100.0), (3000, 150.0, 100.0))},
         )
         self.assertEqual(dec_nr.action, "ok")
         self.assertAlmostEqual(st_nr.breakout_positions["RUNNERUSDT"].peak_price, 150.0)
+        dec_nr_pullback = g_ds.evaluate_intraday_risk(
+            st_nr,
+            {"RUNNERUSDT": (124.95, 125.05)},
+            now_ms=6000,
+            closed_1h_bars_by_sym={"RUNNERUSDT": ((4000, 148.0, 119.0),)},
+        )
+        self.assertEqual(dec_nr_pullback.action, "single_coin_stop")
+        self.assertEqual(dec_nr_pullback.triggered_symbols, ("RUNNERUSDT",))
 
         # (d) Intraday DD >= 7% blocks breakout scan from adding exposure;
         # (e) Pending breakout entry promotes into breakout_positions upon monitor reconciliation!

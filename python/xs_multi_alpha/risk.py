@@ -284,10 +284,12 @@ def evaluate_breakout_position_exit(
             continue
         if l <= bp.sl_price:
             return peak, "hard_sl_10pct"
-        if h > peak:
-            peak = h
+        # Check bar low against peak entering this 1h bar first; 1h OHLC cannot prove
+        # intra-hour high preceded intra-hour low (e.g. monotonic 100 -> 150 pump).
         if l <= peak * (1.0 - params.trailing_stop_pct):
             return peak, "trailing_stop_20pct"
+        if h > peak:
+            peak = h
 
     if live_mid <= bp.sl_price:
         return peak, "hard_sl_10pct"
