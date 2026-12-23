@@ -477,17 +477,23 @@ def _process_single_inplay_game(
         # Use the earliest dead-ball Polymarket bar (closest to stoppage entry after buffer).
         poly_ts, poly_px = in_win_poly[0]
 
-        # Match Kalshi 1m bar strictly inside [w_start, w_end] closest to `poly_ts` (<= poly_ts preferred).
-        in_win_kalshi = [k for k in kalshi_pts if w_start <= k[0] <= w_end]
-        k_match = None
-        if in_win_kalshi:
-            prior_k = [k for k in in_win_kalshi if k[0] <= poly_ts]
-            k_match = prior_k[-1] if prior_k else in_win_kalshi[0]
+        # Match Kalshi 1m bar strictly inside [w_start, w_end] AND `end_period_ts <= poly_ts`
+        # (never fall back to a future Kalshi candle after `poly_ts`!).
+        prior_k = [k for k in kalshi_pts if w_start <= k[0] <= min(w_end, poly_ts)]
+        k_match = prior_k[-1] if prior_k else None
 
-        # Also capture a post-stoppage markout Polymarket price (~5 minutes after play resumes) for diagnostics.
+        # Capture post-stoppage markout closest to `next_play_wallclock_s + 300s` (within ±60s).
         markout_target = cp["next_play_wallclock_s"] + 300
-        post_poly = [p for p in poly_pts if cp["next_play_wallclock_s"] + 60 <= p[0] <= markout_target + 120]
-        poly_post_5m_px = post_poly[-1][1] if post_poly else None
+        post_poly = [
+            p for p in poly_pts if (markout_target - 60) <= p[0] <= (markout_target + 60)
+        ]
+        if post_poly:
+            post_match = min(post_poly, key=lambda p: (abs(p[0] - markout_target), p[0]))
+            poly_post_5m_ts: int | None = post_match[0]
+            poly_post_5m_px: float | None = post_match[1]
+        else:
+            poly_post_5m_ts = None
+            poly_post_5m_px = None
 
         out_rows.append(
             {
@@ -504,6 +510,7 @@ def _process_single_inplay_game(
                 **cp,
                 "poly_live_ts": poly_ts,
                 "poly_live_away_px": round(poly_px, 6),
+                "poly_post_5m_ts": poly_post_5m_ts,
                 "poly_post_5m_away_px": round(poly_post_5m_px, 6) if poly_post_5m_px is not None else None,
                 "kalshi_live_candle_end_ts": k_match[0] if k_match else None,
                 "kalshi_live_away_mid": k_match[1] if k_match else None,
@@ -871,9 +878,20 @@ def _simulate_inplay_arm(
     wins = sum(1 for t in trades if t["won"])
     leader_buy_trades = sum(1 for t in trades if t["team_score_diff"] > 0)
     trailer_fade_trades = sum(1 for t in trades if t["team_score_diff"] < 0)
-    exp_wins = sum(t["entry_ask"] for t in trades)
-    var_wins = sum(t["entry_ask"] * (1.0 - t["entry_ask"]) for t in trades)
-    binomial_z = round((wins - exp_wins) / math.sqrt(var_wins), 3) if var_wins > 0 else None
+    # Compute binomial z-score strictly over ONE independent pre-defined observation per traded game
+    # (the earliest chronological trade in each game) so correlated multi-checkpoint fills in the
+    # same game cannot artificially inflate statistical significance.
+    first_trade_by_game: dict[str, dict[str, Any]] = {}
+    for t in trades:
+        if t["poly_slug"] not in first_trade_by_game:
+            first_trade_by_game[t["poly_slug"]] = t
+    indep_trades = list(first_trade_by_game.values())
+    indep_wins = sum(1 for t in indep_trades if t["won"])
+    exp_wins = sum(t["entry_ask"] for t in indep_trades)
+    var_wins = sum(t["entry_ask"] * (1.0 - t["entry_ask"]) for t in indep_trades)
+    binomial_z = (
+        round((indep_wins - exp_wins) / math.sqrt(var_wins), 3) if var_wins > 0 else None
+    )
     markouts = [t["markout_5m_bps"] for t in trades if t["markout_5m_bps"] is not None]
     return {
         "arm": arm_name,
@@ -942,6 +960,11 @@ def run_inplay_backtest(
                     raise ValueError(
                         f"PIT dead-ball violation at line {line_no}: kalshi_live_candle_end_ts={k_ts} "
                         f"outside [{w_start}, {w_end}]"
+                    )
+                if int(k_ts) > p_ts:
+                    raise ValueError(
+                        f"PIT look-ahead violation at line {line_no}: kalshi_live_candle_end_ts={k_ts} "
+                        f"> poly_live_ts={p_ts}"
                     )
             rows.append(rec)
 

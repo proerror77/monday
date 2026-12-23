@@ -179,6 +179,54 @@ class TestInPlayBacktest(unittest.TestCase):
             with self.assertRaises(ValueError):
                 run_inplay_backtest(ds)
 
+            # Future Kalshi candle after poly_live_ts (even inside dead-ball window) -> must fail closed!
+            future_k = [dict(r) for r in rows]
+            future_k[0]["kalshi_live_candle_end_ts"] = future_k[0]["poly_live_ts"] + 60
+            ds.write_text("\n".join(json.dumps(r) for r in future_k) + "\n", encoding="utf-8")
+            with self.assertRaises(ValueError):
+                run_inplay_backtest(ds)
+
+    def test_same_game_multiple_checkpoints_do_not_inflate_binomial_z(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            ds = Path(tmp) / "dup_game.jsonl"
+            cp1 = {
+                "date_iso": "2026-12-18",
+                "poly_slug": "nba-lal-bos-2026-12-18",
+                "away_team": "LAL",
+                "home_team": "BOS",
+                "tipoff_utc_s": 1_797_640_000,
+                "settled_utc_ms": 1_797_650_000_000,
+                "winner_team": "LAL",
+                "pregame_away_prob": 0.50,
+                "regime": "timeout",
+                "period": 1,
+                "secs_remaining": 2400,
+                "away_score": 10,
+                "home_score": 10,
+                "score_diff": 0,
+                "run_last_3m_net": 0,
+                "checkpoint_wallclock_s": 1_797_641_000,
+                "next_play_wallclock_s": 1_797_641_300,
+                "stoppage_secs": 300,
+                "poly_live_ts": 1_797_641_120,
+                "poly_live_away_px": 0.50,
+                "poly_post_5m_away_px": 0.52,
+                "kalshi_live_candle_end_ts": 1_797_641_120,
+                "kalshi_live_away_mid": 0.54,
+            }
+            cp2 = dict(cp1)
+            cp2["checkpoint_wallclock_s"] = 1_797_642_000
+            cp2["next_play_wallclock_s"] = 1_797_642_300
+            cp2["poly_live_ts"] = 1_797_642_120
+            cp2["kalshi_live_candle_end_ts"] = 1_797_642_120
+            ds.write_text(json.dumps(cp1) + "\n" + json.dumps(cp2) + "\n", encoding="utf-8")
+            rep = run_inplay_backtest(ds, slippage_bps_list=(0,))
+            ctrl = next(a for a in rep["arms_full"] if a["arm"] == "inplay_raw_kalshi_control")
+            self.assertEqual(ctrl["trades"], 2)
+            self.assertEqual(ctrl["games_traded"], 1)
+            # One independent game win at entry=0.50 -> z = (1 - 0.5)/sqrt(0.25) = 1.0 (NOT 1.414!)
+            self.assertAlmostEqual(ctrl["binomial_z_vs_entry"], 1.0, places=3)
+
 
 if __name__ == "__main__":
     unittest.main()
