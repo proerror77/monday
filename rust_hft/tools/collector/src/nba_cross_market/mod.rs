@@ -26,11 +26,11 @@ mod tests {
     use super::market_data::{
         devig_two_way_moneylines, enrich_espn_anchor_from_summary, nba_team_code_from_label,
         parse_espn_injuries_payload, parse_kalshi_orderbook_mid, parse_polymarket_book, BookLevel,
-        EspnGameAnchor, EspnNbaContext, OutcomeOrderBook,
+        EspnGameAnchor, EspnNbaContext, KalshiNbaGame, OutcomeOrderBook, PolymarketNbaGame,
     };
     use super::model::{
-        classify_clock_window, evaluate_outcome_weak_signals, verify_rule_alignment,
-        OutcomeSignalInput,
+        classify_clock_window, evaluate_aligned_game, evaluate_outcome_weak_signals,
+        verify_rule_alignment, AlignedGameInput, OutcomeSignalInput,
     };
     use super::spec::{
         build_kalshi_nba_event_ticker, canonical_jcs_string, normalize_espn_team_abbr,
@@ -312,6 +312,7 @@ mod tests {
             clock_window: ClockSafetyWindow::PreGameSafe,
             rule_verdict: rules,
             volume_24h_usd: 25_000.0,
+            max_per_game_usd: spec.max_per_game_usd,
             injuries_verified: true,
             away_out_count: Some(3),
             home_out_count: Some(0),
@@ -640,6 +641,7 @@ mod tests {
                 clock_window: ClockSafetyWindow::PreGameSafe,
                 rule_verdict: rules.clone(),
                 volume_24h_usd: 40_000.0,
+                max_per_game_usd: spec.max_per_game_usd,
                 injuries_verified: true,
                 away_out_count: Some(0),
                 home_out_count: Some(1),
@@ -717,5 +719,220 @@ mod tests {
             final_state: "failed".to_owned(),
         })
         .is_err());
+    }
+
+    #[test]
+    fn unverified_injury_cancels_resting_maker_partial_fills_respect_size_and_game_budget_is_shared() {
+        let now_ms = 1_798_006_800_000_i64;
+        let spec = NbaCrossMarketSpec::default();
+
+        // 1. Both outcomes qualify on a 0.39/0.40 book vs 0.50 anchors -> total allocation must share $150 cap
+        let two_sided_poly = PolymarketNbaGame {
+            date_iso: "2026-12-23".to_owned(),
+            away_team: "LAL".to_owned(),
+            home_team: "SAC".to_owned(),
+            slug: "nba-lal-sac-2026-12-23".to_owned(),
+            title: "Lakers vs Kings".to_owned(),
+            description: "Includes overtime.".to_owned(),
+            volume_24h_usd: 50_000.0,
+            start_time_utc_ms: Some(now_ms + 7_200_000),
+            away_token_id: "lal-tok".to_owned(),
+            home_token_id: "sac-tok".to_owned(),
+            away_book: OutcomeOrderBook::from_unsorted_levels(
+                "lal-tok",
+                vec![BookLevel {
+                    price: 0.39,
+                    size_shares: 5_000.0,
+                }],
+                vec![BookLevel {
+                    price: 0.40,
+                    size_shares: 5_000.0,
+                }],
+            ),
+            home_book: OutcomeOrderBook::from_unsorted_levels(
+                "sac-tok",
+                vec![BookLevel {
+                    price: 0.39,
+                    size_shares: 5_000.0,
+                }],
+                vec![BookLevel {
+                    price: 0.40,
+                    size_shares: 5_000.0,
+                }],
+            ),
+        };
+        let kalshi = KalshiNbaGame {
+            event_ticker: "KXNBAGAME-26DEC23LALSAC".to_owned(),
+            away_team: "LAL".to_owned(),
+            home_team: "SAC".to_owned(),
+            away_mid: Some(0.50),
+            home_mid: Some(0.50),
+            rules_primary: "Includes overtime.".to_owned(),
+        };
+        let espn = EspnGameAnchor {
+            away_team: "LAL".to_owned(),
+            home_team: "SAC".to_owned(),
+            state: "pre".to_owned(),
+            tipoff_utc_ms: Some(now_ms + 7_200_000),
+            away_sportsbook_prob: Some(0.50),
+            home_sportsbook_prob: Some(0.50),
+            away_bpi_prob: Some(0.50),
+            home_bpi_prob: Some(0.50),
+        };
+
+        let shared_report = evaluate_aligned_game(
+            &AlignedGameInput {
+                poly: &two_sided_poly,
+                kalshi: Some(&kalshi),
+                espn: Some(&espn),
+                away_out_count: Some(0),
+                home_out_count: Some(0),
+                existing_filled_game_usd: 0.0,
+                existing_away_open_usd: 0.0,
+                existing_home_open_usd: 0.0,
+                now_utc_ms: now_ms,
+            },
+            &spec,
+        );
+        let combined_usd =
+            shared_report.away_report.recommended_usd + shared_report.home_report.recommended_usd;
+        assert!(
+            (combined_usd - 150.0).abs() < 1e-6,
+            "expected shared $150 cap across both outcomes, got {combined_usd}"
+        );
+
+        let mut shared_ledger = ShadowLedger::default();
+        reconcile_shadow_ledger(&mut shared_ledger, &[shared_report], now_ms);
+        assert!(
+            (shared_ledger.game_filled_usd("nba-lal-sac-2026-12-23") - 150.0).abs() < 1e-6,
+            "ledger game_filled_usd exceeded $150"
+        );
+
+        // Deducting $145 existing filled game exposure leaves < $10 budget -> NoTrade on both sides
+        let exhausted_report = evaluate_aligned_game(
+            &AlignedGameInput {
+                poly: &two_sided_poly,
+                kalshi: Some(&kalshi),
+                espn: Some(&espn),
+                away_out_count: Some(0),
+                home_out_count: Some(0),
+                existing_filled_game_usd: 145.0,
+                existing_away_open_usd: 0.0,
+                existing_home_open_usd: 0.0,
+                now_utc_ms: now_ms,
+            },
+            &spec,
+        );
+        assert_eq!(exhausted_report.away_report.action, ExecutionAction::NoTrade);
+        assert_eq!(exhausted_report.home_report.action, ExecutionAction::NoTrade);
+
+        // 2. Partial Maker fill on a 1-share ask @ 0.62 records only $0.62 filled and retains $149.38 resting
+        let mut maker_ledger = ShadowLedger::default();
+        maker_ledger.open_maker_quotes.insert(
+            "nba-lal-sac-2026-12-23:LAL".to_owned(),
+            super::ledger::OpenMakerQuote {
+                quote_key: "nba-lal-sac-2026-12-23:LAL".to_owned(),
+                poly_slug: "nba-lal-sac-2026-12-23".to_owned(),
+                team: "LAL".to_owned(),
+                token_id: "lal-tok".to_owned(),
+                bid_price: 0.62,
+                notional_usd: 150.0,
+                fair_prob_at_quote: 0.64,
+                created_utc_ms: now_ms,
+                updated_utc_ms: now_ms,
+            },
+        );
+        let one_share_touch_poly = PolymarketNbaGame {
+            away_book: OutcomeOrderBook::from_unsorted_levels(
+                "lal-tok",
+                vec![BookLevel {
+                    price: 0.61,
+                    size_shares: 1_000.0,
+                }],
+                vec![
+                    BookLevel {
+                        price: 0.62,
+                        size_shares: 1.0,
+                    },
+                    BookLevel {
+                        price: 0.64,
+                        size_shares: 1_000.0,
+                    },
+                ],
+            ),
+            home_book: OutcomeOrderBook::from_unsorted_levels(
+                "sac-tok",
+                vec![BookLevel {
+                    price: 0.36,
+                    size_shares: 1_000.0,
+                }],
+                vec![BookLevel {
+                    price: 0.39,
+                    size_shares: 1_000.0,
+                }],
+            ),
+            ..two_sided_poly.clone()
+        };
+        let high_kalshi = KalshiNbaGame {
+            away_mid: Some(0.645),
+            home_mid: Some(0.355),
+            ..kalshi
+        };
+        let high_espn = EspnGameAnchor {
+            away_sportsbook_prob: Some(0.645),
+            home_sportsbook_prob: Some(0.355),
+            away_bpi_prob: Some(0.650),
+            home_bpi_prob: Some(0.350),
+            ..espn
+        };
+        let partial_scan = evaluate_aligned_game(
+            &AlignedGameInput {
+                poly: &one_share_touch_poly,
+                kalshi: Some(&high_kalshi),
+                espn: Some(&high_espn),
+                away_out_count: Some(0),
+                home_out_count: Some(0),
+                existing_filled_game_usd: 0.0,
+                existing_away_open_usd: 150.0,
+                existing_home_open_usd: 0.0,
+                now_utc_ms: now_ms + 30_000,
+            },
+            &spec,
+        );
+        reconcile_shadow_ledger(&mut maker_ledger, &[partial_scan], now_ms + 30_000);
+        assert_eq!(maker_ledger.filled_positions.len(), 1);
+        assert!((maker_ledger.filled_positions[0].notional_usd - 0.62).abs() < 1e-6);
+        let remaining_open = maker_ledger
+            .open_maker_quotes
+            .get("nba-lal-sac-2026-12-23:LAL")
+            .expect("remaining open Maker quote");
+        assert!(
+            remaining_open.notional_usd <= 149.38 + 1e-6 && remaining_open.notional_usd > 0.0,
+            "expected bounded remaining quote, got {}",
+            remaining_open.notional_usd
+        );
+
+        // 3. When injury feed becomes unverified on the next cycle, resting Maker quote MUST cancel fail-closed
+        let unverified_scan = evaluate_aligned_game(
+            &AlignedGameInput {
+                poly: &one_share_touch_poly,
+                kalshi: Some(&high_kalshi),
+                espn: Some(&high_espn),
+                away_out_count: None,
+                home_out_count: None,
+                existing_filled_game_usd: 0.62,
+                existing_away_open_usd: remaining_open.notional_usd,
+                existing_home_open_usd: 0.0,
+                now_utc_ms: now_ms + 60_000,
+            },
+            &spec,
+        );
+        reconcile_shadow_ledger(&mut maker_ledger, &[unverified_scan], now_ms + 60_000);
+        assert!(maker_ledger.open_maker_quotes.is_empty());
+        assert!(maker_ledger
+            .canceled_quotes
+            .iter()
+            .any(|c| c.quote_key == "nba-lal-sac-2026-12-23:LAL"
+                && c.reason == "unverified_injury_feed"));
     }
 }

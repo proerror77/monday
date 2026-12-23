@@ -3,7 +3,9 @@
 
 use serde::{Deserialize, Serialize};
 
-use super::market_data::{EspnGameAnchor, KalshiNbaGame, OutcomeOrderBook, PolymarketNbaGame};
+use super::market_data::{
+    BookLevel, EspnGameAnchor, KalshiNbaGame, OutcomeOrderBook, PolymarketNbaGame,
+};
 use super::spec::{
     polymarket_v2_taker_fee_per_share, ClockSafetyWindow, ExecutionAction, NbaCrossMarketSpec,
     RuleAlignmentVerdict,
@@ -114,6 +116,8 @@ pub struct OutcomeDecisionReport {
     pub poly_mid: Option<f64>,
     pub poly_top3_bid_usd: f64,
     pub poly_top3_ask_usd: f64,
+    #[serde(default)]
+    pub poly_ask_levels: Vec<BookLevel>,
     pub kalshi_mid: Option<f64>,
     pub sportsbook_prob: Option<f64>,
     pub bpi_prob: Option<f64>,
@@ -128,6 +132,10 @@ pub struct OutcomeDecisionReport {
     pub reason: String,
 }
 
+fn default_max_per_game_usd() -> f64 {
+    NbaCrossMarketSpec::default().max_per_game_usd
+}
+
 /// Full matchup scan report stored in `snapshots.jsonl` and projected to `MondayV3 3.5.9`.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct GameScanReport {
@@ -139,11 +147,26 @@ pub struct GameScanReport {
     pub clock_window: ClockSafetyWindow,
     pub rule_verdict: RuleAlignmentVerdict,
     pub volume_24h_usd: f64,
+    #[serde(default = "default_max_per_game_usd")]
+    pub max_per_game_usd: f64,
     pub injuries_verified: bool,
     pub away_out_count: Option<u32>,
     pub home_out_count: Option<u32>,
     pub away_report: OutcomeDecisionReport,
     pub home_report: OutcomeDecisionReport,
+}
+
+/// Input context for evaluating both outcomes of a single NBA game under a shared per-game budget.
+pub struct AlignedGameInput<'a> {
+    pub poly: &'a PolymarketNbaGame,
+    pub kalshi: Option<&'a KalshiNbaGame>,
+    pub espn: Option<&'a EspnGameAnchor>,
+    pub away_out_count: Option<u32>,
+    pub home_out_count: Option<u32>,
+    pub existing_filled_game_usd: f64,
+    pub existing_away_open_usd: f64,
+    pub existing_home_open_usd: f64,
+    pub now_utc_ms: i64,
 }
 
 /// Evaluates one binary team outcome using Logit-Offset L2 shrinkage around Polymarket midpoint.
@@ -156,6 +179,7 @@ pub fn evaluate_outcome_weak_signals(
     let poly_mid = input.book.mid_price();
     let poly_top3_bid_usd = round2(input.book.top_n_bid_usd(3));
     let poly_top3_ask_usd = round2(input.book.top_n_ask_usd(3));
+    let poly_ask_levels: Vec<BookLevel> = input.book.asks.iter().take(16).cloned().collect();
 
     if !input.book.has_valid_two_sided_book() {
         return OutcomeDecisionReport {
@@ -166,6 +190,7 @@ pub fn evaluate_outcome_weak_signals(
             poly_mid,
             poly_top3_bid_usd,
             poly_top3_ask_usd,
+            poly_ask_levels,
             kalshi_mid: input.kalshi_mid,
             sportsbook_prob: input.sportsbook_prob,
             bpi_prob: input.bpi_prob,
@@ -309,6 +334,7 @@ pub fn evaluate_outcome_weak_signals(
                 poly_mid: Some(round4(mid)),
                 poly_top3_bid_usd,
                 poly_top3_ask_usd,
+                poly_ask_levels,
                 kalshi_mid: input.kalshi_mid.map(round6),
                 sportsbook_prob: input.sportsbook_prob.map(round6),
                 bpi_prob: input.bpi_prob.map(round6),
@@ -340,6 +366,7 @@ pub fn evaluate_outcome_weak_signals(
                 poly_mid: Some(round4(mid)),
                 poly_top3_bid_usd,
                 poly_top3_ask_usd,
+                poly_ask_levels,
                 kalshi_mid: input.kalshi_mid.map(round6),
                 sportsbook_prob: input.sportsbook_prob.map(round6),
                 bpi_prob: input.bpi_prob.map(round6),
@@ -362,36 +389,40 @@ pub fn evaluate_outcome_weak_signals(
     build_rejected_from_metrics(input, rejected_metrics, "below_cost_matched_hurdle")
 }
 
-/// Evaluates both outcomes of an aligned Polymarket NBA game against Kalshi and ESPN anchors.
+/// Evaluates both outcomes of an aligned Polymarket NBA game against Kalshi and ESPN anchors,
+/// enforcing a shared `spec.max_per_game_usd` budget across both sides and existing game exposure.
 pub fn evaluate_aligned_game(
-    poly: &PolymarketNbaGame,
-    kalshi: Option<&KalshiNbaGame>,
-    espn: Option<&EspnGameAnchor>,
-    away_out_count: Option<u32>,
-    home_out_count: Option<u32>,
-    now_utc_ms: i64,
+    input: &AlignedGameInput<'_>,
     spec: &NbaCrossMarketSpec,
 ) -> GameScanReport {
+    let poly = input.poly;
+    let kalshi = input.kalshi;
+    let espn = input.espn;
     let tipoff_ms = espn
         .and_then(|e| e.tipoff_utc_ms)
         .or(poly.start_time_utc_ms);
     let clock_window = classify_clock_window(
         espn.map(|e| e.state.as_str()),
         tipoff_ms,
-        now_utc_ms,
+        input.now_utc_ms,
         spec.tipoff_freeze_seconds,
     );
     let rule_verdict = verify_rule_alignment(&poly.description, kalshi);
-    let injuries_verified = away_out_count.is_some() && home_out_count.is_some();
+    let injuries_verified = input.away_out_count.is_some() && input.home_out_count.is_some();
+
+    let away_kalshi = kalshi.and_then(|k| k.away_mid);
+    let away_sb = espn.and_then(|e| e.away_sportsbook_prob);
+    let home_kalshi = kalshi.and_then(|k| k.home_mid);
+    let home_sb = espn.and_then(|e| e.home_sportsbook_prob);
 
     let away_input = OutcomeSignalInput {
         team: &poly.away_team,
         book: &poly.away_book,
-        kalshi_mid: kalshi.and_then(|k| k.away_mid),
-        sportsbook_prob: espn.and_then(|e| e.away_sportsbook_prob),
+        kalshi_mid: away_kalshi,
+        sportsbook_prob: away_sb,
         bpi_prob: espn.and_then(|e| e.away_bpi_prob),
-        team_out_count: away_out_count,
-        opp_out_count: home_out_count,
+        team_out_count: input.away_out_count,
+        opp_out_count: input.home_out_count,
         volume_24h_usd: poly.volume_24h_usd,
         clock_window,
         rule_verdict: &rule_verdict,
@@ -399,18 +430,86 @@ pub fn evaluate_aligned_game(
     let home_input = OutcomeSignalInput {
         team: &poly.home_team,
         book: &poly.home_book,
-        kalshi_mid: kalshi.and_then(|k| k.home_mid),
-        sportsbook_prob: espn.and_then(|e| e.home_sportsbook_prob),
+        kalshi_mid: home_kalshi,
+        sportsbook_prob: home_sb,
         bpi_prob: espn.and_then(|e| e.home_bpi_prob),
-        team_out_count: home_out_count,
-        opp_out_count: away_out_count,
+        team_out_count: input.home_out_count,
+        opp_out_count: input.away_out_count,
         volume_24h_usd: poly.volume_24h_usd,
         clock_window,
         rule_verdict: &rule_verdict,
     };
 
-    let away_report = evaluate_outcome_weak_signals(&away_input, spec);
-    let home_report = evaluate_outcome_weak_signals(&home_input, spec);
+    let mut away_report = evaluate_outcome_weak_signals(&away_input, spec);
+    let mut home_report = evaluate_outcome_weak_signals(&home_input, spec);
+
+    let away_max_anchor = away_kalshi.into_iter().chain(away_sb).fold(0.0_f64, f64::max);
+    let home_max_anchor = home_kalshi.into_iter().chain(home_sb).fold(0.0_f64, f64::max);
+    let available_after_fills =
+        round2_floor((spec.max_per_game_usd - input.existing_filled_game_usd.max(0.0)).max(0.0));
+
+    match (away_report.action != ExecutionAction::NoTrade, home_report.action != ExecutionAction::NoTrade) {
+        (true, true) => {
+            if active_net_edge(&away_report) >= active_net_edge(&home_report) {
+                cap_outcome_report_to_budget(
+                    &mut away_report,
+                    &poly.away_book,
+                    away_max_anchor,
+                    available_after_fills,
+                    spec,
+                );
+                let rem = round2_floor((available_after_fills - away_report.recommended_usd).max(0.0));
+                cap_outcome_report_to_budget(
+                    &mut home_report,
+                    &poly.home_book,
+                    home_max_anchor,
+                    rem,
+                    spec,
+                );
+            } else {
+                cap_outcome_report_to_budget(
+                    &mut home_report,
+                    &poly.home_book,
+                    home_max_anchor,
+                    available_after_fills,
+                    spec,
+                );
+                let rem = round2_floor((available_after_fills - home_report.recommended_usd).max(0.0));
+                cap_outcome_report_to_budget(
+                    &mut away_report,
+                    &poly.away_book,
+                    away_max_anchor,
+                    rem,
+                    spec,
+                );
+            }
+        }
+        (true, false) => {
+            let away_budget = round2_floor(
+                (available_after_fills - input.existing_home_open_usd.max(0.0)).max(0.0),
+            );
+            cap_outcome_report_to_budget(
+                &mut away_report,
+                &poly.away_book,
+                away_max_anchor,
+                away_budget,
+                spec,
+            );
+        }
+        (false, true) => {
+            let home_budget = round2_floor(
+                (available_after_fills - input.existing_away_open_usd.max(0.0)).max(0.0),
+            );
+            cap_outcome_report_to_budget(
+                &mut home_report,
+                &poly.home_book,
+                home_max_anchor,
+                home_budget,
+                spec,
+            );
+        }
+        (false, false) => {}
+    }
 
     GameScanReport {
         date_iso: poly.date_iso.clone(),
@@ -421,11 +520,59 @@ pub fn evaluate_aligned_game(
         clock_window,
         rule_verdict,
         volume_24h_usd: round2(poly.volume_24h_usd),
+        max_per_game_usd: spec.max_per_game_usd,
         injuries_verified,
-        away_out_count,
-        home_out_count,
+        away_out_count: input.away_out_count,
+        home_out_count: input.home_out_count,
         away_report,
         home_report,
+    }
+}
+
+fn active_net_edge(rep: &OutcomeDecisionReport) -> f64 {
+    match rep.action {
+        ExecutionAction::TakerShockSnipe => rep.net_taker_edge.unwrap_or(0.0),
+        ExecutionAction::MakerZeroFeeBid => rep.net_maker_edge.unwrap_or(0.0),
+        ExecutionAction::NoTrade => 0.0,
+    }
+}
+
+fn cap_outcome_report_to_budget(
+    rep: &mut OutcomeDecisionReport,
+    book: &OutcomeOrderBook,
+    max_live_anchor: f64,
+    budget_usd: f64,
+    spec: &NbaCrossMarketSpec,
+) {
+    if rep.recommended_usd <= budget_usd {
+        return;
+    }
+    if budget_usd < 10.0 {
+        rep.action = ExecutionAction::NoTrade;
+        rep.recommended_usd = 0.0;
+        rep.reason = "game_budget_exhausted".to_owned();
+        return;
+    }
+    match rep.action {
+        ExecutionAction::MakerZeroFeeBid => {
+            rep.recommended_usd = round2_floor(budget_usd);
+        }
+        ExecutionAction::TakerShockSnipe => {
+            let fair_prob = rep.fair_prob_l2.unwrap_or(0.0);
+            if let Some(verified) =
+                verify_taker_at_notional(book, fair_prob, budget_usd, max_live_anchor, spec)
+            {
+                rep.recommended_usd = verified.notional_usd;
+                rep.taker_vwap_ask = Some(verified.vwap_ask);
+                rep.taker_v2_fee = Some(verified.v2_fee);
+                rep.net_taker_edge = Some(verified.net_edge);
+            } else {
+                rep.action = ExecutionAction::NoTrade;
+                rep.recommended_usd = 0.0;
+                rep.reason = "game_budget_exhausted".to_owned();
+            }
+        }
+        ExecutionAction::NoTrade => {}
     }
 }
 
@@ -544,6 +691,7 @@ fn build_rejected_from_metrics(
         poly_mid: input.book.mid_price().map(round4),
         poly_top3_bid_usd: round2(input.book.top_n_bid_usd(3)),
         poly_top3_ask_usd: round2(input.book.top_n_ask_usd(3)),
+        poly_ask_levels: input.book.asks.iter().take(16).cloned().collect(),
         kalshi_mid: input.kalshi_mid.map(round6),
         sportsbook_prob: input.sportsbook_prob.map(round6),
         bpi_prob: input.bpi_prob.map(round6),

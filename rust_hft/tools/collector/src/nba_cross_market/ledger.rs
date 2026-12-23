@@ -60,6 +60,42 @@ pub struct ShadowLedger {
     pub canceled_quotes: Vec<CanceledQuoteEvent>,
 }
 
+impl ShadowLedger {
+    pub fn game_filled_usd(&self, poly_slug: &str) -> f64 {
+        self.filled_positions
+            .iter()
+            .filter(|fp| fp.poly_slug == poly_slug)
+            .map(|fp| fp.notional_usd)
+            .sum()
+    }
+
+    pub fn quote_filled_usd(&self, quote_key: &str) -> f64 {
+        self.filled_positions
+            .iter()
+            .filter(|fp| fp.quote_key == quote_key)
+            .map(|fp| fp.notional_usd)
+            .sum()
+    }
+
+    pub fn quote_open_usd(&self, poly_slug: &str, team: &str) -> f64 {
+        let key = format!("{poly_slug}:{team}");
+        self.open_maker_quotes
+            .get(&key)
+            .map_or(0.0, |q| q.notional_usd)
+    }
+
+    pub fn game_committed_excluding_key(&self, poly_slug: &str, excluded_quote_key: &str) -> f64 {
+        let filled = self.game_filled_usd(poly_slug);
+        let other_open: f64 = self
+            .open_maker_quotes
+            .iter()
+            .filter(|(k, q)| q.poly_slug == poly_slug && k.as_str() != excluded_quote_key)
+            .map(|(_, q)| q.notional_usd)
+            .sum();
+        filled + other_open
+    }
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct ScanFrame {
     pub spec_version: String,
@@ -107,39 +143,75 @@ pub fn reconcile_shadow_ledger(
             let quote_key = format!("{}:{}", g.poly_slug, side.team);
 
             if let Some(existing) = ledger.open_maker_quotes.get(&quote_key).cloned() {
-                // 1. Pre-tipoff freeze or in-play transition pulls resting Maker quotes immediately.
-                if g.clock_window != ClockSafetyWindow::PreGameSafe {
+                // 1. Hard fail-closed safety gates pull resting Maker quotes before any fill check.
+                let hard_cancel_reason = if !g.rule_verdict.passed {
+                    Some("rule_alignment_invalidated".to_owned())
+                } else if g.clock_window != ClockSafetyWindow::PreGameSafe {
+                    Some(format!("clock_transition:{}", g.clock_window.as_str()))
+                } else if !g.injuries_verified {
+                    Some("unverified_injury_feed".to_owned())
+                } else if side.kalshi_mid.is_none() && side.sportsbook_prob.is_none() {
+                    Some("no_live_real_money_anchor".to_owned())
+                } else {
+                    None
+                };
+                if let Some(reason) = hard_cancel_reason {
                     ledger.open_maker_quotes.remove(&quote_key);
                     ledger.canceled_quotes.push(CanceledQuoteEvent {
                         quote_key,
-                        reason: format!("clock_transition:{}", g.clock_window.as_str()),
+                        reason,
                         canceled_utc_ms: now_utc_ms,
                     });
                     continue;
                 }
 
-                // 2. Trade-through / ask touch fills the resting Maker bid at 0% fee.
+                // 2. Trade-through / ask touch fills only the verified share quantity priced <= bid.
                 if let Some(best_ask) = side.poly_best_ask {
                     if best_ask <= existing.bid_price {
-                        ledger.open_maker_quotes.remove(&quote_key);
-                        ledger.filled_positions.push(FilledShadowPosition {
-                            quote_key,
-                            poly_slug: existing.poly_slug,
-                            team: existing.team,
-                            token_id: existing.token_id,
-                            fill_mode: "maker_zero_fee_bid".to_owned(),
-                            entry_price: existing.bid_price,
-                            fee_per_share: 0.0,
-                            notional_usd: existing.notional_usd,
-                            fair_prob_l2: side.fair_prob_l2.unwrap_or(existing.fair_prob_at_quote),
-                            filled_utc_ms: now_utc_ms,
-                            realized_pnl_usd: None,
-                        });
-                        continue;
+                        let fillable_shares: f64 = side
+                            .poly_ask_levels
+                            .iter()
+                            .filter(|lvl| {
+                                lvl.price.is_finite()
+                                    && lvl.size_shares.is_finite()
+                                    && lvl.price > 0.0
+                                    && lvl.size_shares > 0.0
+                                    && lvl.price <= existing.bid_price + 1e-9
+                            })
+                            .map(|lvl| lvl.size_shares)
+                            .sum();
+                        let fillable_usd = round2_floor(fillable_shares * existing.bid_price);
+                        let fill_usd = round2_floor(existing.notional_usd.min(fillable_usd));
+                        if fill_usd >= 0.01 {
+                            ledger.filled_positions.push(FilledShadowPosition {
+                                quote_key: quote_key.clone(),
+                                poly_slug: existing.poly_slug.clone(),
+                                team: existing.team.clone(),
+                                token_id: existing.token_id.clone(),
+                                fill_mode: "maker_zero_fee_bid".to_owned(),
+                                entry_price: existing.bid_price,
+                                fee_per_share: 0.0,
+                                notional_usd: fill_usd,
+                                fair_prob_l2: side
+                                    .fair_prob_l2
+                                    .unwrap_or(existing.fair_prob_at_quote),
+                                filled_utc_ms: now_utc_ms,
+                                realized_pnl_usd: None,
+                            });
+                            let current_resting_usd = round2(existing.notional_usd - fill_usd);
+                            if current_resting_usd < 0.01 {
+                                ledger.open_maker_quotes.remove(&quote_key);
+                                continue;
+                            }
+                            if let Some(open_mut) = ledger.open_maker_quotes.get_mut(&quote_key) {
+                                open_mut.notional_usd = current_resting_usd;
+                                open_mut.updated_utc_ms = now_utc_ms;
+                            }
+                        }
                     }
                 }
 
-                // 3. Adverse anchor shift cancels resting Maker quote before toxic fill.
+                // 3. Adverse anchor shift cancels any remaining resting Maker quote before toxic fill.
                 let fair_now = side.fair_prob_l2.unwrap_or(0.0);
                 if fair_now < existing.bid_price + 0.003 {
                     ledger.open_maker_quotes.remove(&quote_key);
@@ -155,17 +227,23 @@ pub fn reconcile_shadow_ledger(
                 }
             }
 
-            // 4. Record new or updated cost-matched Shadow signals.
+            // 4. Record new or updated cost-matched Shadow signals within shared per-game budget.
+            let other_and_filled = ledger.game_committed_excluding_key(&g.poly_slug, &quote_key);
+            let remaining_game_budget =
+                round2_floor((g.max_per_game_usd - other_and_filled).max(0.0));
+            let filled_for_key = ledger.quote_filled_usd(&quote_key);
+
             match side.action {
                 ExecutionAction::MakerZeroFeeBid => {
                     if let (Some(bid_quote), Some(fair_p)) =
                         (side.maker_bid_quote, side.fair_prob_l2)
                     {
-                        let already_filled = ledger
-                            .filled_positions
-                            .iter()
-                            .any(|fp| fp.quote_key == quote_key);
-                        if !already_filled {
+                        let desired_open_usd = round2_floor(
+                            (side.recommended_usd - filled_for_key)
+                                .max(0.0)
+                                .min(remaining_game_budget),
+                        );
+                        if desired_open_usd >= 10.0 {
                             let created_ms = ledger
                                 .open_maker_quotes
                                 .get(&quote_key)
@@ -178,7 +256,7 @@ pub fn reconcile_shadow_ledger(
                                     team: side.team.clone(),
                                     token_id: side.token_id.clone(),
                                     bid_price: bid_quote,
-                                    notional_usd: side.recommended_usd,
+                                    notional_usd: desired_open_usd,
                                     fair_prob_at_quote: fair_p,
                                     created_utc_ms: created_ms,
                                     updated_utc_ms: now_utc_ms,
@@ -188,14 +266,15 @@ pub fn reconcile_shadow_ledger(
                     }
                 }
                 ExecutionAction::TakerShockSnipe => {
-                    let already_filled = ledger
-                        .filled_positions
-                        .iter()
-                        .any(|fp| fp.quote_key == quote_key);
-                    if !already_filled {
-                        if let (Some(ask_vwap), Some(v2_fee), Some(fair_p)) =
-                            (side.taker_vwap_ask, side.taker_v2_fee, side.fair_prob_l2)
-                        {
+                    if let (Some(ask_vwap), Some(v2_fee), Some(fair_p)) =
+                        (side.taker_vwap_ask, side.taker_v2_fee, side.fair_prob_l2)
+                    {
+                        let fill_usd = round2_floor(
+                            (side.recommended_usd - filled_for_key)
+                                .max(0.0)
+                                .min(remaining_game_budget),
+                        );
+                        if fill_usd >= 10.0 {
                             ledger.open_maker_quotes.remove(&quote_key);
                             ledger.filled_positions.push(FilledShadowPosition {
                                 quote_key,
@@ -205,7 +284,7 @@ pub fn reconcile_shadow_ledger(
                                 fill_mode: "taker_shock_snipe".to_owned(),
                                 entry_price: ask_vwap,
                                 fee_per_share: v2_fee,
-                                notional_usd: side.recommended_usd,
+                                notional_usd: fill_usd,
                                 fair_prob_l2: fair_p,
                                 filled_utc_ms: now_utc_ms,
                                 realized_pnl_usd: None,
@@ -228,6 +307,24 @@ pub fn load_shadow_ledger(state_dir: &Path) -> Result<ShadowLedger> {
         .with_context(|| format!("failed reading shadow ledger {}", path.display()))?;
     serde_json::from_slice(&bytes)
         .with_context(|| format!("invalid shadow ledger JSON {}", path.display()))
+}
+
+/// Loads `shadow_ledger.json` and replays any persisted `snapshots.jsonl` frames not yet recorded
+/// in `last_applied_frame_sha256` so sizing sees exact current per-game exposure.
+pub fn load_replayed_shadow_ledger(state_dir: &Path) -> Result<ShadowLedger> {
+    let mut ledger = load_shadow_ledger(state_dir)?;
+    let snapshots_path = state_dir.join("snapshots.jsonl");
+    let existing_frames = read_verified_frames(&snapshots_path)?;
+    replay_unapplied_frames(&mut ledger, &existing_frames)?;
+    Ok(ledger)
+}
+
+fn round2(v: f64) -> f64 {
+    (v * 100.0).round() / 100.0
+}
+
+fn round2_floor(v: f64) -> f64 {
+    ((v * 100.0) + 1e-9).floor() / 100.0
 }
 
 /// Appends a JCS SHA-256 hash-chained `ScanFrame` to `snapshots.jsonl`, replays any

@@ -1331,7 +1331,7 @@ pub async fn push_projection_to_foundry(
                 "organization": cfg.organization,
                 "ontology": cfg.ontology,
             });
-            match foundry_post(
+            foundry_post(
                 &http,
                 &base_url,
                 &cfg.bearer_token,
@@ -1339,33 +1339,13 @@ pub async fn push_projection_to_foundry(
                 &req_body,
             )
             .await
-            {
-                Ok(_) => {
-                    relate_chunks_applied += 1;
-                }
-                Err(_) => {
-                    let fallback_body = json!({
-                        "action": "RelateV3DomainRecords",
-                        "input": {
-                            "domain": plan.domain,
-                            "objectTypes": [plan.object_type]
-                        },
-                        "requestId": format!("nba-rust-v359-rel-fb-{}-{run_tag}-{}", plan.object_type, &Uuid::new_v4().to_string()[0..8]),
-                        "organization": cfg.organization,
-                        "ontology": cfg.ontology,
-                    });
-                    foundry_post(
-                        &http,
-                        &base_url,
-                        &cfg.bearer_token,
-                        "/ontology/actions",
-                        &fallback_body,
-                    )
-                    .await?;
-                    relate_chunks_applied += 1;
-                    break;
-                }
-            }
+            .with_context(|| {
+                format!(
+                    "RelateV3DomainRecords failed for {} chunk {chunk_idx}",
+                    plan.object_type
+                )
+            })?;
+            relate_chunks_applied += 1;
         }
     }
 

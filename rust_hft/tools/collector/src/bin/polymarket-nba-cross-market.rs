@@ -10,9 +10,9 @@ use hft_collector::nba_cross_market::{
         build_monday_v3_batches, push_projection_to_foundry, FoundryPushReceipt,
         FoundryTargetConfig, ProjectionBuildInput, DEFAULT_MAX_STALE_MS,
     },
-    ledger::persist_scan_frame_and_ledger,
+    ledger::{load_replayed_shadow_ledger, persist_scan_frame_and_ledger},
     market_data::NbaMarketDataClient,
-    model::{evaluate_aligned_game, GameScanReport},
+    model::{evaluate_aligned_game, AlignedGameInput, GameScanReport},
     spec::{sha256_hex, NbaCrossMarketSpec},
 };
 use hft_collector::polymarket_live_recorder::install_tls_crypto_provider;
@@ -154,6 +154,7 @@ async fn execute_single_scan(
 
     let (poly_games, kalshi_by_pair, espn_ctx) = client.fetch_all_for_date(&date_iso).await?;
     let (captured_utc_ms, _) = boundary_utc_now();
+    let current_ledger = load_replayed_shadow_ledger(&args.state_dir)?;
 
     let mut reports = Vec::with_capacity(poly_games.len());
     for pg in &poly_games {
@@ -163,12 +164,17 @@ async fn execute_single_scan(
         let away_out = espn_ctx.verified_out_count(&pg.away_team);
         let home_out = espn_ctx.verified_out_count(&pg.home_team);
         reports.push(evaluate_aligned_game(
-            pg,
-            kg,
-            eg,
-            away_out,
-            home_out,
-            captured_utc_ms,
+            &AlignedGameInput {
+                poly: pg,
+                kalshi: kg,
+                espn: eg,
+                away_out_count: away_out,
+                home_out_count: home_out,
+                existing_filled_game_usd: current_ledger.game_filled_usd(&pg.slug),
+                existing_away_open_usd: current_ledger.quote_open_usd(&pg.slug, &pg.away_team),
+                existing_home_open_usd: current_ledger.quote_open_usd(&pg.slug, &pg.home_team),
+                now_utc_ms: captured_utc_ms,
+            },
             spec,
         ));
     }
