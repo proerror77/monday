@@ -534,12 +534,17 @@ def _compute_full_market_oi_mom_result(
     and 7d coin-OI growth <= short_oi_7d_cap (+25% default) to prevent short-squeeze bleed.
     """
     fm = full_market_oi_mom_params(profile)
+    if fm.long_oi_7d_floor is not None and fm.long_oi_7d_floor <= -1.0:
+        raise ValueError(f"invalid long_oi_7d_floor <= -1.0: {fm.long_oi_7d_floor}")
+    if fm.short_oi_7d_cap is not None and fm.short_oi_7d_cap <= -1.0:
+        raise ValueError(f"invalid short_oi_7d_cap <= -1.0: {fm.short_oi_7d_cap}")
     symbols = list(series_by_symbol.keys())
     allowed = frozenset(tradable_symbols) if tradable_symbols is not None else None
     fr_short_floor = fm.short_fr24_floor_bps / 1e4
 
     vol14_map: Dict[str, Optional[float]] = {s: None for s in symbols}
     r30_map: Dict[str, Optional[float]] = {s: None for s in symbols}
+    r7_map: Dict[str, Optional[float]] = {s: None for s in symbols}
     coi7_map: Dict[str, Optional[float]] = {s: None for s in symbols}
     coi1_map: Dict[str, Optional[float]] = {s: None for s in symbols}
     prem1_map: Dict[str, Optional[float]] = {s: None for s in symbols}
@@ -582,6 +587,7 @@ def _compute_full_market_oi_mom_result(
                 ret1[i] = ds.close[i] / ds.close[i - 1] - 1.0
         vol14 = _rolling_std_tail(ret1, 14)
         r30 = _cum_return(ds.close, 30)
+        r7 = _cum_return(ds.close, 7)
         fr3 = _rolling_mean_tail(ds.fr_bybit_daily, 3, min_frac=0.66)
         oi_prev7 = ds.oi_contracts[-8]
         oi_prev1 = ds.oi_contracts[-2]
@@ -591,6 +597,7 @@ def _compute_full_market_oi_mom_result(
             vol14 is None
             or vol14 <= 1e-5
             or r30 is None
+            or r7 is None
             or coi7 is None
             or coi1 is None
             or fr3 is None
@@ -598,6 +605,7 @@ def _compute_full_market_oi_mom_result(
             continue
         vol14_map[sym] = vol14
         r30_map[sym] = r30
+        r7_map[sym] = r7
         coi7_map[sym] = coi7
         coi1_map[sym] = coi1
         prem1_map[sym] = prem_now
@@ -617,14 +625,26 @@ def _compute_full_market_oi_mom_result(
     z_coi1 = _cs_mad_zscore({s: coi1_map[s] for s in valid_syms}, clip=4.0)
     z_prem1 = _cs_mad_zscore({s: prem1_map[s] for s in valid_syms}, clip=4.0)
     z_fr3 = _cs_mad_zscore({s: fr3_map[s] for s in valid_syms}, clip=4.0)
+    z_vol14: Dict[str, Optional[float]] = (
+        _cs_mad_zscore({s: vol14_map[s] for s in valid_syms}, clip=4.0)
+        if fm.vol_zscore_penalty != 0.0
+        else {s: 0.0 for s in valid_syms}
+    )
 
     score_map: Dict[str, Optional[float]] = {s: None for s in symbols}
     scored: List[Tuple[str, float]] = []
     for s in valid_syms:
-        vals = (z_r30[s], z_coi7[s], z_coi1[s], z_prem1[s], z_fr3[s])
+        vals = (z_r30[s], z_coi7[s], z_coi1[s], z_prem1[s], z_fr3[s], z_vol14[s])
         if any(v is None for v in vals):
             continue
-        sc = float(z_r30[s]) + 0.5 * float(z_coi7[s]) + 0.5 * float(z_coi1[s]) + float(z_prem1[s]) + float(z_fr3[s])  # type: ignore[arg-type]
+        sc = (
+            float(z_r30[s])  # type: ignore[arg-type]
+            + 0.5 * float(z_coi7[s])  # type: ignore[arg-type]
+            + 0.5 * float(z_coi1[s])  # type: ignore[arg-type]
+            + float(z_prem1[s])  # type: ignore[arg-type]
+            + float(z_fr3[s])  # type: ignore[arg-type]
+            - fm.vol_zscore_penalty * float(z_vol14[s])  # type: ignore[arg-type]
+        )
         score_map[s] = sc
         scored.append((s, sc))
 
@@ -633,7 +653,32 @@ def _compute_full_market_oi_mom_result(
     top_k = fm.top_k_per_side
     min_required_per_side = min(top_k, max(5, top_k // 2))
 
-    chosen_l = [s for s, _ in scored_desc[:top_k]]
+    long_oi_7d_log_floor = (
+        math.log1p(fm.long_oi_7d_floor) if fm.long_oi_7d_floor is not None else None
+    )
+    long_prem_cap = (fm.long_prem_cap_bps / 1e4) if fm.long_prem_cap_bps is not None else None
+    long_fr_cap = (fm.long_fr24_cap_bps / 1e4) if fm.long_fr24_cap_bps is not None else None
+    long_cands = [
+        s
+        for s, _ in scored_desc
+        if (
+            fm.long_r7_floor is None
+            or (r7_map[s] is not None and float(r7_map[s]) >= fm.long_r7_floor)  # type: ignore[arg-type]
+        )
+        and (
+            long_oi_7d_log_floor is None
+            or (coi7_map[s] is not None and float(coi7_map[s]) >= long_oi_7d_log_floor)  # type: ignore[arg-type]
+        )
+        and (
+            long_prem_cap is None
+            or (prem1_map[s] is not None and float(prem1_map[s]) <= long_prem_cap)  # type: ignore[arg-type]
+        )
+        and (
+            long_fr_cap is None
+            or (fr1_map[s] is not None and float(fr1_map[s]) <= long_fr_cap)  # type: ignore[arg-type]
+        )
+    ]
+    chosen_l = long_cands[:top_k]
     chosen_l_set = set(chosen_l)
     short_oi_7d_log_cap = (
         math.log1p(fm.short_oi_7d_cap) if fm.short_oi_7d_cap is not None else None
@@ -737,6 +782,7 @@ def _compute_full_market_oi_mom_result(
     alpha_scores = {
         s: {
             "r30": r30_map[s],
+            "r7": r7_map[s],
             "coin_oi_7d": coi7_map[s],
             "coin_oi_1d": coi1_map[s],
             "prem_1d": prem1_map[s],

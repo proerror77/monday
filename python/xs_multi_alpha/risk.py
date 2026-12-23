@@ -739,8 +739,16 @@ class RiskGuard:
             if abs(pos.qty) <= 1e-12 or pos.stopped_today:
                 continue
             is_latched_stop = sym in pending_stop_set
-            if self.limits.single_coin_hard_stop_short_only and pos.qty > 0.0 and not is_latched_stop:
-                continue
+            if pos.qty > 0.0 and not is_latched_stop:
+                # Sleeve B breakout positions use Step 2b (-10% SL / -20% peak trail / 168h TTL)
+                # so multi-day breakout runners are never prematurely cut by a Sleeve A stop.
+                if sym in state.breakout_positions or sym in state.pending_breakout_entries:
+                    continue
+                if (
+                    self.limits.single_coin_hard_stop_short_only
+                    and self.limits.long_single_coin_intraday_hard_stop_pct is None
+                ):
+                    continue
             valid = _valid_bbo(sym)
             if valid is None:
                 if is_latched_stop:
@@ -748,6 +756,10 @@ class RiskGuard:
                 continue
             bid, ask = valid
             mid = 0.5 * (bid + ask)
+            if pos.qty > 0.0 and self.limits.long_single_coin_intraday_hard_stop_pct is not None:
+                eff_stop_pct = float(self.limits.long_single_coin_intraday_hard_stop_pct)
+            else:
+                eff_stop_pct = float(self.limits.single_coin_intraday_hard_stop_pct)
             adv = 0.0
             if pos.day_ref_price > 0.0:
                 adv = (
@@ -755,11 +767,11 @@ class RiskGuard:
                     if pos.qty > 0.0
                     else (mid - pos.day_ref_price) / pos.day_ref_price
                 )
-            if is_latched_stop or (pos.day_ref_price > 0.0 and adv >= self.limits.single_coin_intraday_hard_stop_pct):
+            if is_latched_stop or (pos.day_ref_price > 0.0 and adv >= eff_stop_pct):
                 side = "Sell" if pos.qty > 0.0 else "Buy"
                 reason_tag = (
                     f"single_coin_hard_stop_{adv*100:.1f}pct"
-                    if adv >= self.limits.single_coin_intraday_hard_stop_pct
+                    if adv >= eff_stop_pct
                     else "single_coin_hard_stop_latched_residual"
                 )
                 stop_orders_by_sym[sym] = OrderIntent(

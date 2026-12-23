@@ -127,6 +127,11 @@ class FullMarketOiMomParams:
     target_gross_leverage: float
     short_oi_7d_cap: Optional[float] = 0.25
     lookback_days: int = 40
+    vol_zscore_penalty: float = 0.0
+    long_r7_floor: Optional[float] = None
+    long_oi_7d_floor: Optional[float] = None
+    long_prem_cap_bps: Optional[float] = None
+    long_fr24_cap_bps: Optional[float] = None
 
 
 FULL_MARKET_OI_MOM_V1_PARAMS = FullMarketOiMomParams(
@@ -167,6 +172,11 @@ FULL_MARKET_DUAL_SLEEVE_MICRO_100_PARAMS = FullMarketOiMomParams(
     short_fr24_floor_bps=-10.0,
     target_gross_leverage=0.90,
     short_oi_7d_cap=0.25,
+    vol_zscore_penalty=1.0,
+    long_r7_floor=-0.10,
+    long_oi_7d_floor=-0.10,
+    long_prem_cap_bps=5.0,
+    long_fr24_cap_bps=5.0,
 )
 
 
@@ -276,6 +286,7 @@ class RiskLimits:
     recommended_min_nav_usd: float = 2000.0
     single_coin_hard_stop_short_only: bool = False
     emergency_max_slippage_bps: Optional[float] = None
+    long_single_coin_intraday_hard_stop_pct: Optional[float] = None
 
 
 DEFAULT_RISK_LIMITS = RiskLimits()
@@ -382,6 +393,7 @@ FULL_MARKET_DUAL_SLEEVE_MICRO_RISK_LIMITS = RiskLimits(
     recommended_min_nav_usd=70.0,
     single_coin_hard_stop_short_only=True,
     emergency_max_slippage_bps=120.0,
+    long_single_coin_intraday_hard_stop_pct=0.12,
 )
 
 
@@ -406,6 +418,24 @@ def build_frozen_spec(profile: StrategyProfile = StrategyProfile.MAIN_B_ALLWEATH
     """Return canonical deterministic spec dictionary for hashing and envelope binding."""
     if is_full_market_oi_mom_profile(profile):
         fm = full_market_oi_mom_params(profile)
+        fm_dict = asdict(fm)
+        if fm_dict.get("vol_zscore_penalty", 0.0) == 0.0:
+            fm_dict.pop("vol_zscore_penalty", None)
+        for opt_k in ("long_r7_floor", "long_oi_7d_floor", "long_prem_cap_bps", "long_fr24_cap_bps"):
+            if fm_dict.get(opt_k) is None:
+                fm_dict.pop(opt_k, None)
+        rl_dict = asdict(risk_limits_for_profile(profile))
+        if rl_dict.get("long_single_coin_intraday_hard_stop_pct") is None:
+            rl_dict.pop("long_single_coin_intraday_hard_stop_pct", None)
+        xs_weights: Dict[str, float] = {
+            "Ret30d": 1.0,
+            "CoinOI7d": 0.5,
+            "CoinOI1d": 0.5,
+            "Premium1d": 1.0,
+            "Funding3d": 1.0,
+        }
+        if fm.vol_zscore_penalty != 0.0:
+            xs_weights["Vol14d"] = -fm.vol_zscore_penalty
         out = {
             "spec_version": SPEC_VERSION,
             "profile": profile.value,
@@ -418,16 +448,10 @@ def build_frozen_spec(profile: StrategyProfile = StrategyProfile.MAIN_B_ALLWEATH
                 "min_listing_days": 31,
             },
             "alpha_weights": {
-                "full_market_xs16": {
-                    "Ret30d": 1.0,
-                    "CoinOI7d": 0.5,
-                    "CoinOI1d": 0.5,
-                    "Premium1d": 1.0,
-                    "Funding3d": 1.0,
-                }
+                "full_market_xs16": xs_weights,
             },
-            "full_market_oi_mom": asdict(fm),
-            "risk_limits": asdict(risk_limits_for_profile(profile)),
+            "full_market_oi_mom": fm_dict,
+            "risk_limits": rl_dict,
         }
         if is_dual_sleeve_breakout_profile(profile):
             out["breakout_overlay"] = asdict(dual_sleeve_breakout_params(profile))
@@ -437,6 +461,8 @@ def build_frozen_spec(profile: StrategyProfile = StrategyProfile.MAIN_B_ALLWEATH
         canon_limits.pop("single_coin_hard_stop_short_only", None)
     if canon_limits.get("emergency_max_slippage_bps") is None:
         canon_limits.pop("emergency_max_slippage_bps", None)
+    if canon_limits.get("long_single_coin_intraday_hard_stop_pct") is None:
+        canon_limits.pop("long_single_coin_intraday_hard_stop_pct", None)
     spec = {
         "spec_version": SPEC_VERSION,
         "profile": profile.value,

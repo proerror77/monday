@@ -5261,6 +5261,165 @@ class TestXsMultiAlpha(unittest.TestCase):
             self.assertAlmostEqual(st_after_0901.breakout_positions["PUMPUSDT"].peak_price, 150.0)
             self.assertAlmostEqual(st_after_0901.breakout_positions["PUMPUSDT"].bar_peak_price, 150.0)
 
+    def test_dual_sleeve_micro_100_sleeve_a_hardening_gates_vol_penalty_and_long_stop(self) -> None:
+        # 1) All 8 pre-existing StrategyProfile spec_sha256 hashes MUST remain byte-identical!
+        expected_existing_hashes = {
+            StrategyProfile.MAIN_A_SIGNALNET_3F: "a3f17fdaabb927dbdadff08904cb13b997e431212a7cbb5734555cc2b3f2e49a",
+            StrategyProfile.MAIN_B_ALLWEATHER_4F: "b315d6afa424cba641a71b78831e012adefbcfa5357935b3247adff0e4c554f6",
+            StrategyProfile.MAIN_B_MICRO_10C: "003d29943f485dd3eb242ae47226417e19e32c0f98d45c987b0cdd326d057253",
+            StrategyProfile.MAIN_B_MICRO_10C_3X: "f809bfb31e3186baba8fb6a6a0e18c8e8edb16d76716bd97296b1ef05c449a91",
+            StrategyProfile.SOLO_CARRY7D: "0d6b7788d25c55d450cd2602b0f570b3cc9820e82100a1fd3c6f02928365583b",
+            StrategyProfile.FULL_MARKET_OI_MOM_V1: "0c640b19f32d6d87631d8532d95b72e08fbd7cf9e4abec67aef7042c0d7042cc",
+            StrategyProfile.FULL_MARKET_OI_MOM_MICRO_100: "8a5792bcc3496c4aafaa19952a0680355ac8232715afeaea6bdd0227f5ca19d6",
+            StrategyProfile.FULL_MARKET_DUAL_SLEEVE_V1: "aaffcde237c26796d3332fd0ca79a1834a9a63bce165c08acb4ce520865984b4",
+        }
+        for p_existing, h_expected in expected_existing_hashes.items():
+            self.assertEqual(spec_sha256(p_existing), h_expected, f"unexpected hash drift for {p_existing.value}")
+
+        prof = StrategyProfile.FULL_MARKET_DUAL_SLEEVE_MICRO_100
+        self.assertNotEqual(
+            spec_sha256(prof),
+            "f7165c9d591a83f8a8125b879cf675a19a0ffe9a999a2ee81fe15de57a3229d6",
+        )
+
+        # 2) Build 48-symbol universe containing 3 classic traps that hurt un-gated micro_100:
+        #    - DISTRIBUSDT (r30=+400%, but r7=-30%, oi7=-18% -> distributing blow-off top like FIGHTUSDT)
+        #    - CROWDUSDT   (r30=+180%, r7=+15%, oi7=+10%, but prem=+9bp, fr24=+12bp -> crowded perp top like POWERUSDT)
+        #    - WILDVOLUSDT (r30=+90%, r7=+12%, oi7=+10%, prem=0, fr24=+2bp, but 28%/day wild swings -> penalized by -z_vol14)
+        n_days = 36
+        last_day = compute_last_closed_utc_day_ms(self.now)
+        day_grid = tuple(last_day - (n_days - 1 - i) * 86_400_000 for i in range(n_days))
+        series: Dict[str, DailySeries] = {}
+
+        for idx in range(45):
+            sym = f"CLEAN{idx:02d}USDT"
+            px = 1.0
+            closes, highs, ois, prems, frs = [], [], [], [], []
+            drift = (idx - 22.0) * 0.0012
+            for d in range(n_days):
+                px = max(0.1, px * (1.0 + drift + 0.008 * math.sin(0.6 * d + idx)))
+                closes.append(px)
+                highs.append(px * 1.01)
+                ois.append(5_000_000.0 * (1.0 + (0.08 if idx >= 35 and d >= n_days - 7 else 0.0)))
+                prems.append(0.0001 if idx >= 25 else -0.0002)  # <= +1bp
+                frs.append(0.0002 if idx >= 25 else -0.0001)  # <= +2bp
+            series[sym] = DailySeries(
+                symbol=sym,
+                day_ts_ms=day_grid,
+                high=tuple(highs),
+                close=tuple(closes),
+                oi_contracts=tuple(ois),
+                fr_bybit_daily=tuple(frs),
+                fr_binance_daily=tuple(float("nan") for _ in range(n_days)),
+                turnover_usd=tuple(10_000_000.0 for _ in range(n_days)),
+                premium_daily=tuple(prems),
+            )
+
+        # Trap 1: DISTRIBUSDT (+400% over first 28d, then -30% over last 7d & OI -18%)
+        dist_c = [1.0 * (1.06 ** min(d, 28)) for d in range(n_days)]
+        for d in range(n_days - 7, n_days):
+            dist_c[d] = dist_c[n_days - 8] * (0.70 ** ((d - (n_days - 8)) / 7.0))
+        dist_oi = [6_000_000.0] * (n_days - 7) + [4_900_000.0] * 7
+        series["DISTRIBUSDT"] = DailySeries(
+            symbol="DISTRIBUSDT",
+            day_ts_ms=day_grid,
+            high=tuple(c * 1.02 for c in dist_c),
+            close=tuple(dist_c),
+            oi_contracts=tuple(dist_oi),
+            fr_bybit_daily=tuple(0.0002 for _ in range(n_days)),
+            fr_binance_daily=tuple(float("nan") for _ in range(n_days)),
+            turnover_usd=tuple(12_000_000.0 for _ in range(n_days)),
+            premium_daily=tuple(0.0001 for _ in range(n_days)),
+        )
+
+        # Trap 2: CROWDUSDT (+180% r30, +15% r7, but prem=+9bp > +5bp and fr24=+12bp > +5bp)
+        crowd_c = [1.0 * (1.03 ** d) for d in range(n_days)]
+        series["CROWDUSDT"] = DailySeries(
+            symbol="CROWDUSDT",
+            day_ts_ms=day_grid,
+            high=tuple(c * 1.02 for c in crowd_c),
+            close=tuple(crowd_c),
+            oi_contracts=tuple(5_000_000.0 * (1.005 ** d) for d in range(n_days)),
+            fr_bybit_daily=tuple(0.0012 for _ in range(n_days)),
+            fr_binance_daily=tuple(float("nan") for _ in range(n_days)),
+            turnover_usd=tuple(12_000_000.0 for _ in range(n_days)),
+            premium_daily=tuple(0.0009 for _ in range(n_days)),
+        )
+
+        # Trap 3: WILDVOLUSDT (huge +/-26% daily oscillation so vol14 is extreme)
+        wild_c = []
+        p_w = 1.0
+        for d in range(n_days):
+            p_w *= 1.28 if d % 2 == 0 else 0.80
+            wild_c.append(p_w)
+        wild_c[-1] = wild_c[-8] * 1.15
+        series["WILDVOLUSDT"] = DailySeries(
+            symbol="WILDVOLUSDT",
+            day_ts_ms=day_grid,
+            high=tuple(c * 1.05 for c in wild_c),
+            close=tuple(wild_c),
+            oi_contracts=tuple(5_000_000.0 * (1.004 ** d) for d in range(n_days)),
+            fr_bybit_daily=tuple(0.0002 for _ in range(n_days)),
+            fr_binance_daily=tuple(float("nan") for _ in range(n_days)),
+            turnover_usd=tuple(12_000_000.0 for _ in range(n_days)),
+            premium_daily=tuple(0.0001 for _ in range(n_days)),
+        )
+
+        res = compute_target_weights(series, prof, apply_deadband=False)
+        chosen_longs = {s for s, w in res.target_weights.items() if w > 0.0}
+        chosen_shorts = {s for s, w in res.target_weights.items() if w < 0.0}
+        self.assertEqual(len(chosen_longs), 5)
+        self.assertEqual(len(chosen_shorts), 5)
+        self.assertNotIn("DISTRIBUSDT", chosen_longs)
+        self.assertNotIn("CROWDUSDT", chosen_longs)
+        self.assertNotIn("WILDVOLUSDT", chosen_longs)
+
+        # 3) Sleeve A -12% intraday long hard stop fires on Sleeve A longs (-12.5% from day_ref_price),
+        #    while Sleeve B breakout runners (in breakout_positions) use -20% peak trail and are NOT cut at -13%!
+        from python.xs_multi_alpha.risk import BreakoutPositionState
+
+        g = RiskGuard(ExecutionMode.SHADOW, prof)
+        st = RuntimeState(
+            mode=ExecutionMode.SHADOW.value,
+            profile=prof.value,
+            equity_usd=100.0,
+            peak_equity_usd=100.0,
+            day_peak_equity_usd=100.0,
+            positions={
+                # Sleeve A long ($10 notional) drops -12.5% intraday (100 -> 87.5) -> MUST stop!
+                "SLEEVEA_L": PositionState("SLEEVEA_L", "SLEEVEA_L", 0.10, 100.0, 100.0, 100.0),
+                # Sleeve B breakout runner ($20 notional) rallied 100 -> 180 and pulled back -13.3% intraday to 156
+                # (156 > 180 * 0.80 = 144 trailing stop) -> MUST NOT be choked by Sleeve A -12% stop!
+                "SLEEVEB_L": PositionState("SLEEVEB_L", "SLEEVEB_L", 0.11, 100.0, 180.0, 180.0),
+                # Sleeve A short ($10 notional) adverse +15% (< +35% short stop) -> MUST NOT stop!
+                "SLEEVEA_S": PositionState("SLEEVEA_S", "SLEEVEA_S", -0.10, 100.0, 100.0, 100.0),
+            },
+            breakout_positions={
+                "SLEEVEB_L": BreakoutPositionState(
+                    symbol="SLEEVEB_L",
+                    bybit_symbol="SLEEVEB_L",
+                    qty=0.11,
+                    entry_price=100.0,
+                    peak_price=180.0,
+                    bar_peak_price=180.0,
+                    sl_price=90.0,
+                    opened_at_ms=1000,
+                    deadline_ms=int(self.now.timestamp() * 1000) + 168 * 3_600_000,
+                )
+            },
+        )
+        dec = g.evaluate_intraday_risk(
+            st,
+            {
+                "SLEEVEA_L": (87.45, 87.55),
+                "SLEEVEB_L": (155.95, 156.05),
+                "SLEEVEA_S": (114.95, 115.05),
+            },
+            now_ms=int(self.now.timestamp() * 1000),
+        )
+        self.assertEqual(dec.action, "single_coin_stop")
+        self.assertEqual(dec.triggered_symbols, ("SLEEVEA_L",))
+
 
 if __name__ == "__main__":
     unittest.main()
