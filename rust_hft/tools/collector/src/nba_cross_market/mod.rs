@@ -1352,6 +1352,78 @@ mod tests {
             "acquisition_failure_cancel_all"
         );
 
+        // 8b. Uncommitted torn tail (no trailing '\n') rolls back cleanly without blocking cancel-all or next scan,
+        // while a '\n'-committed corrupt line still fails closed.
+        let torn_dir = tempdir().expect("torn tempdir");
+        let torn_init_scan = evaluate_aligned_game(
+            &AlignedGameInput {
+                poly: &resting_poly,
+                kalshi: Some(&resting_kalshi),
+                espn: Some(&resting_espn),
+                away_out_count: Some(0),
+                home_out_count: Some(0),
+                existing_filled_game_usd: 0.0,
+                existing_away_filled_usd: 0.0,
+                existing_home_filled_usd: 0.0,
+                existing_away_open_usd: 0.0,
+                existing_home_open_usd: 0.0,
+                now_utc_ms: now_ms,
+            },
+            &spec,
+        );
+        let (committed_f1, committed_l1, _) = persist_scan_frame_and_ledger(
+            torn_dir.path(),
+            "2026-12-23",
+            &spec,
+            vec![torn_init_scan],
+            now_ms,
+        )
+        .expect("persist f1 before torn write");
+        assert_eq!(committed_l1.open_maker_quotes.len(), 1);
+        {
+            use std::io::Write;
+            let mut f = fs::OpenOptions::new()
+                .append(true)
+                .open(torn_dir.path().join("snapshots.jsonl"))
+                .expect("open snapshots for simulated ENOSPC torn tail");
+            f.write_all(b"{\"captured_utc_ms\":1798099999999,\"date_iso\":\"2026-12-23\",\"partial\":")
+                .expect("write unterminated torn tail");
+        }
+        let canceled_after_torn = persist_acquisition_failure_cancel(
+            torn_dir.path(),
+            "2026-12-23",
+            &spec,
+            "ESPN socket reset after torn tail",
+            now_ms + 30_000,
+        )
+        .expect("torn tail rolled back and failure cancel persisted");
+        assert_eq!(canceled_after_torn, 1);
+        let (after_torn_f3, after_torn_l3, after_torn_cnt) = persist_scan_frame_and_ledger(
+            torn_dir.path(),
+            "2026-12-23",
+            &spec,
+            Vec::new(),
+            now_ms + 60_000,
+        )
+        .expect("subsequent scan chains cleanly after torn-tail recovery");
+        assert_eq!(after_torn_cnt, 3);
+        assert!(after_torn_l3.open_maker_quotes.is_empty());
+        assert_ne!(after_torn_f3.prev_frame_sha256, committed_f1.frame_sha256);
+
+        {
+            use std::io::Write;
+            let mut f = fs::OpenOptions::new()
+                .append(true)
+                .open(torn_dir.path().join("snapshots.jsonl"))
+                .expect("open snapshots for committed corrupt line");
+            f.write_all(b"{\"corrupt_committed_line\":true}\n")
+                .expect("write newline-terminated corrupt line");
+        }
+        assert!(
+            load_replayed_shadow_ledger(torn_dir.path(), &spec).is_err(),
+            "newline-committed corrupt JSON line must remain fail-closed"
+        );
+
         // 9. Missing 24h volume cancels resting Maker quote; intra-cycle Maker fill reprices residual Taker book;
         // and PostGame clock without venue settlement does NOT publish `settled` Instrument to Foundry.
         let mut vol_cancel_ledger = ShadowLedger::default();

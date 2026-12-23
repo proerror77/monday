@@ -3,7 +3,7 @@
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::fs::{self, OpenOptions};
-use std::io::{BufRead, BufReader, Write};
+use std::io::{BufRead, BufReader, Seek, SeekFrom, Write};
 use std::path::{Path, PathBuf};
 
 use anyhow::{bail, Context, Result};
@@ -523,7 +523,8 @@ pub fn load_replayed_shadow_ledger_locked(
     let state_dir = lock.state_dir();
     let mut ledger = load_shadow_ledger(state_dir)?;
     let snapshots_path = state_dir.join("snapshots.jsonl");
-    let existing_frames = read_verified_frames(&snapshots_path)?;
+    let existing_frames =
+        recover_and_read_verified_frames(&snapshots_path, &ledger.last_applied_frame_sha256)?;
     replay_unapplied_frames(&mut ledger, &existing_frames, spec)?;
     Ok(ledger)
 }
@@ -605,14 +606,15 @@ fn persist_frame_internal(
     now_utc_ms: i64,
 ) -> Result<(ScanFrame, ShadowLedger, usize)> {
     let state_dir = lock.state_dir();
+    let mut ledger = load_shadow_ledger(state_dir)?;
     let snapshots_path = state_dir.join("snapshots.jsonl");
-    let existing_frames = read_verified_frames(&snapshots_path)?;
+    let existing_frames =
+        recover_and_read_verified_frames(&snapshots_path, &ledger.last_applied_frame_sha256)?;
     let prior_count = existing_frames.len();
     let prev_frame_sha256 = existing_frames
         .last()
         .map_or_else(|| "0".repeat(64), |f| f.frame_sha256.clone());
 
-    let mut ledger = load_shadow_ledger(state_dir)?;
     replay_unapplied_frames(&mut ledger, &existing_frames, spec)?;
 
     let spec_sha256 = spec.sha256()?;
@@ -648,11 +650,22 @@ fn persist_frame_internal(
     let line = format!("{}\n", canonical_jcs_string(&frame_val));
     let mut file = OpenOptions::new()
         .create(true)
-        .append(true)
+        .read(true)
+        .write(true)
+        .truncate(false)
         .open(&snapshots_path)
         .with_context(|| format!("failed opening {}", snapshots_path.display()))?;
-    file.write_all(line.as_bytes())?;
-    file.sync_data()?;
+    let committed_offset = file.metadata()?.len();
+    file.seek(SeekFrom::End(0))?;
+    if let Err(err) = file
+        .write_all(line.as_bytes())
+        .and_then(|()| file.sync_data())
+    {
+        let _ = file.set_len(committed_offset);
+        let _ = file.sync_data();
+        return Err(err)
+            .with_context(|| format!("failed committing frame to {}", snapshots_path.display()));
+    }
 
     apply_persisted_frame_to_ledger(&mut ledger, &frame, spec);
 
@@ -753,22 +766,50 @@ fn replay_unapplied_frames(
     Ok(())
 }
 
-fn read_verified_frames(snapshots_path: &Path) -> Result<Vec<ScanFrame>> {
+/// Reads and verifies all `\n`-committed `ScanFrame` records in `snapshots.jsonl`.
+/// Each single-line JCS frame uses its trailing `\n` (`0x0A`) as the atomic commit marker:
+/// any `\n`-terminated line with corrupt JSON, broken `prev_frame_sha256`, or mismatched
+/// `frame_sha256` fails closed immediately, whereas an unterminated trailing byte fragment at EOF
+/// (left by `ENOSPC` / `SIGKILL` mid-append before `\n`) is rolled back to `committed_bytes` after
+/// verifying `last_applied_frame_sha256` is intact within the committed prefix.
+fn recover_and_read_verified_frames(
+    snapshots_path: &Path,
+    last_applied_frame_sha256: &str,
+) -> Result<Vec<ScanFrame>> {
     if !snapshots_path.exists() {
         return Ok(Vec::new());
     }
     let f = fs::File::open(snapshots_path)?;
-    let reader = BufReader::new(f);
+    let mut reader = BufReader::new(f);
     let mut expected_prev = "0".repeat(64);
     let mut frames = Vec::new();
-    for line_res in reader.lines() {
-        let line = line_res?;
-        let trimmed = line.trim();
+    let mut committed_bytes: u64 = 0;
+    let mut has_uncommitted_tail = false;
+    let mut raw_line = Vec::new();
+
+    loop {
+        raw_line.clear();
+        let n = reader.read_until(b'\n', &mut raw_line)?;
+        if n == 0 {
+            break;
+        }
+        if !raw_line.ends_with(b"\n") {
+            has_uncommitted_tail = true;
+            break;
+        }
+        committed_bytes += n as u64;
+        let line_str = std::str::from_utf8(&raw_line)
+            .with_context(|| format!("invalid UTF-8 at committed frame {}", frames.len() + 1))?;
+        let trimmed = line_str.trim();
         if trimmed.is_empty() {
             continue;
         }
-        let mut val: Value =
-            serde_json::from_str(trimmed).context("corrupt JSON line in snapshots.jsonl")?;
+        let mut val: Value = serde_json::from_str(trimmed).with_context(|| {
+            format!(
+                "corrupt committed JSON line at frame {} in snapshots.jsonl",
+                frames.len() + 1
+            )
+        })?;
         let recorded_prev = val
             .get("prev_frame_sha256")
             .and_then(Value::as_str)
@@ -803,6 +844,35 @@ fn read_verified_frames(snapshots_path: &Path) -> Result<Vec<ScanFrame>> {
         }
         expected_prev = recorded_sha;
         frames.push(parsed_frame);
+    }
+    drop(reader);
+
+    if has_uncommitted_tail {
+        let genesis = "0".repeat(64);
+        if !last_applied_frame_sha256.is_empty()
+            && last_applied_frame_sha256 != genesis
+            && !frames
+                .iter()
+                .any(|frame| frame.frame_sha256 == last_applied_frame_sha256)
+        {
+            bail!(
+                "refusing torn-tail rollback on {}: ledger last_applied_frame_sha256 {} not present in {} committed frames",
+                snapshots_path.display(),
+                last_applied_frame_sha256,
+                frames.len()
+            );
+        }
+        let repair_file = OpenOptions::new()
+            .write(true)
+            .open(snapshots_path)
+            .with_context(|| {
+                format!(
+                    "failed opening {} for torn-tail rollback",
+                    snapshots_path.display()
+                )
+            })?;
+        repair_file.set_len(committed_bytes)?;
+        repair_file.sync_data()?;
     }
     Ok(frames)
 }
