@@ -6,6 +6,7 @@
 //! plus native TimeSeries points into MDN Foundry `MondayV3 3.5.9` (`executable = false`).
 
 pub mod foundry_v3;
+pub mod l2_inplay_tape;
 pub mod ledger;
 pub mod market_data;
 pub mod model;
@@ -106,6 +107,7 @@ mod tests {
             home_sportsbook_prob: None,
             away_bpi_prob: None,
             home_bpi_prob: None,
+            live_status: None,
         };
         enrich_espn_anchor_from_summary(
             &mut anchor,
@@ -892,6 +894,7 @@ mod tests {
             home_sportsbook_prob: Some(0.50),
             away_bpi_prob: Some(0.50),
             home_bpi_prob: Some(0.50),
+            live_status: None,
         };
 
         let shared_report = evaluate_aligned_game(
@@ -2487,6 +2490,417 @@ mod tests {
         assert_eq!(
             settled_bal_row.pointer("/properties/available/amount"),
             Some(&json!("5097.5"))
+        );
+    }
+
+    #[test]
+    fn l2_tape_recorder_hash_chain_and_inplay_shadow_state_machine_enforces_strict_trade_through() {
+        use super::l2_inplay_tape::{
+            classify_inplay_shadow_phase, is_verified_scheduled_intermission,
+            persist_l2_tape_frame, verify_l2_tape_chain, InPlayShadowPhase,
+            InPlayShadowStateMachine, NbaL2GameTapeRecord, ShadowDipLimitQuote,
+            DEFAULT_L2_TAPE_DEPTH,
+        };
+        use super::market_data::EspnLiveGameStatus;
+
+        let now_ms = 1_798_000_000_000i64;
+        let sb_ev = json!({
+            "date": "2026-12-23T23:00:00Z",
+            "status": {
+                "period": 2,
+                "clock": 0.0,
+                "displayClock": "0.0",
+                "type": { "state": "in", "name": "STATUS_HALFTIME", "shortDetail": "Halftime" }
+            },
+            "competitions": [{
+                "date": "2026-12-23T23:00:00Z",
+                "competitors": [
+                    { "homeAway": "away", "score": "54", "team": { "abbreviation": "BOS" } },
+                    { "homeAway": "home", "score": "60", "team": { "abbreviation": "ORL" } }
+                ]
+            }]
+        });
+        let ht_espn = parse_espn_scoreboard_event(&sb_ev).expect("parse halftime ESPN");
+        let live_st = ht_espn.live_status.as_ref().expect("live_status");
+        assert_eq!(live_st.away_score, Some(54));
+        assert_eq!(live_st.home_score, Some(60));
+        assert!(is_verified_scheduled_intermission(live_st));
+
+        // Field-level fallback: empty outer `status: {}` must fall back to `competitions[0].status`
+        let fallback_ev = json!({
+            "date": "2026-12-23T23:00:00Z",
+            "status": {},
+            "competitions": [{
+                "date": "2026-12-23T23:00:00Z",
+                "status": {
+                    "period": 1,
+                    "clock": 0.0,
+                    "displayClock": "0.0",
+                    "type": { "state": "in", "name": "STATUS_END_PERIOD", "shortDetail": "End of 1st" }
+                },
+                "competitors": [
+                    { "homeAway": "away", "score": "28", "team": { "abbreviation": "BOS" } },
+                    { "homeAway": "home", "score": "31", "team": { "abbreviation": "ORL" } }
+                ]
+            }]
+        });
+        let fb_espn = parse_espn_scoreboard_event(&fallback_ev).expect("parse fallback ESPN");
+        assert_eq!(fb_espn.state, "in");
+        assert!(is_verified_scheduled_intermission(
+            fb_espn.live_status.as_ref().expect("fallback live_status")
+        ));
+
+        // Live mid-quarter play must NOT be classified as a dead-ball intermission
+        let live_play_st = EspnLiveGameStatus {
+            period: Some(2),
+            clock_secs: Some(312.0),
+            display_clock: Some("5:12".to_owned()),
+            status_name: "STATUS_IN_PROGRESS".to_owned(),
+            status_detail: "5:12 - 2nd".to_owned(),
+            away_score: Some(42),
+            home_score: Some(45),
+        };
+        assert!(!is_verified_scheduled_intermission(&live_play_st));
+
+        let make_poly = |away_ask: f64, away_ask_shares: f64, crossed: bool| PolymarketNbaGame {
+            date_iso: "2026-12-23".to_owned(),
+            away_team: "BOS".to_owned(),
+            home_team: "ORL".to_owned(),
+            slug: "nba-bos-orl-2026-12-23".to_owned(),
+            title: "BOS @ ORL".to_owned(),
+            description: "Official NBA final score including overtime.".to_owned(),
+            volume_24h_usd: Some(50_000.0),
+            start_time_utc_ms: Some(now_ms + 3_600_000),
+            poly_venue_settled: false,
+            poly_accepting_orders: true,
+            away_token_id: "bos-tok".to_owned(),
+            home_token_id: "orl-tok".to_owned(),
+            away_book: OutcomeOrderBook::from_unsorted_levels(
+                "bos-tok",
+                vec![BookLevel {
+                    price: if crossed { away_ask + 0.02 } else { away_ask - 0.01 },
+                    size_shares: 500.0,
+                }],
+                vec![BookLevel {
+                    price: away_ask,
+                    size_shares: away_ask_shares,
+                }],
+            ),
+            home_book: OutcomeOrderBook::from_unsorted_levels(
+                "orl-tok",
+                vec![BookLevel {
+                    price: 0.48,
+                    size_shares: 500.0,
+                }],
+                vec![BookLevel {
+                    price: 0.50,
+                    size_shares: 500.0,
+                }],
+            ),
+        };
+
+        let poly_ht = make_poly(0.50, 500.0, false);
+        assert_eq!(
+            classify_inplay_shadow_phase(&poly_ht, Some(&ht_espn), now_ms, 180),
+            InPlayShadowPhase::InPlayDeadBallIntermission
+        );
+        let poly_crossed = make_poly(0.50, 500.0, true);
+        assert_eq!(
+            classify_inplay_shadow_phase(&poly_crossed, Some(&ht_espn), now_ms, 180),
+            InPlayShadowPhase::FailClosedBlocked
+        );
+
+        // Persist 2 hash-chained L2 tape frames and verify tamper detection
+        let td = tempdir().expect("tape tempdir");
+        let rec1 = NbaL2GameTapeRecord::build(
+            &make_poly(0.55, 500.0, false),
+            None,
+            Some(&ht_espn),
+            now_ms,
+            180,
+            DEFAULT_L2_TAPE_DEPTH,
+        );
+        let (f1, _) = persist_l2_tape_frame(td.path(), "2026-12-23", now_ms, vec![rec1])
+            .expect("persist frame 1");
+        let rec2 = NbaL2GameTapeRecord::build(
+            &make_poly(0.49, 500.0, false),
+            None,
+            Some(&ht_espn),
+            now_ms + 15_000,
+            180,
+            DEFAULT_L2_TAPE_DEPTH,
+        );
+        let (f2, _) = persist_l2_tape_frame(td.path(), "2026-12-23", now_ms + 15_000, vec![rec2])
+            .expect("persist frame 2");
+        assert_eq!(f2.prev_frame_sha256, f1.frame_sha256);
+
+        let (summary, frames) = verify_l2_tape_chain(td.path()).expect("verify tape chain");
+        assert_eq!(summary.frame_count, 2);
+        assert_eq!(summary.unique_games, 1);
+        assert_eq!(summary.intermission_observations, 2);
+        assert!(summary.state_machine_synced);
+
+        // State machine passive dip-bid test: limit=0.50 requires ask<=0.49 AND visible depth>=$100
+        let mut sm = InPlayShadowStateMachine::default();
+        sm.arm_dip_quote(ShadowDipLimitQuote {
+            quote_key: "nba-bos-orl-2026-12-23:BOS".to_owned(),
+            poly_slug: "nba-bos-orl-2026-12-23".to_owned(),
+            team: "BOS".to_owned(),
+            token_id: "bos-tok".to_owned(),
+            limit_bid_price: 0.50,
+            notional_usd: 100.0,
+            allow_inplay_dip_fill: true,
+            armed_utc_ms: now_ms,
+        })
+        .expect("arm dip quote");
+        // Frame 1 has ask=0.55 -> must NOT fill
+        sm.reconcile_frame(&frames[0]);
+        assert_eq!(sm.shadow_fills.len(), 0);
+        assert_eq!(sm.resting_dip_quotes.len(), 1);
+        // Frame 2 has ask=0.49 x 500 shares ($245 depth >= $100) -> strict 1c trade-through zero-fee fill!
+        sm.reconcile_frame(&frames[1]);
+        assert_eq!(sm.shadow_fills.len(), 1);
+        assert_eq!(sm.resting_dip_quotes.len(), 0);
+        assert_eq!(sm.shadow_fills[0].fill_price, 0.50);
+        assert_eq!(sm.shadow_fills[0].fee_per_share, 0.0);
+        assert_eq!(
+            sm.shadow_fills[0].phase_at_fill,
+            InPlayShadowPhase::InPlayDeadBallIntermission
+        );
+
+        // Tampering with l2_tape.jsonl must fail closed
+        let tape_path = td.path().join("l2_tape.jsonl");
+        let corrupted = fs::read_to_string(&tape_path)
+            .expect("read tape")
+            .replace("nba-bos-orl-2026-12-23", "nba-tampered-2026-12-23");
+        fs::write(&tape_path, corrupted).expect("write tampered tape");
+        assert!(verify_l2_tape_chain(td.path()).is_err());
+
+        // Regression 1: Intermission cancels pre-game-only quote (`allow_inplay_dip_fill = false`)
+        let mut sm_pre = InPlayShadowStateMachine::default();
+        sm_pre
+            .arm_dip_quote(ShadowDipLimitQuote {
+                quote_key: "nba-bos-orl-2026-12-23:BOS:pre".to_owned(),
+                poly_slug: "nba-bos-orl-2026-12-23".to_owned(),
+                team: "BOS".to_owned(),
+                token_id: "bos-tok".to_owned(),
+                limit_bid_price: 0.50,
+                notional_usd: 100.0,
+                allow_inplay_dip_fill: false,
+                armed_utc_ms: now_ms,
+            })
+            .expect("arm pre-only quote");
+        sm_pre.reconcile_frame(&frames[1]);
+        assert_eq!(sm_pre.shadow_fills.len(), 0);
+        assert_eq!(sm_pre.resting_dip_quotes.len(), 0);
+        assert_eq!(sm_pre.cancel_events.len(), 1);
+
+        // Regression 2: Two $100 @ 0.50 quotes (200 sh each) vs 0.49 x 250 shares fills ONLY first quote
+        let td2 = tempdir().expect("depth deduction tempdir");
+        let rec_250 = NbaL2GameTapeRecord::build(
+            &make_poly(0.49, 250.0, false),
+            None,
+            Some(&ht_espn),
+            now_ms + 30_000,
+            180,
+            DEFAULT_L2_TAPE_DEPTH,
+        );
+        let (f_250, _) = persist_l2_tape_frame(td2.path(), "2026-12-23", now_ms + 30_000, vec![rec_250])
+            .expect("persist 250sh frame");
+        let mut sm_dup = InPlayShadowStateMachine::default();
+        for idx in 1..=2 {
+            sm_dup
+                .arm_dip_quote(ShadowDipLimitQuote {
+                    quote_key: format!("nba-bos-orl-2026-12-23:BOS:q{idx}"),
+                    poly_slug: "nba-bos-orl-2026-12-23".to_owned(),
+                    team: "BOS".to_owned(),
+                    token_id: "bos-tok".to_owned(),
+                    limit_bid_price: 0.50,
+                    notional_usd: 100.0,
+                    allow_inplay_dip_fill: true,
+                    armed_utc_ms: now_ms + idx,
+                })
+                .expect("arm dup quote");
+        }
+        sm_dup.reconcile_frame(&f_250);
+        assert_eq!(sm_dup.shadow_fills.len(), 1, "only 250 visible shares exist; second 200-share quote must not fill");
+        assert_eq!(sm_dup.resting_dip_quotes.len(), 1);
+
+        // Regression 3: Crash recovery preserves verified checkpoint history and replays ONLY suffix frames
+        let td3 = tempdir().expect("crash recovery tempdir");
+        let r_a = NbaL2GameTapeRecord::build(
+            &make_poly(0.55, 500.0, false),
+            None,
+            Some(&ht_espn),
+            now_ms,
+            180,
+            DEFAULT_L2_TAPE_DEPTH,
+        );
+        let (fa, mut state_after_a) =
+            persist_l2_tape_frame(td3.path(), "2026-12-23", now_ms, vec![r_a]).expect("frame a");
+        state_after_a
+            .arm_dip_quote(ShadowDipLimitQuote {
+                quote_key: "nba-bos-orl-2026-12-23:BOS:saved".to_owned(),
+                poly_slug: "nba-bos-orl-2026-12-23".to_owned(),
+                team: "BOS".to_owned(),
+                token_id: "bos-tok".to_owned(),
+                limit_bid_price: 0.50,
+                notional_usd: 100.0,
+                allow_inplay_dip_fill: true,
+                armed_utc_ms: now_ms,
+            })
+            .expect("arm saved quote");
+        fs::write(
+            td3.path().join("inplay_shadow_state.json"),
+            serde_json::to_string_pretty(&state_after_a).expect("serialize state"),
+        )
+        .expect("write checkpoint state");
+        // Append frame B directly to l2_tape.jsonl without updating inplay_shadow_state.json (simulated crash!)
+        let r_b = NbaL2GameTapeRecord::build(
+            &make_poly(0.49, 500.0, false),
+            None,
+            Some(&ht_espn),
+            now_ms + 15_000,
+            180,
+            DEFAULT_L2_TAPE_DEPTH,
+        );
+        let (_fb, _state_b) =
+            persist_l2_tape_frame(td3.path(), "2026-12-23", now_ms + 15_000, vec![r_b])
+                .expect("persist frame b");
+        // Overwrite state back to frame A checkpoint so frame B is an unapplied tail frame
+        fs::write(
+            td3.path().join("inplay_shadow_state.json"),
+            serde_json::to_string_pretty(&state_after_a).expect("serialize stale checkpoint"),
+        )
+        .expect("restore stale checkpoint");
+        assert_eq!(state_after_a.last_frame_sha256, fa.frame_sha256);
+        let r_c = NbaL2GameTapeRecord::build(
+            &make_poly(0.55, 500.0, false),
+            None,
+            Some(&ht_espn),
+            now_ms + 30_000,
+            180,
+            DEFAULT_L2_TAPE_DEPTH,
+        );
+        let (_fc, recovered_state) =
+            persist_l2_tape_frame(td3.path(), "2026-12-23", now_ms + 30_000, vec![r_c])
+                .expect("recover checkpoint and persist frame c");
+        assert_eq!(
+            recovered_state.shadow_fills.len(),
+            1,
+            "checkpoint quote must survive crash recovery and fill on suffix frame B"
+        );
+
+        // Regression 4: One-sided book (ask without bid) fails closed into FailClosedBlocked and never fills
+        let mut one_sided_poly = make_poly(0.49, 500.0, false);
+        one_sided_poly.away_book.bids.clear();
+        assert_eq!(
+            classify_inplay_shadow_phase(&one_sided_poly, Some(&ht_espn), now_ms, 180),
+            InPlayShadowPhase::FailClosedBlocked
+        );
+        let one_sided_rec = NbaL2GameTapeRecord::build(
+            &one_sided_poly,
+            None,
+            Some(&ht_espn),
+            now_ms + 40_000,
+            180,
+            DEFAULT_L2_TAPE_DEPTH,
+        );
+        let td4 = tempdir().expect("one-sided & acquisition failure tempdir");
+        let (f_os, _) =
+            persist_l2_tape_frame(td4.path(), "2026-12-23", now_ms + 40_000, vec![one_sided_rec])
+                .expect("persist one-sided");
+        let mut sm_os = InPlayShadowStateMachine::default();
+        sm_os
+            .arm_dip_quote(ShadowDipLimitQuote {
+                quote_key: "nba-bos-orl-2026-12-23:BOS:os".to_owned(),
+                poly_slug: "nba-bos-orl-2026-12-23".to_owned(),
+                team: "BOS".to_owned(),
+                token_id: "bos-tok".to_owned(),
+                limit_bid_price: 0.50,
+                notional_usd: 100.0,
+                allow_inplay_dip_fill: true,
+                armed_utc_ms: now_ms,
+            })
+            .expect("arm os quote");
+        sm_os.reconcile_frame(&f_os);
+        assert_eq!(sm_os.shadow_fills.len(), 0);
+        assert_eq!(sm_os.resting_dip_quotes.len(), 0);
+
+        // Regression 5: Acquisition failure cancels resting L2 dip quotes and repairs missing trailing newline
+        use super::l2_inplay_tape::persist_l2_tape_acquisition_failure_cancel;
+        let tape4_path = td4.path().join("l2_tape.jsonl");
+        let stripped_nl = fs::read_to_string(&tape4_path)
+            .expect("read tape4")
+            .trim_end_matches('\n')
+            .to_owned();
+        fs::write(&tape4_path, stripped_nl).expect("strip trailing newline");
+        let mut sm_armed: InPlayShadowStateMachine = serde_json::from_str(
+            &fs::read_to_string(td4.path().join("inplay_shadow_state.json")).expect("read st4"),
+        )
+        .expect("parse st4");
+        sm_armed
+            .arm_dip_quote(ShadowDipLimitQuote {
+                quote_key: "nba-bos-orl-2026-12-23:BOS:err".to_owned(),
+                poly_slug: "nba-bos-orl-2026-12-23".to_owned(),
+                team: "BOS".to_owned(),
+                token_id: "bos-tok".to_owned(),
+                limit_bid_price: 0.50,
+                notional_usd: 100.0,
+                allow_inplay_dip_fill: true,
+                armed_utc_ms: now_ms,
+            })
+            .expect("arm err quote");
+        fs::write(
+            td4.path().join("inplay_shadow_state.json"),
+            serde_json::to_string_pretty(&sm_armed).expect("ser armed"),
+        )
+        .expect("save armed");
+        let (_ferr, canceled_sm) = persist_l2_tape_acquisition_failure_cancel(
+            td4.path(),
+            "2026-12-23",
+            now_ms + 50_000,
+            "simulated_espn_timeout",
+        )
+        .expect("persist acquisition failure cancel after missing newline");
+        assert!(canceled_sm.resting_dip_quotes.is_empty());
+        assert_eq!(canceled_sm.cancel_events.len(), 1);
+        let (ver4, _) = verify_l2_tape_chain(td4.path()).expect("verify chain after newline repair");
+        assert_eq!(ver4.frame_count, 2);
+
+        // Regression 6: Uncommitted partial JSON tail is truncated cleanly on next append without wedging
+        let mut with_partial = fs::read_to_string(&tape4_path).expect("read tape4");
+        with_partial.push_str("{\"schema_version\":\"monday.nba_l2_inplay_tape.v1\",\"trunc");
+        fs::write(&tape4_path, with_partial).expect("write partial crash tail");
+        let (_f_rec, _) = persist_l2_tape_acquisition_failure_cancel(
+            td4.path(),
+            "2026-12-23",
+            now_ms + 60_000,
+            "post_crash_cancel",
+        )
+        .expect("recover partial tail and append");
+        let (ver5, _) = verify_l2_tape_chain(td4.path()).expect("verify chain after partial tail recovery");
+        assert_eq!(ver5.frame_count, 3);
+
+        // Regression 7: Corrupted committed checkpoint tail is NOT truncated on disk (fails closed!)
+        let orig_bytes = fs::read(&tape4_path).expect("read tape4 bytes");
+        let corrupted_committed = &orig_bytes[..orig_bytes.len() - 12];
+        fs::write(&tape4_path, corrupted_committed).expect("corrupt committed checkpoint tail");
+        assert!(
+            persist_l2_tape_frame(td4.path(), "2026-12-23", now_ms + 65_000, Vec::new()).is_err(),
+            "corrupted committed checkpoint tail must fail closed"
+        );
+        assert_eq!(
+            fs::read(&tape4_path).expect("re-read tape4"),
+            corrupted_committed,
+            "corrupted committed checkpoint tail must remain untouched on disk"
+        );
+
+        // Regression 8: Missing/empty l2_tape.jsonl with existing state checkpoint refuses to reset history
+        fs::write(&tape4_path, "").expect("truncate tape4 to empty");
+        assert!(
+            persist_l2_tape_frame(td4.path(), "2026-12-23", now_ms + 70_000, Vec::new()).is_err(),
+            "missing/empty tape must fail closed when inplay_shadow_state.json holds existing checkpoint"
         );
     }
 }

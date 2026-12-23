@@ -234,8 +234,20 @@ pub struct KalshiNbaGame {
     pub home_rules_text: Option<String>,
 }
 
+/// Live ESPN period, clock, score, and status detail parsed from the scoreboard event.
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+pub struct EspnLiveGameStatus {
+    pub period: Option<u32>,
+    pub clock_secs: Option<f64>,
+    pub display_clock: Option<String>,
+    pub status_name: String,
+    pub status_detail: String,
+    pub away_score: Option<i32>,
+    pub home_score: Option<i32>,
+}
+
 /// ESPN game state, vig-free sportsbook consensus probabilities, BPI projections, and Out counts.
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
 pub struct EspnGameAnchor {
     pub away_team: String,
     pub home_team: String,
@@ -245,6 +257,8 @@ pub struct EspnGameAnchor {
     pub home_sportsbook_prob: Option<f64>,
     pub away_bpi_prob: Option<f64>,
     pub home_bpi_prob: Option<f64>,
+    #[serde(default)]
+    pub live_status: Option<EspnLiveGameStatus>,
 }
 
 #[derive(Debug, Clone, Default)]
@@ -1129,28 +1143,76 @@ pub fn parse_espn_scoreboard_event(ev: &Value) -> Option<EspnGameAnchor> {
     let competitors = comp.get("competitors")?.as_array()?;
     let mut away_team = None;
     let mut home_team = None;
+    let mut away_score = None;
+    let mut home_score = None;
     for c in competitors {
         let side = c.get("homeAway").and_then(Value::as_str)?;
         let abbr = c
             .pointer("/team/abbreviation")
             .and_then(Value::as_str)
             .map(normalize_espn_team_abbr)?;
+        let parsed_score = c
+            .get("score")
+            .and_then(|v| {
+                v.as_i64()
+                    .or_else(|| v.as_str().and_then(|s| s.trim().parse::<i64>().ok()))
+            })
+            .and_then(|n| i32::try_from(n).ok());
         if side == "away" {
             away_team = Some(abbr);
+            away_score = parsed_score;
         } else if side == "home" {
             home_team = Some(abbr);
+            home_score = parsed_score;
         }
     }
     let away_team = away_team?;
     let home_team = home_team?;
     // Never default a missing, null, or non-string state to `"pre"`: preserve empty/unknown state
     // so `classify_clock_window` fails closed into `ClockSafetyWindow::UnknownClock`.
-    let state = ev
-        .pointer("/status/type/state")
-        .or_else(|| comp.pointer("/status/type/state"))
+    // Keep field-level fallback from event-level `/status/...` to `competitions[0]/status/...`
+    // so an empty/null outer `status` never masks a valid competition-level status.
+    let status_ptr = |subpath: &str| -> Option<&Value> {
+        ev.pointer(subpath)
+            .filter(|v| !v.is_null())
+            .or_else(|| comp.pointer(subpath).filter(|v| !v.is_null()))
+    };
+    let state = status_ptr("/status/type/state")
         .and_then(Value::as_str)
         .map(|s| s.trim().to_owned())
         .unwrap_or_default();
+    let has_status_obj = [ev.get("status"), comp.get("status")]
+        .into_iter()
+        .flatten()
+        .any(|v| v.as_object().is_some_and(|m| !m.is_empty()));
+    let live_status = has_status_obj.then(|| {
+        let period = status_ptr("/status/period")
+            .and_then(Value::as_u64)
+            .and_then(|n| u32::try_from(n).ok());
+        let clock_secs = parse_f64_flexible(status_ptr("/status/clock"));
+        let display_clock = status_ptr("/status/displayClock")
+            .and_then(Value::as_str)
+            .map(|s| s.trim().to_owned())
+            .filter(|s| !s.is_empty());
+        let status_name = status_ptr("/status/type/name")
+            .and_then(Value::as_str)
+            .map(|s| s.trim().to_owned())
+            .unwrap_or_default();
+        let status_detail = status_ptr("/status/type/shortDetail")
+            .or_else(|| status_ptr("/status/type/detail"))
+            .and_then(Value::as_str)
+            .map(|s| s.trim().to_owned())
+            .unwrap_or_default();
+        EspnLiveGameStatus {
+            period,
+            clock_secs,
+            display_clock,
+            status_name,
+            status_detail,
+            away_score,
+            home_score,
+        }
+    });
     let tipoff_utc_ms =
         parse_iso_timestamp_ms(comp.get("date")).or_else(|| parse_iso_timestamp_ms(ev.get("date")));
 
@@ -1205,6 +1267,7 @@ pub fn parse_espn_scoreboard_event(ev: &Value) -> Option<EspnGameAnchor> {
         home_sportsbook_prob,
         away_bpi_prob,
         home_bpi_prob,
+        live_status,
     })
 }
 
