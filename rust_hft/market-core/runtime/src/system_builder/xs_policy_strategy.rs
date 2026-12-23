@@ -716,7 +716,18 @@ impl SymbolMarketState {
                 }
             }
         } else if new_fl_bps.is_some() {
-            self.funding_contiguous_since_hour = None;
+            if let Some(prev_nft) = self.last_next_funding_time_ms {
+                if ts_ms > prev_nft.saturating_add(15 * 60_000) {
+                    // Scheduled settlement passed without any new nextFundingTime update
+                    self.funding_contiguous_since_hour = None;
+                } else if obs_blackout {
+                    self.funding_contiguous_since_hour = Some(hour_bucket);
+                }
+                // Otherwise: incremental partial delta updating `fundingRate` while previously
+                // observed `nextFundingTime` remains valid and in the future -> preserve continuity.
+            } else {
+                self.funding_contiguous_since_hour = None;
+            }
         }
         if (new_fl_bps.is_some() || meta.next_funding_time_ms.is_some())
             && self.last_funding_ts_us.is_none_or(|prev_ts| ts_us >= prev_ts)
@@ -4032,6 +4043,31 @@ mod tests {
         for m in 0..=(113 * 60_u64) {
             let ts = base_ts + m * MINUTE_US;
             feed_minute_bar(&mut strat_gap24, &acct, ts, 50_000.0, 2_500.0);
+            if m % 15 == 0 && m % 60 != 0 {
+                let hr_cur = m / 60;
+                // Emit realistic Bybit partial-delta tickers carrying ONLY `funding_rate` (`next_funding_time_ms: None`)
+                // outside the blackout window: must preserve cumulative funding continuity!
+                if !(73..=88).contains(&hr_cur) {
+                    for sym in ["BTCUSDT", "ETHUSDT"] {
+                        strat_gap24.on_market_event(
+                            &MarketEvent::TickerMeta(ports::TickerMetaEvent {
+                                symbol: Symbol::new(sym),
+                                timestamp: ts,
+                                open_interest_usd: None,
+                                mark_price: None,
+                                index_price: None,
+                                funding_rate: Some(1.0e-4),
+                                next_funding_time_ms: None,
+                                funding_interval_hours: None,
+                                turnover_24h_usd: None,
+                                source_venue: Some(VenueId::BYBIT_LINEAR),
+                                timestamps: MarketDataTimestamps::default(),
+                            }),
+                            &acct,
+                        );
+                    }
+                }
+            }
             if m % 60 == 0 {
                 let hr = m / 60;
                 // Simulate a 16h funding ticker blackout across hr = 73..=88 (missing hr=80 and hr=88 settlements!)

@@ -162,6 +162,59 @@ fn sha256_hex_bytes(bytes: &[u8]) -> String {
     hex::encode(hasher.finalize())
 }
 
+fn write_canonical_sorted_json(val: &serde_json::Value, out: &mut Vec<u8>) -> Result<(), SeamError> {
+    match val {
+        serde_json::Value::Object(map) => {
+            let mut entries: Vec<(&str, &serde_json::Value)> = map
+                .iter()
+                .filter(|(_, v)| !v.is_null())
+                .map(|(k, v)| (k.as_str(), v))
+                .collect();
+            entries.sort_by_key(|(a, _)| *a);
+            out.push(b'{');
+            for (idx, (k, v)) in entries.iter().enumerate() {
+                if idx > 0 {
+                    out.push(b',');
+                }
+                serde_json::to_writer(&mut *out, k)?;
+                out.push(b':');
+                write_canonical_sorted_json(v, out)?;
+            }
+            out.push(b'}');
+        }
+        serde_json::Value::Array(items) => {
+            out.push(b'[');
+            for (idx, item) in items.iter().enumerate() {
+                if idx > 0 {
+                    out.push(b',');
+                }
+                write_canonical_sorted_json(item, out)?;
+            }
+            out.push(b']');
+        }
+        other => {
+            serde_json::to_writer(out, other)?;
+        }
+    }
+    Ok(())
+}
+
+/// Recomputes the canonical `policy_sha256` of a `FrozenXsAllocatorPolicyV1` JSON document
+/// (matching Python `build_frozen_xs_allocator_policy_v1`'s sorted compact JSON SHA-256
+/// over all non-null fields excluding `policy_sha256`).
+pub fn compute_canonical_xs_allocator_policy_sha256(
+    allocator_json_bytes: &[u8],
+) -> Result<String, SeamError> {
+    let mut val: serde_json::Value = serde_json::from_slice(allocator_json_bytes)?;
+    let obj = val.as_object_mut().ok_or_else(|| {
+        SeamError::Validation("FrozenXsAllocatorPolicyV1 must be a JSON object".to_string())
+    })?;
+    obj.remove("policy_sha256");
+    let mut canonical = Vec::with_capacity(allocator_json_bytes.len());
+    write_canonical_sorted_json(&val, &mut canonical)?;
+    Ok(sha256_hex_bytes(&canonical))
+}
+
 fn sha256_domain_tagged(domain: &str, parts: &[&str]) -> String {
     let mut hasher = Sha256::new();
     hasher.update(domain.as_bytes());
@@ -434,6 +487,13 @@ pub fn compile_v3_xs_policy_bundle(
             allocator_policy.optimizer.max_symbol_weight, xs_spec.risk.max_symbol_weight
         )));
     }
+    let recomputed_pol_sha = compute_canonical_xs_allocator_policy_sha256(&allocator_bytes)?;
+    if recomputed_pol_sha != allocator_policy.policy_sha256 {
+        return Err(SeamError::Validation(format!(
+            "FrozenXsAllocatorPolicyV1 payload digest '{recomputed_pol_sha}' does not match self-declared policy_sha256 '{}'",
+            allocator_policy.policy_sha256
+        )));
+    }
     let expected_pol_sha = research_pb
         .winning_allocator_policy_sha256
         .as_deref()
@@ -445,10 +505,9 @@ pub fn compile_v3_xs_policy_bundle(
                     .to_string(),
             )
         })?;
-    if expected_pol_sha != allocator_policy.policy_sha256 {
+    if recomputed_pol_sha != expected_pol_sha {
         return Err(SeamError::Validation(format!(
-            "FrozenXsAllocatorPolicyV1 policy_sha256 '{}' != PolicyBundleV1 winning_allocator_policy_sha256 '{expected_pol_sha}'",
-            allocator_policy.policy_sha256
+            "FrozenXsAllocatorPolicyV1 canonical digest '{recomputed_pol_sha}' != PolicyBundleV1 winning_allocator_policy_sha256 '{expected_pol_sha}'"
         )));
     }
 

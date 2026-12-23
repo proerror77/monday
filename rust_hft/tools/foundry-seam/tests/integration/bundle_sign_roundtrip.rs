@@ -929,10 +929,10 @@ fn xs_policy_bundle_sign_cli_roundtrip_and_fail_closed_envelope_binding() {
     .unwrap();
 
     let alloc_pol_path = root.join("frozen-xs-allocator-policy.json");
-    let mat_policy = FrozenXsAllocatorPolicyV1 {
+    let mut mat_policy = FrozenXsAllocatorPolicyV1 {
         schema_version: XS_ALLOCATOR_POLICY_SCHEMA_V1.to_string(),
         policy_id: "r28-xs-factor-aware-v1".to_string(),
-        policy_sha256: "9".repeat(64),
+        policy_sha256: "0".repeat(64),
         feature_names: vec![
             "cs_r28_oi_ret_24h".to_string(),
             "cs_xvenue_funding_spread_bps".to_string(),
@@ -962,6 +962,11 @@ fn xs_policy_bundle_sign_cli_roundtrip_and_fail_closed_envelope_binding() {
             impact_bps_at_unit_turnover: Some(6.0),
         },
     };
+    let pre_bytes = serde_json::to_vec(&mat_policy).unwrap();
+    let true_pol_sha =
+        hft_foundry_seam::xs_policy_bundle::compute_canonical_xs_allocator_policy_sha256(&pre_bytes)
+            .expect("canonical allocator sha256");
+    mat_policy.policy_sha256 = true_pol_sha.clone();
     mat_policy.validate().expect("valid mat_policy");
     fs::write(
         &alloc_pol_path,
@@ -978,7 +983,7 @@ fn xs_policy_bundle_sign_cli_roundtrip_and_fail_closed_envelope_binding() {
         "promotable": true,
         "winning_arm": "arm0b_purged_cv_xs_ridge",
         "policy_bundle_sha256": "6".repeat(64),
-        "winning_allocator_policy_sha256": "9".repeat(64),
+        "winning_allocator_policy_sha256": true_pol_sha,
         "multiple_testing": {
             "gate_passed": true,
             "effective_trial_count": 12,
@@ -1244,4 +1249,38 @@ fn xs_policy_bundle_sign_cli_roundtrip_and_fail_closed_envelope_binding() {
         .output()
         .expect("run unauthorized allowed_intent_types cli");
     assert!(!unauth_intent_cli.status.success());
+
+    // Security fail-closed: tampering with `linear_weights` while preserving self-declared `policy_sha256`
+    // MUST be caught by canonical payload digest recomputation before signing!
+    let tampered_pol_path = root.join("tampered-weights-policy.json");
+    let mut tampered_pol = mat_policy.clone();
+    tampered_pol.linear_weights[0][0] = 999.0;
+    fs::write(
+        &tampered_pol_path,
+        serde_json::to_vec_pretty(&tampered_pol).unwrap(),
+    )
+    .unwrap();
+    let tampered_pol_cli = std::process::Command::new(env!("CARGO_BIN_EXE_monday-bundle-sign"))
+        .args([
+            "compile-v3-xs-policy-bundle",
+            "--mandate-bundle",
+            v3_mandate_path.to_str().unwrap(),
+            "--policy-bundle",
+            pb_path.to_str().unwrap(),
+            "--allocator-policy",
+            tampered_pol_path.to_str().unwrap(),
+            "--signing-key",
+            priv_key_path.to_str().unwrap(),
+            "--key-id",
+            "xs-key-1",
+            "--bundle-out",
+            root.join("fail-tamper-bundle.json").to_str().unwrap(),
+            "--envelope-out",
+            root.join("fail-tamper-env.json").to_str().unwrap(),
+            "--now",
+            "2026-12-23T06:00:00Z",
+        ])
+        .output()
+        .expect("run tampered weights allocator cli");
+    assert!(!tampered_pol_cli.status.success());
 }
