@@ -307,12 +307,15 @@ pub fn evaluate_outcome_weak_signals(
     let mut active_weight_sum = 0.0;
     let mut live_anchor_count = 0usize;
 
-    if let Some(k_mid) = input.kalshi_mid.filter(|p| *p > 0.01 && *p < 0.99) {
+    if let Some(k_mid) = input.kalshi_mid.filter(|p| is_valid_live_anchor_prob(*p)) {
         weighted_residual_sum += spec.w_kalshi_logit * (logit(k_mid) - base_logit);
         active_weight_sum += spec.w_kalshi_logit;
         live_anchor_count += 1;
     }
-    if let Some(sb_p) = input.sportsbook_prob.filter(|p| *p > 0.01 && *p < 0.99) {
+    if let Some(sb_p) = input
+        .sportsbook_prob
+        .filter(|p| is_valid_live_anchor_prob(*p))
+    {
         weighted_residual_sum += spec.w_sportsbook_logit * (logit(sb_p) - base_logit);
         active_weight_sum += spec.w_sportsbook_logit;
         live_anchor_count += 1;
@@ -325,7 +328,7 @@ pub fn evaluate_outcome_weak_signals(
 
     if let (Some(out_diff), Some(bpi_p)) = (
         verified_out_diff,
-        input.bpi_prob.filter(|p| *p > 0.01 && *p < 0.99),
+        input.bpi_prob.filter(|p| is_valid_live_anchor_prob(*p)),
     ) {
         let raw_bpi_res = logit(bpi_p) - base_logit;
         // Static ESPN BPI lags late star scratches: mute positive BPI residual when team has more Outs.
@@ -419,19 +422,15 @@ pub fn evaluate_outcome_weak_signals(
     if vol_24h < spec.min_game_volume_usd {
         return build_rejected_from_metrics(input, rejected_metrics, "insufficient_24h_volume");
     }
-    if live_anchor_count == 0 {
+    let Some(max_live_anchor) = max_valid_live_anchor(input.kalshi_mid, input.sportsbook_prob)
+    else {
+        debug_assert_eq!(live_anchor_count, 0);
         return build_rejected_from_metrics(
             input,
             rejected_metrics,
             "no_live_real_money_anchor",
         );
-    }
-
-    let max_live_anchor = input
-        .kalshi_mid
-        .into_iter()
-        .chain(input.sportsbook_prob)
-        .fold(0.0_f64, f64::max);
+    };
 
     let prior_side_filled = input.existing_side_filled_usd.max(0.0);
 
@@ -574,8 +573,8 @@ pub fn evaluate_aligned_game(
     let mut away_report = evaluate_outcome_weak_signals(&away_input, spec);
     let mut home_report = evaluate_outcome_weak_signals(&home_input, spec);
 
-    let away_max_anchor = away_kalshi.into_iter().chain(away_sb).fold(0.0_f64, f64::max);
-    let home_max_anchor = home_kalshi.into_iter().chain(home_sb).fold(0.0_f64, f64::max);
+    let away_max_anchor = max_valid_live_anchor(away_kalshi, away_sb).unwrap_or(0.0);
+    let home_max_anchor = max_valid_live_anchor(home_kalshi, home_sb).unwrap_or(0.0);
 
     let total_existing_filled = input
         .existing_filled_game_usd
@@ -633,29 +632,23 @@ pub fn evaluate_aligned_game(
             }
         }
         (true, false) => {
-            let away_budget = round2_floor(
-                (available_after_fills - input.existing_home_open_usd.max(0.0)).max(0.0),
-            );
             cap_outcome_report_to_budget(
                 &mut away_report,
                 &poly.away_book,
                 away_prior_filled,
                 away_max_anchor,
-                away_budget,
+                available_after_fills,
                 spec,
                 "game_budget_exhausted",
             );
         }
         (false, true) => {
-            let home_budget = round2_floor(
-                (available_after_fills - input.existing_away_open_usd.max(0.0)).max(0.0),
-            );
             cap_outcome_report_to_budget(
                 &mut home_report,
                 &poly.home_book,
                 home_prior_filled,
                 home_max_anchor,
-                home_budget,
+                available_after_fills,
                 spec,
                 "game_budget_exhausted",
             );
@@ -684,6 +677,21 @@ pub fn evaluate_aligned_game(
         away_report,
         home_report,
     }
+}
+
+pub(crate) fn is_valid_live_anchor_prob(p: f64) -> bool {
+    p.is_finite() && p > 0.01 && p < 0.99
+}
+
+pub(crate) fn max_valid_live_anchor(
+    kalshi_mid: Option<f64>,
+    sportsbook_prob: Option<f64>,
+) -> Option<f64> {
+    kalshi_mid
+        .filter(|p| is_valid_live_anchor_prob(*p))
+        .into_iter()
+        .chain(sportsbook_prob.filter(|p| is_valid_live_anchor_prob(*p)))
+        .reduce(f64::max)
 }
 
 pub(crate) fn active_net_edge(rep: &OutcomeDecisionReport) -> f64 {

@@ -13,8 +13,8 @@ use serde_json::{json, Value};
 
 use super::market_data::{BookLevel, OutcomeOrderBook};
 use super::model::{
-    active_net_edge, compute_fractional_kelly_usd, resolve_verified_taker_with_budget,
-    GameScanReport, TakerBudgetTarget,
+    active_net_edge, compute_fractional_kelly_usd, max_valid_live_anchor,
+    resolve_verified_taker_with_budget, GameScanReport, TakerBudgetTarget,
 };
 use super::spec::{
     canonical_jcs_string, sha256_jcs_value, ClockSafetyWindow, ExecutionAction, NbaCrossMarketSpec,
@@ -177,7 +177,7 @@ pub fn reconcile_shadow_ledger(
                     .is_none_or(|v| v < spec.min_game_volume_usd)
                 {
                     Some("insufficient_or_missing_24h_volume".to_owned())
-                } else if side.kalshi_mid.is_none() && side.sportsbook_prob.is_none() {
+                } else if max_valid_live_anchor(side.kalshi_mid, side.sportsbook_prob).is_none() {
                     Some("no_live_real_money_anchor".to_owned())
                 } else {
                     None
@@ -260,13 +260,16 @@ pub fn reconcile_shadow_ledger(
             }
         }
 
-        // Phase B: Allocate new/updated quotes and residual Taker executions in descending net-edge priority.
+        // Phase B: Allocate remaining unfilled per-game budget in descending net-edge priority,
+        // allowing higher-priority active signals to preempt or downsize lower-priority resting Maker quotes.
         let ordered_indices = if active_net_edge(&g.away_report) >= active_net_edge(&g.home_report)
         {
             [0usize, 1usize]
         } else {
             [1usize, 0usize]
         };
+        let mut remaining_unfilled_budget =
+            round2_floor((g.max_per_game_usd - ledger.game_filled_usd(&g.poly_slug)).max(0.0));
 
         for idx in ordered_indices {
             if skip_new_order[idx] {
@@ -274,9 +277,6 @@ pub fn reconcile_shadow_ledger(
             }
             let side = sides[idx];
             let quote_key = format!("{}:{}", g.poly_slug, side.team);
-            let other_and_filled = ledger.game_committed_excluding_key(&g.poly_slug, &quote_key);
-            let remaining_game_budget =
-                round2_floor((g.max_per_game_usd - other_and_filled).max(0.0));
             let prior_side_filled = ledger.quote_filled_usd(&quote_key);
 
             match side.action {
@@ -289,7 +289,7 @@ pub fn reconcile_shadow_ledger(
                         let desired_open_usd = round2_floor(
                             (target_total_usd - prior_side_filled)
                                 .max(0.0)
-                                .min(remaining_game_budget),
+                                .min(remaining_unfilled_budget),
                         );
                         if desired_open_usd >= 10.0 {
                             let created_ms = ledger
@@ -310,6 +310,9 @@ pub fn reconcile_shadow_ledger(
                                     updated_utc_ms: now_utc_ms,
                                 },
                             );
+                            remaining_unfilled_budget = round2_floor(
+                                (remaining_unfilled_budget - desired_open_usd).max(0.0),
+                            );
                         } else if ledger.open_maker_quotes.remove(&quote_key).is_some() {
                             ledger.canceled_quotes.push(CanceledQuoteEvent {
                                 quote_key,
@@ -320,23 +323,21 @@ pub fn reconcile_shadow_ledger(
                     }
                 }
                 ExecutionAction::TakerShockSnipe => {
-                    if let Some(fair_p) = side.fair_prob_l2 {
+                    if let (Some(fair_p), Some(max_live_anchor)) = (
+                        side.fair_prob_l2,
+                        max_valid_live_anchor(side.kalshi_mid, side.sportsbook_prob),
+                    ) {
                         let residual_book = build_residual_ask_book(
                             &side.token_id,
                             &side.poly_ask_levels,
                             consumed_ask_shares[idx],
                         );
-                        let max_live_anchor = side
-                            .kalshi_mid
-                            .into_iter()
-                            .chain(side.sportsbook_prob)
-                            .fold(0.0_f64, f64::max);
                         if let Some(verified) = resolve_verified_taker_with_budget(
                             &residual_book,
                             TakerBudgetTarget {
                                 fair_prob: fair_p,
                                 prior_side_filled_usd: prior_side_filled,
-                                budget_cap_usd: remaining_game_budget,
+                                budget_cap_usd: remaining_unfilled_budget,
                                 max_live_anchor,
                             },
                             spec,
@@ -355,12 +356,74 @@ pub fn reconcile_shadow_ledger(
                                 filled_utc_ms: now_utc_ms,
                                 realized_pnl_usd: None,
                             });
+                            remaining_unfilled_budget = round2_floor(
+                                (remaining_unfilled_budget - verified.notional_usd).max(0.0),
+                            );
+                        } else {
+                            reconcile_surviving_resting_quote(
+                                ledger,
+                                &quote_key,
+                                false,
+                                &mut remaining_unfilled_budget,
+                                now_utc_ms,
+                            );
                         }
                     }
                 }
-                ExecutionAction::NoTrade => {}
+                ExecutionAction::NoTrade => {
+                    reconcile_surviving_resting_quote(
+                        ledger,
+                        &quote_key,
+                        side.reason == "game_budget_exhausted",
+                        &mut remaining_unfilled_budget,
+                        now_utc_ms,
+                    );
+                }
             }
         }
+    }
+}
+
+fn reconcile_surviving_resting_quote(
+    ledger: &mut ShadowLedger,
+    quote_key: &str,
+    evicted_by_model_budget: bool,
+    remaining_unfilled_budget: &mut f64,
+    now_utc_ms: i64,
+) {
+    let Some(existing_notional) = ledger
+        .open_maker_quotes
+        .get(quote_key)
+        .map(|q| q.notional_usd)
+    else {
+        return;
+    };
+    if evicted_by_model_budget {
+        ledger.open_maker_quotes.remove(quote_key);
+        ledger.canceled_quotes.push(CanceledQuoteEvent {
+            quote_key: quote_key.to_owned(),
+            reason: "preempted_by_game_budget".to_owned(),
+            canceled_utc_ms: now_utc_ms,
+        });
+        return;
+    }
+    if existing_notional <= *remaining_unfilled_budget + 1e-9 {
+        *remaining_unfilled_budget =
+            round2_floor((*remaining_unfilled_budget - existing_notional).max(0.0));
+    } else if *remaining_unfilled_budget >= 10.0 {
+        let resized = *remaining_unfilled_budget;
+        if let Some(open_mut) = ledger.open_maker_quotes.get_mut(quote_key) {
+            open_mut.notional_usd = resized;
+            open_mut.updated_utc_ms = now_utc_ms;
+        }
+        *remaining_unfilled_budget = 0.0;
+    } else {
+        ledger.open_maker_quotes.remove(quote_key);
+        ledger.canceled_quotes.push(CanceledQuoteEvent {
+            quote_key: quote_key.to_owned(),
+            reason: "preempted_by_game_budget".to_owned(),
+            canceled_utc_ms: now_utc_ms,
+        });
     }
 }
 

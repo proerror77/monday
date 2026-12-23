@@ -1899,5 +1899,165 @@ mod tests {
             "expected $20.30 across first two positive-EV rungs without sweeping 0.90 cliff, got {}",
             cliff_rep.recommended_usd
         );
+
+        // 18. Out-of-range anchor `Some(0.995)` cancels resting Maker quote BEFORE fill simulation
+        let mut oob_anchor_ledger = ShadowLedger::default();
+        oob_anchor_ledger.open_maker_quotes.insert(
+            "nba-lal-sac-2026-12-23:LAL".to_owned(),
+            super::ledger::OpenMakerQuote {
+                quote_key: "nba-lal-sac-2026-12-23:LAL".to_owned(),
+                poly_slug: "nba-lal-sac-2026-12-23".to_owned(),
+                team: "LAL".to_owned(),
+                token_id: "lal-tok".to_owned(),
+                bid_price: 0.62,
+                notional_usd: 100.0,
+                fair_prob_at_quote: 0.65,
+                created_utc_ms: now_ms,
+                updated_utc_ms: now_ms,
+            },
+        );
+        let oob_touch_poly = PolymarketNbaGame {
+            away_book: OutcomeOrderBook::from_unsorted_levels(
+                "lal-tok",
+                vec![BookLevel {
+                    price: 0.60,
+                    size_shares: 500.0,
+                }],
+                vec![BookLevel {
+                    price: 0.61,
+                    size_shares: 500.0,
+                }],
+            ),
+            ..two_rung_poly.clone()
+        };
+        let oob_kalshi = KalshiNbaGame {
+            away_mid: Some(0.995),
+            home_mid: Some(0.005),
+            ..surge_kalshi.clone()
+        };
+        let oob_scan = evaluate_aligned_game(
+            &AlignedGameInput {
+                poly: &oob_touch_poly,
+                kalshi: Some(&oob_kalshi),
+                espn: None,
+                away_out_count: Some(0),
+                home_out_count: Some(0),
+                existing_filled_game_usd: 0.0,
+                existing_away_filled_usd: 0.0,
+                existing_home_filled_usd: 0.0,
+                existing_away_open_usd: 100.0,
+                existing_home_open_usd: 0.0,
+                now_utc_ms: now_ms + 30_000,
+            },
+            &spec,
+        );
+        reconcile_shadow_ledger(
+            &mut oob_anchor_ledger,
+            std::slice::from_ref(&oob_scan),
+            &spec,
+            now_ms + 30_000,
+        );
+        assert!(
+            oob_anchor_ledger.filled_positions.is_empty(),
+            "out-of-range 0.995 anchor must cancel resting Maker quote without filling"
+        );
+        assert!(oob_anchor_ledger.open_maker_quotes.is_empty());
+        assert_eq!(
+            oob_anchor_ledger.canceled_quotes[0].reason,
+            "no_live_real_money_anchor"
+        );
+
+        // 19. Higher-edge away signal preempts lower-priority home resting $150 Maker quote (zero deadlock)
+        let mut preempt_ledger = ShadowLedger::default();
+        preempt_ledger.open_maker_quotes.insert(
+            "nba-lal-sac-2026-12-23:SAC".to_owned(),
+            super::ledger::OpenMakerQuote {
+                quote_key: "nba-lal-sac-2026-12-23:SAC".to_owned(),
+                poly_slug: "nba-lal-sac-2026-12-23".to_owned(),
+                team: "SAC".to_owned(),
+                token_id: "sac-tok".to_owned(),
+                bid_price: 0.39,
+                notional_usd: 150.0,
+                fair_prob_at_quote: 0.45,
+                created_utc_ms: now_ms,
+                updated_utc_ms: now_ms,
+            },
+        );
+        let preempt_poly = PolymarketNbaGame {
+            away_book: OutcomeOrderBook::from_unsorted_levels(
+                "lal-tok",
+                vec![BookLevel {
+                    price: 0.29,
+                    size_shares: 1_000.0,
+                }],
+                vec![BookLevel {
+                    price: 0.30,
+                    size_shares: 1_000.0,
+                }],
+            ),
+            home_book: OutcomeOrderBook::from_unsorted_levels(
+                "sac-tok",
+                vec![BookLevel {
+                    price: 0.39,
+                    size_shares: 1_000.0,
+                }],
+                vec![BookLevel {
+                    price: 0.40,
+                    size_shares: 1_000.0,
+                }],
+            ),
+            ..two_rung_poly
+        };
+        let fifty_kalshi = KalshiNbaGame {
+            away_mid: Some(0.50),
+            home_mid: Some(0.50),
+            ..surge_kalshi
+        };
+        let fifty_espn = EspnGameAnchor {
+            away_sportsbook_prob: Some(0.50),
+            home_sportsbook_prob: Some(0.50),
+            away_bpi_prob: None,
+            home_bpi_prob: None,
+            ..surge_espn
+        };
+        let preempt_scan = evaluate_aligned_game(
+            &AlignedGameInput {
+                poly: &preempt_poly,
+                kalshi: Some(&fifty_kalshi),
+                espn: Some(&fifty_espn),
+                away_out_count: Some(0),
+                home_out_count: Some(0),
+                existing_filled_game_usd: 0.0,
+                existing_away_filled_usd: 0.0,
+                existing_home_filled_usd: 0.0,
+                existing_away_open_usd: 0.0,
+                existing_home_open_usd: 150.0,
+                now_utc_ms: now_ms + 30_000,
+            },
+            &spec,
+        );
+        assert!((preempt_scan.away_report.recommended_usd - 150.0).abs() < 1e-6);
+        assert_eq!(preempt_scan.home_report.action, ExecutionAction::NoTrade);
+        assert_eq!(preempt_scan.home_report.reason, "game_budget_exhausted");
+        reconcile_shadow_ledger(
+            &mut preempt_ledger,
+            std::slice::from_ref(&preempt_scan),
+            &spec,
+            now_ms + 30_000,
+        );
+        assert!(
+            !preempt_ledger
+                .open_maker_quotes
+                .contains_key("nba-lal-sac-2026-12-23:SAC"),
+            "preempted lower-priority SAC resting Maker quote must be evicted"
+        );
+        assert_eq!(preempt_ledger.filled_positions.len(), 1);
+        assert_eq!(preempt_ledger.filled_positions[0].team, "LAL");
+        assert!((preempt_ledger.filled_positions[0].notional_usd - 150.0).abs() < 1e-6);
+        assert!(preempt_ledger
+            .canceled_quotes
+            .iter()
+            .any(|c| c.quote_key == "nba-lal-sac-2026-12-23:SAC"
+                && c.reason == "preempted_by_game_budget"));
     }
 }
