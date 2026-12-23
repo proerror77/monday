@@ -339,50 +339,34 @@ impl FrozenXsAllocatorPolicyV1 {
         let eff_cost = self.optimizer.one_way_cost_bps.max(0.0)
             * self.optimizer.turnover_amortization.clamp(0.1, 2.0);
 
-        let max_var = diag_var.iter().copied().fold(1.0_f64, f64::max);
-        let lip = (lam_risk * max_var).max(1.0);
-        let step = 1.0 / lip;
-        let tau_turn = step * eff_cost;
-
-        let mut w = w_hold.clone();
-        let mut y = w.clone();
-        let mut t_fista = 1.0_f64;
-
-        for _ in 0..28 {
-            let mut v = vec![0.0_f64; n];
-            let mut w_prox = vec![0.0_f64; n];
-            for i in 0..n {
-                let grad_i = lam_risk * diag_var[i] * y[i] - mu_bps[i];
-                v[i] = y[i] - step * grad_i;
-                w_prox[i] =
-                    prox_two_point_l1_scalar(v[i], w0_raw[i], tau_turn, step * gamma_u * u_bps[i]);
-            }
-            let w_next = project_dollar_neutral_capped_box(&w_prox, max_w, max_g);
-            let t_next = 0.5 * (1.0 + (1.0 + 4.0 * t_fista * t_fista).sqrt());
-            let mut max_diff = 0.0_f64;
-            for i in 0..n {
-                let diff = w_next[i] - w[i];
-                max_diff = max_diff.max(diff.abs());
-                y[i] = w_next[i] + ((t_fista - 1.0) / t_next) * diff;
-            }
-            w = w_next;
-            t_fista = t_next;
-            if max_diff < 1e-7 {
-                break;
-            }
-        }
+        let q_diag: Vec<f64> = diag_var
+            .iter()
+            .map(|&dv| (lam_risk * dv).max(1e-12))
+            .collect();
+        let unc_pen: Vec<f64> = u_bps.iter().map(|&u| gamma_u * u.max(0.0)).collect();
+        let qp = JointL1QpProblem {
+            mu_bps: &mu_bps,
+            q_diag: &q_diag,
+            w0: &w0_raw,
+            eff_cost,
+            unc_pen: &unc_pen,
+            max_w,
+            max_g,
+        };
+        let all_free = vec![true; n];
+        let mut w = qp.solve(&all_free, &w_hold);
 
         if self.optimizer.no_trade_deadband > 0.0 {
-            let mut any_small = false;
-            let mut filtered = w.clone();
+            let mut free_mask = vec![true; n];
+            let mut any_pinned = false;
             for i in 0..n {
                 if (w[i] - w_hold[i]).abs() < self.optimizer.no_trade_deadband {
-                    filtered[i] = w_hold[i];
-                    any_small = true;
+                    free_mask[i] = false;
+                    any_pinned = true;
                 }
             }
-            if any_small {
-                w = project_dollar_neutral_capped_box(&filtered, max_w, max_g);
+            if any_pinned {
+                w = qp.solve(&free_mask, &w_hold);
             }
         }
 
@@ -494,6 +478,156 @@ fn prox_two_point_l1_scalar(v: f64, w0: f64, tau_turn: f64, tau_unc: f64) -> f64
         }
     }
     best_x
+}
+
+/// Jointly maximizes `w^T mu - 0.5 * w^T diag(q) w - eff_cost * ||w - w0||_1 - unc_pen^T |w|`
+/// subject to `sum(w) == 0`, `||w||_1 <= max_g`, `|w_i| <= max_w`, and `w_i == pinned[i]` on
+/// `!free_mask[i]` via exact 2D KKT dual bisection on `(nu, tau >= 0)`.
+struct JointL1QpProblem<'a> {
+    mu_bps: &'a [f64],
+    q_diag: &'a [f64],
+    w0: &'a [f64],
+    eff_cost: f64,
+    unc_pen: &'a [f64],
+    max_w: f64,
+    max_g: f64,
+}
+
+impl JointL1QpProblem<'_> {
+    fn asset_best_response(&self, idx: usize, nu: f64, tau: f64) -> f64 {
+        let q_i = self.q_diag[idx];
+        let v = (self.mu_bps[idx] - nu) / q_i;
+        let alpha = self.eff_cost / q_i;
+        let beta = (self.unc_pen[idx] + tau) / q_i;
+        prox_two_point_l1_scalar(v, self.w0[idx], alpha, beta).clamp(-self.max_w, self.max_w)
+    }
+
+    fn solve_nu_for_tau(&self, free_mask: &[bool], target_free_sum: f64, tau: f64) -> f64 {
+        let mut lo = f64::INFINITY;
+        let mut hi = f64::NEG_INFINITY;
+        for (i, &is_free) in free_mask.iter().enumerate() {
+            if !is_free {
+                continue;
+            }
+            let span = self.eff_cost + self.unc_pen[i] + tau + self.q_diag[i] * self.max_w + 1.0;
+            lo = lo.min(self.mu_bps[i] - span);
+            hi = hi.max(self.mu_bps[i] + span);
+        }
+        if !lo.is_finite() || !hi.is_finite() {
+            return 0.0;
+        }
+        for _ in 0..96 {
+            let mid = 0.5 * (lo + hi);
+            if mid == lo || mid == hi {
+                break;
+            }
+            let mut free_sum = 0.0_f64;
+            for (i, &is_free) in free_mask.iter().enumerate() {
+                if is_free {
+                    free_sum += self.asset_best_response(i, mid, tau);
+                }
+            }
+            if free_sum > target_free_sum {
+                lo = mid;
+            } else {
+                hi = mid;
+            }
+        }
+        0.5 * (lo + hi)
+    }
+
+    fn eval_at_tau(
+        &self,
+        free_mask: &[bool],
+        pinned: &[f64],
+        target_free_sum: f64,
+        tau: f64,
+    ) -> (Vec<f64>, f64) {
+        let nu = self.solve_nu_for_tau(free_mask, target_free_sum, tau);
+        let mut out = pinned.to_vec();
+        let mut free_l1 = 0.0_f64;
+        for (i, &is_free) in free_mask.iter().enumerate() {
+            if is_free {
+                let wi = self.asset_best_response(i, nu, tau);
+                out[i] = wi;
+                free_l1 += wi.abs();
+            }
+        }
+        (out, free_l1)
+    }
+
+    fn solve(&self, free_mask: &[bool], pinned: &[f64]) -> Vec<f64> {
+        let n = self.mu_bps.len();
+        if n < 2 || self.max_w <= 0.0 || self.max_g <= 0.0 {
+            return vec![0.0; n];
+        }
+        let mut free_count = 0_usize;
+        let mut pinned_sum = 0.0_f64;
+        let mut pinned_l1 = 0.0_f64;
+        for (i, &is_free) in free_mask.iter().enumerate() {
+            if is_free {
+                free_count += 1;
+            } else {
+                pinned_sum += pinned[i];
+                pinned_l1 += pinned[i].abs();
+            }
+        }
+        let target_free_sum = -pinned_sum;
+        let rem_gross = (self.max_g - pinned_l1).max(0.0);
+        if free_count == 0
+            || target_free_sum.abs() > (free_count as f64) * self.max_w + 1e-12
+            || target_free_sum.abs() > rem_gross + 1e-12
+        {
+            return pinned.to_vec();
+        }
+
+        // 1. Check complementary slackness tau = 0 (gross leverage cap inactive)
+        let (w_tau0, free_l1_0) = self.eval_at_tau(free_mask, pinned, target_free_sum, 0.0);
+        if free_l1_0 <= rem_gross + 1e-12 {
+            if (pinned_l1 + free_l1_0) <= 1e-12 {
+                return vec![0.0; n];
+            }
+            return w_tau0;
+        }
+
+        // 2. Active gross-leverage constraint: bisect tau > 0 until sum_{free} |w_i(tau)| == rem_gross
+        let max_abs_mu = self.mu_bps.iter().map(|m| m.abs()).fold(0.0_f64, f64::max);
+        let max_q_cap = self
+            .q_diag
+            .iter()
+            .map(|q| *q * self.max_w)
+            .fold(0.0_f64, f64::max);
+        let mut tau_lo = 0.0_f64;
+        let mut tau_hi = 2.0 * (max_abs_mu + self.eff_cost + max_q_cap) + 1.0;
+        while self
+            .eval_at_tau(free_mask, pinned, target_free_sum, tau_hi)
+            .1
+            > rem_gross + 1e-12
+        {
+            tau_hi *= 2.0;
+            if tau_hi > 1e18 {
+                break;
+            }
+        }
+        for _ in 0..96 {
+            let tau_mid = 0.5 * (tau_lo + tau_hi);
+            if tau_mid == tau_lo || tau_mid == tau_hi {
+                break;
+            }
+            let (_, free_l1) = self.eval_at_tau(free_mask, pinned, target_free_sum, tau_mid);
+            if free_l1 > rem_gross {
+                tau_lo = tau_mid;
+            } else {
+                tau_hi = tau_mid;
+            }
+        }
+        let (w_star, free_l1_star) =
+            self.eval_at_tau(free_mask, pinned, target_free_sum, 0.5 * (tau_lo + tau_hi));
+        if (pinned_l1 + free_l1_star) <= 1e-11 {
+            return vec![0.0; n];
+        }
+        w_star
+    }
 }
 
 fn clip_soft_threshold(u: f64, tau: f64, cap: f64) -> f64 {
@@ -703,5 +837,30 @@ mod tests {
         assert!(decision.weights[1].abs() < 1e-6, "{decision:?}");
         assert!((decision.weights[2] + 0.5).abs() < 1e-6, "{decision:?}");
         assert!((decision.objective_bps - 1.8).abs() < 1e-5, "{decision:?}");
+    }
+
+    #[test]
+    fn joint_l1_and_dollar_neutral_solver_reaches_exact_optimum_under_nonzero_turnover_cost() {
+        let mut policy = sample_policy();
+        policy.calibrator.effective_slope_step_bps = 1.0;
+        policy.optimizer.rebalance_interval_millis = 3_600_000;
+        policy.optimizer.one_way_cost_bps = 0.4;
+        policy.optimizer.turnover_amortization = 0.5; // eff_cost = 0.2
+        policy.optimizer.risk_aversion = 0.0025;
+        policy.optimizer.uncertainty_aversion = 0.0;
+        policy.optimizer.max_symbol_weight = 0.5;
+        policy.optimizer.max_gross_leverage = 1.0;
+        policy.optimizer.no_trade_deadband = 0.0;
+
+        let decision = policy
+            .optimize_target_weights(&[0.4, 0.1, -0.5], &[20.0, 20.0, 20.0], &[0.0, 0.0, 0.0])
+            .unwrap();
+        assert!((decision.weights[0] - 0.25).abs() < 1e-6, "{decision:?}");
+        assert!(decision.weights[1].abs() < 1e-6, "{decision:?}");
+        assert!((decision.weights[2] + 0.25).abs() < 1e-6, "{decision:?}");
+        assert!(
+            (decision.objective_bps - 0.0625).abs() < 1e-6,
+            "{decision:?}"
+        );
     }
 }
