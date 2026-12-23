@@ -240,6 +240,18 @@ class TestKalshiInPlayStudy(unittest.TestCase):
             brier_k8 = rep_k8["sigma_sensitivity_halftime_full"]["sigmas"]["14.0"]["brier"]
             self.assertNotAlmostEqual(brier_k0, brier_k8, places=4)
 
+            # Symmetric 0.40/0.60 boundary: both 0.40-0.60 and 0.60-0.80 buckets receive 1 observation regardless of home/away
+            for p_away in (0.40, 0.60):
+                row_sym = dict(ht)
+                row_sym["kalshi_away_bid"] = round(p_away - 0.01, 4)
+                row_sym["kalshi_away_ask"] = round(p_away + 0.01, 4)
+                row_sym["kalshi_away_mid"] = p_away
+                ds.write_text(json.dumps(row_sym) + "\n", encoding="utf-8")
+                rep_sym = run_kalshi_inplay_falsification_study(ds)
+                by_b = {b["bucket"]: b["n"] for b in rep_sym["halftime_calibration_buckets"]}
+                self.assertEqual(by_b["0.40-0.60"], 1)
+                self.assertEqual(by_b["0.60-0.80"], 1)
+
 
 if __name__ == "__main__":
     unittest.main()

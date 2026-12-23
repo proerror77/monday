@@ -362,23 +362,27 @@ def _calibration_buckets_independent(rows: list[dict[str, Any]]) -> list[dict[st
         "0.60-0.80": [],
         "0.80-1.00": [],
     }
+    def _bucket_name(p: float) -> str:
+        if p < 0.20:
+            return "0.00-0.20"
+        if p < 0.40:
+            return "0.20-0.40"
+        if p < 0.60:
+            return "0.40-0.60"
+        if p < 0.80:
+            return "0.60-0.80"
+        return "0.80-1.00"
+
     for r in dedup_rows:
         p_away = float(r["kalshi_away_mid"])
         y_away = 1.0 if r["winner_team"] == r["away_team"] else 0.0
         p_home = 1.0 - p_away
         y_home = 1.0 - y_away
-        if 0.40 <= p_away < 0.60:
-            buckets["0.40-0.60"].append((p_away, y_away))
-            continue
-        for p, y in ((p_away, y_away), (p_home, y_home)):
-            if p < 0.20:
-                buckets["0.00-0.20"].append((p, y))
-            elif p < 0.40:
-                buckets["0.20-0.40"].append((p, y))
-            elif p >= 0.80:
-                buckets["0.80-1.00"].append((p, y))
-            elif p >= 0.60:
-                buckets["0.60-0.80"].append((p, y))
+        b_away = _bucket_name(p_away)
+        b_home = _bucket_name(p_home)
+        buckets[b_away].append((p_away, y_away))
+        if b_home != b_away:
+            buckets[b_home].append((p_home, y_home))
 
     out: list[dict[str, Any]] = []
     for name, pairs in buckets.items():
