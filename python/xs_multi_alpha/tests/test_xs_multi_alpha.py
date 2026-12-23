@@ -5438,6 +5438,64 @@ class TestXsMultiAlpha(unittest.TestCase):
         self.assertEqual(dec.action, "single_coin_stop")
         self.assertEqual(dec.triggered_symbols, ("SLEEVEA_L",))
 
+        # 4) Same-day rebalance (e.g. phase-2 reduce-first or --force-same-day rotation after a coin stop)
+        #    automatically skips stopped_symbols_today and promotes the next eligible candidate cleanly!
+        top1_long = sorted(chosen_longs)[0]
+        res_skip_stopped = compute_target_weights(
+            series, prof, apply_deadband=False, banned_symbols=[top1_long]
+        )
+        new_longs = {s for s, w in res_skip_stopped.target_weights.items() if w > 0.0}
+        new_shorts = {s for s, w in res_skip_stopped.target_weights.items() if w < 0.0}
+        self.assertEqual(len(new_longs), 5)
+        self.assertEqual(len(new_shorts), 5)
+        self.assertNotIn(top1_long, new_longs)
+        self.assertEqual(res_skip_stopped.valid_symbol_count, res.valid_symbol_count)
+
+        with tempfile.TemporaryDirectory() as td_f:
+            bbo_f = {s: (ds.close[-1] * 0.9995, ds.close[-1] * 1.0005) for s, ds in series.items()}
+            insts_f = {
+                s: InstrumentMeta(s, s, "Trading", "0.01", 0.01, 5.0, "0.0001")
+                for s in series
+            }
+            snap_f = LiveMarketSnapshot(
+                fetched_at_utc=self.now,
+                last_closed_day_ms=last_day,
+                series_by_symbol=series,
+                live_bbo=bbo_f,
+                instruments=insts_f,
+                recent_funding_24h={s: ds.fr_bybit_daily[-1] for s, ds in series.items()},
+            )
+            day_str_f = datetime.datetime.fromtimestamp(
+                last_day / 1000.0, tz=datetime.timezone.utc
+            ).strftime("%Y-%m-%d")
+            st_f = RuntimeState(
+                mode=ExecutionMode.SHADOW.value,
+                profile=prof.value,
+                equity_usd=100.0,
+                peak_equity_usd=100.0,
+                day_peak_equity_usd=100.0,
+                last_rebalance_day_utc=day_str_f,
+                daily_refs_day_utc=day_str_f,
+                stopped_symbols_today=[top1_long],
+            )
+            with open(os.path.join(td_f, "state.json"), "w", encoding="utf-8") as f:
+                json.dump(st_f.to_dict(), f)
+            rec_f = run_rebalance_cycle(
+                state_dir=td_f,
+                mode=ExecutionMode.SHADOW,
+                profile=prof,
+                initial_nav_usd=100.0,
+                snapshot=snap_f,
+                force_same_day=True,
+                now_utc=self.now,
+            )
+            self.assertEqual(rec_f["event"], "rebalance_executed")
+            with open(os.path.join(td_f, "state.json"), "r", encoding="utf-8") as f:
+                st_post_f = RuntimeState.from_dict(json.load(f))
+            self.assertNotIn(top1_long, st_post_f.positions)
+            self.assertEqual(sum(1 for p in st_post_f.positions.values() if p.qty > 0), 5)
+            self.assertEqual(sum(1 for p in st_post_f.positions.values() if p.qty < 0), 5)
+
 
 if __name__ == "__main__":
     unittest.main()
