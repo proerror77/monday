@@ -659,6 +659,8 @@ fn xs_policy_bundle_sign_cli_roundtrip_and_fail_closed_envelope_binding() {
             vec![0.3, 0.4, 0.2],
             vec![-0.2, 0.1, 0.3],
         ],
+        lgbm_models_by_horizon: None,
+        lgbm_blend_weight: None,
         calibrator: XsReturnCalibratorV1 {
             effective_slope_step_bps: 12.0,
             residual_mad_bps: 35.0,
@@ -674,6 +676,9 @@ fn xs_policy_bundle_sign_cli_roundtrip_and_fail_closed_envelope_binding() {
             max_symbol_weight: 0.50,
             max_gross_leverage: 1.0,
             no_trade_deadband: 0.002,
+            btc_beta_risk_multiplier: None,
+            spread_cost_multiplier: None,
+            impact_bps_at_unit_turnover: None,
         },
     };
     let raw_bundle = RuntimeBundle {
@@ -808,7 +813,7 @@ fn xs_policy_bundle_sign_cli_roundtrip_and_fail_closed_envelope_binding() {
 
     let verify_out = verify_deployment_envelope_file(&VerifyEnvelopeRequest {
         envelope_path: signed_path,
-        trusted_keys_path: pub_keys_path,
+        trusted_keys_path: pub_keys_path.clone(),
         policy_path: Some(policy_path),
         runtime_config_hash: None,
         risk_policy_hash: None,
@@ -876,4 +881,188 @@ fn xs_policy_bundle_sign_cli_roundtrip_and_fail_closed_envelope_binding() {
         Some(&sealed_bundle_path),
     )
     .is_err());
+
+    // End-to-end MondayV3 CompileMandateToRustBundle + promoted PolicyBundleV1 + FrozenXsAllocatorPolicyV1 materialization
+    let v3_mandate_path = root.join("v3-compiled-mandate.json");
+    let v3_mandate_json = serde_json::json!({
+        "schemaVersion": "monday.ontology_compiled_bundle.v3_1",
+        "mandateId": "gov:m:xs-r28-shadow",
+        "programId": "gov:prog:r28-xs",
+        "environment": "shadow",
+        "rustExecutionArchetype": "TargetExposure",
+        "compatible": true,
+        "compatibilityIssues": [],
+        "configDigest": "7".repeat(64),
+        "sealedEvaluationHash": "8".repeat(64),
+        "runtimeContract": {
+            "schemaVersion": "monday.runtime_bundle.v1",
+            "environment": "shadow",
+            "allowLiveExecution": false,
+            "artifactKind": "XsPolicy"
+        },
+        "xsPolicyAllocatorSpec": {
+            "artifactKind": "XsPolicy",
+            "venue": "bybit",
+            "market": "linear",
+            "symbols": ["BTCUSDT", "ETHUSDT"],
+            "symbol_precisions": [
+                {"symbol": "BTCUSDT", "tick_size": 0.1, "qty_step": 0.001, "min_order_qty": 0.001, "min_notional_value": 5.0},
+                {"symbol": "ETHUSDT", "tick_size": 0.01, "qty_step": 0.01, "min_order_qty": 0.01, "min_notional_value": 5.0}
+            ],
+            "starting_balance_usd": 1000.0,
+            "allowed_intent_types": ["LoadAllocatorPolicy", "StartShadow"],
+            "live_execution_permitted": false,
+            "risk": {
+                "max_gross_leverage": 1.0,
+                "max_portfolio_notional": 1000.0,
+                "max_symbol_weight": 0.50,
+                "max_symbol_exposure_usd": 400.0,
+                "max_order_notional": 250.0,
+                "max_slippage_bps": 12.0
+            }
+        }
+    });
+    fs::write(
+        &v3_mandate_path,
+        serde_json::to_vec_pretty(&v3_mandate_json).unwrap(),
+    )
+    .unwrap();
+
+    let alloc_pol_path = root.join("frozen-xs-allocator-policy.json");
+    let mat_policy = FrozenXsAllocatorPolicyV1 {
+        schema_version: XS_ALLOCATOR_POLICY_SCHEMA_V1.to_string(),
+        policy_id: "r28-xs-factor-aware-v1".to_string(),
+        policy_sha256: "9".repeat(64),
+        feature_names: vec![
+            "cs_r28_oi_ret_24h".to_string(),
+            "cs_xvenue_funding_spread_bps".to_string(),
+        ],
+        horizons_hours: vec![4, 12, 24],
+        horizon_blend_weights: vec![0.25, 0.50, 0.25],
+        linear_weights: vec![vec![0.4, 0.6, 0.8], vec![-0.2, -0.3, -0.5]],
+        lgbm_models_by_horizon: None,
+        lgbm_blend_weight: None,
+        calibrator: XsReturnCalibratorV1 {
+            effective_slope_step_bps: 10.0,
+            residual_mad_bps: 20.0,
+            max_abs_mu_bps: 150.0,
+            funding_already_deducted_in_target: true,
+        },
+        optimizer: XsCostAwareOptimizerConfigV1 {
+            rebalance_interval_millis: 4 * 3_600_000,
+            one_way_cost_bps: 3.0,
+            risk_aversion: 0.0025,
+            uncertainty_aversion: 0.20,
+            turnover_amortization: 0.50,
+            max_symbol_weight: 0.50,
+            max_gross_leverage: 1.0,
+            no_trade_deadband: 0.002,
+            btc_beta_risk_multiplier: Some(3.0),
+            spread_cost_multiplier: Some(0.5),
+            impact_bps_at_unit_turnover: Some(6.0),
+        },
+    };
+    mat_policy.validate().expect("valid mat_policy");
+    fs::write(
+        &alloc_pol_path,
+        serde_json::to_vec_pretty(&mat_policy).unwrap(),
+    )
+    .unwrap();
+
+    let pb_path = root.join("policy_bundle_v1.json");
+    let pb_json = serde_json::json!({
+        "schema_version": "monday.policy_bundle.v1",
+        "study_id": "foundry-r28-xs-dl-4h-v1",
+        "dataset_snapshot_digest": "5".repeat(64),
+        "promotion_status": "PROMOTED_TO_SHADOW_CANDIDATE",
+        "promotable": true,
+        "winning_arm": "arm0b_purged_cv_xs_ridge",
+        "policy_bundle_sha256": "6".repeat(64),
+        "winning_allocator_policy_sha256": "9".repeat(64),
+        "multiple_testing": {
+            "gate_passed": true,
+            "effective_trial_count": 12,
+            "deflated_sharpe_ratio": 0.94,
+            "min_dsr_gate": 0.65
+        }
+    });
+    fs::write(&pb_path, serde_json::to_vec_pretty(&pb_json).unwrap()).unwrap();
+
+    let mat_bundle_out = root.join("mat-xs-bundle.json");
+    let mat_env_out = root.join("mat-xs-envelope.signed.json");
+    let mat_att_out = root.join("mat-xs-bundle.sig.json");
+    let cli_out = std::process::Command::new(env!("CARGO_BIN_EXE_monday-bundle-sign"))
+        .args([
+            "compile-v3-xs-policy-bundle",
+            "--mandate-bundle",
+            v3_mandate_path.to_str().unwrap(),
+            "--policy-bundle",
+            pb_path.to_str().unwrap(),
+            "--allocator-policy",
+            alloc_pol_path.to_str().unwrap(),
+            "--signing-key",
+            priv_key_path.to_str().unwrap(),
+            "--key-id",
+            "xs-key-1",
+            "--bundle-out",
+            mat_bundle_out.to_str().unwrap(),
+            "--envelope-out",
+            mat_env_out.to_str().unwrap(),
+            "--attestation-out",
+            mat_att_out.to_str().unwrap(),
+            "--now",
+            "2026-12-23T06:00:00Z",
+        ])
+        .output()
+        .expect("run compile-v3-xs-policy-bundle");
+    assert!(
+        cli_out.status.success(),
+        "stderr: {}",
+        String::from_utf8_lossy(&cli_out.stderr)
+    );
+    let verified_mat = verify_deployment_envelope_file(&VerifyEnvelopeRequest {
+        envelope_path: mat_env_out,
+        trusted_keys_path: pub_keys_path.clone(),
+        policy_path: None,
+        runtime_config_hash: None,
+        risk_policy_hash: None,
+        bundle_path: Some(mat_bundle_out),
+        now: ts("2026-12-23T12:00:00Z"),
+    })
+    .expect("verify materialized V3 XsPolicy bundle + signed envelope");
+    assert!(verified_mat.verified && verified_mat.bundle_checked);
+
+    // Fail-closed: failing Deflated Sharpe Ratio multiple-testing gate MUST reject materialization!
+    let pb_dsr_fail_path = root.join("policy_bundle_dsr_fail.json");
+    let mut pb_fail_json = pb_json.clone();
+    pb_fail_json["multiple_testing"]["gate_passed"] = serde_json::json!(false);
+    pb_fail_json["multiple_testing"]["deflated_sharpe_ratio"] = serde_json::json!(0.41);
+    fs::write(
+        &pb_dsr_fail_path,
+        serde_json::to_vec_pretty(&pb_fail_json).unwrap(),
+    )
+    .unwrap();
+    let dsr_fail_cli = std::process::Command::new(env!("CARGO_BIN_EXE_monday-bundle-sign"))
+        .args([
+            "compile-v3-xs-policy-bundle",
+            "--mandate-bundle",
+            v3_mandate_path.to_str().unwrap(),
+            "--policy-bundle",
+            pb_dsr_fail_path.to_str().unwrap(),
+            "--allocator-policy",
+            alloc_pol_path.to_str().unwrap(),
+            "--signing-key",
+            priv_key_path.to_str().unwrap(),
+            "--key-id",
+            "xs-key-1",
+            "--bundle-out",
+            root.join("fail-bundle.json").to_str().unwrap(),
+            "--envelope-out",
+            root.join("fail-env.json").to_str().unwrap(),
+            "--now",
+            "2026-12-23T06:00:00Z",
+        ])
+        .output()
+        .expect("run failing DSR cli");
+    assert!(!dsr_fail_cli.status.success());
 }

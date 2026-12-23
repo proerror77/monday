@@ -41,6 +41,7 @@ pub use config_types::{
     VenueCapabilities, VenueConfig, VenueType,
 };
 pub use runtime_lifecycle::SystemRuntime;
+pub use xs_policy_strategy::{XsPolicyShadowStrategy, XsPolicyStrategyInit};
 pub use simulated_execution::{
     validate_replay_clock_config, ClockMode, L2QueueConfig, L2QueueTelemetryAtomic,
     L2QueueTelemetrySnapshot, QueueVisibility, RecentJoinsRing, ReplayClockSource,

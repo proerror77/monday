@@ -11,6 +11,9 @@ use hft_foundry_seam::bundle_sign::{
 use hft_foundry_seam::mev_bundle::{
     compile_v3_mev_shadow_bundle, verify_v3_mev_shadow_bundle, CompileV3MevBundleRequest,
 };
+use hft_foundry_seam::xs_policy_bundle::{
+    compile_v3_xs_policy_bundle, CompileV3XsPolicyBundleRequest,
+};
 use hft_foundry_seam::SeamError;
 use std::path::PathBuf;
 use std::process::ExitCode;
@@ -115,6 +118,35 @@ enum Commands {
         bundle: PathBuf,
         #[arg(long)]
         trusted_keys: PathBuf,
+        #[arg(long)]
+        now: Option<DateTime<Utc>>,
+    },
+    /// Deterministic offline materialization of MondayV3 CompileMandateToRustBundle + promoted PolicyBundleV1 + FrozenXsAllocatorPolicyV1 into sealed monday.runtime_bundle.v1 + SignedDeploymentEnvelope.
+    CompileV3XsPolicyBundle {
+        #[arg(long)]
+        mandate_bundle: PathBuf,
+        #[arg(long)]
+        policy_bundle: PathBuf,
+        #[arg(long)]
+        allocator_policy: PathBuf,
+        #[arg(long)]
+        signing_key: PathBuf,
+        #[arg(long)]
+        key_id: String,
+        #[arg(long)]
+        bundle_out: PathBuf,
+        #[arg(long)]
+        envelope_out: PathBuf,
+        #[arg(long)]
+        attestation_out: Option<PathBuf>,
+        #[arg(long)]
+        account_id: Option<String>,
+        #[arg(long, default_value_t = 100.0)]
+        max_order_size_qty: f64,
+        #[arg(long, default_value_t = 2_592_000)]
+        ttl_seconds: i64,
+        #[arg(long, default_value_t = false)]
+        cross_spread: bool,
         #[arg(long)]
         now: Option<DateTime<Utc>>,
     },
@@ -230,6 +262,39 @@ fn run(cli: Cli) -> Result<serde_json::Value, SeamError> {
             now,
         } => {
             let out = verify_v3_mev_shadow_bundle(&bundle, &trusted_keys, resolve_now(now))?;
+            Ok(serde_json::to_value(out)?)
+        }
+        Commands::CompileV3XsPolicyBundle {
+            mandate_bundle,
+            policy_bundle,
+            allocator_policy,
+            signing_key,
+            key_id,
+            bundle_out,
+            envelope_out,
+            attestation_out,
+            account_id,
+            max_order_size_qty,
+            ttl_seconds,
+            cross_spread,
+            now,
+        } => {
+            let req = CompileV3XsPolicyBundleRequest {
+                mandate_bundle_path: mandate_bundle,
+                policy_bundle_path: policy_bundle,
+                allocator_policy_path: allocator_policy,
+                signing_key_path: signing_key,
+                key_id,
+                bundle_out_path: bundle_out,
+                envelope_out_path: envelope_out,
+                attestation_out_path: attestation_out,
+                account_id,
+                max_order_size_qty,
+                ttl_seconds,
+                cross_spread,
+                now: resolve_now(now),
+            };
+            let out = compile_v3_xs_policy_bundle(&req)?;
             Ok(serde_json::to_value(out)?)
         }
     }

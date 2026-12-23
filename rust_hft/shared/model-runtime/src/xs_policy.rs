@@ -9,12 +9,112 @@
 //!   - Compares `{NoTrade, HoldCurrent, FullExit, ReduceExposure, PartialRebalance, RebalanceToTarget}`
 //!     under `w^T mu - 0.5 * lambda * w^T Sigma w - C_eff * ||w - w0||_1 - gamma_u * u^T |w|`.
 
+use crate::gbdt::{parse_lgbm_linear_link_booster, PreparedLightGbmBooster};
 use crate::valid_sha256;
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeSet;
 use thiserror::Error;
 
 pub const XS_ALLOCATOR_POLICY_SCHEMA_V1: &str = "monday.xs_allocator_policy.v1";
+
+pub const R28_RAW_FACTOR_NAMES_26: [&str; 26] = [
+    "r28_ret_1h",
+    "r28_ret_4h",
+    "r28_ret_12h",
+    "r28_ret_24h",
+    "r28_ret_72h",
+    "r28_ret_168h",
+    "r28_rel_btc_4h",
+    "r28_rel_btc_24h",
+    "r28_rel_btc_72h",
+    "r28_rv_12h",
+    "r28_rv_72h",
+    "r28_vol_ratio",
+    "r28_hl_range_4h",
+    "r28_close_pos_24h",
+    "r28_fund_last_bps",
+    "r28_fund_cum_24h",
+    "r28_fund_cum_72h",
+    "r28_prem_bps",
+    "r28_prem_ma_24h",
+    "r28_prem_diff_24h",
+    "r28_oi_ret_4h",
+    "r28_oi_ret_24h",
+    "r28_oi_ret_72h",
+    "r28_oi_x_ret_24h",
+    "r28_log_tv24",
+    "r28_tv_surge",
+];
+
+pub const R28_CANONICAL_FEATURE_NAMES_52: [&str; 52] = [
+    "cs_r28_ret_1h",
+    "cs_r28_ret_4h",
+    "cs_r28_ret_12h",
+    "cs_r28_ret_24h",
+    "cs_r28_ret_72h",
+    "cs_r28_ret_168h",
+    "cs_r28_rel_btc_4h",
+    "cs_r28_rel_btc_24h",
+    "cs_r28_rel_btc_72h",
+    "cs_r28_rv_12h",
+    "cs_r28_rv_72h",
+    "cs_r28_vol_ratio",
+    "cs_r28_hl_range_4h",
+    "cs_r28_close_pos_24h",
+    "cs_r28_fund_last_bps",
+    "cs_r28_fund_cum_24h",
+    "cs_r28_fund_cum_72h",
+    "cs_r28_prem_bps",
+    "cs_r28_prem_ma_24h",
+    "cs_r28_prem_diff_24h",
+    "cs_r28_oi_ret_4h",
+    "cs_r28_oi_ret_24h",
+    "cs_r28_oi_ret_72h",
+    "cs_r28_oi_x_ret_24h",
+    "cs_r28_log_tv24",
+    "cs_r28_tv_surge",
+    "ts_r28_ret_1h",
+    "ts_r28_ret_4h",
+    "ts_r28_ret_12h",
+    "ts_r28_ret_24h",
+    "ts_r28_ret_72h",
+    "ts_r28_ret_168h",
+    "ts_r28_rel_btc_4h",
+    "ts_r28_rel_btc_24h",
+    "ts_r28_rel_btc_72h",
+    "ts_r28_rv_12h",
+    "ts_r28_rv_72h",
+    "ts_r28_vol_ratio",
+    "ts_r28_hl_range_4h",
+    "ts_r28_close_pos_24h",
+    "ts_r28_fund_last_bps",
+    "ts_r28_fund_cum_24h",
+    "ts_r28_fund_cum_72h",
+    "ts_r28_prem_bps",
+    "ts_r28_prem_ma_24h",
+    "ts_r28_prem_diff_24h",
+    "ts_r28_oi_ret_4h",
+    "ts_r28_oi_ret_24h",
+    "ts_r28_oi_ret_72h",
+    "ts_r28_oi_x_ret_24h",
+    "ts_r28_log_tv24",
+    "ts_r28_tv_surge",
+];
+
+pub const RELATIONAL_CANONICAL_FEATURE_NAMES_12: [&str; 12] = [
+    "cs_xvenue_funding_spread_bps",
+    "cs_xvenue_price_dev_bps",
+    "cs_spot_perp_basis_bps",
+    "cs_xvenue_lead_lag_bps",
+    "cs_xvenue_liq_imbalance",
+    "cs_funding_interval_mismatch_h",
+    "ts_xvenue_funding_spread_bps",
+    "ts_xvenue_price_dev_bps",
+    "ts_spot_perp_basis_bps",
+    "ts_xvenue_lead_lag_bps",
+    "ts_xvenue_liq_imbalance",
+    "ts_funding_interval_mismatch_h",
+];
 
 #[derive(Debug, Error, PartialEq, Eq)]
 pub enum XsPolicyError {
@@ -26,6 +126,8 @@ pub enum XsPolicyError {
     InvalidFeatureOrHorizonSpec,
     #[error("unsupported xs runtime feature name")]
     UnsupportedRuntimeFeature,
+    #[error("invalid xs lightgbm model specification")]
+    InvalidLightGbmModel,
     #[error("xs return calibrator must confirm funding_already_deducted_in_target=true")]
     FundingDeductionContractMissing,
     #[error("invalid xs return calibrator parameters")]
@@ -34,6 +136,101 @@ pub enum XsPolicyError {
     InvalidOptimizerConfig,
     #[error("runtime symbol/feature slice dimension mismatch")]
     DimensionMismatch,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum XsFeatureNorm {
+    CrossSectionalRobustZ,
+    TimeSeriesZ168h,
+    RawClipped,
+}
+
+#[repr(usize)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum XsFactorSignal {
+    LogRet1h = 0,
+    LogRet4h = 1,
+    LogRet12h = 2,
+    LogRet24h = 3,
+    LogRet72h = 4,
+    LogRet168h = 5,
+    RelBtc4h = 6,
+    RelBtc24h = 7,
+    RelBtc72h = 8,
+    Rv12h = 9,
+    Rv72h = 10,
+    VolRatio12To72 = 11,
+    HlRange4h = 12,
+    ClosePos24h = 13,
+    FundLastBps = 14,
+    FundCum24h = 15,
+    FundCum72h = 16,
+    PremBps = 17,
+    PremMa24h = 18,
+    PremDiff24h = 19,
+    OiRet4h = 20,
+    OiRet24h = 21,
+    OiRet72h = 22,
+    OiXRet24h = 23,
+    LogTurnover24h = 24,
+    TurnoverSurge4To72 = 25,
+    XVenueFundingSpreadBps = 26,
+    XVenuePriceDevBps = 27,
+    SpotPerpBasisBps = 28,
+    XVenueLeadLagBps = 29,
+    XVenueLiqImbalance = 30,
+    FundingIntervalMismatchHours = 31,
+}
+
+pub const XS_FACTOR_SIGNAL_COUNT: usize = 32;
+
+impl XsFactorSignal {
+    pub fn parse_stem(stem: &str) -> Option<Self> {
+        match stem {
+            "r28_ret_1h" => Some(Self::LogRet1h),
+            "r28_ret_4h" => Some(Self::LogRet4h),
+            "r28_ret_12h" => Some(Self::LogRet12h),
+            "r28_ret_24h" => Some(Self::LogRet24h),
+            "r28_ret_72h" => Some(Self::LogRet72h),
+            "r28_ret_168h" | "ret_168h" => Some(Self::LogRet168h),
+            "r28_rel_btc_4h" | "rel_btc_4h" => Some(Self::RelBtc4h),
+            "r28_rel_btc_24h" | "rel_btc_24h" => Some(Self::RelBtc24h),
+            "r28_rel_btc_72h" | "rel_btc_72h" => Some(Self::RelBtc72h),
+            "r28_rv_12h" | "rv_12h" => Some(Self::Rv12h),
+            "r28_rv_72h" | "rv_72h" => Some(Self::Rv72h),
+            "r28_vol_ratio" | "vol_ratio_12_72" => Some(Self::VolRatio12To72),
+            "r28_hl_range_4h" | "hl_range_4h" => Some(Self::HlRange4h),
+            "r28_close_pos_24h" | "close_pos_24h" => Some(Self::ClosePos24h),
+            "r28_fund_last_bps" | "fund_last_bps" => Some(Self::FundLastBps),
+            "r28_fund_cum_24h" | "fund_cum_24h" => Some(Self::FundCum24h),
+            "r28_fund_cum_72h" | "fund_cum_72h" => Some(Self::FundCum72h),
+            "r28_prem_bps" | "prem_bps" => Some(Self::PremBps),
+            "r28_prem_ma_24h" | "prem_ma_24h" => Some(Self::PremMa24h),
+            "r28_prem_diff_24h" | "prem_diff_24h" => Some(Self::PremDiff24h),
+            "r28_oi_ret_4h" | "oi_ret_4h" => Some(Self::OiRet4h),
+            "r28_oi_ret_24h" | "oi_ret_24h" => Some(Self::OiRet24h),
+            "r28_oi_ret_72h" | "oi_ret_72h" => Some(Self::OiRet72h),
+            "r28_oi_x_ret_24h" | "oi_x_ret_24h" => Some(Self::OiXRet24h),
+            "r28_log_tv24" | "log_turnover_24h" => Some(Self::LogTurnover24h),
+            "r28_tv_surge" | "turnover_surge_4_72" => Some(Self::TurnoverSurge4To72),
+            "xvenue_funding_spread_bps" | "rel_funding_spread_bps" => {
+                Some(Self::XVenueFundingSpreadBps)
+            }
+            "xvenue_price_dev_bps" | "rel_price_deviation_bps" => Some(Self::XVenuePriceDevBps),
+            "spot_perp_basis_bps" | "rel_spot_perp_basis_bps" => Some(Self::SpotPerpBasisBps),
+            "xvenue_lead_lag_bps" | "rel_lead_lag_bps" => Some(Self::XVenueLeadLagBps),
+            "xvenue_liq_imbalance" | "rel_liquidity_imbalance" => Some(Self::XVenueLiqImbalance),
+            "funding_interval_mismatch_h" | "rel_settlement_mismatch_h" => {
+                Some(Self::FundingIntervalMismatchHours)
+            }
+            _ => None,
+        }
+    }
+
+    #[inline]
+    pub const fn slot(self) -> usize {
+        self as usize
+    }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -50,25 +247,109 @@ pub enum XsRuntimeFeature {
     TsRet72h,
     Rv72hBps,
     SpreadBps,
+    Factor {
+        norm: XsFeatureNorm,
+        signal: XsFactorSignal,
+    },
 }
 
 impl XsRuntimeFeature {
     pub fn parse(name: &str) -> Result<Self, XsPolicyError> {
         match name {
-            "cs_ret_1h" => Ok(Self::CsRet1h),
-            "cs_ret_4h" => Ok(Self::CsRet4h),
-            "cs_ret_12h" => Ok(Self::CsRet12h),
-            "cs_ret_24h" => Ok(Self::CsRet24h),
-            "cs_ret_72h" => Ok(Self::CsRet72h),
-            "ts_ret_1h" => Ok(Self::TsRet1h),
-            "ts_ret_4h" => Ok(Self::TsRet4h),
-            "ts_ret_12h" => Ok(Self::TsRet12h),
-            "ts_ret_24h" => Ok(Self::TsRet24h),
-            "ts_ret_72h" => Ok(Self::TsRet72h),
-            "rv_72h_bps" | "rv_bps" => Ok(Self::Rv72hBps),
-            "spread_bps" => Ok(Self::SpreadBps),
-            _ => Err(XsPolicyError::UnsupportedRuntimeFeature),
+            "cs_ret_1h" => return Ok(Self::CsRet1h),
+            "cs_ret_4h" => return Ok(Self::CsRet4h),
+            "cs_ret_12h" => return Ok(Self::CsRet12h),
+            "cs_ret_24h" => return Ok(Self::CsRet24h),
+            "cs_ret_72h" => return Ok(Self::CsRet72h),
+            "ts_ret_1h" => return Ok(Self::TsRet1h),
+            "ts_ret_4h" => return Ok(Self::TsRet4h),
+            "ts_ret_12h" => return Ok(Self::TsRet12h),
+            "ts_ret_24h" => return Ok(Self::TsRet24h),
+            "ts_ret_72h" => return Ok(Self::TsRet72h),
+            "rv_72h_bps" | "rv_bps" => return Ok(Self::Rv72hBps),
+            "spread_bps" => return Ok(Self::SpreadBps),
+            _ => {}
         }
+        if let Some(stem) = name.strip_prefix("cs_") {
+            if let Some(signal) = XsFactorSignal::parse_stem(stem) {
+                return Ok(Self::Factor {
+                    norm: XsFeatureNorm::CrossSectionalRobustZ,
+                    signal,
+                });
+            }
+        } else if let Some(stem) = name.strip_prefix("ts_") {
+            if let Some(signal) = XsFactorSignal::parse_stem(stem) {
+                return Ok(Self::Factor {
+                    norm: XsFeatureNorm::TimeSeriesZ168h,
+                    signal,
+                });
+            }
+        } else if let Some(stem) = name.strip_prefix("raw_") {
+            if let Some(signal) = XsFactorSignal::parse_stem(stem) {
+                return Ok(Self::Factor {
+                    norm: XsFeatureNorm::RawClipped,
+                    signal,
+                });
+            }
+        }
+        Err(XsPolicyError::UnsupportedRuntimeFeature)
+    }
+}
+
+/// Strictly causal cross-sectional robust z-score matching `cross_sectional_robust_z` in R28 Python.
+pub fn cross_sectional_robust_z_slice(values: &[f64]) -> Vec<f64> {
+    let n = values.len();
+    if n == 0 {
+        return Vec::new();
+    }
+    let clean: Vec<f64> = values
+        .iter()
+        .map(|v| if v.is_finite() { *v } else { 0.0 })
+        .collect();
+    if n == 1 {
+        return vec![0.0];
+    }
+    let med = median_slice(&clean);
+    let abs_dev: Vec<f64> = clean.iter().map(|v| (*v - med).abs()).collect();
+    let mad = median_slice(&abs_dev);
+    let mean = clean.iter().sum::<f64>() / (n as f64);
+    let sd = (clean
+        .iter()
+        .map(|v| {
+            let d = *v - mean;
+            d * d
+        })
+        .sum::<f64>()
+        / (n as f64))
+        .sqrt();
+    let scale = if mad > 1e-8 {
+        1.4826 * mad
+    } else if sd > 1e-8 {
+        sd
+    } else {
+        1.0
+    };
+    let denom = scale.max(1e-8);
+    clean
+        .iter()
+        .map(|v| ((*v - med) / denom).clamp(-4.0, 4.0))
+        .collect()
+}
+
+fn median_slice(values: &[f64]) -> f64 {
+    if values.is_empty() {
+        return 0.0;
+    }
+    let mut sorted: Vec<f64> = values
+        .iter()
+        .map(|v| if v.is_finite() { *v } else { 0.0 })
+        .collect();
+    sorted.sort_by(f64::total_cmp);
+    let mid = sorted.len() / 2;
+    if sorted.len() % 2 == 1 {
+        sorted[mid]
+    } else {
+        0.5 * (sorted[mid - 1] + sorted[mid])
     }
 }
 
@@ -146,10 +427,25 @@ pub struct XsCostAwareOptimizerConfigV1 {
     pub max_symbol_weight: f64,
     pub max_gross_leverage: f64,
     pub no_trade_deadband: f64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub btc_beta_risk_multiplier: Option<f64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub spread_cost_multiplier: Option<f64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub impact_bps_at_unit_turnover: Option<f64>,
 }
 
 impl XsCostAwareOptimizerConfigV1 {
     pub fn validate(&self) -> Result<(), XsPolicyError> {
+        let beta_ok = self
+            .btc_beta_risk_multiplier
+            .is_none_or(|v| v.is_finite() && (0.0..=50.0).contains(&v));
+        let spread_ok = self
+            .spread_cost_multiplier
+            .is_none_or(|v| v.is_finite() && (0.0..=2.0).contains(&v));
+        let impact_ok = self
+            .impact_bps_at_unit_turnover
+            .is_none_or(|v| v.is_finite() && (0.0..=5_000.0).contains(&v));
         let valid = (60_000..=604_800_000).contains(&self.rebalance_interval_millis)
             && self.one_way_cost_bps.is_finite()
             && (0.0..=1_000.0).contains(&self.one_way_cost_bps)
@@ -167,7 +463,10 @@ impl XsCostAwareOptimizerConfigV1 {
             && self.max_gross_leverage > 0.0
             && self.max_gross_leverage <= 1.0
             && self.no_trade_deadband.is_finite()
-            && (0.0..=0.5).contains(&self.no_trade_deadband);
+            && (0.0..=0.5).contains(&self.no_trade_deadband)
+            && beta_ok
+            && spread_ok
+            && impact_ok;
         if !valid {
             return Err(XsPolicyError::InvalidOptimizerConfig);
         }
@@ -195,6 +494,13 @@ pub struct XsRuntimeExposureCaps<'a> {
     pub per_symbol_weight_bounds: Option<&'a [(f64, f64)]>,
 }
 
+#[derive(Debug, Clone, Copy, Default, PartialEq)]
+pub struct XsRuntimeMarketFriction<'a> {
+    pub symbol_spread_bps: Option<&'a [f64]>,
+    pub symbol_btc_betas: Option<&'a [f64]>,
+    pub market_rv_bps: Option<f64>,
+}
+
 #[derive(Debug, Clone, PartialEq)]
 pub struct XsAllocationDecision {
     pub weights: Vec<f64>,
@@ -214,12 +520,91 @@ pub struct FrozenXsAllocatorPolicyV1 {
     pub horizons_hours: Vec<u32>,
     pub horizon_blend_weights: Vec<f64>,
     pub linear_weights: Vec<Vec<f64>>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub lgbm_models_by_horizon: Option<Vec<Vec<String>>>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub lgbm_blend_weight: Option<f64>,
     pub calibrator: XsReturnCalibratorV1,
     pub optimizer: XsCostAwareOptimizerConfigV1,
 }
 
+#[derive(Debug, Clone)]
+pub struct PreparedXsAllocatorPolicyV1 {
+    policy: FrozenXsAllocatorPolicyV1,
+    parsed_features: Vec<XsRuntimeFeature>,
+    lgbm_boosters_by_horizon: Option<Vec<Vec<PreparedLightGbmBooster>>>,
+    effective_lgbm_blend: f64,
+}
+
+impl PreparedXsAllocatorPolicyV1 {
+    pub fn policy(&self) -> &FrozenXsAllocatorPolicyV1 {
+        &self.policy
+    }
+
+    pub fn parsed_features(&self) -> &[XsRuntimeFeature] {
+        &self.parsed_features
+    }
+
+    pub fn predict_blended_scores(
+        &self,
+        features_by_symbol: &[Vec<f64>],
+    ) -> Result<Vec<f64>, XsPolicyError> {
+        let n_syms = features_by_symbol.len();
+        let n_feats = self.policy.feature_names.len();
+        let n_horizons = self.policy.horizons_hours.len();
+        if n_syms < 2 {
+            return Err(XsPolicyError::DimensionMismatch);
+        }
+        let w_lgbm = self.effective_lgbm_blend;
+        let w_lin = 1.0 - w_lgbm;
+        let mut per_horizon = vec![vec![0.0_f64; n_syms]; n_horizons];
+        let mut clean_row = vec![0.0_f64; n_feats];
+
+        for (si, row) in features_by_symbol.iter().enumerate() {
+            if row.len() != n_feats {
+                return Err(XsPolicyError::DimensionMismatch);
+            }
+            for (fi, &val) in row.iter().enumerate() {
+                clean_row[fi] = if val.is_finite() { val } else { 0.0 };
+            }
+            if w_lin > 0.0 {
+                for (fi, &x) in clean_row.iter().enumerate() {
+                    for (hi, slot) in per_horizon.iter_mut().enumerate() {
+                        slot[si] += w_lin * x * self.policy.linear_weights[fi][hi];
+                    }
+                }
+            }
+            if let (Some(lgbm_by_h), true) = (&self.lgbm_boosters_by_horizon, w_lgbm > 0.0) {
+                for (hi, boosters) in lgbm_by_h.iter().enumerate() {
+                    let mut sum_seeds = 0.0_f64;
+                    for booster in boosters {
+                        let pred = booster.predict_raw(&clean_row);
+                        if pred.is_finite() {
+                            sum_seeds += pred;
+                        }
+                    }
+                    per_horizon[hi][si] += w_lgbm * (sum_seeds / (boosters.len() as f64));
+                }
+            }
+        }
+        for h_vec in &mut per_horizon {
+            let mean = h_vec.iter().sum::<f64>() / (n_syms as f64);
+            for v in h_vec {
+                *v -= mean;
+            }
+        }
+        let mut blended = vec![0.0_f64; n_syms];
+        for (hi, &bw) in self.policy.horizon_blend_weights.iter().enumerate() {
+            for (si, out) in blended.iter_mut().enumerate() {
+                *out += bw * per_horizon[hi][si];
+            }
+        }
+        Ok(blended)
+    }
+}
+
 impl FrozenXsAllocatorPolicyV1 {
-    pub fn validate(&self) -> Result<(), XsPolicyError> {
+    pub fn prepare(&self) -> Result<PreparedXsAllocatorPolicyV1, XsPolicyError> {
         if self.schema_version != XS_ALLOCATOR_POLICY_SCHEMA_V1 {
             return Err(XsPolicyError::InvalidSchemaVersion);
         }
@@ -232,11 +617,12 @@ impl FrozenXsAllocatorPolicyV1 {
             return Err(XsPolicyError::InvalidFeatureOrHorizonSpec);
         }
         let mut feat_set = BTreeSet::new();
+        let mut parsed_features = Vec::with_capacity(n_feats);
         for name in &self.feature_names {
             if name.trim().is_empty() || !feat_set.insert(name.as_str()) {
                 return Err(XsPolicyError::InvalidFeatureOrHorizonSpec);
             }
-            XsRuntimeFeature::parse(name)?;
+            parsed_features.push(XsRuntimeFeature::parse(name)?);
         }
         let mut prev_h = 0_u32;
         for &h in &self.horizons_hours {
@@ -266,9 +652,55 @@ impl FrozenXsAllocatorPolicyV1 {
                 return Err(XsPolicyError::InvalidFeatureOrHorizonSpec);
             }
         }
+        let (lgbm_boosters_by_horizon, effective_lgbm_blend) = match &self.lgbm_models_by_horizon {
+            None => {
+                if let Some(bw) = self.lgbm_blend_weight {
+                    if !bw.is_finite() || bw.abs() > 1e-12 {
+                        return Err(XsPolicyError::InvalidLightGbmModel);
+                    }
+                }
+                (None, 0.0)
+            }
+            Some(by_h) => {
+                if by_h.len() != n_horizons {
+                    return Err(XsPolicyError::InvalidLightGbmModel);
+                }
+                let blend = match self.lgbm_blend_weight {
+                    Some(bw) if bw.is_finite() && (0.0..=1.0).contains(&bw) => bw,
+                    Some(_) => return Err(XsPolicyError::InvalidLightGbmModel),
+                    None => 1.0,
+                };
+                let mut compiled_by_h = Vec::with_capacity(n_horizons);
+                for (hi, seed_texts) in by_h.iter().enumerate() {
+                    if seed_texts.is_empty() || seed_texts.len() > 8 {
+                        return Err(XsPolicyError::InvalidLightGbmModel);
+                    }
+                    let mut seed_boosters = Vec::with_capacity(seed_texts.len());
+                    for (si, txt) in seed_texts.iter().enumerate() {
+                        let mut booster_nodes = 0_usize;
+                        let name = format!("xs_lgbm_h{hi}_s{si}");
+                        let booster =
+                            parse_lgbm_linear_link_booster(&name, txt, n_feats, &mut booster_nodes)
+                                .map_err(|_| XsPolicyError::InvalidLightGbmModel)?;
+                        seed_boosters.push(booster);
+                    }
+                    compiled_by_h.push(seed_boosters);
+                }
+                (Some(compiled_by_h), blend)
+            }
+        };
         self.calibrator.validate()?;
         self.optimizer.validate()?;
-        Ok(())
+        Ok(PreparedXsAllocatorPolicyV1 {
+            policy: self.clone(),
+            parsed_features,
+            lgbm_boosters_by_horizon,
+            effective_lgbm_blend,
+        })
+    }
+
+    pub fn validate(&self) -> Result<(), XsPolicyError> {
+        self.prepare().map(|_| ())
     }
 
     pub fn parsed_features(&self) -> Result<Vec<XsRuntimeFeature>, XsPolicyError> {
@@ -282,37 +714,7 @@ impl FrozenXsAllocatorPolicyV1 {
         &self,
         features_by_symbol: &[Vec<f64>],
     ) -> Result<Vec<f64>, XsPolicyError> {
-        let n_syms = features_by_symbol.len();
-        let n_feats = self.feature_names.len();
-        let n_horizons = self.horizons_hours.len();
-        if n_syms < 2 {
-            return Err(XsPolicyError::DimensionMismatch);
-        }
-        let mut per_horizon = vec![vec![0.0_f64; n_syms]; n_horizons];
-        for (si, row) in features_by_symbol.iter().enumerate() {
-            if row.len() != n_feats {
-                return Err(XsPolicyError::DimensionMismatch);
-            }
-            for (fi, &val) in row.iter().enumerate() {
-                let x = if val.is_finite() { val } else { 0.0 };
-                for (hi, slot) in per_horizon.iter_mut().enumerate() {
-                    slot[si] += x * self.linear_weights[fi][hi];
-                }
-            }
-        }
-        for h_vec in &mut per_horizon {
-            let mean = h_vec.iter().sum::<f64>() / (n_syms as f64);
-            for v in h_vec {
-                *v -= mean;
-            }
-        }
-        let mut blended = vec![0.0_f64; n_syms];
-        for (hi, &bw) in self.horizon_blend_weights.iter().enumerate() {
-            for (si, out) in blended.iter_mut().enumerate() {
-                *out += bw * per_horizon[hi][si];
-            }
-        }
-        Ok(blended)
+        self.prepare()?.predict_blended_scores(features_by_symbol)
     }
 
     pub fn optimize_target_weights(
@@ -321,7 +723,13 @@ impl FrozenXsAllocatorPolicyV1 {
         rv_bps: &[f64],
         current_weights: &[f64],
     ) -> Result<XsAllocationDecision, XsPolicyError> {
-        self.optimize_target_weights_with_caps(raw_scores, rv_bps, current_weights, None)
+        self.optimize_target_weights_with_market_context(
+            raw_scores,
+            rv_bps,
+            current_weights,
+            None,
+            None,
+        )
     }
 
     pub fn optimize_target_weights_with_caps(
@@ -331,18 +739,43 @@ impl FrozenXsAllocatorPolicyV1 {
         current_weights: &[f64],
         runtime_caps: Option<XsRuntimeExposureCaps<'_>>,
     ) -> Result<XsAllocationDecision, XsPolicyError> {
+        self.optimize_target_weights_with_market_context(
+            raw_scores,
+            rv_bps,
+            current_weights,
+            runtime_caps,
+            None,
+        )
+    }
+
+    pub fn optimize_target_weights_with_market_context(
+        &self,
+        raw_scores: &[f64],
+        rv_bps: &[f64],
+        current_weights: &[f64],
+        runtime_caps: Option<XsRuntimeExposureCaps<'_>>,
+        market_friction: Option<XsRuntimeMarketFriction<'_>>,
+    ) -> Result<XsAllocationDecision, XsPolicyError> {
         let n = raw_scores.len();
         if n < 2 || rv_bps.len() != n || current_weights.len() != n {
             return Err(XsPolicyError::DimensionMismatch);
         }
+        if let Some(mf) = market_friction {
+            if mf.symbol_spread_bps.is_some_and(|s| s.len() != n)
+                || mf.symbol_btc_betas.is_some_and(|b| b.len() != n)
+            {
+                return Err(XsPolicyError::DimensionMismatch);
+            }
+        }
         let (mu_bps, u_bps) = self.calibrator.apply(raw_scores, rv_bps);
         let rebal_hours = (self.optimizer.rebalance_interval_millis as f64 / 3_600_000.0).max(1.0);
-        let diag_var: Vec<f64> = rv_bps
+        let clean_rvs: Vec<f64> = rv_bps
             .iter()
-            .map(|rv| {
-                let clean_rv = if rv.is_finite() { *rv } else { 50.0 }.max(12.0);
-                clean_rv * clean_rv * rebal_hours
-            })
+            .map(|rv| if rv.is_finite() { *rv } else { 50.0 }.max(12.0))
+            .collect();
+        let diag_var: Vec<f64> = clean_rvs
+            .iter()
+            .map(|&rv| rv * rv * rebal_hours)
             .collect();
 
         let w0_raw: Vec<f64> = current_weights
@@ -368,30 +801,94 @@ impl FrozenXsAllocatorPolicyV1 {
 
         let lam_risk = self.optimizer.risk_aversion.max(1e-8);
         let gamma_u = self.optimizer.uncertainty_aversion.max(0.0);
-        let eff_cost = self.optimizer.one_way_cost_bps.max(0.0)
-            * self.optimizer.turnover_amortization.clamp(0.1, 2.0);
+        let amort = self.optimizer.turnover_amortization.clamp(0.1, 2.0);
+        let base_one_way = self.optimizer.one_way_cost_bps.max(0.0);
+        let spread_mult = self
+            .optimizer
+            .spread_cost_multiplier
+            .unwrap_or(0.0)
+            .clamp(0.0, 2.0);
+        let eff_cost_vec: Vec<f64> = (0..n)
+            .map(|i| {
+                let sp = market_friction
+                    .and_then(|mf| mf.symbol_spread_bps)
+                    .map_or(0.0, |s| if s[i].is_finite() { s[i].max(0.0) } else { 0.0 });
+                (base_one_way + spread_mult * sp) * amort
+            })
+            .collect();
+
+        let impact_unit = self
+            .optimizer
+            .impact_bps_at_unit_turnover
+            .unwrap_or(0.0)
+            .max(0.0)
+            * amort;
+        let med_rv = median_slice(&clean_rvs).max(12.0);
+        let kappa_vec: Vec<f64> = clean_rvs
+            .iter()
+            .map(|&rv| {
+                if impact_unit <= 0.0 {
+                    0.0
+                } else {
+                    impact_unit * (rv / med_rv).clamp(0.5, 4.0)
+                }
+            })
+            .collect();
+
+        let beta_mult = self
+            .optimizer
+            .btc_beta_risk_multiplier
+            .unwrap_or(0.0)
+            .max(0.0);
+        let betas: Vec<f64> = (0..n)
+            .map(|i| {
+                market_friction
+                    .and_then(|mf| mf.symbol_btc_betas)
+                    .map_or(0.0, |b| if b[i].is_finite() { b[i].clamp(-4.0, 4.0) } else { 0.0 })
+            })
+            .collect();
+        let mkt_rv = market_friction
+            .and_then(|mf| mf.market_rv_bps)
+            .filter(|v| v.is_finite() && *v > 0.0)
+            .unwrap_or(med_rv)
+            .max(12.0);
+        let beta_gamma = if beta_mult > 0.0 && betas.iter().any(|b| b.abs() > 1e-9) {
+            lam_risk * beta_mult * (mkt_rv * mkt_rv * rebal_hours)
+        } else {
+            0.0
+        };
 
         let q_diag: Vec<f64> = diag_var
             .iter()
-            .map(|&dv| (lam_risk * dv).max(1e-12))
+            .zip(kappa_vec.iter())
+            .map(|(&dv, &kap)| (lam_risk * dv + kap).max(1e-12))
+            .collect();
+        let shifted_mu: Vec<f64> = mu_bps
+            .iter()
+            .zip(kappa_vec.iter().zip(w0_raw.iter()))
+            .map(|(&m, (&kap, &w0_i))| m + kap * w0_i)
             .collect();
         let unc_pen: Vec<f64> = u_bps.iter().map(|&u| gamma_u * u.max(0.0)).collect();
-        let qp = JointL1QpProblem {
-            mu_bps: &mu_bps,
-            q_diag: &q_diag,
-            w0: &w0_raw,
-            eff_cost,
-            unc_pen: &unc_pen,
-            lb: &lb,
-            ub: &ub,
-            max_g,
+
+        let factor_qp = FactorAwareL1QpProblem {
+            base_qp: JointL1QpProblem {
+                mu_bps: &shifted_mu,
+                q_diag: &q_diag,
+                w0: &w0_raw,
+                eff_cost_vec: &eff_cost_vec,
+                unc_pen: &unc_pen,
+                lb: &lb,
+                ub: &ub,
+                max_g,
+            },
+            betas: &betas,
+            beta_gamma,
         };
+        let solve_with_mask = |mask: &[bool]| -> Vec<f64> { factor_qp.solve(mask, &w_hold) };
         let all_free = vec![true; n];
-        let w_raw_opt = qp.solve(&all_free, &w_hold);
+        let w_raw_opt = solve_with_mask(&all_free);
         let deadband = self.optimizer.no_trade_deadband.max(0.0);
-        let w = enforce_deadband_with_solver(&w_raw_opt, &w_hold, deadband, |mask| {
-            qp.solve(mask, &w_hold)
-        });
+        let w = enforce_deadband_with_solver(&w_raw_opt, &w_hold, deadband, solve_with_mask);
 
         let w_exit_raw = project_dollar_neutral_general_box(&vec![0.0_f64; n], &lb, &ub, max_g);
         let w_exit =
@@ -422,7 +919,10 @@ impl FrozenXsAllocatorPolicyV1 {
             mu_bps: &mu_bps,
             diag_var: &diag_var,
             u_bps: &u_bps,
-            eff_cost,
+            eff_cost_vec: &eff_cost_vec,
+            kappa_vec: &kappa_vec,
+            betas: &betas,
+            beta_gamma,
             lam_risk,
             gamma_u,
         };
@@ -465,7 +965,10 @@ struct ObjectiveEvalContext<'a> {
     mu_bps: &'a [f64],
     diag_var: &'a [f64],
     u_bps: &'a [f64],
-    eff_cost: f64,
+    eff_cost_vec: &'a [f64],
+    kappa_vec: &'a [f64],
+    betas: &'a [f64],
+    beta_gamma: f64,
     lam_risk: f64,
     gamma_u: f64,
 }
@@ -474,15 +977,21 @@ impl ObjectiveEvalContext<'_> {
     fn evaluate(&self, w: &[f64]) -> f64 {
         let mut edge = 0.0_f64;
         let mut risk = 0.0_f64;
-        let mut turn = 0.0_f64;
+        let mut turn_cost = 0.0_f64;
+        let mut impact_cost = 0.0_f64;
         let mut unc = 0.0_f64;
+        let mut beta_exp = 0.0_f64;
         for (i, &wi) in w.iter().enumerate() {
+            let dw = wi - self.w0[i];
             edge += wi * self.mu_bps[i];
             risk += self.diag_var[i] * wi * wi;
-            turn += (wi - self.w0[i]).abs();
+            turn_cost += self.eff_cost_vec[i] * dw.abs();
+            impact_cost += 0.5 * self.kappa_vec[i] * dw * dw;
             unc += self.u_bps[i] * wi.abs();
+            beta_exp += self.betas[i] * wi;
         }
-        edge - 0.5 * self.lam_risk * risk - self.eff_cost * turn - self.gamma_u * unc
+        let factor_risk = 0.5 * self.beta_gamma * beta_exp * beta_exp;
+        edge - 0.5 * self.lam_risk * risk - factor_risk - turn_cost - impact_cost - self.gamma_u * unc
     }
 }
 
@@ -600,12 +1109,13 @@ fn enforce_deadband_neutral_projection(
     let n = cand.len();
     let unit_q = vec![1.0_f64; n];
     let zero_unc = vec![0.0_f64; n];
+    let zero_cost = vec![0.0_f64; n];
     enforce_deadband_with_solver(cand, w_hold, deadband, |free_mask| {
         let qp = JointL1QpProblem {
             mu_bps: cand,
             q_diag: &unit_q,
             w0: cand,
-            eff_cost: 0.0,
+            eff_cost_vec: &zero_cost,
             unc_pen: &zero_unc,
             lb,
             ub,
@@ -631,12 +1141,13 @@ fn project_dollar_neutral_general_box(
         .collect();
     let unit_q = vec![1.0_f64; n];
     let zero_unc = vec![0.0_f64; n];
+    let zero_cost = vec![0.0_f64; n];
     let all_free = vec![true; n];
     let qp = JointL1QpProblem {
         mu_bps: &z,
         q_diag: &unit_q,
         w0: &z,
-        eff_cost: 0.0,
+        eff_cost_vec: &zero_cost,
         unc_pen: &zero_unc,
         lb,
         ub,
@@ -645,14 +1156,101 @@ fn project_dollar_neutral_general_box(
     qp.solve(&all_free, &z)
 }
 
-/// Jointly maximizes `w^T mu - 0.5 * w^T diag(q) w - eff_cost * ||w - w0||_1 - unc_pen^T |w|`
+struct FactorAwareL1QpProblem<'a> {
+    base_qp: JointL1QpProblem<'a>,
+    betas: &'a [f64],
+    beta_gamma: f64,
+}
+
+impl FactorAwareL1QpProblem<'_> {
+    /// Exact 1D Fenchel-dual outer bisection over `theta = beta_gamma * (beta^T w)` wrapping the exact
+    /// 2D KKT inner solver `JointL1QpProblem`. Because `theta -> theta - beta_gamma * beta^T w*(theta)`
+    /// is strictly increasing and continuous, bisection finds the unique global KKT optimum.
+    fn solve(&self, free_mask: &[bool], pinned: &[f64]) -> Vec<f64> {
+        let shifted_mu = self.base_qp.mu_bps;
+        let n = shifted_mu.len();
+        let w_zero = self.base_qp.solve(free_mask, pinned);
+        if self.beta_gamma <= 0.0 {
+            return w_zero;
+        }
+        let beta_dot_0: f64 = self
+            .betas
+            .iter()
+            .zip(w_zero.iter())
+            .map(|(b, w)| *b * *w)
+            .sum();
+        if (self.beta_gamma * beta_dot_0).abs() <= 1e-11 {
+            return w_zero;
+        }
+
+        let max_abs_beta = self.betas.iter().map(|b| b.abs()).fold(0.0_f64, f64::max);
+        if max_abs_beta <= 1e-12 {
+            return w_zero;
+        }
+        let bound_l1: f64 = self
+            .base_qp
+            .lb
+            .iter()
+            .zip(self.base_qp.ub.iter())
+            .map(|(l, u)| l.abs().max(u.abs()))
+            .sum::<f64>()
+            .min(
+                self.base_qp
+                    .max_g
+                    .max(pinned.iter().map(|p| p.abs()).sum()),
+            );
+        let radius = self.beta_gamma * max_abs_beta * bound_l1.max(1.0) + 1.0;
+        let mut theta_lo = -radius;
+        let mut theta_hi = radius;
+        let mut mu_adj = vec![0.0_f64; n];
+
+        for _ in 0..64 {
+            let theta_mid = 0.5 * (theta_lo + theta_hi);
+            if theta_mid == theta_lo || theta_mid == theta_hi || (theta_hi - theta_lo) <= 1e-13 {
+                break;
+            }
+            for i in 0..n {
+                mu_adj[i] = shifted_mu[i] - theta_mid * self.betas[i];
+            }
+            let qp = JointL1QpProblem {
+                mu_bps: &mu_adj,
+                ..self.base_qp
+            };
+            let w_mid = qp.solve(free_mask, pinned);
+            let beta_dot: f64 = self
+                .betas
+                .iter()
+                .zip(w_mid.iter())
+                .map(|(b, w)| *b * *w)
+                .sum();
+            let h_val = theta_mid - self.beta_gamma * beta_dot;
+            if h_val < 0.0 {
+                theta_lo = theta_mid;
+            } else {
+                theta_hi = theta_mid;
+            }
+        }
+
+        let theta_star = 0.5 * (theta_lo + theta_hi);
+        for i in 0..n {
+            mu_adj[i] = shifted_mu[i] - theta_star * self.betas[i];
+        }
+        let qp = JointL1QpProblem {
+            mu_bps: &mu_adj,
+            ..self.base_qp
+        };
+        qp.solve(free_mask, pinned)
+    }
+}
+
+/// Jointly maximizes `w^T mu - 0.5 * w^T diag(q) w - sum_i eff_cost_vec[i] * |w_i - w0_i| - unc_pen^T |w|`
 /// subject to `sum(w) == 0`, `||w||_1 <= max_g`, `lb[i] <= w_i <= ub[i]`, and `w_i == pinned[i]`
 /// on `!free_mask[i]` via exact 2D KKT dual bisection on `(nu, tau >= 0)`.
 struct JointL1QpProblem<'a> {
     mu_bps: &'a [f64],
     q_diag: &'a [f64],
     w0: &'a [f64],
-    eff_cost: f64,
+    eff_cost_vec: &'a [f64],
     unc_pen: &'a [f64],
     lb: &'a [f64],
     ub: &'a [f64],
@@ -663,7 +1261,7 @@ impl JointL1QpProblem<'_> {
     fn asset_best_response(&self, idx: usize, nu: f64, tau: f64) -> f64 {
         let q_i = self.q_diag[idx];
         let v = (self.mu_bps[idx] - nu) / q_i;
-        let alpha = self.eff_cost / q_i;
+        let alpha = self.eff_cost_vec[idx] / q_i;
         let beta = (self.unc_pen[idx] + tau) / q_i;
         prox_two_point_l1_scalar(v, self.w0[idx], alpha, beta).clamp(self.lb[idx], self.ub[idx])
     }
@@ -686,7 +1284,8 @@ impl JointL1QpProblem<'_> {
             sum_lb += self.lb[i];
             sum_ub += self.ub[i];
             let bound_mag = self.lb[i].abs().max(self.ub[i].abs());
-            let span = self.eff_cost + self.unc_pen[i] + tau + self.q_diag[i] * bound_mag + 1.0;
+            let span =
+                self.eff_cost_vec[i] + self.unc_pen[i] + tau + self.q_diag[i] * bound_mag + 1.0;
             lo = lo.min(self.mu_bps[i] - span);
             hi = hi.max(self.mu_bps[i] + span);
         }
@@ -784,8 +1383,9 @@ impl JointL1QpProblem<'_> {
             .enumerate()
             .map(|(i, q)| *q * self.lb[i].abs().max(self.ub[i].abs()))
             .fold(0.0_f64, f64::max);
+        let max_eff_cost = self.eff_cost_vec.iter().copied().fold(0.0_f64, f64::max);
         let mut tau_lo = 0.0_f64;
-        let mut tau_hi = 2.0 * (max_abs_mu + self.eff_cost + max_q_cap) + 1.0;
+        let mut tau_hi = 2.0 * (max_abs_mu + max_eff_cost + max_q_cap) + 1.0;
         while self
             .eval_at_tau(free_mask, pinned, target_free_sum, tau_hi)
             .1
@@ -937,6 +1537,8 @@ mod tests {
             horizons_hours: vec![4, 12, 24],
             horizon_blend_weights: vec![0.0, 0.4, 0.6],
             linear_weights: vec![vec![0.5, 1.0, 1.5], vec![-0.2, -0.5, -0.8]],
+            lgbm_models_by_horizon: None,
+            lgbm_blend_weight: None,
             calibrator: XsReturnCalibratorV1 {
                 effective_slope_step_bps: 1.0,
                 residual_mad_bps: 15.0,
@@ -952,6 +1554,9 @@ mod tests {
                 max_symbol_weight: 0.25,
                 max_gross_leverage: 1.0,
                 no_trade_deadband: 0.002,
+                btc_beta_risk_multiplier: None,
+                spread_cost_multiplier: None,
+                impact_bps_at_unit_turnover: None,
             },
         }
     }
@@ -1159,5 +1764,133 @@ mod tests {
         assert!((deadband_hold.weights[0] - 0.08).abs() < 1e-12);
         assert!((deadband_hold.weights[1] + 0.08).abs() < 1e-12);
         assert!(deadband_hold.turnover < 1e-12);
+    }
+
+    #[test]
+    fn canonical_r28_52_and_relational_12_features_parse_and_lgbm_hybrid_predicts() {
+        for name in R28_CANONICAL_FEATURE_NAMES_52 {
+            assert!(
+                XsRuntimeFeature::parse(name).is_ok(),
+                "failed to parse canonical R28 feature {name}"
+            );
+        }
+        for name in RELATIONAL_CANONICAL_FEATURE_NAMES_12 {
+            assert!(
+                XsRuntimeFeature::parse(name).is_ok(),
+                "failed to parse relational feature {name}"
+            );
+        }
+
+        let lgbm_txt = [
+            "tree",
+            "version=v4",
+            "num_class=1",
+            "num_tree_per_iteration=1",
+            "max_feature_idx=1",
+            "objective=huber",
+            "Tree=0",
+            "num_leaves=3",
+            "num_cat=0",
+            "split_feature=0 1",
+            "split_gain=1.0 1.0",
+            "threshold=0.0 5.0",
+            "decision_type=2 2",
+            "left_child=-1 -2",
+            "right_child=1 -3",
+            "leaf_value=-8.0 10.0 2.0",
+            "end of trees",
+            "",
+        ]
+        .join("\n");
+
+        let mut policy = sample_policy();
+        policy.horizons_hours = vec![4, 12];
+        policy.horizon_blend_weights = vec![0.5, 0.5];
+        policy.linear_weights = vec![vec![0.0, 0.0], vec![0.0, 0.0]];
+        policy.lgbm_models_by_horizon = Some(vec![vec![lgbm_txt.clone()], vec![lgbm_txt]]);
+        policy.lgbm_blend_weight = Some(1.0);
+        policy.validate().expect("valid LightGBM XsPolicy");
+
+        let prepared = policy.prepare().expect("prepare LightGBM XsPolicy");
+        // Symbol 0: f0=+1.0 (>0), f1=2.0 (<=5.0) => leaf -2 (+10.0)
+        // Symbol 1: f0=+1.0 (>0), f1=9.0 (>5.0)  => leaf -3 (+2.0)
+        // Symbol 2: f0=-1.0 (<=0)                => leaf -1 (-8.0)
+        // Demeaned: mean = 4/3 => [26/3, 2/3, -28/3]
+        let scores = prepared
+            .predict_blended_scores(&[vec![1.0, 2.0], vec![1.0, 9.0], vec![-1.0, 2.0]])
+            .expect("predict lgbm scores");
+        assert!((scores[0] - 26.0 / 3.0).abs() < 1e-9, "{scores:?}");
+        assert!((scores[1] - 2.0 / 3.0).abs() < 1e-9, "{scores:?}");
+        assert!((scores[2] + 28.0 / 3.0).abs() < 1e-9, "{scores:?}");
+    }
+
+    #[test]
+    fn btc_beta_covariance_and_per_symbol_spread_impact_reduce_hidden_beta_and_wide_spread_churn() {
+        let mut policy = sample_policy();
+        policy.calibrator.effective_slope_step_bps = 1.0;
+        policy.optimizer.rebalance_interval_millis = 3_600_000;
+        policy.optimizer.one_way_cost_bps = 1.0;
+        policy.optimizer.turnover_amortization = 1.0;
+        policy.optimizer.risk_aversion = 0.005;
+        policy.optimizer.uncertainty_aversion = 0.0;
+        policy.optimizer.max_symbol_weight = 0.40;
+        policy.optimizer.max_gross_leverage = 1.0;
+        policy.optimizer.no_trade_deadband = 0.0;
+
+        // 4 assets: 2 positive-alpha coins (high-beta Meme beta=2.2 vs low-beta Major beta=0.6)
+        // and 2 negative-alpha coins (low-beta Major beta=0.5 vs high-beta Alt beta=2.0).
+        // Under diagonal risk alone, equal RV assigns symmetric weights with huge net positive BTC beta!
+        let scores = [30.0, 26.0, -28.0, -28.0];
+        let rvs = [25.0, 25.0, 25.0, 25.0];
+        let betas = [2.2, 0.6, 0.5, 2.0];
+        let spreads = [12.0, 0.8, 0.8, 1.5];
+        let w0 = [0.0; 4];
+
+        let diag_only = policy
+            .optimize_target_weights(&scores, &rvs, &w0)
+            .expect("diag");
+        let diag_net_beta: f64 = diag_only
+            .weights
+            .iter()
+            .zip(betas.iter())
+            .map(|(w, b)| *w * *b)
+            .sum();
+
+        policy.optimizer.btc_beta_risk_multiplier = Some(4.0);
+        policy.optimizer.spread_cost_multiplier = Some(0.5);
+        policy.optimizer.impact_bps_at_unit_turnover = Some(8.0);
+        policy.validate().expect("valid factor+friction config");
+
+        let factor_aware = policy
+            .optimize_target_weights_with_market_context(
+                &scores,
+                &rvs,
+                &w0,
+                None,
+                Some(XsRuntimeMarketFriction {
+                    symbol_spread_bps: Some(&spreads),
+                    symbol_btc_betas: Some(&betas),
+                    market_rv_bps: Some(25.0),
+                }),
+            )
+            .expect("factor aware");
+        let net_sum: f64 = factor_aware.weights.iter().sum();
+        let factor_net_beta: f64 = factor_aware
+            .weights
+            .iter()
+            .zip(betas.iter())
+            .map(|(w, b)| *w * *b)
+            .sum();
+        assert!(net_sum.abs() < 1e-11, "must stay dollar-neutral: {factor_aware:?}");
+        assert!(
+            factor_net_beta.abs() < 0.35 * diag_net_beta.abs(),
+            "BTC-beta factor covariance must strongly compress net beta ({factor_net_beta} vs {diag_net_beta})"
+        );
+        // Asset 1 (tight 0.8bp spread, low beta 0.6) gets higher long weight than Asset 0 (wide 12bp spread, high beta 2.2)
+        // even though Asset 0 had slightly higher raw score (30 vs 26)!
+        assert!(
+            factor_aware.weights[1] > factor_aware.weights[0],
+            "expected tight-spread low-beta major to dominate wide-spread high-beta meme: {factor_aware:?}"
+        );
     }
 }

@@ -238,7 +238,13 @@ impl PreparedLightGbmTree {
             let idx = node as usize;
             let feat_idx = self.split_feature[idx] as usize;
             let fval = features[feat_idx];
-            node = if fval <= self.threshold[idx] {
+            node = if fval.is_nan() {
+                if self.default_left[idx] {
+                    self.left_child[idx]
+                } else {
+                    self.right_child[idx]
+                }
+            } else if fval <= self.threshold[idx] {
                 self.left_child[idx]
             } else {
                 self.right_child[idx]
@@ -915,6 +921,15 @@ struct RawTreeBlock {
     leaf_value: Option<Vec<f64>>,
 }
 
+pub(crate) fn parse_lgbm_linear_link_booster(
+    booster_name: &str,
+    text: &str,
+    n_features: usize,
+    total_nodes: &mut usize,
+) -> Result<PreparedLightGbmBooster, String> {
+    parse_lgbm_booster_text(booster_name, text, n_features, "linear_link", total_nodes)
+}
+
 fn parse_lgbm_booster_text(
     booster_name: &str,
     text: &str,
@@ -1058,6 +1073,15 @@ fn parse_lgbm_booster_text(
         }
     }
     match objective.as_deref() {
+        Some(obj)
+            if expected_objective_prefix == "linear_link"
+                && (obj.starts_with("huber")
+                    || obj.starts_with("regression")
+                    || obj.starts_with("fair")
+                    || obj.starts_with("mae")
+                    || obj.starts_with("mape")
+                    || obj.starts_with("l1")
+                    || obj.starts_with("l2")) => {}
         Some(obj) if obj.starts_with(expected_objective_prefix) => {}
         Some(other) => {
             return Err(format!(
