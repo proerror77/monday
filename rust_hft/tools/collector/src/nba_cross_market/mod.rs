@@ -2867,5 +2867,26 @@ mod tests {
         assert_eq!(canceled_sm.cancel_events.len(), 1);
         let (ver4, _) = verify_l2_tape_chain(td4.path()).expect("verify chain after newline repair");
         assert_eq!(ver4.frame_count, 2);
+
+        // Regression 6: Uncommitted partial JSON tail is truncated cleanly on next append without wedging
+        let mut with_partial = fs::read_to_string(&tape4_path).expect("read tape4");
+        with_partial.push_str("{\"schema_version\":\"monday.nba_l2_inplay_tape.v1\",\"trunc");
+        fs::write(&tape4_path, with_partial).expect("write partial crash tail");
+        let (_f_rec, _) = persist_l2_tape_acquisition_failure_cancel(
+            td4.path(),
+            "2026-12-23",
+            now_ms + 60_000,
+            "post_crash_cancel",
+        )
+        .expect("recover partial tail and append");
+        let (ver5, _) = verify_l2_tape_chain(td4.path()).expect("verify chain after partial tail recovery");
+        assert_eq!(ver5.frame_count, 3);
+
+        // Regression 7: Missing/empty l2_tape.jsonl with existing state checkpoint refuses to reset history
+        fs::write(&tape4_path, "").expect("truncate tape4 to empty");
+        assert!(
+            persist_l2_tape_frame(td4.path(), "2026-12-23", now_ms + 70_000, Vec::new()).is_err(),
+            "missing/empty tape must fail closed when inplay_shadow_state.json holds existing checkpoint"
+        );
     }
 }

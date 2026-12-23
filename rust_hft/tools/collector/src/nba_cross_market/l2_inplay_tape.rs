@@ -8,7 +8,7 @@
 
 use std::collections::BTreeMap;
 use std::fs::{self, File, OpenOptions};
-use std::io::{BufRead, BufReader, Read, Seek, SeekFrom, Write};
+use std::io::{BufRead, BufReader, Seek, SeekFrom, Write};
 use std::path::{Path, PathBuf};
 
 use anyhow::{bail, Context, Result};
@@ -664,29 +664,42 @@ pub fn verify_l2_tape_chain(tape_dir: &Path) -> Result<(TapeVerificationSummary,
     ))
 }
 
-/// Ensures an existing non-empty `l2_tape.jsonl` ends with `\n` before appending the next frame
-/// so an earlier crash between JSON bytes and newline never concatenates two JSON frames onto one line.
-fn ensure_trailing_newline_if_nonempty(tape_path: &Path) -> Result<()> {
+/// Recovers an uncommitted partial tail record (bytes after the last `\n` that are not a valid
+/// complete JSON frame) or repairs a missing trailing `\n` on a valid tail record before append.
+fn recover_tail_commit_boundary(tape_path: &Path) -> Result<()> {
     if !tape_path.exists() {
         return Ok(());
     }
-    let len = fs::metadata(tape_path)?.len();
-    if len == 0 {
+    let bytes = fs::read(tape_path)
+        .with_context(|| format!("failed reading {} for tail recovery", tape_path.display()))?;
+    if bytes.is_empty() || bytes.last() == Some(&b'\n') {
         return Ok(());
     }
+    let split_pos = bytes
+        .iter()
+        .rposition(|&b| b == b'\n')
+        .map_or(0, |idx| idx + 1);
+    let tail_slice = &bytes[split_pos..];
+    let tail_is_complete_frame = std::str::from_utf8(tail_slice)
+        .ok()
+        .and_then(|s| serde_json::from_str::<NbaL2TapeFrame>(s.trim()).ok())
+        .is_some_and(|frame| {
+            compute_tape_frame_hash(&frame).is_ok_and(|h| h == frame.frame_sha256)
+        });
+
     let mut fh = OpenOptions::new()
         .read(true)
         .write(true)
         .open(tape_path)
-        .with_context(|| format!("failed opening {} to check trailing newline", tape_path.display()))?;
-    fh.seek(SeekFrom::End(-1))?;
-    let mut last = [0u8; 1];
-    fh.read_exact(&mut last)?;
-    if last[0] != b'\n' {
+        .with_context(|| format!("failed opening {} for tail recovery", tape_path.display()))?;
+    if tail_is_complete_frame {
         fh.seek(SeekFrom::End(0))?;
         fh.write_all(b"\n")?;
-        fh.sync_all()?;
+    } else {
+        // Truncate uncommitted partial crash tail back to the last `\n`-committed frame boundary
+        fh.set_len(split_pos as u64)?;
     }
+    fh.sync_all()?;
     Ok(())
 }
 
@@ -729,6 +742,8 @@ fn persist_l2_tape_frame_inner(
     let tape_path = tape_dir.join("l2_tape.jsonl");
     let state_path = tape_dir.join("inplay_shadow_state.json");
 
+    recover_tail_commit_boundary(&tape_path)?;
+
     let (prev_hash, mut state) = if tape_path.exists() && fs::metadata(&tape_path)?.len() > 0 {
         let (summary, frames) = verify_l2_tape_chain(tape_dir)?;
         let mut sm = if state_path.exists() {
@@ -769,7 +784,26 @@ fn persist_l2_tape_frame_inner(
         }
         (summary.tail_frame_sha256, sm)
     } else {
-        ("0".repeat(64), InPlayShadowStateMachine::default())
+        let genesis = "0".repeat(64);
+        if state_path.exists() {
+            let loaded: InPlayShadowStateMachine =
+                serde_json::from_str(&fs::read_to_string(&state_path)?)?;
+            let has_prior_history = (!loaded.last_frame_sha256.is_empty()
+                && loaded.last_frame_sha256 != genesis)
+                || loaded.frame_count > 0
+                || !loaded.shadow_fills.is_empty()
+                || !loaded.cancel_events.is_empty()
+                || !loaded.resting_dip_quotes.is_empty();
+            if has_prior_history {
+                bail!(
+                    "l2_tape.jsonl is missing or empty while inplay_shadow_state.json holds existing checkpoint '{}'; refusing to reset shadow history",
+                    loaded.last_frame_sha256
+                );
+            }
+            (genesis, loaded)
+        } else {
+            (genesis, InPlayShadowStateMachine::default())
+        }
     };
 
     let mut frame = NbaL2TapeFrame {
@@ -784,7 +818,6 @@ fn persist_l2_tape_frame_inner(
     };
     frame.frame_sha256 = compute_tape_frame_hash(&frame)?;
 
-    ensure_trailing_newline_if_nonempty(&tape_path)?;
     let mut fh = OpenOptions::new()
         .create(true)
         .append(true)
