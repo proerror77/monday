@@ -1,5 +1,14 @@
 """Read-only Polymarket NBA Shadow settlement, replay, and historical backtest engine."""
 
+from .inplay import (
+    INPLAY_DATA_FIDELITY,
+    InPlayModelSpec,
+    compute_inplay_fair_prob_l2,
+    compute_stern_gabel_redner_prob,
+    extract_dead_ball_checkpoints,
+    fetch_historical_inplay_dataset,
+    run_inplay_backtest,
+)
 from .spec import (
     EXECUTION_MODE,
     SPEC_VERSION,
@@ -19,6 +28,8 @@ from .spec import (
 
 __all__ = [
     "EXECUTION_MODE",
+    "INPLAY_DATA_FIDELITY",
+    "InPlayModelSpec",
     "SPEC_VERSION",
     "NbaBacktestSpec",
     "american_moneyline_to_raw_prob",
@@ -26,10 +37,15 @@ __all__ = [
     "canonical_jcs_string",
     "compute_fair_prob_l2",
     "compute_fractional_kelly_usd",
+    "compute_inplay_fair_prob_l2",
+    "compute_stern_gabel_redner_prob",
     "devig_two_way_moneylines",
+    "extract_dead_ball_checkpoints",
+    "fetch_historical_inplay_dataset",
     "logit",
     "normalize_espn_team_abbr",
     "polymarket_v2_taker_fee_per_share",
+    "run_inplay_backtest",
     "sha256_jcs_value",
     "sigmoid",
 ]

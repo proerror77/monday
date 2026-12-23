@@ -8,6 +8,7 @@ import sys
 from pathlib import Path
 
 from .historical import fetch_historical_nba_dataset, run_historical_trade_only_backtest
+from .inplay import InPlayModelSpec, fetch_historical_inplay_dataset, run_inplay_backtest
 from .settlement import (
     extract_games_meta_from_state_dir,
     load_outcomes_json,
@@ -70,6 +71,25 @@ def main(argv: list[str] | None = None) -> int:
     p_bt.add_argument("--slippage-bps", default="50,100,150")
     p_bt.add_argument("--output-json", type=Path)
 
+    p_fetch_ip = sub.add_parser(
+        "fetch-inplay",
+        help="Fetch finalized real NBA dead-ball checkpoints (halftime/quarter-break/timeout) across ESPN, Poly, and Kalshi.",
+    )
+    p_fetch_ip.add_argument("--start-date", required=True, help="YYYY-MM-DD inclusive")
+    p_fetch_ip.add_argument("--end-date", required=True, help="YYYY-MM-DD inclusive")
+    p_fetch_ip.add_argument("--out", required=True, type=Path)
+    p_fetch_ip.add_argument("--dead-ball-buffer-secs", type=int, default=60)
+
+    p_bt_ip = sub.add_parser(
+        "backtest-inplay",
+        help="Run strict-PIT dead-ball live in-play backtest (Stern/Gabel-Redner, L2 Kalshi, and control arm).",
+    )
+    p_bt_ip.add_argument("--dataset", required=True, type=Path)
+    p_bt_ip.add_argument("--slippage-bps", default="0,50,100,150")
+    p_bt_ip.add_argument("--sigma-full-pts", type=float, default=14.0)
+    p_bt_ip.add_argument("--dead-ball-buffer-secs", type=int, default=60)
+    p_bt_ip.add_argument("--output-json", type=Path)
+
     args = parser.parse_args(argv)
     spec = NbaBacktestSpec()
     spec.validate()
@@ -106,6 +126,31 @@ def main(argv: list[str] | None = None) -> int:
         report = run_historical_trade_only_backtest(
             args.dataset,
             spec=spec,
+            slippage_bps_list=_parse_slippage_bps(args.slippage_bps),
+        )
+        if args.output_json is not None:
+            write_json_canonical(args.output_json, report)
+        print(json.dumps(report, indent=2, sort_keys=True))
+        return 0
+
+    if args.command == "fetch-inplay":
+        manifest = fetch_historical_inplay_dataset(
+            args.start_date,
+            args.end_date,
+            args.out,
+            dead_ball_buffer_secs=args.dead_ball_buffer_secs,
+        )
+        print(json.dumps(manifest, indent=2, sort_keys=True))
+        return 0
+
+    if args.command == "backtest-inplay":
+        inplay_spec = InPlayModelSpec(
+            sigma_full_pts=args.sigma_full_pts,
+            dead_ball_buffer_secs=args.dead_ball_buffer_secs,
+        )
+        report = run_inplay_backtest(
+            args.dataset,
+            spec=inplay_spec,
             slippage_bps_list=_parse_slippage_bps(args.slippage_bps),
         )
         if args.output_json is not None:
