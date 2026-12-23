@@ -5,7 +5,9 @@ use hft_core::{
     AssetClass, ComplianceContext, HftError, HftResult, OrderId, OrderType, Price, ProductType,
     Quantity, Side, Symbol, TimeInForce, Timestamp, VenueId,
 };
-use hft_model_runtime::xs_policy::{FrozenXsAllocatorPolicyV1, XsRuntimeFeature};
+use hft_model_runtime::xs_policy::{
+    FrozenXsAllocatorPolicyV1, XsRuntimeExposureCaps, XsRuntimeFeature,
+};
 use ports::{
     AccountView, ExecutionEvent, LedgerReadView, MarketEvent, OrderIntent, Strategy,
     StrategyContext,
@@ -19,6 +21,16 @@ const MINUTE_US: u64 = 60_000_000;
 const RV_WINDOW_HOURS: usize = 72;
 const MAX_MINUTE_CLOSE_LEN: usize = RV_WINDOW_HOURS * 60 + 4;
 const MAX_BUCKET_STALENESS_MINS: u64 = 15;
+const DEFERRED_CANCEL_POLL_US: u64 = 1_000_000;
+
+fn gcd_u64(mut a: u64, mut b: u64) -> u64 {
+    while b != 0 {
+        let r = a % b;
+        a = b;
+        b = r;
+    }
+    a.max(1)
+}
 
 #[derive(Debug, Clone)]
 pub struct XsPolicyStrategyInit {
@@ -41,7 +53,9 @@ struct SymbolMarketState {
     bid: Option<Decimal>,
     ask: Option<Decimal>,
     mid: Option<Decimal>,
-    minute_closes: VecDeque<(u64, f64)>,
+    last_bbo_ts_us: Option<Timestamp>,
+    last_mid_ts_us: Option<Timestamp>,
+    minute_closes: VecDeque<(u64, Timestamp, f64)>,
 }
 
 fn decimal_from_clean_f64(value: f64) -> Option<Decimal> {
@@ -65,6 +79,8 @@ impl SymbolMarketState {
             bid: None,
             ask: None,
             mid: None,
+            last_bbo_ts_us: None,
+            last_mid_ts_us: None,
             minute_closes: VecDeque::with_capacity(128),
         })
     }
@@ -75,43 +91,143 @@ impl SymbolMarketState {
             .filter(|v| v.is_finite() && *v > 0.0)
     }
 
+    fn clear_live_quotes(&mut self) {
+        self.bid = None;
+        self.ask = None;
+        self.mid = None;
+        self.last_bbo_ts_us = None;
+        self.last_mid_ts_us = None;
+    }
+
+    fn clear_bbo_if_not_older(&mut self, ts_us: Option<Timestamp>) {
+        if let (Some(ts), Some(prev)) = (ts_us, self.last_bbo_ts_us) {
+            if ts < prev {
+                return;
+            }
+        }
+        self.bid = None;
+        self.ask = None;
+        self.mid = None;
+        if let Some(ts) = ts_us {
+            self.last_bbo_ts_us = Some(ts);
+            self.last_mid_ts_us = Some(ts);
+        }
+    }
+
     fn record_quote_decimal(&mut self, ts_us: Option<Timestamp>, bid: Decimal, ask: Decimal) {
-        if bid > Decimal::ZERO && ask >= bid {
-            self.bid = Some(bid);
-            self.ask = Some(ask);
-            let mid = (bid + ask) / Decimal::from(2);
-            self.mid = Some(mid);
-            if let (Some(ts), Some(mid_f)) = (ts_us, mid.to_f64()) {
+        if bid <= Decimal::ZERO || ask < bid {
+            return;
+        }
+        if let (Some(ts), Some(prev_bbo)) = (ts_us, self.last_bbo_ts_us) {
+            if ts < prev_bbo {
+                return;
+            }
+        }
+        let mid = (bid + ask) / Decimal::from(2);
+        self.bid = Some(bid);
+        self.ask = Some(ask);
+        if let Some(ts) = ts_us {
+            self.last_bbo_ts_us = Some(ts);
+            if self.last_mid_ts_us.is_none_or(|prev| ts >= prev) {
+                self.mid = Some(mid);
+                self.last_mid_ts_us = Some(ts);
+            }
+            if let Some(mid_f) = mid.to_f64() {
                 self.record_timed_price(ts, mid_f);
+            }
+        } else {
+            self.mid = Some(mid);
+        }
+    }
+
+    fn record_bar_close(&mut self, close_time_us: Timestamp, close_dec: Decimal) {
+        if close_dec <= Decimal::ZERO {
+            return;
+        }
+        // Historical or late-emitted bars never overwrite an active two-sided BBO or a newer mid.
+        let has_live_bbo = self.bid.is_some() && self.ask.is_some();
+        if !has_live_bbo && self.last_mid_ts_us.is_none_or(|prev| close_time_us >= prev) {
+            self.mid = Some(close_dec);
+            self.last_mid_ts_us = Some(close_time_us);
+        }
+        if let Some(c) = close_dec.to_f64() {
+            self.record_timed_price(close_time_us, c);
+        }
+    }
+
+    fn record_trade_price(&mut self, trade_ts_us: Timestamp, px_dec: Decimal) {
+        if px_dec <= Decimal::ZERO {
+            return;
+        }
+        let has_live_bbo = self.bid.is_some() && self.ask.is_some();
+        if !has_live_bbo
+            && self.mid.is_none()
+            && self.last_mid_ts_us.is_none_or(|prev| trade_ts_us >= prev)
+        {
+            self.mid = Some(px_dec);
+            self.last_mid_ts_us = Some(trade_ts_us);
+        }
+        if self.minute_closes.is_empty() {
+            if let Some(px) = px_dec.to_f64() {
+                self.record_timed_price(trade_ts_us, px);
             }
         }
     }
 
-    fn record_timed_price(&mut self, ts_us: Timestamp, px_dec_or_f64: f64) {
-        if !px_dec_or_f64.is_finite() || px_dec_or_f64 <= 0.0 {
+    fn record_timed_price(&mut self, ts_us: Timestamp, px_f64: f64) {
+        if !px_f64.is_finite() || px_f64 <= 0.0 {
             return;
         }
-        if let Some(d) = decimal_from_clean_f64(px_dec_or_f64) {
-            self.mid = Some(d);
-        }
         let min_bucket = ts_us / MINUTE_US;
-        if let Some((last_bucket, last_px)) = self.minute_closes.back_mut() {
+        if let Some((last_bucket, last_ts, last_px)) = self.minute_closes.back_mut() {
             if min_bucket == *last_bucket {
-                *last_px = px_dec_or_f64;
+                if ts_us >= *last_ts {
+                    *last_ts = ts_us;
+                    *last_px = px_f64;
+                }
                 return;
             }
-            if min_bucket < *last_bucket {
+            if min_bucket > *last_bucket {
+                if self.minute_closes.len() >= MAX_MINUTE_CLOSE_LEN {
+                    self.minute_closes.pop_front();
+                }
+                self.minute_closes.push_back((min_bucket, ts_us, px_f64));
                 return;
             }
+        } else {
+            self.minute_closes.push_back((min_bucket, ts_us, px_f64));
+            return;
         }
-        if self.minute_closes.len() >= MAX_MINUTE_CLOSE_LEN {
+
+        // Out-of-order historical sample for an earlier minute bucket: update in-place only if newer
+        // within that earlier minute, or insert in sorted bucket order without disturbing newer buckets.
+        let mut insert_idx = self.minute_closes.len();
+        for (idx, (b, sample_ts, sample_px)) in self.minute_closes.iter_mut().enumerate().rev() {
+            if *b == min_bucket {
+                if ts_us >= *sample_ts {
+                    *sample_ts = ts_us;
+                    *sample_px = px_f64;
+                }
+                return;
+            }
+            if *b < min_bucket {
+                insert_idx = idx + 1;
+                break;
+            }
+            insert_idx = idx;
+        }
+        if insert_idx == 0 && self.minute_closes.len() >= MAX_MINUTE_CLOSE_LEN {
+            return;
+        }
+        self.minute_closes
+            .insert(insert_idx, (min_bucket, ts_us, px_f64));
+        while self.minute_closes.len() > MAX_MINUTE_CLOSE_LEN {
             self.minute_closes.pop_front();
         }
-        self.minute_closes.push_back((min_bucket, px_dec_or_f64));
     }
 
     fn current_fresh_price(&self, eval_min: Option<u64>) -> Option<(u64, f64)> {
-        let &(cur_min, cur_px) = self.minute_closes.back()?;
+        let &(cur_min, _, cur_px) = self.minute_closes.back()?;
         if !cur_px.is_finite() || cur_px <= 0.0 {
             return None;
         }
@@ -124,7 +240,7 @@ impl SymbolMarketState {
     }
 
     fn price_at_or_before_minute(&self, target_min: u64) -> Option<(u64, f64)> {
-        for &(b, px) in self.minute_closes.iter().rev() {
+        for &(b, _, px) in self.minute_closes.iter().rev() {
             if b <= target_min {
                 if target_min.saturating_sub(b) <= MAX_BUCKET_STALENESS_MINS
                     && px.is_finite()
@@ -207,6 +323,8 @@ pub struct XsPolicyShadowStrategy {
     max_order_notional: f64,
     last_rebalance_ts_us: Option<Timestamp>,
     open_orders: HashMap<OrderId, Symbol>,
+    canceling_orders: HashSet<OrderId>,
+    deferred_rebalance_symbols: HashSet<Symbol>,
     pending_cancels: Vec<OrderId>,
 }
 
@@ -259,6 +377,8 @@ impl XsPolicyShadowStrategy {
             max_order_notional,
             last_rebalance_ts_us: None,
             open_orders: HashMap::new(),
+            canceling_orders: HashSet::new(),
+            deferred_rebalance_symbols: HashSet::new(),
             pending_cancels: Vec::new(),
         })
     }
@@ -370,76 +490,66 @@ impl XsPolicyShadowStrategy {
         Some(Price(px.normalize()))
     }
 
-    pub fn evaluate_rebalance_with_ledger(
-        &mut self,
-        timestamp: Timestamp,
-        account: &AccountView,
-        ledger: Option<&dyn LedgerReadView>,
-    ) -> Vec<OrderIntent> {
-        let interval_us = self
-            .policy
-            .optimizer
-            .rebalance_interval_millis
-            .saturating_mul(1_000);
-        if let Some(prev_ts) = self.last_rebalance_ts_us {
-            if timestamp.saturating_sub(prev_ts) < interval_us {
-                return Vec::new();
-            }
-        }
-
-        let eval_min = Some(timestamp / MINUTE_US);
-        if self.states.iter().any(|st| st.mid.is_none()) {
-            for oid in self.open_orders.keys() {
+    fn queue_all_open_order_cancels(&mut self) {
+        for oid in self.open_orders.keys() {
+            if self.canceling_orders.insert(oid.clone()) {
                 self.pending_cancels.push(oid.clone());
             }
-            return Vec::new();
         }
-        let mut rv_bps = Vec::with_capacity(self.states.len());
-        for st in &self.states {
-            let Some(rv) = st.realized_vol_bps(eval_min) else {
-                for oid in self.open_orders.keys() {
-                    self.pending_cancels.push(oid.clone());
-                }
-                return Vec::new();
-            };
-            rv_bps.push(rv);
-        }
-        let Some(features) = self.build_cross_sectional_features(eval_min, &rv_bps) else {
-            for oid in self.open_orders.keys() {
-                self.pending_cancels.push(oid.clone());
-            }
-            return Vec::new();
-        };
+    }
 
-        self.last_rebalance_ts_us = Some(timestamp);
-
-        // Cancel any resting PostOnly orders from prior rebalances and withhold new orders on those
-        // symbols until cancellation settles so stacked multi-round limit orders never over-fill.
-        let mut busy_symbols: HashSet<Symbol> = HashSet::new();
-        for (oid, sym) in &self.open_orders {
-            self.pending_cancels.push(oid.clone());
-            busy_symbols.insert(sym.clone());
-        }
+    fn active_busy_symbols(&self, ledger: Option<&dyn LedgerReadView>) -> HashSet<Symbol> {
+        let mut busy: HashSet<Symbol> = self.open_orders.values().cloned().collect();
         if let Some(lview) = ledger {
             for st in &self.states {
                 if lview.has_open_order_for_strategy_symbol(&self.name, &st.symbol) {
-                    busy_symbols.insert(st.symbol.clone());
+                    busy.insert(st.symbol.clone());
                 }
             }
         }
+        busy
+    }
+
+    fn latest_known_timestamp(&self) -> Option<Timestamp> {
+        let mut latest: Option<Timestamp> = self.last_rebalance_ts_us;
+        for st in &self.states {
+            if let Some(ts) = st.last_mid_ts_us {
+                latest = Some(latest.map_or(ts, |cur| cur.max(ts)));
+            }
+            if let Some(&(_, ts, _)) = st.minute_closes.back() {
+                latest = Some(latest.map_or(ts, |cur| cur.max(ts)));
+            }
+        }
+        latest
+    }
+
+    fn compute_orders_for_allowed_symbols(
+        &self,
+        eval_min: Option<u64>,
+        account: &AccountView,
+        allowed_symbols: &HashSet<Symbol>,
+    ) -> Option<Vec<OrderIntent>> {
+        if self.states.iter().any(|st| st.mid.is_none()) {
+            return None;
+        }
+        let mut rv_bps = Vec::with_capacity(self.states.len());
+        for st in &self.states {
+            rv_bps.push(st.realized_vol_bps(eval_min)?);
+        }
+        let features = self.build_cross_sectional_features(eval_min, &rv_bps)?;
 
         let equity_usd = self.effective_equity_usd(account);
         let mut current_weights = Vec::with_capacity(self.states.len());
         let mut current_notionals = Vec::with_capacity(self.states.len());
 
         for st in &self.states {
-            let mid = st.mid_f64().unwrap_or(0.0);
+            let mid = st.mid_f64()?;
             let pos_qty = account
                 .positions
                 .get(&st.symbol)
                 .and_then(|p| p.quantity.0.to_f64())
                 .unwrap_or(0.0);
-            let cur_notional = if mid > 0.0 { pos_qty * mid } else { 0.0 };
+            let cur_notional = pos_qty * mid;
             let cur_w = if equity_usd > 0.0 {
                 cur_notional / equity_usd
             } else {
@@ -449,25 +559,25 @@ impl XsPolicyShadowStrategy {
             current_notionals.push(cur_notional);
         }
 
-        let Ok(scores) = self.policy.predict_blended_scores(&features) else {
-            return Vec::new();
-        };
-        let Ok(decision) = self
+        let scores = self.policy.predict_blended_scores(&features).ok()?;
+        let runtime_caps = (equity_usd > 0.0).then(|| XsRuntimeExposureCaps {
+            max_symbol_weight_cap: self.max_symbol_exposure / equity_usd,
+            max_order_weight_delta_cap: self.max_order_notional / equity_usd,
+        });
+        let decision = self
             .policy
-            .optimize_target_weights(&scores, &rv_bps, &current_weights)
-        else {
-            return Vec::new();
-        };
+            .optimize_target_weights_with_caps(&scores, &rv_bps, &current_weights, runtime_caps)
+            .ok()?;
 
         let mut intents = Vec::new();
         for (idx, st) in self.states.iter().enumerate() {
-            if busy_symbols.contains(&st.symbol) {
+            if !allowed_symbols.contains(&st.symbol) {
                 continue;
             }
             let Some(mid_dec) = st.mid.filter(|d| *d > Decimal::ZERO) else {
                 continue;
             };
-            // Clamp cumulative target single-symbol exposure to the signed envelope's max_symbol_exposure
+            // Jointly enforced inside optimize_target_weights_with_caps; clamp trims only f64 ULP dust.
             let target_notional = (decision.weights[idx] * equity_usd)
                 .clamp(-self.max_symbol_exposure, self.max_symbol_exposure);
             let delta_usd = (target_notional - current_notionals[idx])
@@ -524,16 +634,123 @@ impl XsPolicyShadowStrategy {
                 target_venue: Some(self.target_venue),
             });
         }
+        Some(intents)
+    }
+
+    fn flush_deferred_rebalance(
+        &mut self,
+        timestamp: Timestamp,
+        account: &AccountView,
+        ledger: Option<&dyn LedgerReadView>,
+    ) -> Vec<OrderIntent> {
+        if self.deferred_rebalance_symbols.is_empty() {
+            return Vec::new();
+        }
+        let busy = self.active_busy_symbols(ledger);
+        let ready_deferred: HashSet<Symbol> = self
+            .deferred_rebalance_symbols
+            .iter()
+            .filter(|sym| !busy.contains(*sym))
+            .cloned()
+            .collect();
+        if ready_deferred.is_empty() {
+            return Vec::new();
+        }
+        let eval_min = Some(timestamp / MINUTE_US);
+        let Some(intents) =
+            self.compute_orders_for_allowed_symbols(eval_min, account, &ready_deferred)
+        else {
+            return Vec::new();
+        };
+        for sym in &ready_deferred {
+            self.deferred_rebalance_symbols.remove(sym);
+        }
         intents
     }
-}
 
-impl Strategy for XsPolicyShadowStrategy {
-    fn drain_cancel_requests(&mut self) -> Vec<OrderId> {
-        std::mem::take(&mut self.pending_cancels)
+    pub fn evaluate_rebalance_with_ledger(
+        &mut self,
+        timestamp: Timestamp,
+        account: &AccountView,
+        ledger: Option<&dyn LedgerReadView>,
+    ) -> Vec<OrderIntent> {
+        let interval_us = self
+            .policy
+            .optimizer
+            .rebalance_interval_millis
+            .saturating_mul(1_000);
+        if let Some(prev_ts) = self.last_rebalance_ts_us {
+            if timestamp.saturating_sub(prev_ts) < interval_us {
+                return self.flush_deferred_rebalance(timestamp, account, ledger);
+            }
+        }
+
+        let eval_min = Some(timestamp / MINUTE_US);
+        let busy_symbols = self.active_busy_symbols(ledger);
+        let free_symbols: HashSet<Symbol> = self
+            .states
+            .iter()
+            .map(|st| st.symbol.clone())
+            .filter(|sym| !busy_symbols.contains(sym))
+            .collect();
+
+        let Some(intents) =
+            self.compute_orders_for_allowed_symbols(eval_min, account, &free_symbols)
+        else {
+            self.queue_all_open_order_cancels();
+            return Vec::new();
+        };
+
+        self.last_rebalance_ts_us = Some(timestamp);
+        self.queue_all_open_order_cancels();
+        self.deferred_rebalance_symbols = busy_symbols;
+        intents
     }
 
-    fn on_market_event(&mut self, event: &MarketEvent, _account: &AccountView) -> Vec<OrderIntent> {
+    fn record_execution_event(&mut self, event: &ExecutionEvent) -> Option<Timestamp> {
+        match event {
+            ExecutionEvent::OrderNew {
+                order_id,
+                symbol,
+                strategy_id,
+                timestamp,
+                ..
+            } if strategy_id == &self.name => {
+                self.open_orders.insert(order_id.clone(), symbol.clone());
+                Some(*timestamp)
+            }
+            ExecutionEvent::OrderCompleted {
+                order_id,
+                timestamp,
+                ..
+            }
+            | ExecutionEvent::OrderCanceled {
+                order_id,
+                timestamp,
+                ..
+            }
+            | ExecutionEvent::OrderReject {
+                order_id,
+                timestamp,
+                ..
+            } => {
+                self.open_orders.remove(order_id);
+                self.canceling_orders.remove(order_id);
+                Some(*timestamp)
+            }
+            ExecutionEvent::CancelRejected {
+                order_id,
+                timestamp,
+                ..
+            } => {
+                self.canceling_orders.remove(order_id);
+                Some(*timestamp)
+            }
+            _ => None,
+        }
+    }
+
+    fn ingest_market_event(&mut self, event: &MarketEvent) -> Option<Timestamp> {
         match event {
             MarketEvent::Quote(q) => {
                 if let Some(&idx) = self.index_by_symbol.get(&q.symbol) {
@@ -543,54 +760,81 @@ impl Strategy for XsPolicyShadowStrategy {
                         q.ask.price.0,
                     );
                 }
+                Some(q.timestamp)
             }
             MarketEvent::Bar(bar) => {
                 if let Some(&idx) = self.index_by_symbol.get(&bar.symbol) {
-                    self.states[idx].mid = Some(bar.close.0);
-                    if let Some(c) = bar.close.0.to_f64() {
-                        self.states[idx].record_timed_price(bar.close_time, c);
-                    }
+                    self.states[idx].record_bar_close(bar.close_time, bar.close.0);
                 }
+                Some(bar.close_time)
             }
             MarketEvent::Trade(tr) => {
                 if let Some(&idx) = self.index_by_symbol.get(&tr.symbol) {
-                    if self.states[idx].mid.is_none() {
-                        self.states[idx].mid = Some(tr.price.0);
-                        if let Some(px) = tr.price.0.to_f64() {
-                            self.states[idx].record_timed_price(tr.timestamp, px);
-                        }
-                    }
+                    self.states[idx].record_trade_price(tr.timestamp, tr.price.0);
                 }
+                Some(tr.timestamp)
             }
             MarketEvent::Snapshot(snap) => {
                 if let Some(&idx) = self.index_by_symbol.get(&snap.symbol) {
-                    if let (Some(best_b), Some(best_a)) = (snap.bids.first(), snap.asks.first()) {
-                        self.states[idx].record_quote_decimal(
-                            Some(snap.timestamp),
-                            best_b.price.0,
-                            best_a.price.0,
-                        );
+                    match (snap.bids.first(), snap.asks.first()) {
+                        (Some(best_b), Some(best_a)) => {
+                            self.states[idx].record_quote_decimal(
+                                Some(snap.timestamp),
+                                best_b.price.0,
+                                best_a.price.0,
+                            );
+                        }
+                        _ => {
+                            self.states[idx].clear_bbo_if_not_older(Some(snap.timestamp));
+                        }
                     }
                 }
+                Some(snap.timestamp)
             }
+            MarketEvent::Update(upd) => Some(upd.timestamp),
             MarketEvent::Disconnect { symbol, .. } => {
                 if let Some(sym) = symbol {
                     if let Some(&idx) = self.index_by_symbol.get(sym) {
-                        self.states[idx].bid = None;
-                        self.states[idx].ask = None;
-                        self.states[idx].mid = None;
+                        self.states[idx].clear_live_quotes();
+                    }
+                    let matching_oids: Vec<OrderId> = self
+                        .open_orders
+                        .iter()
+                        .filter(|(_, s)| *s == sym)
+                        .map(|(oid, _)| oid.clone())
+                        .collect();
+                    for oid in matching_oids {
+                        if self.canceling_orders.insert(oid.clone()) {
+                            self.pending_cancels.push(oid);
+                        }
                     }
                 } else {
                     for st in &mut self.states {
-                        st.bid = None;
-                        st.ask = None;
-                        st.mid = None;
+                        st.clear_live_quotes();
                     }
+                    self.queue_all_open_order_cancels();
                 }
+                None
             }
-            _ => {}
+            _ => None,
         }
-        Vec::new()
+    }
+}
+
+impl Strategy for XsPolicyShadowStrategy {
+    fn drain_cancel_requests(&mut self) -> Vec<OrderId> {
+        std::mem::take(&mut self.pending_cancels)
+    }
+
+    fn on_market_event(&mut self, event: &MarketEvent, account: &AccountView) -> Vec<OrderIntent> {
+        let ev_ts = self.ingest_market_event(event);
+        if self.deferred_rebalance_symbols.is_empty() {
+            return Vec::new();
+        }
+        let Some(ts) = ev_ts.or_else(|| self.latest_known_timestamp()) else {
+            return Vec::new();
+        };
+        self.flush_deferred_rebalance(ts, account, None)
     }
 
     fn on_market_event_with_context(
@@ -599,25 +843,45 @@ impl Strategy for XsPolicyShadowStrategy {
         context: &StrategyContext<'_>,
     ) -> Vec<OrderIntent> {
         // Update canonical BBO from the engine-maintained L2 book on Snapshot and incremental Update events
-        if let Some(book) = context.book {
-            if let Some(&idx) = self.index_by_symbol.get(book.symbol) {
-                if let (Some(best_b), Some(best_a)) =
-                    (book.bid_prices.first(), book.ask_prices.first())
-                {
-                    self.states[idx].record_quote_decimal(Some(book.timestamp), best_b.0, best_a.0);
+        if !matches!(event, MarketEvent::Disconnect { .. }) {
+            if let Some(book) = context.book {
+                if let Some(&idx) = self.index_by_symbol.get(book.symbol) {
+                    match (book.bid_prices.first(), book.ask_prices.first()) {
+                        (Some(best_b), Some(best_a)) => {
+                            self.states[idx].record_quote_decimal(
+                                Some(book.timestamp),
+                                best_b.0,
+                                best_a.0,
+                            );
+                        }
+                        _ => {
+                            self.states[idx].clear_bbo_if_not_older(Some(book.timestamp));
+                        }
+                    }
                 }
             }
         }
-        self.on_market_event(event, context.account)
+        let ev_ts = self.ingest_market_event(event);
+        if self.deferred_rebalance_symbols.is_empty() {
+            return Vec::new();
+        }
+        let Some(ts) = ev_ts
+            .or_else(|| context.book.map(|b| b.timestamp))
+            .or_else(|| self.latest_known_timestamp())
+        else {
+            return Vec::new();
+        };
+        self.flush_deferred_rebalance(ts, context.account, context.ledger)
     }
 
     fn clock_interval_micros(&self) -> Option<u64> {
-        Some(
-            self.policy
-                .optimizer
-                .rebalance_interval_millis
-                .saturating_mul(1_000),
-        )
+        let interval_us = self
+            .policy
+            .optimizer
+            .rebalance_interval_millis
+            .saturating_mul(1_000)
+            .max(1);
+        Some(gcd_u64(interval_us, DEFERRED_CANCEL_POLL_US))
     }
 
     fn on_clock(&mut self, timestamp: Timestamp, account: &AccountView) -> Vec<OrderIntent> {
@@ -635,29 +899,20 @@ impl Strategy for XsPolicyShadowStrategy {
     fn on_execution_event(
         &mut self,
         event: &ExecutionEvent,
-        _account: &AccountView,
+        account: &AccountView,
     ) -> Vec<OrderIntent> {
-        match event {
-            ExecutionEvent::OrderNew {
-                order_id,
-                symbol,
-                strategy_id,
-                ..
-            } if strategy_id == &self.name => {
-                self.open_orders.insert(order_id.clone(), symbol.clone());
-            }
-            ExecutionEvent::OrderCompleted { order_id, .. }
-            | ExecutionEvent::OrderCanceled { order_id, .. }
-            | ExecutionEvent::OrderReject { order_id, .. } => {
-                self.open_orders.remove(order_id);
-            }
-            _ => {}
+        let ev_ts = self.record_execution_event(event);
+        if self.deferred_rebalance_symbols.is_empty() {
+            return Vec::new();
         }
-        Vec::new()
+        let Some(ts) = ev_ts.or_else(|| self.latest_known_timestamp()) else {
+            return Vec::new();
+        };
+        self.flush_deferred_rebalance(ts, account, None)
     }
 
-    fn observe_execution_state(&mut self, event: &ExecutionEvent, account: &AccountView) {
-        let _ = self.on_execution_event(event, account);
+    fn observe_execution_state(&mut self, event: &ExecutionEvent, _account: &AccountView) {
+        let _ = self.record_execution_event(event);
     }
 
     fn name(&self) -> &str {
@@ -970,6 +1225,96 @@ mod tests {
         assert!(
             intents_r2.iter().all(|i| i.symbol.as_str() != "ETHUSDT"),
             "submitted duplicate order while resting order cancellation pending: {intents_r2:?}"
+        );
+
+        // 5ms later (within the same 1h rebalance window!), ord-eth-resting-1 confirms OrderCanceled
+        // via observe_execution_state (Engine hook) followed by the next market event:
+        // strategy MUST complete the deferred ETHUSDT rebalance immediately instead of skipping an hour.
+        let cancel_ack_ts = r2_ts + 5_000;
+        strat.observe_execution_state(
+            &ExecutionEvent::OrderCanceled {
+                order_id: OrderId("ord-eth-resting-1".to_string()),
+                timestamp: cancel_ack_ts,
+            },
+            &acct_after_btc_fill,
+        );
+        let eth_sym = Symbol::new("ETHUSDT");
+        let eth_bids = [Price(Decimal::from_f64(91.4).unwrap())];
+        let eth_asks = [Price(Decimal::from_f64(91.6).unwrap())];
+        let eth_qtys = [Quantity(Decimal::TEN)];
+        let post_cancel_book = L2BookView {
+            symbol: &eth_sym,
+            venue: VenueId::BYBIT_LINEAR,
+            timestamp: cancel_ack_ts + 100,
+            sequence: 2,
+            bid_prices: &eth_bids,
+            bid_quantities: &eth_qtys,
+            ask_prices: &eth_asks,
+            ask_quantities: &eth_qtys,
+            is_synthetic: false,
+        };
+        let post_cancel_upd = MarketEvent::Update(BookUpdate {
+            symbol: eth_sym.clone(),
+            timestamp: cancel_ack_ts + 100,
+            bids: vec![BookLevel {
+                price: eth_bids[0],
+                quantity: eth_qtys[0],
+            }],
+            asks: vec![BookLevel {
+                price: eth_asks[0],
+                quantity: eth_qtys[0],
+            }],
+            first_sequence: Some(2),
+            sequence: 2,
+            is_snapshot: false,
+            source_venue: Some(VenueId::BYBIT_LINEAR),
+            timestamps: MarketDataTimestamps::default(),
+            is_synthetic: false,
+        });
+        let post_cancel_ctx = StrategyContext {
+            account: &acct_after_btc_fill,
+            book: Some(post_cancel_book),
+            ledger: None,
+        };
+        let deferred_intents =
+            strat.on_market_event_with_context(&post_cancel_upd, &post_cancel_ctx);
+        assert_eq!(deferred_intents.len(), 1, "{deferred_intents:?}");
+        assert_eq!(deferred_intents[0].symbol.as_str(), "ETHUSDT");
+        assert_eq!(deferred_intents[0].side, Side::Sell);
+        // Subsequent tick in the same round must NOT emit another duplicate order
+        let repeat_intents = strat.on_market_event_with_context(&post_cancel_upd, &post_cancel_ctx);
+        assert!(repeat_intents.is_empty(), "{repeat_intents:?}");
+
+        // Delayed Bar check: a newer Quote at 13:00:10 (mid 110.0) must NEVER be regressed by a
+        // late-emitted Bar with close_time 13:00:00 (close 100.0), nor by an earlier-minute Bar.
+        let mut st_order = SymbolMarketState::new(GbdtWickSymbolPrecisionConfig {
+            symbol: "BTCUSDT".to_string(),
+            tick_size: 0.1,
+            qty_step: 0.01,
+            min_order_qty: 0.01,
+            min_notional_value: 5.0,
+        })
+        .unwrap();
+        let t_1300 = 1_765_026_000_000_000_u64;
+        st_order.record_quote_decimal(
+            Some(t_1300 + 10_000_000),
+            Decimal::from_str("109.9").unwrap(),
+            Decimal::from_str("110.1").unwrap(),
+        );
+        st_order.record_bar_close(t_1300, Decimal::from(100));
+        st_order.record_bar_close(t_1300 - MINUTE_US, Decimal::from(105));
+        assert_eq!(st_order.mid, Some(Decimal::from(110)));
+        assert_eq!(st_order.bid, Some(Decimal::from_str("109.9").unwrap()));
+        assert_eq!(st_order.ask, Some(Decimal::from_str("110.1").unwrap()));
+        assert!((st_order.current_fresh_price(None).unwrap().1 - 110.0).abs() < 1e-9);
+        assert!(
+            (st_order
+                .price_at_or_before_minute((t_1300 - MINUTE_US) / MINUTE_US)
+                .unwrap()
+                .1
+                - 105.0)
+                .abs()
+                < 1e-9
         );
 
         // Exact full 60-minute window return check (12:30 -> 90, 12:59 -> 100, 13:30 -> 110 => +2222.22 bps, NOT +1000 bps)

@@ -186,6 +186,12 @@ pub enum XsRebalanceAction {
     RebalanceToTarget,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct XsRuntimeExposureCaps {
+    pub max_symbol_weight_cap: f64,
+    pub max_order_weight_delta_cap: f64,
+}
+
 #[derive(Debug, Clone, PartialEq)]
 pub struct XsAllocationDecision {
     pub weights: Vec<f64>,
@@ -312,6 +318,16 @@ impl FrozenXsAllocatorPolicyV1 {
         rv_bps: &[f64],
         current_weights: &[f64],
     ) -> Result<XsAllocationDecision, XsPolicyError> {
+        self.optimize_target_weights_with_caps(raw_scores, rv_bps, current_weights, None)
+    }
+
+    pub fn optimize_target_weights_with_caps(
+        &self,
+        raw_scores: &[f64],
+        rv_bps: &[f64],
+        current_weights: &[f64],
+        runtime_caps: Option<XsRuntimeExposureCaps>,
+    ) -> Result<XsAllocationDecision, XsPolicyError> {
         let n = raw_scores.len();
         if n < 2 || rv_bps.len() != n || current_weights.len() != n {
             return Err(XsPolicyError::DimensionMismatch);
@@ -330,9 +346,16 @@ impl FrozenXsAllocatorPolicyV1 {
             .iter()
             .map(|w| if w.is_finite() { *w } else { 0.0 })
             .collect();
-        let max_w = self.optimizer.max_symbol_weight;
+        let max_w = match runtime_caps {
+            Some(caps) if caps.max_symbol_weight_cap.is_finite() => self
+                .optimizer
+                .max_symbol_weight
+                .min(caps.max_symbol_weight_cap.max(0.0)),
+            _ => self.optimizer.max_symbol_weight,
+        };
         let max_g = self.optimizer.max_gross_leverage;
-        let w_hold = project_dollar_neutral_capped_box(&w0_raw, max_w, max_g);
+        let (lb, ub) = build_per_asset_weight_bounds(&w0_raw, max_w, runtime_caps);
+        let w_hold = project_dollar_neutral_general_box(&w0_raw, &lb, &ub, max_g);
 
         let lam_risk = self.optimizer.risk_aversion.max(1e-8);
         let gamma_u = self.optimizer.uncertainty_aversion.max(0.0);
@@ -350,7 +373,8 @@ impl FrozenXsAllocatorPolicyV1 {
             w0: &w0_raw,
             eff_cost,
             unc_pen: &unc_pen,
-            max_w,
+            lb: &lb,
+            ub: &ub,
             max_g,
         };
         let all_free = vec![true; n];
@@ -370,17 +394,19 @@ impl FrozenXsAllocatorPolicyV1 {
             }
         }
 
-        let w_reduce: Vec<f64> = w_hold.iter().map(|x| 0.5 * *x).collect();
+        let w_exit = project_dollar_neutral_general_box(&vec![0.0_f64; n], &lb, &ub, max_g);
+        let w_reduce_raw: Vec<f64> = w_hold.iter().map(|x| 0.5 * *x).collect();
+        let w_reduce = project_dollar_neutral_general_box(&w_reduce_raw, &lb, &ub, max_g);
         let w_partial_raw: Vec<f64> = w_hold
             .iter()
             .zip(w.iter())
             .map(|(a, b)| 0.5 * (*a + *b))
             .collect();
-        let w_partial = project_dollar_neutral_capped_box(&w_partial_raw, max_w, max_g);
+        let w_partial = project_dollar_neutral_general_box(&w_partial_raw, &lb, &ub, max_g);
 
         let candidates = [
             (XsRebalanceAction::HoldCurrent, w_hold),
-            (XsRebalanceAction::FullExit, vec![0.0_f64; n]),
+            (XsRebalanceAction::FullExit, w_exit),
             (XsRebalanceAction::ReduceExposure, w_reduce),
             (XsRebalanceAction::PartialRebalance, w_partial),
             (XsRebalanceAction::RebalanceToTarget, w),
@@ -480,16 +506,76 @@ fn prox_two_point_l1_scalar(v: f64, w0: f64, tau_turn: f64, tau_unc: f64) -> f64
     best_x
 }
 
+fn build_per_asset_weight_bounds(
+    w0: &[f64],
+    max_w: f64,
+    runtime_caps: Option<XsRuntimeExposureCaps>,
+) -> (Vec<f64>, Vec<f64>) {
+    let cap_w = max_w.max(0.0);
+    let Some(caps) = runtime_caps.filter(|c| c.max_order_weight_delta_cap.is_finite()) else {
+        return (vec![-cap_w; w0.len()], vec![cap_w; w0.len()]);
+    };
+    let ord_cap = caps.max_order_weight_delta_cap.max(0.0);
+    let mut lb = Vec::with_capacity(w0.len());
+    let mut ub = Vec::with_capacity(w0.len());
+    for &w0_i in w0 {
+        let raw_l = (-cap_w).max(w0_i - ord_cap);
+        let raw_u = cap_w.min(w0_i + ord_cap);
+        if raw_l <= raw_u {
+            lb.push(raw_l);
+            ub.push(raw_u);
+        } else if w0_i > cap_w {
+            lb.push(w0_i - ord_cap);
+            ub.push(w0_i);
+        } else {
+            lb.push(w0_i);
+            ub.push(w0_i + ord_cap);
+        }
+    }
+    (lb, ub)
+}
+
+fn project_dollar_neutral_general_box(
+    w_raw: &[f64],
+    lb: &[f64],
+    ub: &[f64],
+    max_g: f64,
+) -> Vec<f64> {
+    let n = w_raw.len();
+    if n < 2 || max_g <= 0.0 {
+        return vec![0.0; n];
+    }
+    let z: Vec<f64> = w_raw
+        .iter()
+        .map(|x| if x.is_finite() { *x } else { 0.0 })
+        .collect();
+    let unit_q = vec![1.0_f64; n];
+    let zero_unc = vec![0.0_f64; n];
+    let all_free = vec![true; n];
+    let qp = JointL1QpProblem {
+        mu_bps: &z,
+        q_diag: &unit_q,
+        w0: &z,
+        eff_cost: 0.0,
+        unc_pen: &zero_unc,
+        lb,
+        ub,
+        max_g,
+    };
+    qp.solve(&all_free, &z)
+}
+
 /// Jointly maximizes `w^T mu - 0.5 * w^T diag(q) w - eff_cost * ||w - w0||_1 - unc_pen^T |w|`
-/// subject to `sum(w) == 0`, `||w||_1 <= max_g`, `|w_i| <= max_w`, and `w_i == pinned[i]` on
-/// `!free_mask[i]` via exact 2D KKT dual bisection on `(nu, tau >= 0)`.
+/// subject to `sum(w) == 0`, `||w||_1 <= max_g`, `lb[i] <= w_i <= ub[i]`, and `w_i == pinned[i]`
+/// on `!free_mask[i]` via exact 2D KKT dual bisection on `(nu, tau >= 0)`.
 struct JointL1QpProblem<'a> {
     mu_bps: &'a [f64],
     q_diag: &'a [f64],
     w0: &'a [f64],
     eff_cost: f64,
     unc_pen: &'a [f64],
-    max_w: f64,
+    lb: &'a [f64],
+    ub: &'a [f64],
     max_g: f64,
 }
 
@@ -499,23 +585,57 @@ impl JointL1QpProblem<'_> {
         let v = (self.mu_bps[idx] - nu) / q_i;
         let alpha = self.eff_cost / q_i;
         let beta = (self.unc_pen[idx] + tau) / q_i;
-        prox_two_point_l1_scalar(v, self.w0[idx], alpha, beta).clamp(-self.max_w, self.max_w)
+        prox_two_point_l1_scalar(v, self.w0[idx], alpha, beta).clamp(self.lb[idx], self.ub[idx])
     }
 
-    fn solve_nu_for_tau(&self, free_mask: &[bool], target_free_sum: f64, tau: f64) -> f64 {
+    fn eval_at_tau(
+        &self,
+        free_mask: &[bool],
+        pinned: &[f64],
+        target_free_sum: f64,
+        tau: f64,
+    ) -> (Vec<f64>, f64) {
         let mut lo = f64::INFINITY;
         let mut hi = f64::NEG_INFINITY;
+        let mut sum_lb = 0.0_f64;
+        let mut sum_ub = 0.0_f64;
         for (i, &is_free) in free_mask.iter().enumerate() {
             if !is_free {
                 continue;
             }
-            let span = self.eff_cost + self.unc_pen[i] + tau + self.q_diag[i] * self.max_w + 1.0;
+            sum_lb += self.lb[i];
+            sum_ub += self.ub[i];
+            let bound_mag = self.lb[i].abs().max(self.ub[i].abs());
+            let span = self.eff_cost + self.unc_pen[i] + tau + self.q_diag[i] * bound_mag + 1.0;
             lo = lo.min(self.mu_bps[i] - span);
             hi = hi.max(self.mu_bps[i] + span);
         }
+
+        let mut out = pinned.to_vec();
         if !lo.is_finite() || !hi.is_finite() {
-            return 0.0;
+            return (out, 0.0);
         }
+        if target_free_sum <= sum_lb + 1e-13 {
+            let mut free_l1 = 0.0_f64;
+            for (i, &is_free) in free_mask.iter().enumerate() {
+                if is_free {
+                    out[i] = self.lb[i];
+                    free_l1 += self.lb[i].abs();
+                }
+            }
+            return (out, free_l1);
+        }
+        if target_free_sum >= sum_ub - 1e-13 {
+            let mut free_l1 = 0.0_f64;
+            for (i, &is_free) in free_mask.iter().enumerate() {
+                if is_free {
+                    out[i] = self.ub[i];
+                    free_l1 += self.ub[i].abs();
+                }
+            }
+            return (out, free_l1);
+        }
+
         for _ in 0..96 {
             let mid = 0.5 * (lo + hi);
             if mid == lo || mid == hi {
@@ -533,18 +653,7 @@ impl JointL1QpProblem<'_> {
                 hi = mid;
             }
         }
-        0.5 * (lo + hi)
-    }
-
-    fn eval_at_tau(
-        &self,
-        free_mask: &[bool],
-        pinned: &[f64],
-        target_free_sum: f64,
-        tau: f64,
-    ) -> (Vec<f64>, f64) {
-        let nu = self.solve_nu_for_tau(free_mask, target_free_sum, tau);
-        let mut out = pinned.to_vec();
+        let nu = 0.5 * (lo + hi);
         let mut free_l1 = 0.0_f64;
         for (i, &is_free) in free_mask.iter().enumerate() {
             if is_free {
@@ -558,7 +667,7 @@ impl JointL1QpProblem<'_> {
 
     fn solve(&self, free_mask: &[bool], pinned: &[f64]) -> Vec<f64> {
         let n = self.mu_bps.len();
-        if n < 2 || self.max_w <= 0.0 || self.max_g <= 0.0 {
+        if n < 2 || self.max_g <= 0.0 {
             return vec![0.0; n];
         }
         let mut free_count = 0_usize;
@@ -572,14 +681,11 @@ impl JointL1QpProblem<'_> {
                 pinned_l1 += pinned[i].abs();
             }
         }
-        let target_free_sum = -pinned_sum;
-        let rem_gross = (self.max_g - pinned_l1).max(0.0);
-        if free_count == 0
-            || target_free_sum.abs() > (free_count as f64) * self.max_w + 1e-12
-            || target_free_sum.abs() > rem_gross + 1e-12
-        {
+        if free_count == 0 {
             return pinned.to_vec();
         }
+        let target_free_sum = -pinned_sum;
+        let rem_gross = (self.max_g - pinned_l1).max(0.0);
 
         // 1. Check complementary slackness tau = 0 (gross leverage cap inactive)
         let (w_tau0, free_l1_0) = self.eval_at_tau(free_mask, pinned, target_free_sum, 0.0);
@@ -595,7 +701,8 @@ impl JointL1QpProblem<'_> {
         let max_q_cap = self
             .q_diag
             .iter()
-            .map(|q| *q * self.max_w)
+            .enumerate()
+            .map(|(i, q)| *q * self.lb[i].abs().max(self.ub[i].abs()))
             .fold(0.0_f64, f64::max);
         let mut tau_lo = 0.0_f64;
         let mut tau_hi = 2.0 * (max_abs_mu + self.eff_cost + max_q_cap) + 1.0;
@@ -861,6 +968,46 @@ mod tests {
         assert!(
             (decision.objective_bps - 0.0625).abs() < 1e-6,
             "{decision:?}"
+        );
+    }
+
+    #[test]
+    fn runtime_exposure_caps_preserve_exact_dollar_neutrality_on_asymmetric_three_asset_weights() {
+        let mut policy = sample_policy();
+        policy.calibrator.effective_slope_step_bps = 1.0;
+        policy.optimizer.rebalance_interval_millis = 3_600_000;
+        policy.optimizer.one_way_cost_bps = 0.0;
+        policy.optimizer.risk_aversion = 0.0025;
+        policy.optimizer.uncertainty_aversion = 0.0;
+        policy.optimizer.max_symbol_weight = 0.50;
+        policy.optimizer.max_gross_leverage = 1.0;
+        policy.optimizer.no_trade_deadband = 0.0;
+
+        // Uncapped weights are [0.4, -0.3, -0.1]; applying $200 / $1000 = 0.20 single-symbol cap
+        // jointly inside the solver must preserve sum(w) == 0 (never [0.2, -0.2, -0.1]).
+        let uncapped = policy
+            .optimize_target_weights(&[0.4, -0.3, -0.1], &[20.0, 20.0, 20.0], &[0.0, 0.0, 0.0])
+            .unwrap();
+        assert!((uncapped.weights[0] - 0.4).abs() < 1e-6);
+        assert!((uncapped.weights[1] + 0.3).abs() < 1e-6);
+        assert!((uncapped.weights[2] + 0.1).abs() < 1e-6);
+
+        let capped = policy
+            .optimize_target_weights_with_caps(
+                &[0.4, -0.3, -0.1],
+                &[20.0, 20.0, 20.0],
+                &[0.0, 0.0, 0.0],
+                Some(XsRuntimeExposureCaps {
+                    max_symbol_weight_cap: 0.20,
+                    max_order_weight_delta_cap: 0.20,
+                }),
+            )
+            .unwrap();
+        let net_sum: f64 = capped.weights.iter().sum();
+        assert!(net_sum.abs() < 1e-12, "lost dollar neutrality: {capped:?}");
+        assert!(
+            capped.weights.iter().all(|w| w.abs() <= 0.20 + 1e-12),
+            "exceeded runtime exposure cap: {capped:?}"
         );
     }
 }
