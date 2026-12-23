@@ -1132,4 +1132,82 @@ fn xs_policy_bundle_sign_cli_roundtrip_and_fail_closed_envelope_binding() {
         .output()
         .expect("run stricter mandate leverage cli");
     assert!(!strict_lev_cli.status.success());
+
+    // Fail-closed: missing or null `winning_allocator_policy_sha256` MUST reject materialization!
+    let pb_no_win_sha_path = root.join("policy_bundle_no_win_sha.json");
+    let mut pb_no_win_sha = pb_json.clone();
+    pb_no_win_sha["winning_allocator_policy_sha256"] = serde_json::Value::Null;
+    fs::write(
+        &pb_no_win_sha_path,
+        serde_json::to_vec_pretty(&pb_no_win_sha).unwrap(),
+    )
+    .unwrap();
+    let no_win_sha_cli = std::process::Command::new(env!("CARGO_BIN_EXE_monday-bundle-sign"))
+        .args([
+            "compile-v3-xs-policy-bundle",
+            "--mandate-bundle",
+            v3_mandate_path.to_str().unwrap(),
+            "--policy-bundle",
+            pb_no_win_sha_path.to_str().unwrap(),
+            "--allocator-policy",
+            alloc_pol_path.to_str().unwrap(),
+            "--signing-key",
+            priv_key_path.to_str().unwrap(),
+            "--key-id",
+            "xs-key-1",
+            "--bundle-out",
+            root.join("fail-nowinsha-bundle.json").to_str().unwrap(),
+            "--envelope-out",
+            root.join("fail-nowinsha-env.json").to_str().unwrap(),
+            "--now",
+            "2026-12-23T06:00:00Z",
+        ])
+        .output()
+        .expect("run missing winning_allocator_policy_sha256 cli");
+    assert!(!no_win_sha_cli.status.success());
+
+    // Mandate `risk.max_order_notional` tighter than symbol exposure MUST bound the signed envelope
+    // so runtime `intent_max_order_notional` and strategy `max_order_notional` cannot exceed it!
+    let small_ord_mandate_path = root.join("v3-small-order-mandate.json");
+    let mut small_ord_mandate = v3_mandate_json.clone();
+    small_ord_mandate["xsPolicyAllocatorSpec"]["risk"]["max_symbol_exposure_usd"] =
+        serde_json::json!(250.0);
+    small_ord_mandate["xsPolicyAllocatorSpec"]["risk"]["max_order_notional"] =
+        serde_json::json!(10.0);
+    fs::write(
+        &small_ord_mandate_path,
+        serde_json::to_vec_pretty(&small_ord_mandate).unwrap(),
+    )
+    .unwrap();
+    let small_ord_env_path = root.join("small-ord-env.signed.json");
+    let small_ord_cli = std::process::Command::new(env!("CARGO_BIN_EXE_monday-bundle-sign"))
+        .args([
+            "compile-v3-xs-policy-bundle",
+            "--mandate-bundle",
+            small_ord_mandate_path.to_str().unwrap(),
+            "--policy-bundle",
+            pb_path.to_str().unwrap(),
+            "--allocator-policy",
+            alloc_pol_path.to_str().unwrap(),
+            "--signing-key",
+            priv_key_path.to_str().unwrap(),
+            "--key-id",
+            "xs-key-1",
+            "--bundle-out",
+            root.join("small-ord-bundle.json").to_str().unwrap(),
+            "--envelope-out",
+            small_ord_env_path.to_str().unwrap(),
+            "--now",
+            "2026-12-23T06:00:00Z",
+        ])
+        .output()
+        .expect("run small max_order_notional cli");
+    assert!(small_ord_cli.status.success());
+    let small_ord_env: hft_governance_contracts::SignedDeploymentEnvelope =
+        serde_json::from_slice(&fs::read(&small_ord_env_path).unwrap()).unwrap();
+    assert!(
+        (small_ord_env.envelope.max_symbol_exposure - 10.0).abs() < 1e-9,
+        "envelope max_symbol_exposure must enforce mandate max_order_notional=10.0, got {}",
+        small_ord_env.envelope.max_symbol_exposure
+    );
 }

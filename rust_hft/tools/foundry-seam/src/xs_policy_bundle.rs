@@ -299,9 +299,11 @@ pub fn compile_v3_xs_policy_bundle(
         || !xs_spec.risk.max_symbol_weight.is_finite()
         || xs_spec.risk.max_symbol_weight <= 0.0
         || xs_spec.risk.max_symbol_weight > 1.0
+        || !xs_spec.risk.max_order_notional.is_finite()
+        || xs_spec.risk.max_order_notional <= 0.0
     {
         return Err(SeamError::Validation(
-            "mandate risk max_gross_leverage and max_symbol_weight must be finite and positive"
+            "mandate risk max_gross_leverage, max_symbol_weight, and max_order_notional must be finite and positive"
                 .to_string(),
         ));
     }
@@ -368,13 +370,22 @@ pub fn compile_v3_xs_policy_bundle(
             allocator_policy.optimizer.max_symbol_weight, xs_spec.risk.max_symbol_weight
         )));
     }
-    if let Some(expected_pol_sha) = &research_pb.winning_allocator_policy_sha256 {
-        if expected_pol_sha != &allocator_policy.policy_sha256 {
-            return Err(SeamError::Validation(format!(
-                "FrozenXsAllocatorPolicyV1 policy_sha256 '{}' != PolicyBundleV1 winning_allocator_policy_sha256 '{expected_pol_sha}'",
-                allocator_policy.policy_sha256
-            )));
-        }
+    let expected_pol_sha = research_pb
+        .winning_allocator_policy_sha256
+        .as_deref()
+        .map(str::trim)
+        .filter(|h| valid_sha256(h))
+        .ok_or_else(|| {
+            SeamError::Validation(
+                "promoted PolicyBundleV1 missing valid 64-hex winning_allocator_policy_sha256"
+                    .to_string(),
+            )
+        })?;
+    if expected_pol_sha != allocator_policy.policy_sha256 {
+        return Err(SeamError::Validation(format!(
+            "FrozenXsAllocatorPolicyV1 policy_sha256 '{}' != PolicyBundleV1 winning_allocator_policy_sha256 '{expected_pol_sha}'",
+            allocator_policy.policy_sha256
+        )));
     }
 
     // 4. Construct and finalize RuntimeBundle (`monday.runtime_bundle.v1`)
@@ -477,6 +488,7 @@ pub fn compile_v3_xs_policy_bundle(
         .risk
         .max_symbol_exposure_usd
         .min(strategy_max_sym_usd)
+        .min(xs_spec.risk.max_order_notional)
         .max(0.0);
     let max_slippage_bps = xs_spec.risk.max_slippage_bps.max(0.0);
 
@@ -487,6 +499,7 @@ pub fn compile_v3_xs_policy_bundle(
             &mandate.mandate_id,
             &format!("{max_notional:.8}"),
             &format!("{max_symbol_exposure:.8}"),
+            &format!("{:.8}", xs_spec.risk.max_order_notional),
             &format!("{max_slippage_bps:.8}"),
         ],
     );

@@ -53,13 +53,34 @@ pub struct XsPolicyStrategyInit {
 }
 
 #[derive(Debug, Clone, Copy)]
+struct TimedOhlcvSample {
+    ts_us: Timestamp,
+    high_f64: f64,
+    low_f64: f64,
+    close_f64: f64,
+    bar_turnover_usd: Option<f64>,
+    trade_turnover_usd: f64,
+    update_close: bool,
+}
+
+#[derive(Debug, Clone, Copy)]
 struct MinuteSample {
     bucket: u64,
     ts_us: Timestamp,
     high: f64,
     low: f64,
     close: f64,
-    turnover_usd: f64,
+    bar_turnover_usd: Option<f64>,
+    trade_turnover_usd: f64,
+}
+
+impl MinuteSample {
+    #[inline]
+    fn effective_turnover_usd(&self) -> f64 {
+        self.bar_turnover_usd
+            .unwrap_or(self.trade_turnover_usd)
+            .max(0.0)
+    }
 }
 
 #[derive(Debug, Clone, Default)]
@@ -69,6 +90,7 @@ struct PeerVenueReferenceState {
     spot_mid: Option<(Timestamp, f64)>,
     funding_bps_per_hour: Option<(Timestamp, f64)>,
     funding_interval_hours: Option<f64>,
+    last_next_funding_time_ms: Option<u64>,
     turnover_24h_usd: Option<(Timestamp, f64)>,
     minute_closes: VecDeque<(u64, f64)>,
 }
@@ -340,16 +362,24 @@ impl SymbolMarketState {
 
     #[cfg(test)]
     fn record_bar_close(&mut self, close_time_us: Timestamp, close_dec: Decimal) {
-        self.record_bar_ohlcv(close_time_us, close_dec, close_dec, close_dec, 0.0);
+        self.record_bar_ohlcv(
+            close_time_us.saturating_sub(MINUTE_US),
+            close_time_us,
+            close_dec,
+            close_dec,
+            close_dec,
+            None,
+        );
     }
 
     fn record_bar_ohlcv(
         &mut self,
+        open_time_us: Timestamp,
         close_time_us: Timestamp,
         high_dec: Decimal,
         low_dec: Decimal,
         close_dec: Decimal,
-        turnover_usd: f64,
+        bar_turnover_usd: Option<f64>,
     ) {
         if close_dec <= Decimal::ZERO {
             return;
@@ -361,14 +391,53 @@ impl SymbolMarketState {
             self.last_mid_ts_us = Some(close_time_us);
         }
         if let Some(c) = close_dec.to_f64() {
-            let h = high_dec.to_f64().filter(|v| v.is_finite() && *v > 0.0).unwrap_or(c).max(c);
-            let l = low_dec.to_f64().filter(|v| v.is_finite() && *v > 0.0).unwrap_or(c).min(c);
-            let tv = if turnover_usd.is_finite() && turnover_usd > 0.0 {
-                turnover_usd
+            let h = high_dec
+                .to_f64()
+                .filter(|v| v.is_finite() && *v > 0.0)
+                .unwrap_or(c)
+                .max(c);
+            let l = low_dec
+                .to_f64()
+                .filter(|v| v.is_finite() && *v > 0.0)
+                .unwrap_or(c)
+                .min(c);
+            let clean_bar_tv = bar_turnover_usd.filter(|v| v.is_finite() && *v >= 0.0);
+            if open_time_us > 0
+                && open_time_us < close_time_us
+                && (open_time_us / MINUTE_US) < (close_time_us / MINUTE_US)
+            {
+                // Attribute the confirmed kline's OHLC range and authoritative turnover to its
+                // actual `[open_time, close_time)` interval bucket (deduplicating intra-minute trades),
+                // and record the PIT-observed close price at `close_time` without duplicating turnover.
+                self.record_timed_ohlcv(TimedOhlcvSample {
+                    ts_us: open_time_us,
+                    high_f64: h,
+                    low_f64: l,
+                    close_f64: c,
+                    bar_turnover_usd: clean_bar_tv,
+                    trade_turnover_usd: 0.0,
+                    update_close: false,
+                });
+                self.record_timed_ohlcv(TimedOhlcvSample {
+                    ts_us: close_time_us,
+                    high_f64: c,
+                    low_f64: c,
+                    close_f64: c,
+                    bar_turnover_usd: None,
+                    trade_turnover_usd: 0.0,
+                    update_close: true,
+                });
             } else {
-                0.0
-            };
-            self.record_timed_ohlcv(close_time_us, h, l, c, tv, true);
+                self.record_timed_ohlcv(TimedOhlcvSample {
+                    ts_us: close_time_us,
+                    high_f64: h,
+                    low_f64: l,
+                    close_f64: c,
+                    bar_turnover_usd: clean_bar_tv,
+                    trade_turnover_usd: 0.0,
+                    update_close: true,
+                });
+            }
         }
     }
 
@@ -390,36 +459,57 @@ impl SymbolMarketState {
             self.last_mid_ts_us = Some(trade_ts_us);
         }
         if let Some(px) = px_dec.to_f64() {
-            let qty = qty_dec.to_f64().filter(|q| q.is_finite() && *q > 0.0).unwrap_or(0.0);
+            let qty = qty_dec
+                .to_f64()
+                .filter(|q| q.is_finite() && *q > 0.0)
+                .unwrap_or(0.0);
             let trade_notional = px * qty;
             if self.minute_closes.is_empty() {
-                self.record_timed_ohlcv(trade_ts_us, px, px, px, trade_notional, false);
+                self.record_timed_ohlcv(TimedOhlcvSample {
+                    ts_us: trade_ts_us,
+                    high_f64: px,
+                    low_f64: px,
+                    close_f64: px,
+                    bar_turnover_usd: None,
+                    trade_turnover_usd: trade_notional,
+                    update_close: true,
+                });
             } else if trade_notional > 0.0 {
-                let min_bucket = trade_ts_us / MINUTE_US;
-                if let Some(last) = self.minute_closes.back_mut() {
-                    if last.bucket == min_bucket {
-                        last.high = last.high.max(px);
-                        last.low = last.low.min(px);
-                        last.turnover_usd += trade_notional;
-                    }
-                }
+                self.record_timed_ohlcv(TimedOhlcvSample {
+                    ts_us: trade_ts_us,
+                    high_f64: px,
+                    low_f64: px,
+                    close_f64: px,
+                    bar_turnover_usd: None,
+                    trade_turnover_usd: trade_notional,
+                    update_close: false,
+                });
             }
         }
     }
 
     fn record_timed_price(&mut self, ts_us: Timestamp, px_f64: f64) {
-        self.record_timed_ohlcv(ts_us, px_f64, px_f64, px_f64, 0.0, false);
+        self.record_timed_ohlcv(TimedOhlcvSample {
+            ts_us,
+            high_f64: px_f64,
+            low_f64: px_f64,
+            close_f64: px_f64,
+            bar_turnover_usd: None,
+            trade_turnover_usd: 0.0,
+            update_close: true,
+        });
     }
 
-    fn record_timed_ohlcv(
-        &mut self,
-        ts_us: Timestamp,
-        high_f64: f64,
-        low_f64: f64,
-        close_f64: f64,
-        turnover_usd: f64,
-        replace_bar_turnover: bool,
-    ) {
+    fn record_timed_ohlcv(&mut self, obs: TimedOhlcvSample) {
+        let TimedOhlcvSample {
+            ts_us,
+            high_f64,
+            low_f64,
+            close_f64,
+            bar_turnover_usd,
+            trade_turnover_usd,
+            update_close,
+        } = obs;
         if !close_f64.is_finite() || close_f64 <= 0.0 {
             return;
         }
@@ -433,8 +523,9 @@ impl SymbolMarketState {
         } else {
             close_f64
         };
-        let tv = if turnover_usd.is_finite() && turnover_usd > 0.0 {
-            turnover_usd
+        let clean_bar_tv = bar_turnover_usd.filter(|v| v.is_finite() && *v >= 0.0);
+        let clean_trade_tv = if trade_turnover_usd.is_finite() && trade_turnover_usd > 0.0 {
+            trade_turnover_usd
         } else {
             0.0
         };
@@ -443,18 +534,18 @@ impl SymbolMarketState {
             if min_bucket == last.bucket {
                 last.high = last.high.max(hi);
                 last.low = last.low.min(lo);
-                if replace_bar_turnover && tv > 0.0 {
-                    last.turnover_usd = tv;
-                } else {
-                    last.turnover_usd += tv;
+                if let Some(btv) = clean_bar_tv {
+                    last.bar_turnover_usd = Some(btv);
                 }
-                if ts_us >= last.ts_us {
+                last.trade_turnover_usd += clean_trade_tv;
+                if update_close && ts_us >= last.ts_us {
                     last.ts_us = ts_us;
                     last.close = close_f64;
                 }
                 return;
             }
             if min_bucket > last.bucket {
+                let fallback_close = if update_close { close_f64 } else { last.close };
                 if self.minute_closes.len() >= MAX_MINUTE_CLOSE_LEN {
                     self.minute_closes.pop_front();
                 }
@@ -463,8 +554,9 @@ impl SymbolMarketState {
                     ts_us,
                     high: hi,
                     low: lo,
-                    close: close_f64,
-                    turnover_usd: tv,
+                    close: fallback_close,
+                    bar_turnover_usd: clean_bar_tv,
+                    trade_turnover_usd: clean_trade_tv,
                 });
                 return;
             }
@@ -475,7 +567,8 @@ impl SymbolMarketState {
                 high: hi,
                 low: lo,
                 close: close_f64,
-                turnover_usd: tv,
+                bar_turnover_usd: clean_bar_tv,
+                trade_turnover_usd: clean_trade_tv,
             });
             return;
         }
@@ -487,12 +580,11 @@ impl SymbolMarketState {
             if sample.bucket == min_bucket {
                 sample.high = sample.high.max(hi);
                 sample.low = sample.low.min(lo);
-                if replace_bar_turnover && tv > 0.0 {
-                    sample.turnover_usd = tv;
-                } else {
-                    sample.turnover_usd += tv;
+                if let Some(btv) = clean_bar_tv {
+                    sample.bar_turnover_usd = Some(btv);
                 }
-                if ts_us >= sample.ts_us {
+                sample.trade_turnover_usd += clean_trade_tv;
+                if update_close && ts_us >= sample.ts_us {
                     sample.ts_us = ts_us;
                     sample.close = close_f64;
                 }
@@ -515,7 +607,8 @@ impl SymbolMarketState {
                 high: hi,
                 low: lo,
                 close: close_f64,
-                turnover_usd: tv,
+                bar_turnover_usd: clean_bar_tv,
+                trade_turnover_usd: clean_trade_tv,
             },
         );
         while self.minute_closes.len() > MAX_MINUTE_CLOSE_LEN {
@@ -581,10 +674,10 @@ impl SymbolMarketState {
         }
         if let Some(fl_bps) = new_fl_bps {
             self.last_funding_bps = Some(fl_bps);
-            self.record_funding(ts_us, fl_bps, settled_bps, self.funding_interval_hours);
+            self.record_funding(ts_us, fl_bps, settled_bps);
         } else if settled_bps != 0.0 {
             if let Some(prev_fl) = self.last_funding_bps {
-                self.record_funding(ts_us, prev_fl, settled_bps, self.funding_interval_hours);
+                self.record_funding(ts_us, prev_fl, settled_bps);
             }
         }
     }
@@ -594,12 +687,7 @@ impl SymbolMarketState {
         ts_us: Timestamp,
         funding_last_bps: f64,
         settled_funding_bps: f64,
-        interval_hours: f64,
     ) {
-        if interval_hours.is_finite() && interval_hours > 0.0 && interval_hours <= 24.0 {
-            self.funding_interval_hours = interval_hours;
-            self.has_explicit_funding_interval = true;
-        }
         if !funding_last_bps.is_finite() {
             return;
         }
@@ -706,7 +794,9 @@ impl SymbolMarketState {
             }
             hi = hi.max(s.high);
             lo = lo.min(s.low);
-            tv += s.turnover_usd.max(0.0);
+            if s.bucket < cur_min {
+                tv += s.effective_turnover_usd();
+            }
         }
         (hi, lo, tv)
     }
@@ -1223,7 +1313,10 @@ impl XsPolicyShadowStrategy {
             if reqs.peer_spot && st.peer_venue.fresh_spot_mid(cur_min).is_none() {
                 return false;
             }
-            if reqs.peer_funding && st.peer_venue.fresh_funding_bps_per_hour(cur_hour).is_none() {
+            if reqs.peer_funding
+                && (!st.has_explicit_funding_interval
+                    || st.peer_venue.fresh_funding_bps_per_hour(cur_hour).is_none())
+            {
                 return false;
             }
             if reqs.peer_lead_lag && st.peer_venue.return_bps(cur_min, 1).is_none() {
@@ -2089,9 +2182,9 @@ impl XsPolicyShadowStrategy {
                             .and_then(|qv| qv.to_f64())
                             .or_else(|| {
                                 Some(bar.close.0.to_f64()? * bar.volume.0.to_f64()?)
-                            })
-                            .unwrap_or(0.0);
+                            });
                         self.states[idx].record_bar_ohlcv(
+                            bar.open_time,
                             bar.close_time,
                             bar.high.0,
                             bar.low.0,
@@ -2152,12 +2245,28 @@ impl XsPolicyShadowStrategy {
                                 .filter(|v| v.is_finite() && *v > 0.0 && *v <= 24.0)
                             {
                                 pv.funding_interval_hours = Some(pih);
+                            } else if let Some(nft) = meta.next_funding_time_ms.filter(|&v| v > 0) {
+                                if let Some(prev_nft) = pv.last_next_funding_time_ms {
+                                    if nft > prev_nft {
+                                        let dt_h = ((nft - prev_nft) as f64) / 3_600_000.0;
+                                        if pv.funding_interval_hours.is_none()
+                                            && (1.0..=24.0).contains(&dt_h)
+                                        {
+                                            pv.funding_interval_hours = Some(dt_h);
+                                        }
+                                        pv.last_next_funding_time_ms = Some(nft);
+                                    }
+                                } else {
+                                    pv.last_next_funding_time_ms = Some(nft);
+                                }
                             }
-                            if let Some(fr) = meta.funding_rate.filter(|v| v.is_finite()) {
-                                let interval = pv.funding_interval_hours.unwrap_or(8.0).max(1.0);
+                            if let (Some(fr), Some(interval)) = (
+                                meta.funding_rate.filter(|v| v.is_finite()),
+                                pv.funding_interval_hours,
+                            ) {
                                 pv.funding_bps_per_hour = Some((
                                     meta.timestamp,
-                                    ((fr * 1e4) / interval).clamp(-50.0, 50.0),
+                                    ((fr * 1e4) / interval.max(1.0)).clamp(-50.0, 50.0),
                                 ));
                             }
                         }
@@ -3580,5 +3689,150 @@ mod tests {
             .build_cross_sectional_features(Some(eval_min), &rv)
             .expect("8h features");
         assert_eq!(f_1h, f_8h, "168h time-series z-scores must not depend on rebalance cadence");
+    }
+
+    #[test]
+    fn confirmed_kline_deduplicates_trade_turnover_and_infers_4h_funding_interval_without_8h_latch() {
+        let mut pol = test_policy();
+        pol.feature_names = vec![
+            "raw_r28_log_tv24".to_string(),
+            "raw_r28_tv_surge".to_string(),
+            "raw_funding_interval_mismatch_h".to_string(),
+            "raw_xvenue_funding_spread_bps".to_string(),
+        ];
+        pol.linear_weights = vec![vec![1.0, 1.0]; 4];
+
+        let mk_strat = || {
+            XsPolicyShadowStrategy::new(XsPolicyStrategyInit {
+                name: "xs_tv_fund_dedup".to_string(),
+                policy: pol.clone(),
+                precisions: test_precisions(),
+                initial_equity_usd: 1_000.0,
+                target_venue: VenueId::BYBIT_LINEAR,
+                cross_spread: false,
+                max_symbol_exposure: Decimal::from(300),
+                max_order_notional: Decimal::from(300),
+                max_portfolio_notional: Some(Decimal::from(1_000)),
+                max_order_quantity: None,
+                max_position_quantity: None,
+            })
+            .unwrap()
+        };
+
+        let mut strat_bars_only = mk_strat();
+        let mut strat_bars_and_trades = mk_strat();
+        let acct = AccountView::default();
+        let base_ts = 1_780_000_000_000_000_u64;
+
+        for m in 0..=(72 * 60_u64) {
+            let close_ts = base_ts + m * MINUTE_US;
+            let open_ts = close_ts.saturating_sub(MINUTE_US);
+            let btc_px = 50_000.0 + 25.0 * ((m as f64) * 0.02).sin();
+            let eth_px = 2_500.0 + 4.0 * ((m as f64) * 0.02).cos();
+            for (sym, px, tv_usd) in [("BTCUSDT", btc_px, 100_000.0), ("ETHUSDT", eth_px, 40_000.0)] {
+                let p = Price(Decimal::from_f64(px).unwrap());
+                let qv = Decimal::from_f64(tv_usd).unwrap();
+                if m > 0 {
+                    // Emit intra-minute publicTrade in [open_ts, close_ts) BEFORE the confirmed 1m Bar closes
+                    let tr_qty = Decimal::from_f64(tv_usd / px).unwrap();
+                    strat_bars_and_trades.on_market_event(
+                        &MarketEvent::Trade(ports::Trade {
+                            symbol: Symbol::new(sym),
+                            timestamp: open_ts + 20_000_000,
+                            price: p,
+                            quantity: Quantity(tr_qty),
+                            side: Side::Buy,
+                            trade_id: format!("t-{sym}-{m}"),
+                            source_venue: Some(VenueId::BYBIT_LINEAR),
+                            timestamps: MarketDataTimestamps::default(),
+                            aggregate: None,
+                        }),
+                        &acct,
+                    );
+                }
+                let bar = MarketEvent::Bar(AggregatedBar {
+                    symbol: Symbol::new(sym),
+                    interval_ms: 60_000,
+                    open_time: open_ts,
+                    close_time: close_ts,
+                    open: p,
+                    high: p,
+                    low: p,
+                    close: p,
+                    volume: Quantity(Decimal::ONE),
+                    quote_volume: Some(qv),
+                    trade_count: 10,
+                    source_venue: Some(VenueId::BYBIT_LINEAR),
+                    timestamps: MarketDataTimestamps::default(),
+                });
+                strat_bars_only.on_market_event(&bar, &acct);
+                strat_bars_and_trades.on_market_event(&bar, &acct);
+            }
+
+            if m % 60 == 0 {
+                let hr = m / 60;
+                // Omit `funding_interval_hours` (`None`), advancing `next_funding_time_ms` every 4 hours!
+                let next_4h_ms = 1_780_014_400_000 + (hr / 4) * (4 * 3_600_000);
+                let next_8h_ms = 1_780_028_800_000 + (hr / 8) * (8 * 3_600_000);
+                for (sym, px) in [("BTCUSDT", btc_px), ("ETHUSDT", eth_px)] {
+                    let target_meta = MarketEvent::TickerMeta(ports::TickerMetaEvent {
+                        symbol: Symbol::new(sym),
+                        timestamp: close_ts,
+                        open_interest_usd: Some(1.0e8),
+                        mark_price: Some(Price(Decimal::from_f64(px).unwrap())),
+                        index_price: Some(Price(Decimal::from_f64(px).unwrap())),
+                        funding_rate: Some(2.0e-4), // 2.0 bps per 4h -> 0.50 bps/h
+                        next_funding_time_ms: Some(next_4h_ms),
+                        funding_interval_hours: None,
+                        turnover_24h_usd: None,
+                        source_venue: Some(VenueId::BYBIT_LINEAR),
+                        timestamps: MarketDataTimestamps::default(),
+                    });
+                    let peer_meta = MarketEvent::TickerMeta(ports::TickerMetaEvent {
+                        symbol: Symbol::new(sym),
+                        timestamp: close_ts,
+                        open_interest_usd: None,
+                        mark_price: Some(Price(Decimal::from_f64(px).unwrap())),
+                        index_price: Some(Price(Decimal::from_f64(px).unwrap())),
+                        funding_rate: Some(1.6e-4), // 1.6 bps per 8h -> 0.20 bps/h
+                        next_funding_time_ms: Some(next_8h_ms),
+                        funding_interval_hours: None,
+                        turnover_24h_usd: None,
+                        source_venue: Some(VenueId::BINANCE_FUTURES),
+                        timestamps: MarketDataTimestamps::default(),
+                    });
+                    for s in [&mut strat_bars_only, &mut strat_bars_and_trades] {
+                        s.on_market_event(&target_meta, &acct);
+                        s.on_market_event(&peer_meta, &acct);
+                    }
+                }
+                if hr == 0 {
+                    // Before the first settlement rollover, interval is NOT yet confirmed -> must NOT latch 8h!
+                    assert!(!strat_bars_only.states[0].has_explicit_funding_interval);
+                }
+            }
+        }
+
+        let eval_min = (base_ts + 72 * 60 * MINUTE_US) / MINUTE_US;
+        let rv = vec![25.0, 30.0];
+        let f_bars = strat_bars_only
+            .build_cross_sectional_features(Some(eval_min), &rv)
+            .expect("bars-only features");
+        let f_both = strat_bars_and_trades
+            .build_cross_sectional_features(Some(eval_min), &rv)
+            .expect("bars+trades features");
+        assert_eq!(
+            f_bars, f_both,
+            "confirmed kline turnover must deduplicate intra-minute trade turnover"
+        );
+        // BTC 24h turnover = 24 * 60 * $100,000 = $144,000,000 -> ln(1 + 144_000_000) ~= 18.7853
+        assert!(
+            (f_both[0][0] - (1.0_f64 + 144_000_000.0).ln()).abs() < 1e-6,
+            "unexpected 24h log turnover: {}",
+            f_both[0][0]
+        );
+        // Inferred 4h target vs 8h peer -> mismatch == 4.0h, hourly funding spread == 0.50 - 0.20 == 0.30 bps/h
+        assert!((f_both[0][2] - 4.0).abs() < 1e-6, "expected 4.0h mismatch, got {}", f_both[0][2]);
+        assert!((f_both[0][3] - 0.30).abs() < 1e-6, "expected 0.30 bps/h spread, got {}", f_both[0][3]);
     }
 }
