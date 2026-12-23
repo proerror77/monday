@@ -201,6 +201,7 @@ class RiskLimits:
     ema_smoothing: float = 0.50
     recommended_min_nav_usd: float = 2000.0
     single_coin_hard_stop_short_only: bool = False
+    emergency_max_slippage_bps: Optional[float] = None
 
 
 DEFAULT_RISK_LIMITS = RiskLimits()
@@ -252,6 +253,7 @@ FULL_MARKET_OI_MOM_RISK_LIMITS = RiskLimits(
     ema_smoothing=1.0,
     recommended_min_nav_usd=1500.0,
     single_coin_hard_stop_short_only=True,
+    emergency_max_slippage_bps=120.0,
 )
 
 FULL_MARKET_OI_MOM_MICRO_RISK_LIMITS = RiskLimits(
@@ -269,6 +271,7 @@ FULL_MARKET_OI_MOM_MICRO_RISK_LIMITS = RiskLimits(
     ema_smoothing=1.0,
     recommended_min_nav_usd=70.0,
     single_coin_hard_stop_short_only=True,
+    emergency_max_slippage_bps=120.0,
 )
 
 
@@ -315,6 +318,8 @@ def build_frozen_spec(profile: StrategyProfile = StrategyProfile.MAIN_B_ALLWEATH
     canon_limits = asdict(risk_limits_for_profile(profile))
     if not canon_limits.get("single_coin_hard_stop_short_only", False):
         canon_limits.pop("single_coin_hard_stop_short_only", None)
+    if canon_limits.get("emergency_max_slippage_bps") is None:
+        canon_limits.pop("emergency_max_slippage_bps", None)
     spec = {
         "spec_version": SPEC_VERSION,
         "profile": profile.value,

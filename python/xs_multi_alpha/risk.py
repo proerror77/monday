@@ -41,6 +41,7 @@ class LiveSmallEnvelope:
     max_single_coin_weight: float
     max_order_usd: float
     max_slippage_bps: float
+    max_emergency_slippage_bps: Optional[float] = None
     hmac_sha256: Optional[str] = None
 
     @classmethod
@@ -52,6 +53,8 @@ class LiveSmallEnvelope:
     def canonical_payload_bytes(self) -> bytes:
         d = asdict(self)
         d.pop("hmac_sha256", None)
+        if d.get("max_emergency_slippage_bps") is None:
+            d.pop("max_emergency_slippage_bps", None)
         return json.dumps(d, sort_keys=True, separators=(",", ":")).encode("utf-8")
 
 
@@ -229,6 +232,11 @@ class RiskGuard:
         self.confirm_live_small = confirm_live_small
         self._hmac_secret = hmac_secret
 
+    def _profile_emergency_slippage_cap(self) -> float:
+        if self.limits.emergency_max_slippage_bps is not None:
+            return float(self.limits.emergency_max_slippage_bps)
+        return float(self.limits.max_slippage_bps)
+
     def effective_order_limits(self, nav_usd: float) -> Tuple[float, float, float, float]:
         """Return (max_gross, max_single_coin_w, max_order_usd, max_slippage_bps)."""
         if self.mode == ExecutionMode.LIVE_SMALL and self.envelope is not None:
@@ -244,6 +252,16 @@ class RiskGuard:
             max(nav_usd * self.limits.max_single_coin_weight * 2.0, 1e-6),
             self.limits.max_slippage_bps,
         )
+
+    def effective_emergency_slippage_bps(self, nav_usd: float) -> float:
+        """Return signed slippage/spread bound for emergency reduce-only exits."""
+        _, _, _, normal_slip_bps = self.effective_order_limits(nav_usd)
+        emerg_cap = self._profile_emergency_slippage_cap()
+        if self.mode == ExecutionMode.LIVE_SMALL and self.envelope is not None:
+            if self.envelope.max_emergency_slippage_bps is not None:
+                return max(normal_slip_bps, min(emerg_cap, float(self.envelope.max_emergency_slippage_bps)))
+            return normal_slip_bps
+        return max(normal_slip_bps, emerg_cap)
 
     def validate_activation(
         self,
@@ -300,6 +318,16 @@ class RiskGuard:
             raise RiskRejectionError(f"envelope max_single_coin_weight out of bounds: {env.max_single_coin_weight}")
         if env.max_slippage_bps > self.limits.max_slippage_bps or env.max_slippage_bps <= 0.0:
             raise RiskRejectionError(f"envelope max_slippage_bps out of bounds: {env.max_slippage_bps}")
+        if env.max_emergency_slippage_bps is not None:
+            emerg_cap = self._profile_emergency_slippage_cap()
+            if (
+                not math.isfinite(env.max_emergency_slippage_bps)
+                or env.max_emergency_slippage_bps < env.max_slippage_bps
+                or env.max_emergency_slippage_bps > emerg_cap
+            ):
+                raise RiskRejectionError(
+                    f"envelope max_emergency_slippage_bps out of bounds [{env.max_slippage_bps}, {emerg_cap}]: {env.max_emergency_slippage_bps}"
+                )
         if env.max_order_usd <= 0.0:
             raise RiskRejectionError(f"envelope max_order_usd must be positive: {env.max_order_usd}")
 
@@ -336,6 +364,7 @@ class RiskGuard:
             authenticated_account_id=authenticated_account_id,
         )
         _, _, max_order_usd, max_slip_bps = self.effective_order_limits(nav_usd)
+        emerg_slip_bps = self.effective_emergency_slippage_bps(nav_usd)
         enforce_reduce_only_caps = self.mode == ExecutionMode.LIVE_SMALL
 
         for order in intents:
@@ -353,9 +382,11 @@ class RiskGuard:
                 )
             mid = 0.5 * (order.bid_price + order.ask_price)
             spread_bps = (order.ask_price - order.bid_price) / mid * 1e4
-            if (enforce_reduce_only_caps or not order.reduce_only) and spread_bps > max_slip_bps:
+            is_emergency = bool(order.reduce_only and order.reason != "daily_rebalance")
+            allowed_slip_bps = emerg_slip_bps if is_emergency else max_slip_bps
+            if (enforce_reduce_only_caps or not order.reduce_only) and spread_bps > allowed_slip_bps:
                 raise RiskRejectionError(
-                    f"spread/slippage gate breach for {order.symbol}: {spread_bps:.2f}bp > {max_slip_bps:.2f}bp"
+                    f"spread/slippage gate breach for {order.symbol}: {spread_bps:.2f}bp > {allowed_slip_bps:.2f}bp"
                 )
 
     def validate_rebalance_batch(

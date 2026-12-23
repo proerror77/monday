@@ -382,14 +382,17 @@ def _fetch_one_full_market_bybit_history(
                 close[idx] = float(it[4])
                 turnover[idx] = float(it[6])
 
-    # 2) Daily coin-denominated Open Interest
+    # 2) Daily coin-denominated Open Interest: Bybit intervalTime=1d stamps each 00:00 UTC
+    #    point-in-time snapshot, so closed UTC day D ([D, D + DAY_MS)) ends at snapshot D + DAY_MS.
+    oi_start_ms = start_ms + DAY_MS
+    oi_end_ms = day_grid_ms[-1] + DAY_MS
     oi_d = _http_get_json(
-        f"https://api.bybit.com/v5/market/open-interest?category=linear&symbol={sym}&intervalTime=1d&startTime={start_ms}&endTime={end_ms}&limit=200"
+        f"https://api.bybit.com/v5/market/open-interest?category=linear&symbol={sym}&intervalTime=1d&startTime={oi_start_ms}&endTime={oi_end_ms}&limit=200"
     )
     if isinstance(oi_d, dict) and oi_d.get("retCode") == 0:
         for it in oi_d["result"]["list"]:
             t = (int(it["timestamp"]) // DAY_MS) * DAY_MS
-            idx = d_idx.get(t)
+            idx = d_idx.get(t - DAY_MS)
             if idx is not None:
                 oi[idx] = float(it["openInterest"])
 
