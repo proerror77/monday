@@ -4988,6 +4988,111 @@ class TestXsMultiAlpha(unittest.TestCase):
             self.assertEqual(len(st_after_dd.pending_breakout_entries), 0)
             self.assertNotIn("DEMON01USDT", st_after_dd.positions)
 
+        # (f) Same-day stopped_symbols_today CANNOT reopen via 4h breakout overlay on the same UTC trading day!
+        with tempfile.TemporaryDirectory() as td_stop:
+            d_st, bo_st = _make_daily_and_4h(self.now, btc_bull=True)
+            day_str_st = datetime.datetime.fromtimestamp(
+                d_st.last_closed_day_ms / 1000.0, tz=datetime.timezone.utc
+            ).strftime("%Y-%m-%d")
+            st_stop = RuntimeState(
+                mode=ExecutionMode.SHADOW.value,
+                profile=prof.value,
+                equity_usd=100.0,
+                peak_equity_usd=100.0,
+                day_peak_equity_usd=100.0,
+                last_rebalance_day_utc=day_str_st,
+                daily_refs_day_utc=day_str_st,
+                stopped_symbols_today=["DEMON01USDT"],
+                positions={},
+            )
+            with open(os.path.join(td_stop, "state.json"), "w", encoding="utf-8") as f:
+                json.dump(st_stop.to_dict(), f)
+            r_stop_bo = run_rebalance_cycle(
+                state_dir=td_stop,
+                mode=ExecutionMode.SHADOW,
+                profile=prof,
+                initial_nav_usd=100.0,
+                snapshot=d_st,
+                breakout_snapshot=bo_st,
+                now_utc=self.now,
+            )
+            self.assertEqual(r_stop_bo["breakout_overlay"]["confirmed_fills_count"], 0)
+            with open(os.path.join(td_stop, "state.json"), "r", encoding="utf-8") as f:
+                st_after_stop = RuntimeState.from_dict(json.load(f))
+            self.assertNotIn("DEMON01USDT", st_after_stop.positions)
+
+        # (g) Mid-epoch breakout position settles Shadow funding ONLY from its actual opened_at_ms (12:05 UTC),
+        #     while Sleeve A position settles from epoch start (00:05 UTC)!
+        from python.xs_multi_alpha.runner import _settle_shadow_funding_and_mtm
+
+        day0_ms = compute_last_closed_utc_day_ms(self.now)
+        epoch_0005_ms = day0_ms + 5 * 60 * 1000
+        bo_1205_ms = day0_ms + (12 * 60 + 5) * 60 * 1000
+        ds_1pct_bo = DailySeries(
+            symbol="DEMON01USDT",
+            day_ts_ms=(day0_ms,),
+            high=(2.38,),
+            close=(2.38,),
+            oi_contracts=(1_000_000.0,),
+            fr_bybit_daily=(0.01,),  # +1%/day funding
+            fr_binance_daily=(float("nan"),),
+            turnover_usd=(5_000_000.0,),
+            premium_daily=(0.0,),
+        )
+        ds_1pct_a = DailySeries(
+            symbol="DU001USDT",
+            day_ts_ms=(day0_ms,),
+            high=(1.0,),
+            close=(1.0,),
+            oi_contracts=(1_000_000.0,),
+            fr_bybit_daily=(0.01,),  # +1%/day funding
+            fr_binance_daily=(float("nan"),),
+            turnover_usd=(5_000_000.0,),
+            premium_daily=(0.0,),
+        )
+        snap_fund = LiveMarketSnapshot(
+            fetched_at_utc=self.now + datetime.timedelta(days=1),
+            last_closed_day_ms=day0_ms,
+            series_by_symbol={"DEMON01USDT": ds_1pct_bo, "DU001USDT": ds_1pct_a},
+            live_bbo={"DEMON01USDT": (2.379, 2.381), "DU001USDT": (0.999, 1.001)},
+            instruments={},
+            recent_funding_24h={},
+        )
+        st_fund = RuntimeState(
+            mode=ExecutionMode.SHADOW.value,
+            profile=prof.value,
+            equity_usd=200.0,
+            peak_equity_usd=200.0,
+            day_peak_equity_usd=200.0,
+            funding_epoch_start_ms=epoch_0005_ms,
+            last_funding_settled_ms=epoch_0005_ms,
+            positions={
+                # Sleeve A long $100 opened at 00:05 UTC -> pays 100 * 0.01 * (23h55m / 24h) = $0.996528
+                "DU001USDT": PositionState("DU001USDT", "DU001USDT", 100.0, 1.0, 1.0, 1.0),
+                # Sleeve B long $47.60 (20 * $2.38) opened at 12:05 UTC -> pays 47.6 * 0.01 * (11h55m / 24h) = $0.236347
+                "DEMON01USDT": PositionState("DEMON01USDT", "DEMON01USDT", 20.0, 2.38, 2.38, 2.38),
+            },
+            breakout_positions={
+                "DEMON01USDT": BreakoutPositionState(
+                    symbol="DEMON01USDT",
+                    bybit_symbol="DEMON01USDT",
+                    qty=20.0,
+                    entry_price=2.38,
+                    peak_price=2.38,
+                    sl_price=2.142,
+                    opened_at_ms=bo_1205_ms,
+                    deadline_ms=bo_1205_ms + 168 * ONE_H_MS,
+                )
+            },
+        )
+        _settle_shadow_funding_and_mtm(
+            st_fund, snap_fund, self.now + datetime.timedelta(days=1), online_mode=False
+        )
+        expected_a_fund = -100.0 * 0.01 * ((86400 - 300) / 86400.0)
+        expected_bo_fund = -47.6 * 0.01 * ((86400 - 43500) / 86400.0)
+        self.assertAlmostEqual(expected_bo_fund, -0.236347, places=5)
+        self.assertAlmostEqual(st_fund.cumulative_funding_usd, expected_a_fund + expected_bo_fund, places=6)
+
 
 if __name__ == "__main__":
     unittest.main()

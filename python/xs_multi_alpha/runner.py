@@ -108,8 +108,13 @@ def _settle_shadow_funding_and_mtm(
         online_funding_pnl = 0.0
         for sym in held_syms:
             pos = state.positions[sym]
+            bp_f = state.breakout_positions.get(sym) or state.pending_breakout_entries.get(sym)
+            pos_opened_ms = bp_f.opened_at_ms if bp_f is not None else 0
+            sym_since_ms = max(state.last_funding_settled_ms, pos_opened_ms)
+            if eval_now_ms <= sym_since_ms:
+                continue
             by_day = fetch_bybit_funding_by_day_between(
-                pos.bybit_symbol, state.last_funding_settled_ms, eval_now_ms
+                pos.bybit_symbol, sym_since_ms, eval_now_ms
             )
             if by_day is None:
                 raise RiskRejectionError(
@@ -146,15 +151,22 @@ def _settle_shadow_funding_and_mtm(
         )
         if held_syms and epoch_start_ms is not None and snap_end_ms > epoch_start_ms:
             multi_day_funding_pnl = 0.0
+            unsettled_after_snap_syms: set[str] = set()
             for sym in held_syms:
                 pos = state.positions[sym]
+                bp_f = state.breakout_positions.get(sym) or state.pending_breakout_entries.get(sym)
+                pos_opened_ms = bp_f.opened_at_ms if bp_f is not None else 0
+                sym_epoch_start_ms = max(epoch_start_ms, pos_opened_ms)
+                if sym_epoch_start_ms >= snap_end_ms:
+                    unsettled_after_snap_syms.add(sym)
+                    continue
                 ds = snap.series_by_symbol.get(sym)
                 if ds is None:
                     raise RiskRejectionError(f"missing daily series to settle funding for held Shadow position {sym}")
                 epoch_indices = [
                     i
                     for i, ts in enumerate(ds.day_ts_ms)
-                    if (ts + DAY_MS) > epoch_start_ms and ts < snap_end_ms
+                    if (ts + DAY_MS) > sym_epoch_start_ms and ts < snap_end_ms
                 ]
                 if not epoch_indices:
                     raise RiskRejectionError(
@@ -170,8 +182,8 @@ def _settle_shadow_funding_and_mtm(
                 for idx in epoch_indices:
                     ts = ds.day_ts_ms[idx]
                     day_rate = ds.fr_bybit_daily[idx]
-                    if ts < epoch_start_ms < (ts + DAY_MS):
-                        held_frac = ((ts + DAY_MS) - epoch_start_ms) / float(DAY_MS)
+                    if ts < sym_epoch_start_ms < (ts + DAY_MS):
+                        held_frac = ((ts + DAY_MS) - sym_epoch_start_ms) / float(DAY_MS)
                         day_rate = day_rate * max(0.0, min(1.0, held_frac))
                     eff_day_rates.append((idx, day_rate))
                 scalar_already = state.intraday_funding_settled_rates.get(sym, 0.0)
@@ -196,7 +208,9 @@ def _settle_shadow_funding_and_mtm(
             state.cumulative_funding_usd += multi_day_funding_pnl
             state.funding_epoch_start_ms = snap_end_ms
             state.last_funding_settled_ms = max(state.last_funding_settled_ms or 0, snap_end_ms)
-            state.intraday_funding_settled_rates = {}
+            state.intraday_funding_settled_rates = {
+                k: v for k, v in state.intraday_funding_settled_rates.items() if k in unsettled_after_snap_syms
+            }
             state.funding_settled_by_day = {
                 dk: dv for dk, dv in state.funding_settled_by_day.items() if int(dk) >= snap_end_ms
             }
@@ -444,7 +458,15 @@ def run_rebalance_cycle(
             snap = fetch_full_market_bybit_snapshot(
                 now_utc=start_now,
                 lookback_days=fm.lookback_days,
-                extra_symbols=tuple(pre_state.positions.keys()),
+                extra_symbols=tuple(
+                    dict.fromkeys(
+                        (
+                            *pre_state.positions.keys(),
+                            *pre_state.breakout_positions.keys(),
+                            *pre_state.pending_breakout_entries.keys(),
+                        )
+                    )
+                ),
             )
     else:
         snap = fetch_live_market_snapshot(now_utc=start_now)
@@ -614,6 +636,16 @@ def _execute_breakout_overlay_scan_under_lock(
             bo_tradable.add(sym)
 
     held_all = {s for s, p in state.positions.items() if abs(p.qty) > 1e-12}
+    bo_day_utc = datetime.datetime.fromtimestamp(
+        compute_last_closed_utc_day_ms(eval_now) / 1000.0, tz=datetime.timezone.utc
+    ).strftime("%Y-%m-%d")
+    active_day_bo = state.daily_refs_day_utc or state.last_rebalance_day_utc
+    is_same_day_bo = active_day_bo is None or active_day_bo == bo_day_utc
+    stopped_today_bo: set[str] = set()
+    if is_same_day_bo:
+        stopped_today_bo = set(state.stopped_symbols_today) | {
+            s for s, p in state.positions.items() if p.stopped_today
+        }
     active_cd = {s for s, ts in state.breakout_cooldown_until_ms.items() if ts > eval_now_ms}
     try:
         bo_eval = evaluate_4h_breakout_overlay(
@@ -621,7 +653,7 @@ def _execute_breakout_overlay_scan_under_lock(
             alt_series_by_symbol=bo_snap.alt_series_by_symbol,
             profile=profile,
             expected_bar_ts_ms=bo_snap.last_closed_4h_bar_ms,
-            excluded_symbols=held_all,
+            excluded_symbols=held_all | stopped_today_bo,
             cooldown_symbols=active_cd,
             tradable_symbols=bo_tradable,
         )
@@ -704,6 +736,11 @@ def _execute_breakout_overlay_scan_under_lock(
         if post_gross > eff_max_gross + 1e-5 or post_max_coin > eff_max_coin_w + 1e-6:
             raise RiskRejectionError(
                 f"breakout overlay post-trade breach: gross={post_gross:.4f}/{eff_max_gross:.4f}, coin={post_max_coin:.4f}/{eff_max_coin_w:.4f}"
+            )
+        reopened_bo = sorted({o.symbol for o in sized_bo if (not o.reduce_only) and o.symbol in stopped_today_bo})
+        if reopened_bo:
+            raise RiskRejectionError(
+                f"cannot reopen single-coin stopped symbol(s) {reopened_bo} via breakout overlay on the same UTC trading day"
             )
         guard.validate_orders_for_submission(
             intents=sized_bo,
@@ -812,6 +849,8 @@ def _execute_breakout_overlay_scan_under_lock(
                 if s_p in prev_pos_post:
                     p_p.day_ref_price = prev_pos_post[s_p].day_ref_price
                     p_p.stopped_today = prev_pos_post[s_p].stopped_today
+                elif s_p in state.daily_ref_prices and state.daily_ref_prices[s_p] > 0.0:
+                    p_p.day_ref_price = state.daily_ref_prices[s_p]
                 elif p_p.entry_price > 0.0:
                     p_p.day_ref_price = p_p.entry_price
             state.equity_usd = post_eq
@@ -822,6 +861,14 @@ def _execute_breakout_overlay_scan_under_lock(
                 state.day_peak_equity_usd = post_eq
         else:
             bo_fills = ShadowBroker().execute_intents(state, sized_bo, check_now, reset_day_refs=False)
+            for f_sh in bo_fills:
+                if f_sh.qty > 0.0:
+                    state.intraday_funding_settled_rates.pop(f_sh.symbol, None)
+                    for dv in state.funding_settled_by_day.values():
+                        dv.pop(f_sh.symbol, None)
+            if state.funding_epoch_start_ms is None and any(abs(p.qty) > 1e-12 for p in state.positions.values()):
+                state.funding_epoch_start_ms = check_now_ms
+                state.last_funding_settled_ms = check_now_ms
 
         admitted_bo_set = frozenset({"New", "PartiallyFilled", "Filled", "Untriggered"})
         has_resting_bo = any(
@@ -973,7 +1020,16 @@ def _execute_rebalance_under_lock(
                 _, skip_canon_by_bb = _build_symbol_maps(
                     profile,
                     state,
-                    tuple(dict.fromkeys((*snap.instruments.keys(), *state.positions.keys()))),
+                    tuple(
+                        dict.fromkeys(
+                            (
+                                *snap.instruments.keys(),
+                                *state.positions.keys(),
+                                *state.breakout_positions.keys(),
+                                *state.pending_breakout_entries.keys(),
+                            )
+                        )
+                    ),
                 )
                 prev_positions = state.positions
                 live_eq, live_pos = broker.fetch_account_equity_and_positions(
@@ -1033,7 +1089,17 @@ def _execute_rebalance_under_lock(
                 receipt["breakout_overlay"] = bo_rec
             return receipt
 
-    snap_all_syms = tuple(dict.fromkeys((*snap.series_by_symbol.keys(), *snap.instruments.keys(), *state.positions.keys())))
+    snap_all_syms = tuple(
+        dict.fromkeys(
+            (
+                *snap.series_by_symbol.keys(),
+                *snap.instruments.keys(),
+                *state.positions.keys(),
+                *state.breakout_positions.keys(),
+                *state.pending_breakout_entries.keys(),
+            )
+        )
+    )
     bybit_map, canon_by_bb = _build_symbol_maps(profile, state, snap_all_syms)
 
     verified_acct_id: Optional[str] = None
@@ -1604,8 +1670,14 @@ def _execute_monitor_under_lock(
         ):
             intraday_fr = {}
             for sym in held_syms:
+                bp_mon = state.breakout_positions.get(sym) or state.pending_breakout_entries.get(sym)
+                pos_opened_mon = bp_mon.opened_at_ms if bp_mon is not None else 0
+                sym_since_mon = max(state.last_funding_settled_ms, pos_opened_mon)
+                if now_ms <= sym_since_mon:
+                    intraday_fr[sym] = 0.0
+                    continue
                 by_day = fetch_bybit_funding_by_day_between(
-                    state.positions[sym].bybit_symbol, state.last_funding_settled_ms, now_ms
+                    state.positions[sym].bybit_symbol, sym_since_mon, now_ms
                 )
                 if by_day is None:
                     intraday_fr[sym] = float("nan")
