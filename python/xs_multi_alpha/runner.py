@@ -1715,6 +1715,7 @@ def _execute_monitor_under_lock(
     eff_1h_bars: Dict[str, Sequence[Tuple[int, float, float]]] = (
         dict(closed_1h_bars_by_sym) if closed_1h_bars_by_sym is not None else {}
     )
+    pending_1h_cursor_updates: Dict[str, int] = {}
     if is_dual_sleeve_breakout_profile(profile):
         bo_params_mon = dual_sleeve_breakout_params(profile)
         min_q_map = {s: inst.min_order_qty for s, inst in fetched_insts.items()}
@@ -1733,13 +1734,21 @@ def _execute_monitor_under_lock(
                     fetched_1h = fetch_closed_1h_bars_since(sym_bp, since_ms, now_utc=now)
                     if fetched_1h is not None:
                         eff_1h_bars[sym_bp] = fetched_1h
-                        if fetched_1h:
-                            bp.last_peak_check_ms = fetched_1h[-1][0] + 2 * ONE_H_MS
-                        else:
-                            bp.last_peak_check_ms = next_full_hour_ms
+                        pending_1h_cursor_updates[sym_bp] = (
+                            fetched_1h[-1][0] + 2 * ONE_H_MS if fetched_1h else next_full_hour_ms
+                        )
 
     def _latch_and_persist_decision(dec: IntradayRiskDecision) -> None:
         dirty = False
+        if pending_1h_cursor_updates and (not state.paused) and dec.action != "kill_switch_flatten":
+            for sym_cur, next_cur in list(pending_1h_cursor_updates.items()):
+                bp_cur = state.breakout_positions.get(sym_cur)
+                if bp_cur is not None and bp_cur.last_peak_check_ms != next_cur:
+                    bp_cur.last_peak_check_ms = next_cur
+                    dirty = True
+            pending_1h_cursor_updates.clear()
+        if any(bp_p.pending_exit_reason is not None for bp_p in state.breakout_positions.values()):
+            dirty = True
         if dec.latch_pause and (not state.paused or state.pause_reason != dec.pause_reason):
             state.paused = True
             state.pause_reason = dec.pause_reason

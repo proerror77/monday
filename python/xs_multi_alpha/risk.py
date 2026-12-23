@@ -270,14 +270,15 @@ def _parse_iso_utc(ts: str) -> datetime.datetime:
 def evaluate_breakout_position_exit(
     bp: BreakoutPositionState,
     bars_1h: Sequence[Tuple[int, float, float]],
-    live_mid: float,
+    live_mid: Optional[float],
     now_ms: int,
     params: DualSleeveBreakoutOverlayParams,
 ) -> Tuple[float, Optional[str]]:
     """Evaluate hard SL (-10%), trailing stop (-20% from peak), and 168h max hold chronologically."""
     peak = bp.peak_price
+    has_live = live_mid is not None and math.isfinite(live_mid) and live_mid > 0.0
     if bp.pending_exit_reason is not None:
-        return max(peak, live_mid), bp.pending_exit_reason
+        return (max(peak, float(live_mid)) if has_live else peak), bp.pending_exit_reason
 
     for _ts, h, l in sorted(bars_1h, key=lambda x: x[0]):
         if not (math.isfinite(h) and math.isfinite(l) and h > 0.0 and l > 0.0):
@@ -291,12 +292,14 @@ def evaluate_breakout_position_exit(
         if h > peak:
             peak = h
 
-    if live_mid <= bp.sl_price:
-        return peak, "hard_sl_10pct"
-    if live_mid > peak:
-        peak = live_mid
-    if live_mid <= peak * (1.0 - params.trailing_stop_pct):
-        return peak, "trailing_stop_20pct"
+    if has_live:
+        mid_val = float(live_mid)
+        if mid_val <= bp.sl_price:
+            return peak, "hard_sl_10pct"
+        if mid_val > peak:
+            peak = mid_val
+        if mid_val <= peak * (1.0 - params.trailing_stop_pct):
+            return peak, "trailing_stop_20pct"
     if now_ms >= bp.deadline_ms:
         return peak, "max_hold_168h"
     return peak, None
@@ -751,24 +754,25 @@ class RiskGuard:
                 pos = state.positions.get(sym)
                 if pos is None or pos.qty <= 1e-12 or sym in stop_orders_by_sym:
                     continue
-                valid = _valid_bbo(sym)
-                if valid is None:
-                    if bp.pending_exit_reason is not None and sym not in missing_stop_bbo_syms:
-                        missing_stop_bbo_syms.append(sym)
-                    continue
-                bid, ask = valid
-                mid = 0.5 * (bid + ask)
                 bars_1h = (
                     closed_1h_bars_by_sym.get(sym, ())
                     if closed_1h_bars_by_sym is not None
                     else ()
                 )
+                valid = _valid_bbo(sym)
+                mid_opt: Optional[float] = 0.5 * (valid[0] + valid[1]) if valid is not None else None
                 new_peak, exit_reason = evaluate_breakout_position_exit(
-                    bp, bars_1h, mid, eff_now_ms, bo_params
+                    bp, bars_1h, mid_opt, eff_now_ms, bo_params
                 )
                 bp.peak_price = new_peak
                 if exit_reason is not None:
                     bp.pending_exit_reason = exit_reason
+                    if valid is None:
+                        if sym not in missing_stop_bbo_syms:
+                            missing_stop_bbo_syms.append(sym)
+                        continue
+                    bid, ask = valid
+                    mid = 0.5 * (bid + ask)
                     stop_orders_by_sym[sym] = OrderIntent(
                         symbol=sym,
                         bybit_symbol=pos.bybit_symbol,

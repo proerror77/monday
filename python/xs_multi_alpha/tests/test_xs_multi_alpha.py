@@ -5093,6 +5093,62 @@ class TestXsMultiAlpha(unittest.TestCase):
         self.assertAlmostEqual(expected_bo_fund, -0.236347, places=5)
         self.assertAlmostEqual(st_fund.cumulative_funding_usd, expected_a_fund + expected_bo_fund, places=6)
 
+        # (h) 1h closed bar low <= SL latches pending_exit_reason even when live BBO is missing at 09:01,
+        #     so 09:02 rebound to 105 still executes the latched hard_sl_10pct exit!
+        with tempfile.TemporaryDirectory() as td_nobbo:
+            st_nb = RuntimeState(
+                mode=ExecutionMode.SHADOW.value,
+                profile=prof.value,
+                equity_usd=100.0,
+                peak_equity_usd=100.0,
+                day_peak_equity_usd=100.0,
+                positions={"RUNNERUSDT": PositionState("RUNNERUSDT", "RUNNERUSDT", 0.20, 100.0, 100.0, 100.0)},
+                breakout_positions={
+                    "RUNNERUSDT": BreakoutPositionState(
+                        symbol="RUNNERUSDT",
+                        bybit_symbol="RUNNERUSDT",
+                        qty=0.20,
+                        entry_price=100.0,
+                        peak_price=100.0,
+                        sl_price=90.0,
+                        opened_at_ms=1000,
+                        deadline_ms=999_999_999_999,
+                        last_peak_check_ms=2000,
+                    )
+                },
+            )
+            with open(os.path.join(td_nobbo, "state.json"), "w", encoding="utf-8") as f:
+                json.dump(st_nb.to_dict(), f)
+            m_nobbo = run_monitor_cycle(
+                state_dir=td_nobbo,
+                mode=ExecutionMode.SHADOW,
+                profile=prof,
+                live_bbo={},
+                now_utc=self.now,
+                funding_rates_since_last={"RUNNERUSDT": 0.0},
+                closed_1h_bars_by_sym={"RUNNERUSDT": ((2000, 101.0, 85.0),)},
+            )
+            self.assertEqual(m_nobbo["action"], "single_coin_stop")
+            self.assertEqual(m_nobbo["missing_bbo_symbols"], ["RUNNERUSDT"])
+            with open(os.path.join(td_nobbo, "state.json"), "r", encoding="utf-8") as f:
+                st_latched = RuntimeState.from_dict(json.load(f))
+            self.assertEqual(st_latched.breakout_positions["RUNNERUSDT"].pending_exit_reason, "hard_sl_10pct")
+            # Next tick at 09:02: price bounced to 105 and no new 1h bar -> latched exit still closes RUNNERUSDT!
+            m_rebound = run_monitor_cycle(
+                state_dir=td_nobbo,
+                mode=ExecutionMode.SHADOW,
+                profile=prof,
+                live_bbo={"RUNNERUSDT": (104.95, 105.05)},
+                now_utc=self.now + datetime.timedelta(minutes=1),
+                funding_rates_since_last={"RUNNERUSDT": 0.0},
+                closed_1h_bars_by_sym={},
+            )
+            self.assertEqual(m_rebound["action"], "single_coin_stop")
+            self.assertEqual(m_rebound["confirmed_fills_count"], 1)
+            with open(os.path.join(td_nobbo, "state.json"), "r", encoding="utf-8") as f:
+                st_closed_nb = RuntimeState.from_dict(json.load(f))
+            self.assertNotIn("RUNNERUSDT", st_closed_nb.breakout_positions)
+
 
 if __name__ == "__main__":
     unittest.main()
