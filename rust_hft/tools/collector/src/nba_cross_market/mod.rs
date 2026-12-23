@@ -2651,5 +2651,120 @@ mod tests {
             .replace("nba-bos-orl-2026-12-23", "nba-tampered-2026-12-23");
         fs::write(&tape_path, corrupted).expect("write tampered tape");
         assert!(verify_l2_tape_chain(td.path()).is_err());
+
+        // Regression 1: Intermission cancels pre-game-only quote (`allow_inplay_dip_fill = false`)
+        let mut sm_pre = InPlayShadowStateMachine::default();
+        sm_pre
+            .arm_dip_quote(ShadowDipLimitQuote {
+                quote_key: "nba-bos-orl-2026-12-23:BOS:pre".to_owned(),
+                poly_slug: "nba-bos-orl-2026-12-23".to_owned(),
+                team: "BOS".to_owned(),
+                token_id: "bos-tok".to_owned(),
+                limit_bid_price: 0.50,
+                notional_usd: 100.0,
+                allow_inplay_dip_fill: false,
+                armed_utc_ms: now_ms,
+            })
+            .expect("arm pre-only quote");
+        sm_pre.reconcile_frame(&frames[1]);
+        assert_eq!(sm_pre.shadow_fills.len(), 0);
+        assert_eq!(sm_pre.resting_dip_quotes.len(), 0);
+        assert_eq!(sm_pre.cancel_events.len(), 1);
+
+        // Regression 2: Two $100 @ 0.50 quotes (200 sh each) vs 0.49 x 250 shares fills ONLY first quote
+        let td2 = tempdir().expect("depth deduction tempdir");
+        let rec_250 = NbaL2GameTapeRecord::build(
+            &make_poly(0.49, 250.0, false),
+            None,
+            Some(&ht_espn),
+            now_ms + 30_000,
+            180,
+            DEFAULT_L2_TAPE_DEPTH,
+        );
+        let (f_250, _) = persist_l2_tape_frame(td2.path(), "2026-12-23", now_ms + 30_000, vec![rec_250])
+            .expect("persist 250sh frame");
+        let mut sm_dup = InPlayShadowStateMachine::default();
+        for idx in 1..=2 {
+            sm_dup
+                .arm_dip_quote(ShadowDipLimitQuote {
+                    quote_key: format!("nba-bos-orl-2026-12-23:BOS:q{idx}"),
+                    poly_slug: "nba-bos-orl-2026-12-23".to_owned(),
+                    team: "BOS".to_owned(),
+                    token_id: "bos-tok".to_owned(),
+                    limit_bid_price: 0.50,
+                    notional_usd: 100.0,
+                    allow_inplay_dip_fill: true,
+                    armed_utc_ms: now_ms + idx,
+                })
+                .expect("arm dup quote");
+        }
+        sm_dup.reconcile_frame(&f_250);
+        assert_eq!(sm_dup.shadow_fills.len(), 1, "only 250 visible shares exist; second 200-share quote must not fill");
+        assert_eq!(sm_dup.resting_dip_quotes.len(), 1);
+
+        // Regression 3: Crash recovery preserves verified checkpoint history and replays ONLY suffix frames
+        let td3 = tempdir().expect("crash recovery tempdir");
+        let r_a = NbaL2GameTapeRecord::build(
+            &make_poly(0.55, 500.0, false),
+            None,
+            Some(&ht_espn),
+            now_ms,
+            180,
+            DEFAULT_L2_TAPE_DEPTH,
+        );
+        let (fa, mut state_after_a) =
+            persist_l2_tape_frame(td3.path(), "2026-12-23", now_ms, vec![r_a]).expect("frame a");
+        state_after_a
+            .arm_dip_quote(ShadowDipLimitQuote {
+                quote_key: "nba-bos-orl-2026-12-23:BOS:saved".to_owned(),
+                poly_slug: "nba-bos-orl-2026-12-23".to_owned(),
+                team: "BOS".to_owned(),
+                token_id: "bos-tok".to_owned(),
+                limit_bid_price: 0.50,
+                notional_usd: 100.0,
+                allow_inplay_dip_fill: true,
+                armed_utc_ms: now_ms,
+            })
+            .expect("arm saved quote");
+        fs::write(
+            td3.path().join("inplay_shadow_state.json"),
+            serde_json::to_string_pretty(&state_after_a).expect("serialize state"),
+        )
+        .expect("write checkpoint state");
+        // Append frame B directly to l2_tape.jsonl without updating inplay_shadow_state.json (simulated crash!)
+        let r_b = NbaL2GameTapeRecord::build(
+            &make_poly(0.49, 500.0, false),
+            None,
+            Some(&ht_espn),
+            now_ms + 15_000,
+            180,
+            DEFAULT_L2_TAPE_DEPTH,
+        );
+        let (_fb, _state_b) =
+            persist_l2_tape_frame(td3.path(), "2026-12-23", now_ms + 15_000, vec![r_b])
+                .expect("persist frame b");
+        // Overwrite state back to frame A checkpoint so frame B is an unapplied tail frame
+        fs::write(
+            td3.path().join("inplay_shadow_state.json"),
+            serde_json::to_string_pretty(&state_after_a).expect("serialize stale checkpoint"),
+        )
+        .expect("restore stale checkpoint");
+        assert_eq!(state_after_a.last_frame_sha256, fa.frame_sha256);
+        let r_c = NbaL2GameTapeRecord::build(
+            &make_poly(0.55, 500.0, false),
+            None,
+            Some(&ht_espn),
+            now_ms + 30_000,
+            180,
+            DEFAULT_L2_TAPE_DEPTH,
+        );
+        let (_fc, recovered_state) =
+            persist_l2_tape_frame(td3.path(), "2026-12-23", now_ms + 30_000, vec![r_c])
+                .expect("recover checkpoint and persist frame c");
+        assert_eq!(
+            recovered_state.shadow_fills.len(),
+            1,
+            "checkpoint quote must survive crash recovery and fill on suffix frame B"
+        );
     }
 }

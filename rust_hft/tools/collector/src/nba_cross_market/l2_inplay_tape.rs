@@ -187,6 +187,18 @@ impl OutcomeL2DepthSnapshot {
             .map(|lvl| lvl.price * lvl.size_shares)
             .sum()
     }
+
+    /// Returns visible share count offered on the ask side strictly at or below `max_ask_price`.
+    pub fn ask_shares_at_or_below(&self, max_ask_price: f64) -> f64 {
+        if self.crossed || !max_ask_price.is_finite() {
+            return 0.0;
+        }
+        self.asks
+            .iter()
+            .filter(|lvl| lvl.price <= max_ask_price + 1e-9)
+            .map(|lvl| lvl.size_shares)
+            .sum()
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -320,6 +332,7 @@ impl InPlayShadowStateMachine {
     /// Shadow fills (zero maker fee), and fail-closed cancellations.
     pub fn reconcile_frame(&mut self, frame: &NbaL2TapeFrame) {
         let mut seen_slugs = std::collections::BTreeSet::new();
+        let mut consumed_ask_shares_by_outcome: BTreeMap<(String, String), f64> = BTreeMap::new();
 
         for g in &frame.games {
             seen_slugs.insert(g.poly_slug.clone());
@@ -337,10 +350,20 @@ impl InPlayShadowStateMachine {
                 }
             }
 
-            let matching_keys: Vec<String> = self
+            // Deterministic price-time priority ordering within each game
+            let mut matching_quotes: Vec<&ShadowDipLimitQuote> = self
                 .resting_dip_quotes
                 .values()
                 .filter(|q| q.poly_slug == g.poly_slug)
+                .collect();
+            matching_quotes.sort_by(|a, b| {
+                b.limit_bid_price
+                    .total_cmp(&a.limit_bid_price)
+                    .then_with(|| a.armed_utc_ms.cmp(&b.armed_utc_ms))
+                    .then_with(|| a.quote_key.cmp(&b.quote_key))
+            });
+            let matching_keys: Vec<String> = matching_quotes
+                .into_iter()
                 .map(|q| q.quote_key.clone())
                 .collect();
 
@@ -365,11 +388,14 @@ impl InPlayShadowStateMachine {
                             canceled_utc_ms: frame.captured_utc_ms,
                         });
                     }
-                    InPlayShadowPhase::InPlayLiveActive if !q.allow_inplay_dip_fill => {
+                    InPlayShadowPhase::InPlayLiveActive
+                    | InPlayShadowPhase::InPlayDeadBallIntermission
+                        if !q.allow_inplay_dip_fill =>
+                    {
                         self.resting_dip_quotes.remove(&qk);
                         self.cancel_events.push(ShadowCancelEvent {
                             quote_key: qk,
-                            reason: "inplay_live_blocked".to_owned(),
+                            reason: format!("inplay_not_authorized:{}", g.phase.as_str()),
                             canceled_utc_ms: frame.captured_utc_ms,
                         });
                     }
@@ -385,7 +411,7 @@ impl InPlayShadowStateMachine {
                             continue;
                         };
                         // Strict L2 1-cent trade-through fill: best ask <= limit - 0.01 AND
-                        // visible ask depth at/below limit - 0.01 covers the quote's notional.
+                        // remaining unconsumed visible ask depth at/below limit - 0.01 covers notional.
                         let trade_through_px = q.limit_bid_price - 0.01;
                         if !book.crossed
                             && trade_through_px > 0.0
@@ -393,8 +419,20 @@ impl InPlayShadowStateMachine {
                                 .best_ask
                                 .is_some_and(|ask| ask <= trade_through_px + 1e-9)
                         {
-                            let avail_usd = book.ask_usd_at_or_below(trade_through_px);
-                            if avail_usd + 1e-6 >= q.notional_usd {
+                            let outcome_key = (g.poly_slug.clone(), q.team.clone());
+                            let required_shares = q.notional_usd / q.limit_bid_price;
+                            let already_used_shares = consumed_ask_shares_by_outcome
+                                .get(&outcome_key)
+                                .copied()
+                                .unwrap_or(0.0);
+                            let remaining_shares =
+                                (book.ask_shares_at_or_below(trade_through_px)
+                                    - already_used_shares)
+                                    .max(0.0);
+                            if remaining_shares + 1e-6 >= required_shares {
+                                consumed_ask_shares_by_outcome
+                                    .insert(outcome_key, already_used_shares + required_shares);
+                                let avail_usd = book.ask_usd_at_or_below(trade_through_px);
                                 self.resting_dip_quotes.remove(&qk);
                                 self.shadow_fills.push(ShadowInPlayFill {
                                     quote_key: q.quote_key,
@@ -617,16 +655,30 @@ pub fn persist_l2_tape_frame(
     let (prev_hash, mut state) = if tape_path.exists() && fs::metadata(&tape_path)?.len() > 0 {
         let (summary, frames) = verify_l2_tape_chain(tape_dir)?;
         let mut sm = if state_path.exists() {
-            let loaded: InPlayShadowStateMachine =
+            let mut loaded: InPlayShadowStateMachine =
                 serde_json::from_str(&fs::read_to_string(&state_path)?)?;
             if loaded.last_frame_sha256 == summary.tail_frame_sha256 {
                 loaded
-            } else {
-                let mut replayed = InPlayShadowStateMachine::default();
+            } else if loaded.last_frame_sha256.is_empty() {
                 for f in &frames {
-                    replayed.reconcile_frame(f);
+                    loaded.reconcile_frame(f);
                 }
-                replayed
+                loaded
+            } else if let Some(checkpoint_idx) = frames
+                .iter()
+                .position(|f| f.frame_sha256 == loaded.last_frame_sha256)
+            {
+                // Preserve verified checkpoint history (resting quotes, fills, cancels) and
+                // replay ONLY the frames appended after the crash-interrupted checkpoint.
+                for f in &frames[(checkpoint_idx + 1)..] {
+                    loaded.reconcile_frame(f);
+                }
+                loaded
+            } else {
+                bail!(
+                    "inplay_shadow_state.json checkpoint '{}' not found in verified l2_tape.jsonl; refusing to overwrite shadow history",
+                    loaded.last_frame_sha256
+                );
             }
         } else {
             let mut replayed = InPlayShadowStateMachine::default();
