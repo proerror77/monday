@@ -2,13 +2,14 @@
 //! and Cost-Matched Polymarket Protocol V2 Maker/Taker Decision Engine.
 
 use serde::{Deserialize, Serialize};
+use serde_json::json;
 
 use super::market_data::{
     BookLevel, EspnGameAnchor, KalshiNbaGame, OutcomeOrderBook, PolymarketNbaGame,
 };
 use super::spec::{
-    polymarket_v2_taker_fee_per_share, ClockSafetyWindow, ExecutionAction, NbaCrossMarketSpec,
-    RuleAlignmentVerdict,
+    polymarket_v2_taker_fee_per_share, sha256_jcs_value, ClockSafetyWindow, ExecutionAction,
+    NbaCrossMarketSpec, RuleAlignmentVerdict,
 };
 
 const EPS_PROB: f64 = 1e-4;
@@ -55,11 +56,16 @@ pub fn classify_clock_window(
     ClockSafetyWindow::PreGameSafe
 }
 
-/// Verifies settlement rule parity between Polymarket NBA game winner contracts and Kalshi KXNBAGAME.
+/// Verifies settlement rule parity between Polymarket NBA game winner contracts and Kalshi KXNBAGAME,
+/// returning a content-addressed SHA-256 digest of the actual rule texts.
 pub fn verify_rule_alignment(
     poly_description: &str,
     kalshi_game: Option<&KalshiNbaGame>,
 ) -> RuleAlignmentVerdict {
+    let rules_sha256 = sha256_jcs_value(&json!({
+        "kalshi_rules_primary": kalshi_game.map(|kg| kg.rules_primary.as_str()),
+        "polymarket_description": poly_description,
+    }));
     let desc_low = poly_description.to_ascii_lowercase();
     let explicitly_excludes_ot = desc_low.contains("regulation only")
         || desc_low.contains("excluding overtime")
@@ -79,6 +85,7 @@ pub fn verify_rule_alignment(
             passed: false,
             poly_includes_overtime: false,
             kalshi_aligned,
+            rules_sha256,
             postponement_clause_note:
                 "Polymarket rule text excludes overtime; parity broken vs NBA full-game winner"
                     .to_owned(),
@@ -91,6 +98,7 @@ pub fn verify_rule_alignment(
             passed: false,
             poly_includes_overtime: true,
             kalshi_aligned: false,
+            rules_sha256,
             postponement_clause_note:
                 "Kalshi rule text excludes overtime; cross-venue settlement parity broken"
                     .to_owned(),
@@ -102,6 +110,7 @@ pub fn verify_rule_alignment(
         passed: true,
         poly_includes_overtime: true,
         kalshi_aligned: true,
+        rules_sha256,
         postponement_clause_note:
             "Both venues include overtime; single-venue Polymarket execution avoids cross-venue postponement capital lock"
                 .to_owned(),
@@ -167,6 +176,10 @@ pub struct GameScanReport {
     pub home_team: String,
     pub poly_slug: String,
     pub kalshi_event_ticker: Option<String>,
+    #[serde(default)]
+    pub poly_rules_text: String,
+    #[serde(default)]
+    pub kalshi_rules_text: Option<String>,
     pub clock_window: ClockSafetyWindow,
     #[serde(default)]
     pub poly_venue_settled: bool,
@@ -607,6 +620,8 @@ pub fn evaluate_aligned_game(
         home_team: poly.home_team.clone(),
         poly_slug: poly.slug.clone(),
         kalshi_event_ticker: kalshi.map(|k| k.event_ticker.clone()),
+        poly_rules_text: poly.description.clone(),
+        kalshi_rules_text: kalshi.map(|k| k.rules_primary.clone()),
         clock_window,
         poly_venue_settled: poly.poly_venue_settled,
         poly_accepting_orders: poly.poly_accepting_orders,

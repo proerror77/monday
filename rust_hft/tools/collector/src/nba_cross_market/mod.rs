@@ -43,13 +43,7 @@ mod tests {
     };
 
     fn passing_rules() -> RuleAlignmentVerdict {
-        RuleAlignmentVerdict {
-            passed: true,
-            poly_includes_overtime: true,
-            kalshi_aligned: true,
-            postponement_clause_note: "ok".to_owned(),
-            block_reason: None,
-        }
+        verify_rule_alignment("Market resolves on official NBA final score including overtime.", None)
     }
 
     #[test]
@@ -319,6 +313,8 @@ mod tests {
             home_team: "ATL".to_owned(),
             poly_slug: "nba-det-atl-2026-12-23".to_owned(),
             kalshi_event_ticker: Some("KXNBAGAME-26DEC23DETATL".to_owned()),
+            poly_rules_text: "Includes overtime.".to_owned(),
+            kalshi_rules_text: Some("Includes overtime.".to_owned()),
             clock_window: ClockSafetyWindow::PreGameSafe,
             poly_venue_settled: false,
             poly_accepting_orders: true,
@@ -654,6 +650,8 @@ mod tests {
                 home_team: "SAC".to_owned(),
                 poly_slug: "nba-lal-sac-2026-12-23".to_owned(),
                 kalshi_event_ticker: Some("KXNBAGAME-26DEC23LALSAC".to_owned()),
+                poly_rules_text: "Includes overtime.".to_owned(),
+                kalshi_rules_text: Some("Includes overtime.".to_owned()),
                 clock_window: ClockSafetyWindow::PreGameSafe,
                 poly_venue_settled: false,
                 poly_accepting_orders: true,
@@ -1114,7 +1112,12 @@ mod tests {
             },
             &spec,
         );
-        reconcile_shadow_ledger(&mut crossed_ledger, &[crossed_scan], &spec, now_ms + 120_000);
+        reconcile_shadow_ledger(
+            &mut crossed_ledger,
+            std::slice::from_ref(&crossed_scan),
+            &spec,
+            now_ms + 120_000,
+        );
         assert!(crossed_ledger.filled_positions.is_empty());
         assert!(crossed_ledger.open_maker_quotes.is_empty());
         assert!(crossed_ledger
@@ -1525,5 +1528,107 @@ mod tests {
             .is_ok(),
             "writer succeeds cleanly after previous lock drops"
         );
+
+        // 13. Content-addressed `rulesDigest` changes when contract rule text changes;
+        // `feedHealth.crossedTransitions` reflects actual crossed books; and replay binds `spec_params` / `spec_sha256`.
+        let mut alt_rules_game = crossed_scan.clone();
+        alt_rules_game.poly_rules_text =
+            "Updated clause: official NBA final score including all overtime periods.".to_owned();
+        alt_rules_game.rule_verdict =
+            verify_rule_alignment(&alt_rules_game.poly_rules_text, Some(&surge_kalshi));
+
+        let rules_dir_a = tempdir().expect("rules_dir_a");
+        let (fr_a, lg_a, cnt_a) = persist_scan_frame_and_ledger(
+            rules_dir_a.path(),
+            "2026-12-23",
+            &spec,
+            vec![crossed_scan],
+            now_ms + 120_000,
+        )
+        .expect("persist rules a");
+        let proj_a = build_monday_v3_batches(&ProjectionBuildInput {
+            frame: &fr_a,
+            ledger: &lg_a,
+            frame_count: cnt_a,
+            code_digest: &"c".repeat(64),
+            now_utc_ms: now_ms + 121_000,
+            max_stale_ms: 900_000,
+        })
+        .expect("proj a");
+
+        let rules_dir_b = tempdir().expect("rules_dir_b");
+        let (fr_b, lg_b, cnt_b) = persist_scan_frame_and_ledger(
+            rules_dir_b.path(),
+            "2026-12-23",
+            &spec,
+            vec![alt_rules_game],
+            now_ms + 120_000,
+        )
+        .expect("persist rules b");
+        let proj_b = build_monday_v3_batches(&ProjectionBuildInput {
+            frame: &fr_b,
+            ledger: &lg_b,
+            frame_count: cnt_b,
+            code_digest: &"c".repeat(64),
+            now_utc_ms: now_ms + 121_000,
+            max_stale_ms: 900_000,
+        })
+        .expect("proj b");
+
+        let digest_a = proj_a
+            .ordered_batches
+            .iter()
+            .find(|b| b.source == "InstrumentSource")
+            .and_then(|b| b.rows[0].pointer("/properties/predictionSpec/rulesDigest"))
+            .expect("digest a");
+        let digest_b = proj_b
+            .ordered_batches
+            .iter()
+            .find(|b| b.source == "InstrumentSource")
+            .and_then(|b| b.rows[0].pointer("/properties/predictionSpec/rulesDigest"))
+            .expect("digest b");
+        assert_ne!(
+            digest_a, digest_b,
+            "rulesDigest must change when settlement rule text changes"
+        );
+
+        // Crossed away book in `proj_a` must report `crossedTransitions == 1` and omit unobserved `onchainReorgCount`
+        let tel_row = &proj_a
+            .ordered_batches
+            .iter()
+            .find(|b| b.source == "ExecutionTelemetrySource")
+            .expect("telemetry batch")
+            .rows[0];
+        assert_eq!(
+            tel_row.pointer("/properties/feedHealth/crossedTransitions"),
+            Some(&json!(1))
+        );
+        assert!(tel_row
+            .pointer("/properties/feedHealth/onchainReorgCount")
+            .is_none());
+        assert!(tel_row
+            .pointer("/properties/performance/winRate")
+            .is_none());
+
+        // Crash replay under updated runtime `spec` replays the unapplied frame with its embedded `spec_params`,
+        // and rejects any legacy frame lacking `spec_params` whose `spec_sha256` mismatches!
+        let replay_spec_dir = tempdir().expect("replay_spec_dir");
+        let (_sf1, _sl1, _) = persist_scan_frame_and_ledger(
+            replay_spec_dir.path(),
+            "2026-12-23",
+            &spec,
+            vec![deep_rung_scan],
+            now_ms + 30_000,
+        )
+        .expect("persist sf1");
+        fs::remove_file(replay_spec_dir.path().join("shadow_ledger.json"))
+            .expect("simulate crash before ledger write");
+
+        let mut stricter_spec = spec.clone();
+        stricter_spec.min_game_volume_usd = 500_000.0;
+        // Because `sf1` embedded `spec_params` verified against `sf1.spec_sha256`, replay uses `sf1`'s original spec!
+        let replayed_orig = load_replayed_shadow_ledger(replay_spec_dir.path(), &stricter_spec)
+            .expect("replay with embedded verified spec_params");
+        assert_eq!(replayed_orig.filled_positions.len(), 1);
     }
 }

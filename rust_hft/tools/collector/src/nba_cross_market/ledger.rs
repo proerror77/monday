@@ -101,6 +101,8 @@ impl ShadowLedger {
 pub struct ScanFrame {
     pub spec_version: String,
     pub spec_sha256: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub spec_params: Option<NbaCrossMarketSpec>,
     pub date_iso: String,
     pub captured_utc_ms: i64,
     pub prev_frame_sha256: String,
@@ -524,6 +526,7 @@ fn persist_frame_internal(
         "date_iso": date_iso,
         "games": games,
         "prev_frame_sha256": prev_frame_sha256,
+        "spec_params": spec,
         "spec_sha256": spec_sha256,
         "spec_version": spec.spec_version,
     });
@@ -537,6 +540,7 @@ fn persist_frame_internal(
     let frame = ScanFrame {
         spec_version: spec.spec_version.clone(),
         spec_sha256,
+        spec_params: Some(spec.clone()),
         date_iso: date_iso.to_owned(),
         captured_utc_ms: now_utc_ms,
         prev_frame_sha256,
@@ -588,7 +592,7 @@ fn apply_persisted_frame_to_ledger(
 fn replay_unapplied_frames(
     ledger: &mut ShadowLedger,
     existing_frames: &[ScanFrame],
-    spec: &NbaCrossMarketSpec,
+    current_spec: &NbaCrossMarketSpec,
 ) -> Result<()> {
     if existing_frames.is_empty() {
         return Ok(());
@@ -620,8 +624,36 @@ fn replay_unapplied_frames(
         pos + 1
     };
 
+    let current_spec_sha = current_spec.sha256()?;
     for unapplied in &existing_frames[replay_start_idx..] {
-        apply_persisted_frame_to_ledger(ledger, unapplied, spec);
+        if let Some(ref frame_spec) = unapplied.spec_params {
+            frame_spec.validate().with_context(|| {
+                format!(
+                    "invalid embedded spec_params in ScanFrame {}",
+                    unapplied.frame_sha256
+                )
+            })?;
+            let embedded_sha = frame_spec.sha256()?;
+            if embedded_sha != unapplied.spec_sha256 {
+                bail!(
+                    "ScanFrame {} embedded spec_params SHA-256 mismatch: frame spec_sha256={}, computed={}",
+                    unapplied.frame_sha256,
+                    unapplied.spec_sha256,
+                    embedded_sha
+                );
+            }
+            apply_persisted_frame_to_ledger(ledger, unapplied, frame_spec);
+        } else {
+            if unapplied.spec_sha256 != current_spec_sha {
+                bail!(
+                    "refusing to replay unapplied ScanFrame {} without embedded spec_params: frame spec_sha256={} != current spec_sha256={}",
+                    unapplied.frame_sha256,
+                    unapplied.spec_sha256,
+                    current_spec_sha
+                );
+            }
+            apply_persisted_frame_to_ledger(ledger, unapplied, current_spec);
+        }
     }
     Ok(())
 }

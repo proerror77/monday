@@ -57,6 +57,8 @@ pub struct RuleAlignmentVerdict {
     pub passed: bool,
     pub poly_includes_overtime: bool,
     pub kalshi_aligned: bool,
+    #[serde(default)]
+    pub rules_sha256: String,
     pub postponement_clause_note: String,
     pub block_reason: Option<String>,
 }

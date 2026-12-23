@@ -11,7 +11,7 @@ use serde_json::{json, Map, Value};
 use uuid::Uuid;
 
 use super::ledger::{ScanFrame, ShadowLedger};
-use super::spec::{sha256_hex, ClockSafetyWindow, ExecutionAction, SPEC_VERSION};
+use super::spec::{sha256_jcs_value, ClockSafetyWindow, ExecutionAction, SPEC_VERSION};
 
 pub const DEFAULT_MAX_STALE_MS: i64 = 15 * 60 * 1_000;
 const RELATE_KEY_CHUNK_SIZE: usize = 16;
@@ -361,14 +361,12 @@ pub fn build_monday_v3_batches(input: &ProjectionBuildInput<'_>) -> Result<Built
         ];
 
         for (team, side, inst_id, peer_inst_id, valid_poly_mid) in sides {
-            let rules_digest = sha256_hex(
-                format!(
-                    "{}:{}:{team}",
-                    g.poly_slug,
-                    g.kalshi_event_ticker.as_deref().unwrap_or("none")
-                )
-                .as_bytes(),
-            );
+            let rules_digest = sha256_jcs_value(&json!({
+                "kalshi_rules_primary": g.kalshi_rules_text,
+                "outcome_team": team,
+                "polymarket_description": g.poly_rules_text,
+                "rules_verdict_sha256": g.rule_verdict.rules_sha256,
+            }));
             let is_venue_settled = g.poly_venue_settled;
             let inst_status = if is_venue_settled {
                 "settled"
@@ -719,6 +717,13 @@ pub fn build_monday_v3_batches(input: &ProjectionBuildInput<'_>) -> Result<Built
                     side.action.as_str()
                 ),
             };
+            let mut cost_breakdown = Map::new();
+            cost_breakdown.insert("totalCostBps".to_owned(), json!(total_cost_bps));
+            cost_breakdown.insert("coverage".to_owned(), json!(cost_coverage));
+            if cost_coverage == "complete" {
+                cost_breakdown.insert("venueFeeBps".to_owned(), json!(venue_fee_bps));
+                cost_breakdown.insert("slippageBps".to_owned(), json!(slippage_bps));
+            }
             let opp_id = format!("src:opp:nba:{date_iso}:{pair_key}:{team}");
             opportunity_ids.push(opp_id.clone());
             opportunities.push(json!({
@@ -743,13 +748,7 @@ pub fn build_monday_v3_batches(input: &ProjectionBuildInput<'_>) -> Result<Built
                     "estimatedEdgeBps": gross_edge_bps,
                     "estimatedCostBps": total_cost_bps,
                     "costCoverage": cost_coverage,
-                    "costBreakdown": {
-                        "venueFeeBps": venue_fee_bps,
-                        "networkFeeBps": 0,
-                        "slippageBps": slippage_bps,
-                        "totalCostBps": total_cost_bps,
-                        "coverage": cost_coverage
-                    },
+                    "costBreakdown": Value::Object(cost_breakdown),
                     "riskProfile": {
                         "netDeltaUsd": delta_risk,
                         "eventJumpMaxLossUsd": delta_risk
@@ -823,14 +822,34 @@ pub fn build_monday_v3_batches(input: &ProjectionBuildInput<'_>) -> Result<Built
 
     let open_makers_count = input.ledger.open_maker_quotes.len();
     let filled_count = input.ledger.filled_positions.len();
-    let realized_pnl_usd: f64 = input
+    let settled_pnls: Vec<f64> = input
         .ledger
         .filled_positions
         .iter()
         .filter_map(|p| p.realized_pnl_usd)
+        .collect();
+    let realized_pnl_usd: f64 = settled_pnls.iter().sum();
+    let ref_cap_usd = frame
+        .spec_params
+        .as_ref()
+        .map_or(5_000.0, |s| s.reference_capital_usd);
+    let nav_usd = round2(ref_cap_usd + realized_pnl_usd);
+    let ret_bps = round4((realized_pnl_usd / ref_cap_usd.max(1.0)) * 10_000.0);
+    let open_maker_notional_usd: f64 = input
+        .ledger
+        .open_maker_quotes
+        .values()
+        .map(|q| q.notional_usd)
         .sum();
-    let nav_usd = round2(5_000.0 + realized_pnl_usd);
-    let ret_bps = round4((realized_pnl_usd / 5_000.0) * 10_000.0);
+    let unsettled_filled_notional_usd: f64 = input
+        .ledger
+        .filled_positions
+        .iter()
+        .filter(|p| p.realized_pnl_usd.is_none())
+        .map(|p| p.notional_usd)
+        .sum();
+    let available_usd =
+        round2((nav_usd - open_maker_notional_usd - unsettled_filled_notional_usd).max(0.0));
 
     let programs = vec![json!({
         "key": program_id,
@@ -896,11 +915,9 @@ pub fn build_monday_v3_batches(input: &ProjectionBuildInput<'_>) -> Result<Built
             "accountMode": "SHADOW",
             "marginMode": "self_custody_wallet",
             "equityUsd": nav_usd,
-            "marginBufferRatio": 5.0,
             "asOf": observed_iso,
             "nativeSource": "monday:rust-nba-cross-market",
-            "reconciliationStatus": "reconciled",
-            "mismatchCount": 0,
+            "reconciliationStatus": "unknown",
             "status": "active"
         }
     })];
@@ -912,10 +929,10 @@ pub fn build_monday_v3_batches(input: &ProjectionBuildInput<'_>) -> Result<Built
             "accountRef": account_id,
             "settlementUnitRef": "src:unit:USDC-POLYGON",
             "amount": { "assetId": "USDC", "amount": dec_signed(nav_usd) },
-            "available": { "assetId": "USDC", "amount": dec_signed(nav_usd) },
+            "available": { "assetId": "USDC", "amount": dec_signed(available_usd) },
             "asOf": observed_iso,
             "nativeSource": "monday:rust-nba-cross-market",
-            "reconciliationStatus": "reconciled"
+            "reconciliationStatus": "unknown"
         }
     })];
 
@@ -962,7 +979,7 @@ pub fn build_monday_v3_batches(input: &ProjectionBuildInput<'_>) -> Result<Built
     );
     mandate_props.insert(
         "allocatedCapital".to_owned(),
-        json!({ "assetId": "USDC", "amount": "5000" }),
+        json!({ "assetId": "USDC", "amount": dec_signed(ref_cap_usd) }),
     );
     mandate_props.insert("configDigest".to_owned(), json!(frame.spec_sha256));
     mandate_props.insert("observedDigest".to_owned(), json!(frame.spec_sha256));
@@ -980,6 +997,44 @@ pub fn build_monday_v3_batches(input: &ProjectionBuildInput<'_>) -> Result<Built
     mandate_props.insert("state".to_owned(), json!("ShadowProbing"));
     let mandates = vec![json!({ "key": mandate_id, "properties": mandate_props })];
 
+    let mut valid_transitions = 0usize;
+    let mut stale_transitions = 0usize;
+    let mut crossed_transitions = 0usize;
+    for g in &frame.games {
+        for side in [&g.away_report, &g.home_report] {
+            let is_crossed = matches!(
+                (side.poly_best_bid, side.poly_best_ask),
+                (Some(b), Some(a)) if b >= a
+            );
+            let is_valid_two_sided = matches!(
+                (side.poly_best_bid, side.poly_best_ask),
+                (Some(b), Some(a)) if a > b && b > 0.0 && a < 1.0
+            );
+            if is_crossed {
+                crossed_transitions += 1;
+            } else if !is_valid_two_sided
+                || !g.injuries_verified
+                || g.clock_window == ClockSafetyWindow::UnknownClock
+                || g.volume_24h_usd.is_none()
+            {
+                stale_transitions += 1;
+            } else {
+                valid_transitions += 1;
+            }
+        }
+    }
+
+    let mut perf_props = Map::new();
+    perf_props.insert("tradeCount".to_owned(), json!(filled_count));
+    perf_props.insert("quoteAsset".to_owned(), json!("USDC"));
+    if !settled_pnls.is_empty() {
+        let wins = settled_pnls.iter().filter(|&&pnl| pnl > 0.0).count();
+        let win_rate = round4(wins as f64 / settled_pnls.len() as f64);
+        perf_props.insert("winRate".to_owned(), json!(win_rate));
+        perf_props.insert("netReturnBps".to_owned(), json!(ret_bps));
+        perf_props.insert("netPnl".to_owned(), json!(dec_signed(realized_pnl_usd)));
+    }
+
     let telemetry = vec![json!({
         "key": telemetry_id,
         "properties": {
@@ -992,28 +1047,18 @@ pub fn build_monday_v3_batches(input: &ProjectionBuildInput<'_>) -> Result<Built
             "knownAt": observed_iso,
             "evidenceDigest": frame.frame_sha256,
             "sourceSystem": "monday:rust-nba-cross-market",
-            "performance": {
-                "tradeCount": filled_count,
-                "winRate": 0,
-                "meanNetBps": 0,
-                "netReturnBps": ret_bps,
-                "maxDrawdownPct": 0,
-                "netPnl": dec_signed(realized_pnl_usd),
-                "quoteAsset": "USDC"
-            },
+            "performance": Value::Object(perf_props),
             "selectivity": {
                 "evaluatedArmedSignals": frame.games.len() * 2,
-                "submittedOrders": open_makers_count + filled_count,
+                "submittedOrders": open_makers_count + filled_count + input.ledger.canceled_quotes.len(),
                 "filledOrders": filled_count
             },
             "feedHealth": {
-                "validTransitions": frame.games.len(),
-                "staleTransitions": 0,
-                "crossedTransitions": 0,
+                "validTransitions": valid_transitions,
+                "staleTransitions": stale_transitions,
+                "crossedTransitions": crossed_transitions,
                 "cancelAllTriggers": input.ledger.canceled_quotes.len(),
-                "omsExpectedRejects": 0,
-                "omsFatalRejects": 0,
-                "onchainReorgCount": 0
+                "omsFatalRejects": 0
             }
         }
     })];
