@@ -454,6 +454,7 @@ def _select_micro_10c_weights(
     limits: RiskLimits,
     tradable_symbols: Optional[Collection[str]] = None,
     target_gross_cap: float = MICRO_10C_TARGET_GROSS,
+    banned_symbols: Optional[Collection[str]] = None,
 ) -> Dict[str, float]:
     """Select concentrated equal-weight dollar-neutral Top-5L+5S portfolio with rank hysteresis.
 
@@ -461,7 +462,9 @@ def _select_micro_10c_weights(
     minNotional verification at current NAV (`tradable_symbols`), and fails closed unless a
     complete 5-Long + 5-Short balanced portfolio can be formed.
     """
-    excluded = frozenset(MICRO_10C_EXCLUDED_SYMBOLS)
+    excluded = frozenset(MICRO_10C_EXCLUDED_SYMBOLS) | (
+        frozenset(banned_symbols) if banned_symbols is not None else frozenset()
+    )
     allowed = frozenset(tradable_symbols) if tradable_symbols is not None else None
     elig = [
         (s, float(base_weights.get(s, 0.0)))
@@ -526,6 +529,7 @@ def _compute_full_market_oi_mom_result(
     eff_limits: RiskLimits,
     tradable_symbols: Optional[Collection[str]],
     min_weight_by_symbol: Optional[Mapping[str, float]] = None,
+    banned_symbols: Optional[Collection[str]] = None,
 ) -> SignalComputationResult:
     """Engine 3C XS16: Full-market dynamic XS OI + 30d Momentum + Premium + Funding L/S.
 
@@ -652,6 +656,7 @@ def _compute_full_market_oi_mom_result(
     top_k = fm.top_k_per_side
     min_required_per_side = min(top_k, max(5, top_k // 2))
 
+    banned_set = frozenset(banned_symbols) if banned_symbols is not None else frozenset()
     long_oi_7d_log_floor = (
         math.log1p(fm.long_oi_7d_floor) if fm.long_oi_7d_floor is not None else None
     )
@@ -660,7 +665,8 @@ def _compute_full_market_oi_mom_result(
     long_cands = [
         s
         for s, _ in scored_desc
-        if (
+        if s not in banned_set
+        and (
             fm.long_r7_floor is None
             or (r7_map[s] is not None and float(r7_map[s]) >= fm.long_r7_floor)  # type: ignore[arg-type]
         )
@@ -686,6 +692,7 @@ def _compute_full_market_oi_mom_result(
         s
         for s, _ in scored_asc
         if s not in chosen_l_set
+        and s not in banned_set
         and fr1_map[s] is not None
         and float(fr1_map[s]) >= fr_short_floor  # type: ignore[arg-type]
         and (
@@ -815,6 +822,7 @@ def compute_target_weights(
     limits: Optional[RiskLimits] = None,
     tradable_symbols: Optional[Collection[str]] = None,
     min_weight_by_symbol: Optional[Mapping[str, float]] = None,
+    banned_symbols: Optional[Collection[str]] = None,
 ) -> SignalComputationResult:
     """Compute strictly causal target portfolio weights from closed daily series.
 
@@ -847,6 +855,7 @@ def compute_target_weights(
             eff_limits=eff_limits,
             tradable_symbols=tradable_symbols,
             min_weight_by_symbol=min_weight_by_symbol,
+            banned_symbols=banned_symbols,
         )
 
     vol14_map: Dict[str, Optional[float]] = {}
@@ -973,6 +982,18 @@ def compute_target_weights(
         else:
             ema_w_t[s] = ema * raw_w_t[s] + (1.0 - ema) * float(prev_ema_weights_tsmom.get(s, 0.0))
 
+    banned_canon_set = frozenset(banned_symbols) if banned_symbols is not None else frozenset()
+    if banned_canon_set and not is_micro_10c_profile(profile):
+        for s_b in banned_canon_set:
+            if s_b in raw_w_a:
+                raw_w_a[s_b] = 0.0
+            if s_b in raw_w_t:
+                raw_w_t[s_b] = 0.0
+            if s_b in ema_w_a:
+                ema_w_a[s_b] = 0.0
+            if s_b in ema_w_t:
+                ema_w_t[s_b] = 0.0
+
     # Re-equalize dollar-neutral legs if any previously held symbol exited the active universe!
     ema_w_a = _rebalance_dollar_neutral_legs(ema_w_a, single_coin_cap=eff_limits.cs_single_coin_cap)
 
@@ -987,6 +1008,7 @@ def compute_target_weights(
             eff_limits,
             tradable_symbols=tradable_symbols,
             target_gross_cap=micro_10c_target_gross(profile),
+            banned_symbols=banned_canon_set or None,
         )
     else:
         target = dict(ema_w_a)
@@ -994,6 +1016,8 @@ def compute_target_weights(
     # Apply deadband only when we have an existing live position vector (never on cold start).
     if apply_deadband and prev_live_weights is not None and eff_limits.deadband_min_delta_w > 0.0:
         for s in symbols:
+            if s in banned_canon_set:
+                continue
             cur_w = float(prev_live_weights.get(s, 0.0))
             if is_micro_10c_profile(profile):
                 # Never suppress explicit exits (target==0) or sign flips on concentrated 10-coin rotation.

@@ -1272,6 +1272,12 @@ def _execute_rebalance_under_lock(
         if is_full_market_oi_mom_profile(profile):
             min_weight_by_sym = min_weight_map
 
+    same_day_stopped_rebal: set[str] = set()
+    if is_same_trading_day:
+        same_day_stopped_rebal = set(state.stopped_symbols_today) | {
+            s for s, p in state.positions.items() if p.stopped_today
+        }
+
     try:
         sig_res = compute_target_weights(
             series_by_symbol=snap.series_by_symbol,
@@ -1283,6 +1289,7 @@ def _execute_rebalance_under_lock(
             limits=guard.limits,
             tradable_symbols=micro_tradable,
             min_weight_by_symbol=min_weight_by_sym,
+            banned_symbols=(same_day_stopped_rebal or None),
         )
     except ValueError as exc:
         raise RiskRejectionError(str(exc)) from exc
