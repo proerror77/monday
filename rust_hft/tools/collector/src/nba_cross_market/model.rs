@@ -119,7 +119,7 @@ pub struct OutcomeSignalInput<'a> {
     pub bpi_prob: Option<f64>,
     pub team_out_count: Option<u32>,
     pub opp_out_count: Option<u32>,
-    pub volume_24h_usd: f64,
+    pub volume_24h_usd: Option<f64>,
     pub clock_window: ClockSafetyWindow,
     pub rule_verdict: &'a RuleAlignmentVerdict,
 }
@@ -164,7 +164,7 @@ pub struct GameScanReport {
     pub kalshi_event_ticker: Option<String>,
     pub clock_window: ClockSafetyWindow,
     pub rule_verdict: RuleAlignmentVerdict,
-    pub volume_24h_usd: f64,
+    pub volume_24h_usd: Option<f64>,
     #[serde(default = "default_max_per_game_usd")]
     pub max_per_game_usd: f64,
     pub injuries_verified: bool,
@@ -321,7 +321,10 @@ pub fn evaluate_outcome_weak_signals(
     if verified_out_diff.is_none() {
         return build_rejected_from_metrics(input, rejected_metrics, "unverified_injury_feed");
     }
-    if input.volume_24h_usd < spec.min_game_volume_usd {
+    let Some(vol_24h) = input.volume_24h_usd else {
+        return build_rejected_from_metrics(input, rejected_metrics, "missing_24h_volume");
+    };
+    if vol_24h < spec.min_game_volume_usd {
         return build_rejected_from_metrics(input, rejected_metrics, "insufficient_24h_volume");
     }
     if live_anchor_count == 0 {
@@ -588,7 +591,7 @@ pub fn evaluate_aligned_game(
         kalshi_event_ticker: kalshi.map(|k| k.event_ticker.clone()),
         clock_window,
         rule_verdict,
-        volume_24h_usd: round2(poly.volume_24h_usd),
+        volume_24h_usd: poly.volume_24h_usd.map(round2),
         max_per_game_usd: spec.max_per_game_usd,
         injuries_verified,
         away_out_count: input.away_out_count,

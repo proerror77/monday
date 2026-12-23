@@ -22,9 +22,13 @@ mod tests {
         batch_requires_index_poll, build_monday_v3_batches, ProjectionBuildInput,
         SubmittedBatchReceipt,
     };
-    use super::ledger::{persist_scan_frame_and_ledger, reconcile_shadow_ledger, ShadowLedger};
+    use super::ledger::{
+        load_replayed_shadow_ledger, persist_acquisition_failure_cancel,
+        persist_scan_frame_and_ledger, reconcile_shadow_ledger, ShadowLedger,
+    };
     use super::market_data::{
-        devig_two_way_moneylines, enrich_espn_anchor_from_summary, nba_team_code_from_label,
+        devig_two_way_moneylines, enrich_espn_anchor_from_summary,
+        extract_polymarket_moneyline_tokens, nba_team_code_from_label,
         parse_espn_injuries_payload, parse_kalshi_orderbook_mid, parse_polymarket_book, BookLevel,
         EspnGameAnchor, EspnNbaContext, KalshiNbaGame, OutcomeOrderBook, PolymarketNbaGame,
     };
@@ -142,7 +146,7 @@ mod tests {
                 bpi_prob: Some(0.663),
                 team_out_count: Some(5),
                 opp_out_count: Some(2),
-                volume_24h_usd: 25_000.0,
+                volume_24h_usd: Some(25_000.0),
                 clock_window: ClockSafetyWindow::PreGameSafe,
                 rule_verdict: &rules,
             },
@@ -177,7 +181,7 @@ mod tests {
                 bpi_prob: Some(0.515),
                 team_out_count: Some(0),
                 opp_out_count: Some(0),
-                volume_24h_usd: 30_000.0,
+                volume_24h_usd: Some(30_000.0),
                 clock_window: ClockSafetyWindow::PreGameSafe,
                 rule_verdict: &rules,
             },
@@ -205,7 +209,7 @@ mod tests {
                 bpi_prob: Some(0.660),
                 team_out_count: Some(0),
                 opp_out_count: Some(1),
-                volume_24h_usd: 40_000.0,
+                volume_24h_usd: Some(40_000.0),
                 clock_window: ClockSafetyWindow::PreGameSafe,
                 rule_verdict: &rules,
             },
@@ -234,7 +238,7 @@ mod tests {
                 bpi_prob: Some(0.61),
                 team_out_count: Some(0),
                 opp_out_count: Some(3),
-                volume_24h_usd: 40_000.0,
+                volume_24h_usd: Some(40_000.0),
                 clock_window: ClockSafetyWindow::PreGameSafe,
                 rule_verdict: &rules,
             },
@@ -281,7 +285,7 @@ mod tests {
                 bpi_prob: None,
                 team_out_count: Some(3),
                 opp_out_count: Some(0),
-                volume_24h_usd: 25_000.0,
+                volume_24h_usd: Some(25_000.0),
                 clock_window: ClockSafetyWindow::PreGameSafe,
                 rule_verdict: &rules,
             },
@@ -296,7 +300,7 @@ mod tests {
                 bpi_prob: Some(0.60),
                 team_out_count: Some(0),
                 opp_out_count: Some(3),
-                volume_24h_usd: 25_000.0,
+                volume_24h_usd: Some(25_000.0),
                 clock_window: ClockSafetyWindow::PreGameSafe,
                 rule_verdict: &rules,
             },
@@ -311,7 +315,7 @@ mod tests {
             kalshi_event_ticker: Some("KXNBAGAME-26DEC23DETATL".to_owned()),
             clock_window: ClockSafetyWindow::PreGameSafe,
             rule_verdict: rules,
-            volume_24h_usd: 25_000.0,
+            volume_24h_usd: Some(25_000.0),
             max_per_game_usd: spec.max_per_game_usd,
             injuries_verified: true,
             away_out_count: Some(3),
@@ -528,7 +532,7 @@ mod tests {
                 bpi_prob: Some(0.75),
                 team_out_count: None,
                 opp_out_count: None,
-                volume_24h_usd: 40_000.0,
+                volume_24h_usd: Some(40_000.0),
                 clock_window: ClockSafetyWindow::PreGameSafe,
                 rule_verdict: &rules,
             },
@@ -558,7 +562,7 @@ mod tests {
                 bpi_prob: Some(0.75),
                 team_out_count: Some(0),
                 opp_out_count: Some(0),
-                volume_24h_usd: 50_000.0,
+                volume_24h_usd: Some(50_000.0),
                 clock_window: ClockSafetyWindow::PreGameSafe,
                 rule_verdict: &rules,
             },
@@ -611,7 +615,7 @@ mod tests {
                     bpi_prob: Some(0.660),
                     team_out_count: Some(0),
                     opp_out_count: Some(1),
-                    volume_24h_usd: 40_000.0,
+                    volume_24h_usd: Some(40_000.0),
                     clock_window: ClockSafetyWindow::PreGameSafe,
                     rule_verdict: &rules,
                 },
@@ -626,7 +630,7 @@ mod tests {
                     bpi_prob: Some(0.340),
                     team_out_count: Some(1),
                     opp_out_count: Some(0),
-                    volume_24h_usd: 40_000.0,
+                    volume_24h_usd: Some(40_000.0),
                     clock_window: ClockSafetyWindow::PreGameSafe,
                     rule_verdict: &rules,
                 },
@@ -640,7 +644,7 @@ mod tests {
                 kalshi_event_ticker: Some("KXNBAGAME-26DEC23LALSAC".to_owned()),
                 clock_window: ClockSafetyWindow::PreGameSafe,
                 rule_verdict: rules.clone(),
-                volume_24h_usd: 40_000.0,
+                volume_24h_usd: Some(40_000.0),
                 max_per_game_usd: spec.max_per_game_usd,
                 injuries_verified: true,
                 away_out_count: Some(0),
@@ -734,7 +738,7 @@ mod tests {
             slug: "nba-lal-sac-2026-12-23".to_owned(),
             title: "Lakers vs Kings".to_owned(),
             description: "Includes overtime.".to_owned(),
-            volume_24h_usd: 50_000.0,
+            volume_24h_usd: Some(50_000.0),
             start_time_utc_ms: Some(now_ms + 7_200_000),
             away_token_id: "lal-tok".to_owned(),
             home_token_id: "sac-tok".to_owned(),
@@ -1046,6 +1050,148 @@ mod tests {
         assert!(
             (inc_ledger.game_filled_usd("nba-lal-sac-2026-12-23") - 150.0).abs() < 1e-6,
             "expected $150 total filled after $50 top-up"
+        );
+
+        // 6. Crossed Polymarket book cancels resting Maker quote without simulating ask-touch fill
+        let mut crossed_ledger = ShadowLedger::default();
+        crossed_ledger.open_maker_quotes.insert(
+            "nba-lal-sac-2026-12-23:LAL".to_owned(),
+            super::ledger::OpenMakerQuote {
+                quote_key: "nba-lal-sac-2026-12-23:LAL".to_owned(),
+                poly_slug: "nba-lal-sac-2026-12-23".to_owned(),
+                team: "LAL".to_owned(),
+                token_id: "lal-tok".to_owned(),
+                bid_price: 0.62,
+                notional_usd: 80.0,
+                fair_prob_at_quote: 0.64,
+                created_utc_ms: now_ms,
+                updated_utc_ms: now_ms,
+            },
+        );
+        let crossed_poly = PolymarketNbaGame {
+            away_book: OutcomeOrderBook::from_unsorted_levels(
+                "lal-tok",
+                vec![BookLevel {
+                    price: 0.63,
+                    size_shares: 500.0,
+                }],
+                vec![BookLevel {
+                    price: 0.61,
+                    size_shares: 500.0,
+                }],
+            ),
+            ..strong_poly.clone()
+        };
+        let crossed_scan = evaluate_aligned_game(
+            &AlignedGameInput {
+                poly: &crossed_poly,
+                kalshi: Some(&strong_kalshi),
+                espn: Some(&strong_espn),
+                away_out_count: Some(0),
+                home_out_count: Some(0),
+                existing_filled_game_usd: 0.0,
+                existing_away_filled_usd: 0.0,
+                existing_home_filled_usd: 0.0,
+                existing_away_open_usd: 80.0,
+                existing_home_open_usd: 0.0,
+                now_utc_ms: now_ms + 120_000,
+            },
+            &spec,
+        );
+        reconcile_shadow_ledger(&mut crossed_ledger, &[crossed_scan], now_ms + 120_000);
+        assert!(crossed_ledger.filled_positions.is_empty());
+        assert!(crossed_ledger.open_maker_quotes.is_empty());
+        assert!(crossed_ledger
+            .canceled_quotes
+            .iter()
+            .any(|c| c.reason == "invalid_or_crossed_polymarket_book"));
+
+        // 7. Missing `volume24hr` does NOT fall back to lifetime cumulative `volume`
+        let cumulative_only_ev = json!({
+            "slug": "nba-lal-sac-2026-12-23",
+            "volume": "95000",
+            "markets": [{
+                "slug": "nba-lal-sac-2026-12-23",
+                "clobTokenIds": ["tok-lal", "tok-sac"],
+                "outcomes": ["Lakers", "Kings"]
+            }]
+        });
+        let extracted = extract_polymarket_moneyline_tokens(
+            &cumulative_only_ev,
+            "nba-lal-sac-2026-12-23",
+            "LAL",
+            "SAC",
+        )
+        .expect("matched moneyline tokens");
+        assert_eq!(extracted.volume_24h_usd, None);
+
+        // 8. Acquisition failure persists hash-chained cancel-all frame and survives crash replay
+        let fail_dir = tempdir().expect("fail tempdir");
+        let resting_poly = PolymarketNbaGame {
+            away_book: OutcomeOrderBook::from_unsorted_levels(
+                "lal-tok",
+                vec![BookLevel {
+                    price: 0.62,
+                    size_shares: 5_000.0,
+                }],
+                vec![BookLevel {
+                    price: 0.63,
+                    size_shares: 5_000.0,
+                }],
+            ),
+            ..strong_poly
+        };
+        let resting_kalshi = KalshiNbaGame {
+            away_mid: Some(0.642),
+            home_mid: Some(0.358),
+            ..strong_kalshi
+        };
+        let resting_espn = EspnGameAnchor {
+            away_sportsbook_prob: Some(0.645),
+            home_sportsbook_prob: Some(0.355),
+            away_bpi_prob: Some(0.660),
+            home_bpi_prob: Some(0.340),
+            ..strong_espn
+        };
+        let initial_maker_scan = evaluate_aligned_game(
+            &AlignedGameInput {
+                poly: &resting_poly,
+                kalshi: Some(&resting_kalshi),
+                espn: Some(&resting_espn),
+                away_out_count: Some(0),
+                home_out_count: Some(0),
+                existing_filled_game_usd: 0.0,
+                existing_away_filled_usd: 0.0,
+                existing_home_filled_usd: 0.0,
+                existing_away_open_usd: 0.0,
+                existing_home_open_usd: 0.0,
+                now_utc_ms: now_ms,
+            },
+            &spec,
+        );
+        let (_init_f, init_l, _) = persist_scan_frame_and_ledger(
+            fail_dir.path(),
+            "2026-12-23",
+            &spec,
+            vec![initial_maker_scan],
+            now_ms,
+        )
+        .expect("persist initial maker");
+        assert_eq!(init_l.open_maker_quotes.len(), 1);
+        let canceled_cnt = persist_acquisition_failure_cancel(
+            fail_dir.path(),
+            "2026-12-23",
+            &spec,
+            "Kalshi HTTP 503 timeout",
+            now_ms + 30_000,
+        )
+        .expect("persist failure cancel");
+        assert_eq!(canceled_cnt, 1);
+        let reloaded = load_replayed_shadow_ledger(fail_dir.path()).expect("reload after failure");
+        assert!(reloaded.open_maker_quotes.is_empty());
+        assert_eq!(
+            reloaded.canceled_quotes[0].reason,
+            "acquisition_failure_cancel_all"
         );
     }
 }

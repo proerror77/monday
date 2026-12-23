@@ -155,11 +155,13 @@ pub fn build_monday_v3_batches(input: &ProjectionBuildInput<'_>) -> Result<Built
     let observed_iso = utc_ms_to_rfc3339_millis(frame.captured_utc_ms)?;
     let year_month = observed_iso[0..7].to_owned();
     let hour_bucket = observed_iso[0..13].to_owned();
-    let code_digest = if is_hex64(input.code_digest) {
-        input.code_digest.to_ascii_lowercase()
-    } else {
-        frame.spec_sha256.clone()
-    };
+    if !is_hex64(input.code_digest) {
+        bail!(
+            "ProjectionBuildInput.code_digest must be a verified 64-char hex SHA-256 digest, got '{}'",
+            input.code_digest
+        );
+    }
+    let code_digest = input.code_digest.to_ascii_lowercase();
 
     let venues = vec![
         json!({
@@ -511,14 +513,18 @@ pub fn build_monday_v3_batches(input: &ProjectionBuildInput<'_>) -> Result<Built
                 poly_reg_props.insert("spreadBps".to_owned(), json!(sp));
             }
             let mut pricing_surface = Map::new();
-            pricing_surface.insert("volume24hUsd".to_owned(), json!(g.volume_24h_usd.max(0.0)));
+            if let Some(vol) = g.volume_24h_usd.filter(|v| *v >= 0.0) {
+                pricing_surface.insert("volume24hUsd".to_owned(), json!(vol));
+            }
             if let Some(poly_mid) = valid_poly_mid {
                 pricing_surface.insert("markPrice".to_owned(), json!(dec_unsigned(poly_mid)));
             }
             if let Some(prob_sum) = poly_mid_sum_opt {
                 pricing_surface.insert("probabilitySum".to_owned(), json!(prob_sum));
             }
-            poly_reg_props.insert("pricingSurface".to_owned(), Value::Object(pricing_surface));
+            if !pricing_surface.is_empty() {
+                poly_reg_props.insert("pricingSurface".to_owned(), Value::Object(pricing_surface));
+            }
             regime_ids.push(poly_regime_id.clone());
             regimes.push(json!({ "key": poly_regime_id, "properties": poly_reg_props }));
 
@@ -655,7 +661,7 @@ pub fn build_monday_v3_batches(input: &ProjectionBuildInput<'_>) -> Result<Built
 
             let rejection_reason = if !g.rule_verdict.passed {
                 "rule_basis_mismatch"
-            } else if !has_two_sided || g.volume_24h_usd < 2_000.0 {
+            } else if !has_two_sided || g.volume_24h_usd.is_none_or(|v| v < 2_000.0) {
                 "thin_liquidity"
             } else if is_actionable {
                 "none"

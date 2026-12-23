@@ -1,5 +1,5 @@
 use std::fs;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::time::Duration;
 
 use anyhow::{bail, Context, Result};
@@ -10,7 +10,10 @@ use hft_collector::nba_cross_market::{
         build_monday_v3_batches, push_projection_to_foundry, FoundryPushReceipt,
         FoundryTargetConfig, ProjectionBuildInput, DEFAULT_MAX_STALE_MS,
     },
-    ledger::{load_replayed_shadow_ledger, persist_scan_frame_and_ledger},
+    ledger::{
+        load_replayed_shadow_ledger, persist_acquisition_failure_cancel,
+        persist_scan_frame_and_ledger,
+    },
     market_data::NbaMarketDataClient,
     model::{evaluate_aligned_game, AlignedGameInput, GameScanReport},
     spec::{sha256_hex, NbaCrossMarketSpec},
@@ -130,16 +133,34 @@ fn validate_date_iso(raw: &str) -> Result<String> {
     Ok(trimmed.to_owned())
 }
 
-fn resolve_code_digest() -> String {
-    if BUILD_SOURCE_REVISION.len() == 64
-        && BUILD_SOURCE_REVISION
-            .bytes()
-            .all(|b| b.is_ascii_hexdigit())
-    {
-        BUILD_SOURCE_REVISION.to_ascii_lowercase()
-    } else {
-        sha256_hex(BUILD_SOURCE_REVISION.as_bytes())
+fn is_verified_hex_revision(rev: &str) -> bool {
+    let trimmed = rev.trim();
+    (trimmed.len() == 40 || trimmed.len() == 64)
+        && trimmed.bytes().all(|b| b.is_ascii_hexdigit())
+}
+
+fn resolve_verified_code_digest(
+    source_revision: Option<&str>,
+    require_bound_source: bool,
+    exe_path: &Path,
+) -> Result<String> {
+    if let Some(rev) = source_revision.map(str::trim).filter(|r| is_verified_hex_revision(r)) {
+        let low = rev.to_ascii_lowercase();
+        return if low.len() == 64 {
+            Ok(low)
+        } else {
+            Ok(sha256_hex(format!("git:{low}").as_bytes()))
+        };
     }
+    if require_bound_source {
+        bail!(
+            "Refusing --push-foundry from an unbound build (MONDAY_SOURCE_REVISION='{}'); compile with MONDAY_SOURCE_REVISION=<40-char-git-sha>",
+            source_revision.unwrap_or("unbound-source-revision")
+        );
+    }
+    let exe_bytes = fs::read(exe_path)
+        .with_context(|| format!("failed reading binary artifact {}", exe_path.display()))?;
+    Ok(sha256_hex(&exe_bytes))
 }
 
 async fn execute_single_scan(
@@ -147,12 +168,37 @@ async fn execute_single_scan(
     spec: &NbaCrossMarketSpec,
     args: &ScanArgs,
 ) -> Result<CliRunSummary> {
+    let exe_path = std::env::current_exe().context("failed resolving current_exe path")?;
+    let code_digest = resolve_verified_code_digest(
+        option_env!("MONDAY_SOURCE_REVISION"),
+        args.push_foundry,
+        &exe_path,
+    )?;
+
     let date_iso = match &args.date {
         Some(d) => validate_date_iso(d)?,
         None => boundary_utc_now().1,
     };
 
-    let (poly_games, kalshi_by_pair, espn_ctx) = client.fetch_all_for_date(&date_iso).await?;
+    let (poly_games, kalshi_by_pair, espn_ctx) = match client.fetch_all_for_date(&date_iso).await {
+        Ok(fetched) => fetched,
+        Err(fetch_err) => {
+            let (failure_utc_ms, _) = boundary_utc_now();
+            persist_acquisition_failure_cancel(
+                &args.state_dir,
+                &date_iso,
+                spec,
+                &format!("{fetch_err:#}"),
+                failure_utc_ms,
+            )
+            .with_context(|| {
+                format!(
+                    "acquisition failed ({fetch_err:#}) and fail-closed quote cancellation persistence also failed"
+                )
+            })?;
+            return Err(fetch_err);
+        }
+    };
     let (captured_utc_ms, _) = boundary_utc_now();
     let current_ledger = load_replayed_shadow_ledger(&args.state_dir)?;
 
@@ -193,7 +239,6 @@ async fn execute_single_scan(
         captured_utc_ms,
     )?;
 
-    let code_digest = resolve_code_digest();
     let (projection_now_ms, _) = boundary_utc_now();
     let built = build_monday_v3_batches(&ProjectionBuildInput {
         frame: &frame,
@@ -367,12 +412,13 @@ async fn main() {
 
 #[cfg(test)]
 mod tests {
-    use super::{validate_date_iso, Cli, Command};
+    use super::{resolve_verified_code_digest, validate_date_iso, Cli, Command};
     use clap::Parser;
     use std::path::PathBuf;
+    use tempfile::NamedTempFile;
 
     #[test]
-    fn parses_scan_and_daemon_subcommands_cleanly() {
+    fn parses_scan_and_daemon_subcommands_and_enforces_bound_code_digest() {
         let cli = Cli::try_parse_from([
             "polymarket-nba-cross-market",
             "scan",
@@ -396,5 +442,28 @@ mod tests {
 
         assert!(validate_date_iso("2026-12-23").is_ok());
         assert!(validate_date_iso("2026/12/23").is_err());
+
+        let dummy_bin = NamedTempFile::new().expect("temp exe");
+        std::fs::write(dummy_bin.path(), b"compiled-binary-bytes").expect("write dummy exe");
+        assert!(
+            resolve_verified_code_digest(None, true, dummy_bin.path()).is_err(),
+            "unbound build must be rejected for --push-foundry"
+        );
+        assert!(
+            resolve_verified_code_digest(Some("unbound-source-revision"), true, dummy_bin.path())
+                .is_err()
+        );
+        let bound = resolve_verified_code_digest(
+            Some("3e8184241887a86438264f7b0a10e07674364f2b"),
+            true,
+            dummy_bin.path(),
+        )
+        .expect("40-char git SHA allowed");
+        assert_eq!(bound.len(), 64);
+
+        let artifact_digest = resolve_verified_code_digest(None, false, dummy_bin.path())
+            .expect("local non-publish scan hashes binary artifact");
+        assert_eq!(artifact_digest.len(), 64);
+        assert_ne!(artifact_digest, bound);
     }
 }

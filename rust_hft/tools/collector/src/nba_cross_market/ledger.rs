@@ -104,6 +104,8 @@ pub struct ScanFrame {
     pub captured_utc_ms: i64,
     pub prev_frame_sha256: String,
     pub games: Vec<GameScanReport>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub acquisition_error: Option<String>,
     pub frame_sha256: String,
 }
 
@@ -144,6 +146,10 @@ pub fn reconcile_shadow_ledger(
             let mut intra_cycle_fill_usd = 0.0;
 
             if let Some(existing) = ledger.open_maker_quotes.get(&quote_key).cloned() {
+                let has_valid_two_sided_book = matches!(
+                    (side.poly_best_bid, side.poly_best_ask),
+                    (Some(b), Some(a)) if a > b && b > 0.0 && a < 1.0
+                );
                 // 1. Hard fail-closed safety gates pull resting Maker quotes before any fill check.
                 let hard_cancel_reason = if !g.rule_verdict.passed {
                     Some("rule_alignment_invalidated".to_owned())
@@ -151,6 +157,8 @@ pub fn reconcile_shadow_ledger(
                     Some(format!("clock_transition:{}", g.clock_window.as_str()))
                 } else if !g.injuries_verified {
                     Some("unverified_injury_feed".to_owned())
+                } else if !has_valid_two_sided_book || side.fair_prob_l2.is_none() {
+                    Some("invalid_or_crossed_polymarket_book".to_owned())
                 } else if side.kalshi_mid.is_none() && side.sportsbook_prob.is_none() {
                     Some("no_live_real_money_anchor".to_owned())
                 } else {
@@ -338,6 +346,32 @@ pub fn persist_scan_frame_and_ledger(
     games: Vec<GameScanReport>,
     now_utc_ms: i64,
 ) -> Result<(ScanFrame, ShadowLedger, usize)> {
+    persist_frame_internal(state_dir, date_iso, spec, games, None, now_utc_ms)
+}
+
+/// Appends a fail-closed acquisition-error frame to `snapshots.jsonl` and cancels all resting
+/// `open_maker_quotes` in `shadow_ledger.json` when any upstream market feed fails mid-cycle.
+pub fn persist_acquisition_failure_cancel(
+    state_dir: &Path,
+    date_iso: &str,
+    spec: &NbaCrossMarketSpec,
+    error_summary: &str,
+    now_utc_ms: i64,
+) -> Result<usize> {
+    let summary: String = error_summary.chars().take(240).collect();
+    let (_frame, ledger, _count) =
+        persist_frame_internal(state_dir, date_iso, spec, Vec::new(), Some(summary), now_utc_ms)?;
+    Ok(ledger.canceled_quotes.len())
+}
+
+fn persist_frame_internal(
+    state_dir: &Path,
+    date_iso: &str,
+    spec: &NbaCrossMarketSpec,
+    games: Vec<GameScanReport>,
+    acquisition_error: Option<String>,
+    now_utc_ms: i64,
+) -> Result<(ScanFrame, ShadowLedger, usize)> {
     fs::create_dir_all(state_dir)
         .with_context(|| format!("failed creating state_dir {}", state_dir.display()))?;
 
@@ -352,7 +386,7 @@ pub fn persist_scan_frame_and_ledger(
     replay_unapplied_frames(&mut ledger, &existing_frames)?;
 
     let spec_sha256 = spec.sha256()?;
-    let body_val = json!({
+    let mut body_val = json!({
         "captured_utc_ms": now_utc_ms,
         "date_iso": date_iso,
         "games": games,
@@ -360,6 +394,11 @@ pub fn persist_scan_frame_and_ledger(
         "spec_sha256": spec_sha256,
         "spec_version": spec.spec_version,
     });
+    if let Some(ref err_msg) = acquisition_error {
+        if let Some(obj) = body_val.as_object_mut() {
+            obj.insert("acquisition_error".to_owned(), json!(err_msg));
+        }
+    }
     let frame_sha256 = sha256_jcs_value(&body_val);
 
     let frame = ScanFrame {
@@ -369,6 +408,7 @@ pub fn persist_scan_frame_and_ledger(
         captured_utc_ms: now_utc_ms,
         prev_frame_sha256,
         games,
+        acquisition_error,
         frame_sha256,
     };
 
@@ -382,14 +422,30 @@ pub fn persist_scan_frame_and_ledger(
     file.write_all(line.as_bytes())?;
     file.sync_data()?;
 
-    reconcile_shadow_ledger(&mut ledger, &frame.games, frame.captured_utc_ms);
-    ledger.last_applied_frame_sha256 = frame.frame_sha256.clone();
+    apply_persisted_frame_to_ledger(&mut ledger, &frame);
 
     let ledger_path = state_dir.join("shadow_ledger.json");
     write_json_atomic(&ledger_path, &ledger, WritePolicy::default())
         .with_context(|| format!("failed atomic write to {}", ledger_path.display()))?;
 
     Ok((frame, ledger, prior_count + 1))
+}
+
+fn apply_persisted_frame_to_ledger(ledger: &mut ShadowLedger, frame: &ScanFrame) {
+    if frame.acquisition_error.is_some() {
+        let open_keys: Vec<String> = ledger.open_maker_quotes.keys().cloned().collect();
+        for quote_key in open_keys {
+            ledger.open_maker_quotes.remove(&quote_key);
+            ledger.canceled_quotes.push(CanceledQuoteEvent {
+                quote_key,
+                reason: "acquisition_failure_cancel_all".to_owned(),
+                canceled_utc_ms: frame.captured_utc_ms,
+            });
+        }
+    } else {
+        reconcile_shadow_ledger(ledger, &frame.games, frame.captured_utc_ms);
+    }
+    ledger.last_applied_frame_sha256 = frame.frame_sha256.clone();
 }
 
 fn replay_unapplied_frames(ledger: &mut ShadowLedger, existing_frames: &[ScanFrame]) -> Result<()> {
@@ -424,8 +480,7 @@ fn replay_unapplied_frames(ledger: &mut ShadowLedger, existing_frames: &[ScanFra
     };
 
     for unapplied in &existing_frames[replay_start_idx..] {
-        reconcile_shadow_ledger(ledger, &unapplied.games, unapplied.captured_utc_ms);
-        ledger.last_applied_frame_sha256 = unapplied.frame_sha256.clone();
+        apply_persisted_frame_to_ledger(ledger, unapplied);
     }
     Ok(())
 }

@@ -148,7 +148,7 @@ pub struct PolymarketNbaGame {
     pub slug: String,
     pub title: String,
     pub description: String,
-    pub volume_24h_usd: f64,
+    pub volume_24h_usd: Option<f64>,
     pub start_time_utc_ms: Option<i64>,
     pub away_token_id: String,
     pub home_token_id: String,
@@ -510,7 +510,8 @@ impl NbaMarketDataClient {
     pub async fn fetch_polymarket_nba_games(&self, date_iso: &str) -> Result<Vec<PolymarketNbaGame>> {
         let suffix = format!("-{date_iso}");
         let mut discovered = Vec::new();
-        for page in 0..8usize {
+        let max_pages = 20usize;
+        for page in 0..max_pages {
             let offset = page * 50;
             let url = format!(
                 "https://gamma-api.polymarket.com/events?tag_slug=nba&closed=false&limit=50&offset={offset}"
@@ -536,7 +537,7 @@ impl NbaMarketDataClient {
                 }
                 let away_team = normalize_espn_team_abbr(parts[0]);
                 let home_team = normalize_espn_team_abbr(parts[1]);
-                if let Some((away_tok, home_tok, mkt_desc, vol_24h, start_ms)) =
+                if let Some(extracted) =
                     extract_polymarket_moneyline_tokens(ev, slug, &away_team, &home_team)
                 {
                     let title = ev
@@ -549,16 +550,19 @@ impl NbaMarketDataClient {
                         home_team,
                         slug.to_owned(),
                         title,
-                        mkt_desc,
-                        vol_24h,
-                        start_ms,
-                        away_tok,
-                        home_tok,
+                        extracted.description,
+                        extracted.volume_24h_usd,
+                        extracted.start_time_utc_ms,
+                        extracted.away_token_id,
+                        extracted.home_token_id,
                     ));
                 }
             }
             if arr.len() < 50 {
                 break;
+            }
+            if page + 1 == max_pages {
+                bail!("Polymarket NBA open event pagination exceeded {max_pages} pages (1000 events)");
             }
         }
 
@@ -861,12 +865,21 @@ fn parse_iso_timestamp_ms(val: Option<&Value>) -> Option<i64> {
         .map(|dt| dt.timestamp_millis())
 }
 
-fn extract_polymarket_moneyline_tokens(
+#[derive(Debug, Clone, PartialEq)]
+pub struct ExtractedPolymarketMoneyline {
+    pub away_token_id: String,
+    pub home_token_id: String,
+    pub description: String,
+    pub volume_24h_usd: Option<f64>,
+    pub start_time_utc_ms: Option<i64>,
+}
+
+pub fn extract_polymarket_moneyline_tokens(
     ev: &Value,
     event_slug: &str,
     away_team: &str,
     home_team: &str,
-) -> Option<(String, String, String, f64, Option<i64>)> {
+) -> Option<ExtractedPolymarketMoneyline> {
     let markets = ev.get("markets")?.as_array()?;
     let target_mkt = markets
         .iter()
@@ -904,7 +917,7 @@ fn extract_polymarket_moneyline_tokens(
     } else if c0 == Some(home_team) && c1 == Some(away_team) {
         (token_ids[1].clone(), token_ids[0].clone())
     } else {
-        (token_ids[0].clone(), token_ids[1].clone())
+        return None;
     };
 
     let desc = target_mkt
@@ -913,15 +926,25 @@ fn extract_polymarket_moneyline_tokens(
         .or_else(|| ev.get("description").and_then(Value::as_str))
         .unwrap_or_default()
         .to_owned();
+    // Never substitute lifetime cumulative `volume` when 24h `volume24hr` is absent.
     let vol_24h = parse_f64_flexible(target_mkt.get("volume24hr"))
-        .or_else(|| parse_f64_flexible(ev.get("volume24hr")))
-        .or_else(|| parse_f64_flexible(ev.get("volume")))
-        .unwrap_or(0.0);
+        .or_else(|| {
+            (markets.len() == 1)
+                .then(|| parse_f64_flexible(ev.get("volume24hr")))
+                .flatten()
+        })
+        .filter(|v| *v >= 0.0);
     let start_ms = parse_iso_timestamp_ms(target_mkt.get("gameStartTime"))
         .or_else(|| parse_iso_timestamp_ms(ev.get("startTime")))
         .or_else(|| parse_iso_timestamp_ms(ev.get("startDate")));
 
-    Some((away_tok, home_tok, desc, vol_24h, start_ms))
+    Some(ExtractedPolymarketMoneyline {
+        away_token_id: away_tok,
+        home_token_id: home_tok,
+        description: desc,
+        volume_24h_usd: vol_24h,
+        start_time_utc_ms: start_ms,
+    })
 }
 
 pub fn parse_polymarket_book(raw: &Value) -> Option<OutcomeOrderBook> {
@@ -954,8 +977,7 @@ fn parse_kalshi_nested_mid(mkt: &Value) -> Option<f64> {
         .or_else(|| parse_f64_flexible(mkt.get("yes_ask")).map(|c| c / 100.0));
     match (bid, ask) {
         (Some(b), Some(a)) if b > 0.0 && a < 1.0 && a >= b => Some(0.5 * (b + a)),
-        _ => parse_f64_flexible(mkt.get("last_price_dollars"))
-            .filter(|p| *p > 0.0 && *p < 1.0),
+        _ => None,
     }
 }
 
@@ -989,9 +1011,7 @@ pub fn parse_kalshi_orderbook_mid(ob_json: &Value) -> Option<f64> {
     let yes_ask = no_bid.map(|nb| 1.0 - nb);
 
     match (yes_bid, yes_ask) {
-        (Some(b), Some(a)) if a >= b => Some(0.5 * (b + a)),
-        (Some(b), None) => Some(b),
-        (None, Some(a)) => Some(a),
+        (Some(b), Some(a)) if b > 0.0 && a < 1.0 && a >= b => Some(0.5 * (b + a)),
         _ => None,
     }
 }
