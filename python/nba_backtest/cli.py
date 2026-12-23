@@ -1,0 +1,120 @@
+"""CLI entrypoint for NBA Shadow settlement and historical trade-only backtesting."""
+
+from __future__ import annotations
+
+import argparse
+import json
+import sys
+from pathlib import Path
+
+from .historical import fetch_historical_nba_dataset, run_historical_trade_only_backtest
+from .settlement import (
+    extract_games_meta_from_state_dir,
+    load_outcomes_json,
+    resolve_live_outcomes_for_games,
+    settle_shadow_state_dir,
+    write_json_canonical,
+)
+from .spec import NbaBacktestSpec
+
+
+def _parse_slippage_bps(raw: str) -> tuple[int, ...]:
+    vals = []
+    for part in raw.split(","):
+        s = part.strip()
+        if not s:
+            continue
+        v = int(s)
+        if v < 0:
+            raise ValueError(f"slippage_bps must be >= 0, got {v}")
+        vals.append(v)
+    if not vals:
+        raise ValueError("At least one slippage_bps value is required")
+    return tuple(vals)
+
+
+def main(argv: list[str] | None = None) -> int:
+    parser = argparse.ArgumentParser(
+        prog="python -m python.nba_backtest.cli",
+        description=(
+            "Read-only Polymarket NBA Shadow ledger settler and strict-PIT historical "
+            "trade-only backtest evaluator (SHADOW_ONLY_ZERO_REAL_MONEY)."
+        ),
+    )
+    sub = parser.add_subparsers(dest="command", required=True)
+
+    p_settle = sub.add_parser(
+        "settle",
+        help="Verify snapshots.jsonl hash-chain, settle shadow_ledger.json fills, and score Brier/PnL.",
+    )
+    p_settle.add_argument("--state-dir", required=True, type=Path)
+    src_group = p_settle.add_mutually_exclusive_group(required=True)
+    src_group.add_argument("--outcomes-json", type=Path)
+    src_group.add_argument("--fetch-live-outcomes", action="store_true")
+    p_settle.add_argument("--output-json", type=Path)
+
+    p_fetch = sub.add_parser(
+        "fetch-history",
+        help="Fetch finalized real NBA games with strict-PIT pre-tipoff Polymarket + Kalshi data.",
+    )
+    p_fetch.add_argument("--start-date", required=True, help="YYYY-MM-DD inclusive")
+    p_fetch.add_argument("--end-date", required=True, help="YYYY-MM-DD inclusive")
+    p_fetch.add_argument("--out", required=True, type=Path)
+    p_fetch.add_argument("--tipoff-freeze-seconds", type=int, default=180)
+
+    p_bt = sub.add_parser(
+        "backtest-history",
+        help="Run strict-PIT trade-only forecast & taker slippage-stress backtest on a cached dataset.",
+    )
+    p_bt.add_argument("--dataset", required=True, type=Path)
+    p_bt.add_argument("--slippage-bps", default="50,100,150")
+    p_bt.add_argument("--output-json", type=Path)
+
+    args = parser.parse_args(argv)
+    spec = NbaBacktestSpec()
+    spec.validate()
+
+    if args.command == "settle":
+        unresolved_issues = []
+        if args.outcomes_json is not None:
+            outcomes = load_outcomes_json(args.outcomes_json)
+        else:
+            games_meta = extract_games_meta_from_state_dir(args.state_dir)
+            outcomes, unresolved_issues = resolve_live_outcomes_for_games(games_meta)
+        report = settle_shadow_state_dir(
+            args.state_dir,
+            outcomes=outcomes,
+            spec=spec,
+            unresolved_issues=unresolved_issues,
+        )
+        if args.output_json is not None:
+            write_json_canonical(args.output_json, report)
+        print(json.dumps(report, indent=2, sort_keys=True))
+        return 0
+
+    if args.command == "fetch-history":
+        manifest = fetch_historical_nba_dataset(
+            args.start_date,
+            args.end_date,
+            args.out,
+            tipoff_freeze_seconds=args.tipoff_freeze_seconds,
+        )
+        print(json.dumps(manifest, indent=2, sort_keys=True))
+        return 0
+
+    if args.command == "backtest-history":
+        report = run_historical_trade_only_backtest(
+            args.dataset,
+            spec=spec,
+            slippage_bps_list=_parse_slippage_bps(args.slippage_bps),
+        )
+        if args.output_json is not None:
+            write_json_canonical(args.output_json, report)
+        print(json.dumps(report, indent=2, sort_keys=True))
+        return 0
+
+    return 2
+
+
+if __name__ == "__main__":
+    sys.exit(main())
