@@ -523,8 +523,7 @@ pub fn load_replayed_shadow_ledger_locked(
     let state_dir = lock.state_dir();
     let mut ledger = load_shadow_ledger(state_dir)?;
     let snapshots_path = state_dir.join("snapshots.jsonl");
-    let existing_frames =
-        recover_and_read_verified_frames(&snapshots_path, &ledger.last_applied_frame_sha256)?;
+    let existing_frames = recover_and_read_verified_frames(&snapshots_path, &ledger)?;
     replay_unapplied_frames(&mut ledger, &existing_frames, spec)?;
     Ok(ledger)
 }
@@ -608,8 +607,7 @@ fn persist_frame_internal(
     let state_dir = lock.state_dir();
     let mut ledger = load_shadow_ledger(state_dir)?;
     let snapshots_path = state_dir.join("snapshots.jsonl");
-    let existing_frames =
-        recover_and_read_verified_frames(&snapshots_path, &ledger.last_applied_frame_sha256)?;
+    let existing_frames = recover_and_read_verified_frames(&snapshots_path, &ledger)?;
     let prior_count = existing_frames.len();
     let prev_frame_sha256 = existing_frames
         .last()
@@ -702,9 +700,6 @@ fn replay_unapplied_frames(
     existing_frames: &[ScanFrame],
     current_spec: &NbaCrossMarketSpec,
 ) -> Result<()> {
-    if existing_frames.is_empty() {
-        return Ok(());
-    }
     let genesis = "0".repeat(64);
     let replay_start_idx = if ledger.last_applied_frame_sha256.is_empty()
         || ledger.last_applied_frame_sha256 == genesis
@@ -774,7 +769,7 @@ fn replay_unapplied_frames(
 /// verifying `last_applied_frame_sha256` is intact within the committed prefix.
 fn recover_and_read_verified_frames(
     snapshots_path: &Path,
-    last_applied_frame_sha256: &str,
+    ledger: &ShadowLedger,
 ) -> Result<Vec<ScanFrame>> {
     if !snapshots_path.exists() {
         return Ok(Vec::new());
@@ -849,16 +844,22 @@ fn recover_and_read_verified_frames(
 
     if has_uncommitted_tail {
         let genesis = "0".repeat(64);
-        if !last_applied_frame_sha256.is_empty()
-            && last_applied_frame_sha256 != genesis
-            && !frames
-                .iter()
-                .any(|frame| frame.frame_sha256 == last_applied_frame_sha256)
-        {
+        let last_sha = ledger.last_applied_frame_sha256.as_str();
+        if last_sha.is_empty() || last_sha == genesis {
+            if !ledger.open_maker_quotes.is_empty()
+                || !ledger.filled_positions.is_empty()
+                || !ledger.canceled_quotes.is_empty()
+            {
+                bail!(
+                    "refusing torn-tail rollback on {}: shadow_ledger.json is non-empty without last_applied_frame_sha256",
+                    snapshots_path.display()
+                );
+            }
+        } else if !frames.iter().any(|frame| frame.frame_sha256 == last_sha) {
             bail!(
                 "refusing torn-tail rollback on {}: ledger last_applied_frame_sha256 {} not present in {} committed frames",
                 snapshots_path.display(),
-                last_applied_frame_sha256,
+                last_sha,
                 frames.len()
             );
         }

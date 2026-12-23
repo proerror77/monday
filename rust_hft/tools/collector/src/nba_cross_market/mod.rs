@@ -1424,6 +1424,51 @@ mod tests {
             "newline-committed corrupt JSON line must remain fail-closed"
         );
 
+        // 8c. Missing or empty `snapshots.jsonl` with non-genesis `shadow_ledger.json` must fail closed
+        // instead of resetting the hash chain to genesis.
+        let missing_hist_dir = tempdir().expect("missing hist tempdir");
+        let missing_hist_scan = evaluate_aligned_game(
+            &AlignedGameInput {
+                poly: &resting_poly,
+                kalshi: Some(&resting_kalshi),
+                espn: Some(&resting_espn),
+                away_out_count: Some(0),
+                home_out_count: Some(0),
+                existing_filled_game_usd: 0.0,
+                existing_away_filled_usd: 0.0,
+                existing_home_filled_usd: 0.0,
+                existing_away_open_usd: 0.0,
+                existing_home_open_usd: 0.0,
+                now_utc_ms: now_ms,
+            },
+            &spec,
+        );
+        persist_scan_frame_and_ledger(
+            missing_hist_dir.path(),
+            "2026-12-23",
+            &spec,
+            vec![missing_hist_scan],
+            now_ms,
+        )
+        .expect("persist initial frame");
+        fs::remove_file(missing_hist_dir.path().join("snapshots.jsonl"))
+            .expect("simulate missing snapshots.jsonl while shadow_ledger.json survives");
+        assert!(
+            load_replayed_shadow_ledger(missing_hist_dir.path(), &spec).is_err(),
+            "missing snapshots.jsonl with non-genesis ledger must fail closed on load"
+        );
+        assert!(
+            persist_scan_frame_and_ledger(
+                missing_hist_dir.path(),
+                "2026-12-23",
+                &spec,
+                Vec::new(),
+                now_ms + 30_000,
+            )
+            .is_err(),
+            "missing snapshots.jsonl with non-genesis ledger must refuse genesis reset on persist"
+        );
+
         // 9. Missing 24h volume cancels resting Maker quote; intra-cycle Maker fill reprices residual Taker book;
         // and PostGame clock without venue settlement does NOT publish `settled` Instrument to Foundry.
         let mut vol_cancel_ledger = ShadowLedger::default();
