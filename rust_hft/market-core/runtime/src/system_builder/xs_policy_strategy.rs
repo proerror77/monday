@@ -44,6 +44,7 @@ pub struct XsPolicyStrategyInit {
     pub max_order_notional: Decimal,
     pub max_portfolio_notional: Option<Decimal>,
     pub max_order_quantity: Option<Decimal>,
+    pub max_position_quantity: Option<Decimal>,
 }
 
 #[derive(Debug, Clone)]
@@ -325,11 +326,12 @@ pub struct XsPolicyShadowStrategy {
     max_order_notional: f64,
     max_portfolio_notional: Option<f64>,
     max_order_quantity: Option<Decimal>,
+    max_position_quantity: Option<Decimal>,
     last_rebalance_ts_us: Option<Timestamp>,
     open_orders: HashMap<OrderId, Symbol>,
     canceling_orders: HashSet<OrderId>,
     rebalance_awaiting_cancels: bool,
-    capacity_release_pending: Option<(Timestamp, Decimal)>,
+    capacity_release_pending: Option<(Timestamp, Decimal, Decimal)>,
     last_reduce_only_intents: HashSet<(Symbol, bool, Decimal)>,
     pending_cancels: Vec<OrderId>,
 }
@@ -393,6 +395,15 @@ impl XsPolicyShadowStrategy {
             }
             None => None,
         };
+        let max_position_quantity = match init.max_position_quantity {
+            Some(pos_cap) if pos_cap > Decimal::ZERO => Some(pos_cap),
+            Some(_) => {
+                return Err(HftError::Config(
+                    "invalid XsPolicy max_position_quantity".to_string(),
+                ));
+            }
+            None => None,
+        };
         Ok(Self {
             name: init.name,
             policy: init.policy,
@@ -406,6 +417,7 @@ impl XsPolicyShadowStrategy {
             max_order_notional,
             max_portfolio_notional,
             max_order_quantity,
+            max_position_quantity,
             last_rebalance_ts_us: None,
             open_orders: HashMap::new(),
             canceling_orders: HashSet::new(),
@@ -574,15 +586,17 @@ impl XsPolicyShadowStrategy {
         let mut current_weights = Vec::with_capacity(self.states.len());
         let mut current_notionals = Vec::with_capacity(self.states.len());
         let mut per_sym_qty_weight_caps = Vec::with_capacity(self.states.len());
+        let mut per_sym_pos_weight_bounds = Vec::with_capacity(self.states.len());
 
         for st in &self.states {
             let mid_dec = st.mid.filter(|d| *d > Decimal::ZERO)?;
             let mid = st.mid_f64()?;
-            let pos_qty = account
+            let pos_qty_dec = account
                 .positions
                 .get(&st.symbol)
-                .and_then(|p| p.quantity.0.to_f64())
-                .unwrap_or(0.0);
+                .map(|p| p.quantity.0)
+                .unwrap_or(Decimal::ZERO);
+            let pos_qty = pos_qty_dec.to_f64().unwrap_or(0.0);
             let cur_notional = pos_qty * mid;
             let cur_w = if equity_usd > 0.0 {
                 cur_notional / equity_usd
@@ -592,31 +606,56 @@ impl XsPolicyShadowStrategy {
             current_weights.push(cur_w);
             current_notionals.push(cur_notional);
 
+            let buy_ref = if self.cross_spread {
+                st.ask.unwrap_or(mid_dec)
+            } else {
+                st.bid.unwrap_or(mid_dec)
+            };
+            let sell_ref = if self.cross_spread {
+                st.bid.unwrap_or(mid_dec)
+            } else {
+                st.ask.unwrap_or(mid_dec)
+            };
+            let buy_px =
+                Self::quantize_price_decimal(buy_ref, st.tick_dec, true, self.cross_spread)
+                    .map(|p| p.0)
+                    .unwrap_or(mid_dec);
+            let sell_px =
+                Self::quantize_price_decimal(sell_ref, st.tick_dec, false, self.cross_spread)
+                    .map(|p| p.0)
+                    .unwrap_or(mid_dec);
+            let min_exec_px = buy_px.min(sell_px);
+
             if let (Some(max_qty), true) = (self.max_order_quantity, equity_usd > 0.0) {
-                let buy_ref = if self.cross_spread {
-                    st.ask.unwrap_or(mid_dec)
-                } else {
-                    st.bid.unwrap_or(mid_dec)
-                };
-                let sell_ref = if self.cross_spread {
-                    st.bid.unwrap_or(mid_dec)
-                } else {
-                    st.ask.unwrap_or(mid_dec)
-                };
-                let buy_px =
-                    Self::quantize_price_decimal(buy_ref, st.tick_dec, true, self.cross_spread)
-                        .map(|p| p.0)
-                        .unwrap_or(mid_dec);
-                let sell_px =
-                    Self::quantize_price_decimal(sell_ref, st.tick_dec, false, self.cross_spread)
-                        .map(|p| p.0)
-                        .unwrap_or(mid_dec);
-                let min_exec_px = buy_px.min(sell_px);
                 let max_notional_from_qty = (max_qty * min_exec_px)
                     .to_f64()
                     .filter(|v| v.is_finite() && *v >= 0.0)
                     .unwrap_or(0.0);
                 per_sym_qty_weight_caps.push(max_notional_from_qty / equity_usd);
+            }
+            if let (Some(max_pos_qty), true) = (self.max_position_quantity, equity_usd > 0.0) {
+                let ub_notional = if pos_qty_dec > max_pos_qty {
+                    (max_pos_qty * mid_dec).to_f64().unwrap_or(0.0)
+                } else if pos_qty_dec >= Decimal::ZERO {
+                    cur_notional
+                        + ((max_pos_qty - pos_qty_dec) * buy_px)
+                            .to_f64()
+                            .unwrap_or(0.0)
+                } else {
+                    (max_pos_qty * buy_px).to_f64().unwrap_or(0.0)
+                };
+                let lb_notional = if pos_qty_dec < -max_pos_qty {
+                    -(max_pos_qty * mid_dec).to_f64().unwrap_or(0.0)
+                } else if pos_qty_dec <= Decimal::ZERO {
+                    cur_notional
+                        - ((max_pos_qty - pos_qty_dec.abs()) * sell_px)
+                            .to_f64()
+                            .unwrap_or(0.0)
+                } else {
+                    -(max_pos_qty * sell_px).to_f64().unwrap_or(0.0)
+                };
+                per_sym_pos_weight_bounds
+                    .push((lb_notional / equity_usd, ub_notional / equity_usd));
             }
         }
 
@@ -633,6 +672,10 @@ impl XsPolicyShadowStrategy {
                 .max_order_quantity
                 .is_some()
                 .then_some(per_sym_qty_weight_caps.as_slice()),
+            per_symbol_weight_bounds: self
+                .max_position_quantity
+                .is_some()
+                .then_some(per_sym_pos_weight_bounds.as_slice()),
         });
         let decision = self
             .policy
@@ -677,6 +720,20 @@ impl XsPolicyShadowStrategy {
             if let Some(max_qty) = self.max_order_quantity {
                 raw_qty_dec = raw_qty_dec.min(max_qty);
             }
+            let cur_qty_dec = account
+                .positions
+                .get(&st.symbol)
+                .map(|p| p.quantity.0)
+                .unwrap_or(Decimal::ZERO);
+            if let Some(max_pos_qty) = self.max_position_quantity {
+                let adds_same_side = (cur_qty_dec > Decimal::ZERO && is_buy)
+                    || (cur_qty_dec < Decimal::ZERO && !is_buy)
+                    || cur_qty_dec == Decimal::ZERO;
+                if adds_same_side {
+                    raw_qty_dec =
+                        raw_qty_dec.min((max_pos_qty - cur_qty_dec.abs()).max(Decimal::ZERO));
+                }
+            }
             let dec_qty = Self::quantize_step_floor_decimal(raw_qty_dec, st.step_dec).normalize();
             let qty_f64 = dec_qty.to_f64().unwrap_or(0.0);
             let notional_f64 = (dec_qty * limit_price.0).to_f64().unwrap_or(0.0);
@@ -687,11 +744,6 @@ impl XsPolicyShadowStrategy {
                 continue;
             }
             let side = if is_buy { Side::Buy } else { Side::Sell };
-            let cur_qty_dec = account
-                .positions
-                .get(&st.symbol)
-                .map(|p| p.quantity.0)
-                .unwrap_or(Decimal::ZERO);
             let strictly_reduces =
                 (cur_qty_dec > Decimal::ZERO && side == Side::Sell && dec_qty <= cur_qty_dec)
                     || (cur_qty_dec < Decimal::ZERO
@@ -750,72 +802,90 @@ impl XsPolicyShadowStrategy {
         let eval_min = Some(timestamp / MINUTE_US);
         let mut intents = self.compute_full_portfolio_orders(eval_min, account)?;
 
-        if let Some(port_cap_dec) = self.max_portfolio_notional.and_then(decimal_from_clean_f64) {
-            let existing_gross_dec = self.current_portfolio_gross_exposure_decimal(account);
-            let non_reduce_notional: Decimal = intents
-                .iter()
-                .filter(|i| !self.intent_is_reduce_only(i))
-                .map(|i| i.quantity.0 * i.price.map_or(Decimal::ZERO, |p| p.0))
-                .sum();
-
-            if non_reduce_notional > Decimal::ZERO
+        let existing_gross_dec = self.current_portfolio_gross_exposure_decimal(account);
+        let non_reduce_notional: Decimal = intents
+            .iter()
+            .filter(|i| !self.intent_is_reduce_only(i))
+            .map(|i| i.quantity.0 * i.price.map_or(Decimal::ZERO, |p| p.0))
+            .sum();
+        let port_cap_opt = self.max_portfolio_notional.and_then(decimal_from_clean_f64);
+        let breaches_port_cap = port_cap_opt.is_some_and(|port_cap_dec| {
+            non_reduce_notional > Decimal::ZERO
                 && existing_gross_dec + non_reduce_notional > port_cap_dec
-            {
-                let mut phase1_reduce = Vec::new();
-                let mut phase1_keys = HashSet::new();
-                for intent in &intents {
-                    let is_buy = matches!(intent.side, Side::Buy);
-                    if self.intent_is_reduce_only(intent) {
-                        phase1_keys.insert((intent.symbol.clone(), is_buy, intent.quantity.0));
-                        phase1_reduce.push(intent.clone());
-                        continue;
-                    }
-                    // If an intent flips an existing position across zero, slice its strictly
-                    // position-closing portion as Phase 1 reduce-only to free portfolio capacity.
-                    let cur_qty_dec = account
-                        .positions
-                        .get(&intent.symbol)
-                        .map(|p| p.quantity.0)
-                        .unwrap_or(Decimal::ZERO);
-                    let flips_across_zero = (cur_qty_dec > Decimal::ZERO
-                        && intent.side == Side::Sell
-                        && intent.quantity.0 > cur_qty_dec)
-                        || (cur_qty_dec < Decimal::ZERO
-                            && intent.side == Side::Buy
-                            && intent.quantity.0 > cur_qty_dec.abs());
-                    if flips_across_zero {
-                        if let (Some(&idx), Some(limit_px)) = (
-                            self.index_by_symbol.get(&intent.symbol),
-                            intent.price.map(|p| p.0),
-                        ) {
-                            let st = &self.states[idx];
-                            let mut close_raw = cur_qty_dec.abs();
-                            if let Some(max_qty) = self.max_order_quantity {
-                                close_raw = close_raw.min(max_qty);
-                            }
-                            let close_qty =
-                                Self::quantize_step_floor_decimal(close_raw, st.step_dec)
-                                    .normalize();
-                            let qty_f64 = close_qty.to_f64().unwrap_or(0.0);
-                            let notional_f64 = (close_qty * limit_px).to_f64().unwrap_or(0.0);
-                            if close_qty > Decimal::ZERO
-                                && qty_f64 >= st.precision.min_order_qty
-                                && notional_f64 >= st.precision.min_notional_value
-                            {
-                                let mut close_intent = intent.clone();
-                                close_intent.quantity = Quantity(close_qty);
-                                phase1_keys.insert((intent.symbol.clone(), is_buy, close_qty));
-                                phase1_reduce.push(close_intent);
-                            }
+        });
+        let breaches_flip_pos_cap = self.max_position_quantity.is_some_and(|max_pos_qty| {
+            intents.iter().any(|intent| {
+                if self.intent_is_reduce_only(intent) {
+                    return false;
+                }
+                let cur_qty = account
+                    .positions
+                    .get(&intent.symbol)
+                    .map(|p| p.quantity.0)
+                    .unwrap_or(Decimal::ZERO);
+                cur_qty != Decimal::ZERO && cur_qty.abs() + intent.quantity.0 > max_pos_qty
+            })
+        });
+
+        if breaches_port_cap || breaches_flip_pos_cap {
+            let mut phase1_reduce = Vec::new();
+            let mut phase1_keys = HashSet::new();
+            for intent in &intents {
+                let is_buy = matches!(intent.side, Side::Buy);
+                if self.intent_is_reduce_only(intent) {
+                    phase1_keys.insert((intent.symbol.clone(), is_buy, intent.quantity.0));
+                    phase1_reduce.push(intent.clone());
+                    continue;
+                }
+                // If an intent flips an existing position across zero, slice its strictly
+                // position-closing portion as Phase 1 reduce-only to free portfolio/position capacity.
+                let cur_qty_dec = account
+                    .positions
+                    .get(&intent.symbol)
+                    .map(|p| p.quantity.0)
+                    .unwrap_or(Decimal::ZERO);
+                let flips_across_zero = (cur_qty_dec > Decimal::ZERO
+                    && intent.side == Side::Sell
+                    && intent.quantity.0 > cur_qty_dec)
+                    || (cur_qty_dec < Decimal::ZERO
+                        && intent.side == Side::Buy
+                        && intent.quantity.0 > cur_qty_dec.abs());
+                if flips_across_zero {
+                    if let (Some(&idx), Some(limit_px)) = (
+                        self.index_by_symbol.get(&intent.symbol),
+                        intent.price.map(|p| p.0),
+                    ) {
+                        let st = &self.states[idx];
+                        let mut close_raw = cur_qty_dec.abs();
+                        if let Some(max_qty) = self.max_order_quantity {
+                            close_raw = close_raw.min(max_qty);
+                        }
+                        let close_qty =
+                            Self::quantize_step_floor_decimal(close_raw, st.step_dec).normalize();
+                        let qty_f64 = close_qty.to_f64().unwrap_or(0.0);
+                        let notional_f64 = (close_qty * limit_px).to_f64().unwrap_or(0.0);
+                        if close_qty > Decimal::ZERO
+                            && qty_f64 >= st.precision.min_order_qty
+                            && notional_f64 >= st.precision.min_notional_value
+                        {
+                            let mut close_intent = intent.clone();
+                            close_intent.quantity = Quantity(close_qty);
+                            phase1_keys.insert((intent.symbol.clone(), is_buy, close_qty));
+                            phase1_reduce.push(close_intent);
                         }
                     }
                 }
-                if !phase1_reduce.is_empty() {
-                    self.last_reduce_only_intents = phase1_keys;
-                    self.capacity_release_pending = Some((timestamp, existing_gross_dec));
-                    return Some(phase1_reduce);
-                }
+            }
+            if !phase1_reduce.is_empty() {
+                let total_abs_qty: Decimal =
+                    account.positions.values().map(|p| p.quantity.0.abs()).sum();
+                self.last_reduce_only_intents = phase1_keys;
+                self.capacity_release_pending =
+                    Some((timestamp, existing_gross_dec, total_abs_qty));
+                return Some(phase1_reduce);
+            }
 
+            if let Some(port_cap_dec) = port_cap_opt.filter(|_| breaches_port_cap) {
                 // When no trim order meets min_notional (e.g. $0.90 mark-to-market drift above cap),
                 // scale non-reduce orders into remaining portfolio headroom so none get rejected.
                 let headroom = (port_cap_dec - existing_gross_dec).max(Decimal::ZERO);
@@ -871,7 +941,7 @@ impl XsPolicyShadowStrategy {
                 .solve_and_stage_rebalance_orders(timestamp, account)
                 .unwrap_or_default();
         }
-        if let Some((started_ts, prev_gross_dec)) = self.capacity_release_pending {
+        if let Some((started_ts, prev_gross_dec, prev_abs_qty)) = self.capacity_release_pending {
             let interval_us = self
                 .policy
                 .optimizer
@@ -886,7 +956,8 @@ impl XsPolicyShadowStrategy {
                 return Vec::new();
             }
             let now_gross_dec = self.current_portfolio_gross_exposure_decimal(account);
-            if now_gross_dec < prev_gross_dec {
+            let now_abs_qty: Decimal = account.positions.values().map(|p| p.quantity.0.abs()).sum();
+            if now_gross_dec < prev_gross_dec || now_abs_qty < prev_abs_qty {
                 self.capacity_release_pending = None;
                 return self
                     .solve_and_stage_rebalance_orders(timestamp, account)
@@ -1321,6 +1392,7 @@ mod tests {
             max_order_notional: Decimal::from(100),
             max_portfolio_notional: Some(Decimal::from(200)),
             max_order_quantity: None,
+            max_position_quantity: None,
         })
         .unwrap();
 
@@ -1642,6 +1714,7 @@ mod tests {
             max_order_notional: Decimal::from(100),
             max_portfolio_notional: Some(Decimal::from(100)),
             max_order_quantity: Some(Decimal::from_str("0.60").unwrap()),
+            max_position_quantity: Some(Decimal::from_str("0.55").unwrap()),
         })
         .unwrap();
         let acct = AccountView {
@@ -1707,6 +1780,7 @@ mod tests {
             max_order_notional: Decimal::from(100),
             max_portfolio_notional: Some(Decimal::from(200)),
             max_order_quantity: None,
+            max_position_quantity: None,
         })
         .unwrap();
 
@@ -1856,6 +1930,149 @@ mod tests {
                 .iter()
                 .any(|i| i.symbol.as_str() == "SOLUSDT" && i.side == Side::Buy),
             "expected Phase 2 SOLUSDT opening Buy leg after capacity release: {phase2:?}"
+        );
+    }
+
+    #[test]
+    fn cumulative_position_limit_via_strategy_factory_neutralizes_btc_eth_legs() {
+        let precisions = vec![
+            GbdtWickSymbolPrecisionConfig {
+                symbol: "BTCUSDT".to_string(),
+                tick_size: 0.1,
+                qty_step: 0.0001,
+                min_order_qty: 0.0001,
+                min_notional_value: 5.0,
+            },
+            GbdtWickSymbolPrecisionConfig {
+                symbol: "ETHUSDT".to_string(),
+                tick_size: 0.1,
+                qty_step: 0.001,
+                min_order_qty: 0.001,
+                min_notional_value: 5.0,
+            },
+        ];
+        let risk_cfg = crate::system_builder::RiskConfig {
+            global_notional_limit: Decimal::from(500),
+            global_position_limit: Decimal::from_str("0.01").unwrap(),
+            ..Default::default()
+        };
+
+        let strat_cfg = crate::system_builder::RuntimeStrategyConfig {
+            name: "xs-pos-cap-test".to_string(),
+            strategy_type: crate::system_builder::StrategyType::XsPolicy,
+            symbols: vec![Symbol::new("BTCUSDT"), Symbol::new("ETHUSDT")],
+            risk_limits: crate::system_builder::StrategyRiskLimits {
+                max_notional: Decimal::from(500),
+                max_position: Decimal::from_str("0.01").unwrap(),
+                daily_loss_limit: Decimal::from(100),
+                cooldown_ms: 100,
+            },
+            params: crate::system_builder::StrategyParams::XsPolicy {
+                policy: Box::new(test_policy()),
+                precisions,
+                initial_equity_usd: 1000.0,
+                target_venue: VenueId::BYBIT_LINEAR,
+                cross_spread: true,
+                max_symbol_exposure: Decimal::from(100),
+                max_order_notional: Decimal::from(100),
+                max_portfolio_notional: Some(Decimal::from(500)),
+                max_order_quantity: Some(Decimal::from_str("0.1").unwrap()),
+                max_position_quantity: None,
+            },
+        };
+        let mut instances =
+            super::super::strategy_factory::create_strategy_instances_from_config_with_risk(
+                &strat_cfg,
+                Some(&risk_cfg),
+            )
+            .unwrap();
+        let strat = instances[0]
+            .as_any()
+            .downcast_ref::<XsPolicyShadowStrategy>()
+            .unwrap();
+        assert_eq!(
+            strat.max_position_quantity,
+            Some(Decimal::from_str("0.01").unwrap())
+        );
+
+        let dyn_strat = &mut *instances[0];
+        let acct = AccountView {
+            cash_balance: Decimal::from(1000),
+            ..AccountView::default()
+        };
+        let base_ts = 1_765_300_000_000_000_u64;
+        let full_72h_mins = 72 * 60_u64;
+        for min_i in 0..=full_72h_mins {
+            let ts = base_ts + min_i * MINUTE_US;
+            let frac = min_i as f64 / (full_72h_mins as f64);
+            let btc_px = 46_000.0 + 4_000.0 * frac; // ~50,000 (+8.7%)
+            let eth_px = 2_200.0 - 200.0 * frac; // ~2,000 (-9.1%)
+            for (sym, px) in [("BTCUSDT", btc_px), ("ETHUSDT", eth_px)] {
+                let p = Price(Decimal::from_f64(px).unwrap());
+                let bar = MarketEvent::Bar(AggregatedBar {
+                    symbol: Symbol::new(sym),
+                    interval_ms: 60_000,
+                    open_time: ts.saturating_sub(MINUTE_US),
+                    close_time: ts,
+                    open: p,
+                    high: p,
+                    low: p,
+                    close: p,
+                    volume: Quantity(Decimal::ONE),
+                    quote_volume: None,
+                    trade_count: 1,
+                    source_venue: Some(VenueId::BYBIT_LINEAR),
+                    timestamps: MarketDataTimestamps::default(),
+                });
+                dyn_strat.on_market_event(&bar, &acct);
+            }
+        }
+        let end_ts = base_ts + full_72h_mins * MINUTE_US;
+        for (sym, b, a) in [
+            ("BTCUSDT", 49_999.9, 50_000.1),
+            ("ETHUSDT", 1_999.9, 2_000.1),
+        ] {
+            let q = MarketEvent::Quote(ports::TopOfBook {
+                symbol: Symbol::new(sym),
+                timestamp: end_ts,
+                bid: BookLevel {
+                    price: Price(Decimal::from_f64(b).unwrap()),
+                    quantity: Quantity(Decimal::TEN),
+                },
+                ask: BookLevel {
+                    price: Price(Decimal::from_f64(a).unwrap()),
+                    quantity: Quantity(Decimal::TEN),
+                },
+                sequence: 1,
+                source_venue: Some(VenueId::BYBIT_LINEAR),
+                timestamps: MarketDataTimestamps::default(),
+            });
+            dyn_strat.on_market_event(&q, &acct);
+        }
+
+        let intents = dyn_strat.on_clock(end_ts, &acct);
+        assert_eq!(intents.len(), 2, "{intents:?}");
+        for intent in &intents {
+            assert!(
+                intent.quantity.0 <= Decimal::from_str("0.01").unwrap(),
+                "exceeded global_position_limit=0.01: {intent:?}"
+            );
+        }
+        let signed_notional_sum: f64 = intents
+            .iter()
+            .map(|i| {
+                let n = (i.quantity.0 * i.price.unwrap().0).to_f64().unwrap();
+                if i.side == Side::Buy {
+                    n
+                } else {
+                    -n
+                }
+            })
+            .sum();
+        // Both legs are ~$20 (+0.0004 BTC = +$20, -0.010 ETH = -$19.999), dollar-neutral within 1 lot
+        assert!(
+            signed_notional_sum.abs() <= 5.0,
+            "broken dollar neutrality under cumulative position limit: {signed_notional_sum} ({intents:?})"
         );
     }
 }

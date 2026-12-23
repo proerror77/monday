@@ -192,6 +192,7 @@ pub struct XsRuntimeExposureCaps<'a> {
     pub max_order_weight_delta_cap: f64,
     pub max_gross_leverage_cap: f64,
     pub per_symbol_order_weight_delta_caps: Option<&'a [f64]>,
+    pub per_symbol_weight_bounds: Option<&'a [(f64, f64)]>,
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -523,18 +524,24 @@ fn build_per_asset_weight_bounds(
     let mut lb = Vec::with_capacity(w0.len());
     let mut ub = Vec::with_capacity(w0.len());
     for (idx, &w0_i) in w0.iter().enumerate() {
+        let (sym_min_w, sym_max_w) = caps
+            .per_symbol_weight_bounds
+            .and_then(|slice| slice.get(idx))
+            .copied()
+            .filter(|(lo, hi)| lo.is_finite() && hi.is_finite() && lo <= hi)
+            .map_or((-cap_w, cap_w), |(lo, hi)| (lo.max(-cap_w), hi.min(cap_w)));
         let sym_qty_cap = caps
             .per_symbol_order_weight_delta_caps
             .and_then(|slice| slice.get(idx))
             .copied()
             .filter(|v| v.is_finite())
             .map_or(base_ord_cap, |v| base_ord_cap.min(v.max(0.0)));
-        let raw_l = (-cap_w).max(w0_i - sym_qty_cap);
-        let raw_u = cap_w.min(w0_i + sym_qty_cap);
+        let raw_l = sym_min_w.max(w0_i - sym_qty_cap);
+        let raw_u = sym_max_w.min(w0_i + sym_qty_cap);
         if raw_l <= raw_u {
             lb.push(raw_l);
             ub.push(raw_u);
-        } else if w0_i > cap_w {
+        } else if w0_i > sym_max_w {
             lb.push(w0_i - sym_qty_cap);
             ub.push(w0_i);
         } else {
@@ -1075,6 +1082,7 @@ mod tests {
                     max_order_weight_delta_cap: 0.20,
                     max_gross_leverage_cap: 1.0,
                     per_symbol_order_weight_delta_caps: None,
+                    per_symbol_weight_bounds: None,
                 }),
             )
             .unwrap();
@@ -1097,6 +1105,7 @@ mod tests {
                     max_order_weight_delta_cap: 0.10,
                     max_gross_leverage_cap: 0.10,
                     per_symbol_order_weight_delta_caps: None,
+                    per_symbol_weight_bounds: None,
                 }),
             )
             .unwrap();
@@ -1126,6 +1135,7 @@ mod tests {
                     max_order_weight_delta_cap: 0.10,
                     max_gross_leverage_cap: 1.0,
                     per_symbol_order_weight_delta_caps: Some(&qty_caps),
+                    per_symbol_weight_bounds: None,
                 }),
             )
             .unwrap();

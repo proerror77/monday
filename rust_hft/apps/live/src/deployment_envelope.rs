@@ -703,6 +703,24 @@ fn apply_strategy_bundle(
                         max_order_notional: total_notional,
                         max_portfolio_notional: Some(portfolio_notional),
                         max_order_quantity: Some(requested_order_quantity),
+                        max_position_quantity: Some(
+                            config
+                                .risk
+                                .enhanced
+                                .as_ref()
+                                .map(|e| e.max_position_per_symbol)
+                                .filter(|d| *d > rust_decimal::Decimal::ZERO)
+                                .map_or(config.risk.global_position_limit, |enh| {
+                                    if config.risk.global_position_limit
+                                        > rust_decimal::Decimal::ZERO
+                                    {
+                                        enh.min(config.risk.global_position_limit)
+                                    } else {
+                                        enh
+                                    }
+                                }),
+                        )
+                        .filter(|d| *d > rust_decimal::Decimal::ZERO),
                     },
                 },
                 vec![strategy_name.clone()],

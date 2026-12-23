@@ -47,6 +47,7 @@ fn create_xs_policy_strategy(
         max_order_notional,
         max_portfolio_notional,
         max_order_quantity,
+        max_position_quantity,
     } = &config.params
     else {
         return Err(
@@ -54,12 +55,23 @@ fn create_xs_policy_strategy(
         );
     };
     let mut portfolio_cap = max_portfolio_notional.filter(|d| *d > rust_decimal::Decimal::ZERO);
+    let passive_pending_cap = (!*cross_spread)
+        .then(|| {
+            risk_config.and_then(|r| {
+                r.enhanced
+                    .as_ref()
+                    .and_then(|e| e.max_pending_order_notional)
+                    .or(r.max_pending_order_notional)
+            })
+        })
+        .flatten();
     for cand in [
         Some(config.risk_limits.max_notional),
         risk_config.map(|r| r.global_notional_limit),
         risk_config
             .and_then(|r| r.strategy_overrides.get(&config.name))
             .and_then(|o| o.max_notional),
+        passive_pending_cap,
     ]
     .into_iter()
     .flatten()
@@ -67,6 +79,39 @@ fn create_xs_policy_strategy(
     {
         portfolio_cap = Some(portfolio_cap.map_or(cand, |cur| cur.min(cand)));
     }
+
+    // Mirror RiskManagerFactory::create_strategy_aware_risk_manager for cumulative position caps.
+    let projected_pos_cap = risk_config.map(|r| {
+        r.enhanced
+            .as_ref()
+            .map(|e| e.max_position_per_symbol)
+            .filter(|d| *d > rust_decimal::Decimal::ZERO)
+            .unwrap_or(r.global_position_limit)
+    });
+    let override_pos_cap = risk_config
+        .and_then(|r| r.strategy_overrides.get(&config.name))
+        .and_then(|o| o.max_position);
+    let fallback_limits_pos = risk_config
+        .is_none()
+        .then_some(config.risk_limits.max_position);
+    let mut position_qty_cap = max_position_quantity.filter(|d| *d > rust_decimal::Decimal::ZERO);
+    for cand in [projected_pos_cap, override_pos_cap, fallback_limits_pos]
+        .into_iter()
+        .flatten()
+        .filter(|d| *d > rust_decimal::Decimal::ZERO)
+    {
+        position_qty_cap = Some(position_qty_cap.map_or(cand, |cur| cur.min(cand)));
+    }
+
+    let mut effective_order_notional = *max_order_notional;
+    if let Some(enh_ord) = risk_config
+        .and_then(|r| r.enhanced.as_ref())
+        .map(|e| e.max_order_notional)
+        .filter(|d| *d > rust_decimal::Decimal::ZERO)
+    {
+        effective_order_notional = effective_order_notional.min(enh_ord);
+    }
+
     let strategy = super::xs_policy_strategy::XsPolicyShadowStrategy::new(
         super::xs_policy_strategy::XsPolicyStrategyInit {
             name: config.name.clone(),
@@ -76,9 +121,10 @@ fn create_xs_policy_strategy(
             target_venue: *target_venue,
             cross_spread: *cross_spread,
             max_symbol_exposure: *max_symbol_exposure,
-            max_order_notional: *max_order_notional,
+            max_order_notional: effective_order_notional,
             max_portfolio_notional: portfolio_cap,
             max_order_quantity: *max_order_quantity,
+            max_position_quantity: position_qty_cap,
         },
     )?;
     Ok(vec![Box::new(strategy)])

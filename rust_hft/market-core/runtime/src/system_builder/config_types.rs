@@ -436,5 +436,7 @@ pub enum StrategyParams {
         max_portfolio_notional: Option<Decimal>,
         #[serde(default)]
         max_order_quantity: Option<Decimal>,
+        #[serde(default)]
+        max_position_quantity: Option<Decimal>,
     },
 }
