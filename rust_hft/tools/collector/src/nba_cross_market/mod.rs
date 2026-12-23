@@ -19,8 +19,10 @@ mod tests {
     use tempfile::tempdir;
 
     use super::foundry_v3::{
-        batch_requires_index_poll, build_monday_v3_batches, push_projection_to_foundry,
-        FoundryTargetConfig, ProjectionBuildInput, SubmittedBatchReceipt,
+        assert_live_ontology_storage_boundary, batch_requires_index_poll, build_monday_v3_batches,
+        push_projection_to_foundry, write_shadow_etl_snapshot, FoundryTargetConfig,
+        ProjectionBuildInput, SubmittedBatchReceipt, FORBIDDEN_LIVE_SHADOW_SOURCES,
+        NBA_ADDRESSED_DIRECTIVES, ONTOLOGY_VERSION, SHADOW_ETL_SCHEMA_VERSION,
     };
     use super::ledger::{
         load_replayed_shadow_ledger, persist_acquisition_failure_cancel,
@@ -374,14 +376,46 @@ mod tests {
         })
         .expect("valid MondayV3 projection");
 
-        assert_eq!(built.ontology_version, "3.5.9");
+        assert_eq!(built.ontology_version, ONTOLOGY_VERSION);
         assert_eq!(built.program_id, "src:program:nba-cross-market-l2-v1:2026-12");
         assert_eq!(built.mandate_id, "src:mandate:nba-cross-market-shadow:2026-12");
+        assert_eq!(built.ordered_batches.len(), 9);
+        assert_eq!(built.shadow_etl_batches.len(), 6);
+        assert!(built
+            .ordered_batches
+            .iter()
+            .all(|b| !FORBIDDEN_LIVE_SHADOW_SOURCES.contains(&b.source)));
         assert!(built
             .time_series_points
             .iter()
-            .all(|pt| pt.datasource.ends_with("Source")));
-        assert_eq!(built.relate_plans.len(), 10);
+            .all(|pt| pt.datasource == "MarketSource" && pt.sync == "market-mid-price"));
+        assert_eq!(built.shadow_time_series_points.len(), 2);
+        assert_eq!(built.relate_plans.len(), 7);
+        assert_live_ontology_storage_boundary(&built).expect("live ontology boundary clean");
+
+        let prog_batch = built
+            .ordered_batches
+            .iter()
+            .find(|b| b.source == "PlaybookProgramSource")
+            .expect("PlaybookProgramSource");
+        assert_eq!(
+            prog_batch.rows[0].pointer("/properties/addressedDirectiveRefs"),
+            Some(&json!(NBA_ADDRESSED_DIRECTIVES))
+        );
+
+        // Verify Shadow ETL snapshot writer produces valid `monday.shadow_etl_snapshot.v1`
+        let etl_dir = tempdir().expect("etl tempdir");
+        let etl_receipt = write_shadow_etl_snapshot(&built, etl_dir.path()).expect("write shadow etl");
+        assert_eq!(etl_receipt.schema_version, SHADOW_ETL_SCHEMA_VERSION);
+        assert_eq!(etl_receipt.redirected_source_count, 6);
+        assert_eq!(etl_receipt.time_series_point_count, 2);
+        assert!(etl_receipt.snapshot_path.exists());
+        assert!(etl_receipt.ledger_path.exists());
+
+        // Verify fail-closed boundary guard rejects simulated shadow batches injected into live Ontology
+        let mut polluted = built.clone();
+        polluted.ordered_batches.push(built.shadow_etl_batches[0].clone());
+        assert!(assert_live_ontology_storage_boundary(&polluted).is_err());
 
         let opp_batch = built
             .ordered_batches
@@ -391,7 +425,8 @@ mod tests {
         assert!(opp_batch
             .rows
             .iter()
-            .all(|r| r.pointer("/properties/executable") == Some(&json!(false))));
+            .all(|r| r.pointer("/properties/executable") == Some(&json!(false))
+                && r.pointer("/properties/mandateRef").is_none()));
 
         let reg_batch = built
             .ordered_batches
@@ -1875,12 +1910,13 @@ mod tests {
             "rulesDigest must change when settlement rule text changes"
         );
 
-        // Crossed away book in `proj_a` must report `crossedTransitions == 1` and omit unobserved `onchainReorgCount`
+        // Crossed away book in `proj_a` must report `crossedTransitions == 1` in isolated shadow ETL
+        // and omit unobserved `onchainReorgCount`
         let tel_row = &proj_a
-            .ordered_batches
+            .shadow_etl_batches
             .iter()
             .find(|b| b.source == "ExecutionTelemetrySource")
-            .expect("telemetry batch")
+            .expect("telemetry shadow etl batch")
             .rows[0];
         assert_eq!(
             tel_row.pointer("/properties/feedHealth/crossedTransitions"),
@@ -2412,7 +2448,7 @@ mod tests {
         })
         .expect("unsettled fee projection");
         let bal_row = &unsettled_proj
-            .ordered_batches
+            .shadow_etl_batches
             .iter()
             .find(|b| b.source == "BalanceSource")
             .expect("BalanceSource")
@@ -2422,7 +2458,7 @@ mod tests {
             Some(&json!("4897.5"))
         );
         let port_row = &unsettled_proj
-            .ordered_batches
+            .shadow_etl_batches
             .iter()
             .find(|b| b.source == "PortfolioSource")
             .expect("PortfolioSource")
@@ -2443,7 +2479,7 @@ mod tests {
         })
         .expect("settled fee projection");
         let settled_bal_row = &settled_proj
-            .ordered_batches
+            .shadow_etl_batches
             .iter()
             .find(|b| b.source == "BalanceSource")
             .expect("BalanceSource")

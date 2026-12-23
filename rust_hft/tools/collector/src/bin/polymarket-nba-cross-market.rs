@@ -7,8 +7,9 @@ use chrono::Utc;
 use clap::{Args, Parser, Subcommand};
 use hft_collector::nba_cross_market::{
     foundry_v3::{
-        build_monday_v3_batches, push_projection_to_foundry, FoundryPushReceipt,
-        FoundryTargetConfig, ProjectionBuildInput, DEFAULT_MAX_STALE_MS,
+        build_monday_v3_batches, push_projection_to_foundry, write_shadow_etl_snapshot,
+        FoundryPushReceipt, FoundryTargetConfig, ProjectionBuildInput, ShadowEtlReceipt,
+        DEFAULT_MAX_STALE_MS,
     },
     ledger::{
         load_replayed_shadow_ledger_locked, persist_acquisition_failure_cancel_locked,
@@ -56,9 +57,15 @@ struct ScanArgs {
     #[arg(long)]
     state_dir: PathBuf,
 
-    /// Push the projected 15-batch graph and native TimeSeries directly to MDN Foundry `MondayV3 3.5.9`.
+    /// Push the 9 live market/program/opportunity batches & real TimeSeries to MDN Foundry `MondayV3 3.7.0`
+    /// while isolating the 6 simulated Shadow batches into `--etl-dir`.
     #[arg(long)]
     push_foundry: bool,
+
+    /// Local directory for isolated Shadow Research ETL snapshots (`monday.shadow_etl_snapshot.v1`).
+    /// Defaults to `<state_dir>/shadow-etl` when `--push-foundry` is enabled.
+    #[arg(long)]
+    etl_dir: Option<PathBuf>,
 
     /// MDN Foundry base URL (HTTPS or loopback HTTP).
     #[arg(long, default_value = "http://127.0.0.1:4780")]
@@ -107,6 +114,7 @@ struct CliRunSummary {
     actionable_signals: usize,
     open_maker_quotes: usize,
     filled_positions: usize,
+    shadow_etl_receipt: Option<ShadowEtlReceipt>,
     foundry_push: Option<FoundryPushReceipt>,
 }
 
@@ -263,7 +271,7 @@ async fn execute_single_scan(
         &frame.frame_sha256[0..16],
     );
 
-    let foundry_push = if let Some(code_digest) = bound_code_digest {
+    let (shadow_etl_receipt, foundry_push) = if let Some(code_digest) = bound_code_digest {
         let (projection_now_ms, _) = boundary_utc_now();
         let built = build_monday_v3_batches(&ProjectionBuildInput {
             frame: &frame,
@@ -273,6 +281,11 @@ async fn execute_single_scan(
             now_utc_ms: projection_now_ms.max(captured_utc_ms),
             max_stale_ms: DEFAULT_MAX_STALE_MS,
         })?;
+        let etl_target_dir = args
+            .etl_dir
+            .clone()
+            .unwrap_or_else(|| args.state_dir.join("shadow-etl"));
+        let etl_receipt = write_shadow_etl_snapshot(&built, &etl_target_dir)?;
         let token_path = args.token_file.as_ref().ok_or_else(|| {
             anyhow::anyhow!("--push-foundry requires --token-file <path>")
         })?;
@@ -286,14 +299,28 @@ async fn execute_single_scan(
         };
         let receipt = push_projection_to_foundry(&target, &built).await?;
         println!(
-            "Foundry MondayV3 push ok: batches={} timeseries={} relate_chunks={}",
+            "Foundry MondayV3 3.7.0 push ok: live_batches={} timeseries={} relate_chunks={} | shadow_etl_sources={} digest={}",
             receipt.submitted_batches.len(),
             receipt.time_series_ingested,
             receipt.relate_chunks_applied,
+            etl_receipt.redirected_source_count,
+            &etl_receipt.snapshot_digest[0..16],
         );
-        Some(receipt)
+        (Some(etl_receipt), Some(receipt))
+    } else if let Some(etl_target_dir) = &args.etl_dir {
+        let (projection_now_ms, _) = boundary_utc_now();
+        let built = build_monday_v3_batches(&ProjectionBuildInput {
+            frame: &frame,
+            ledger: &ledger,
+            frame_count,
+            code_digest: &frame.spec_sha256,
+            now_utc_ms: projection_now_ms.max(captured_utc_ms),
+            max_stale_ms: DEFAULT_MAX_STALE_MS,
+        })?;
+        let etl_receipt = write_shadow_etl_snapshot(&built, etl_target_dir)?;
+        (Some(etl_receipt), None)
     } else {
-        None
+        (None, None)
     };
 
     let summary = CliRunSummary {
@@ -307,6 +334,7 @@ async fn execute_single_scan(
         actionable_signals,
         open_maker_quotes,
         filled_positions,
+        shadow_etl_receipt,
         foundry_push,
     };
 
