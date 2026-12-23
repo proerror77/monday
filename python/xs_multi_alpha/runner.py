@@ -287,12 +287,53 @@ def _reconcile_breakout_positions_with_holdings(
     state: RuntimeState,
     now_ms: int,
     cooldown_hours: int,
+    hard_sl_pct: float = 0.10,
     min_qty_by_sym: Optional[Mapping[str, float]] = None,
-) -> None:
-    """Sync tracked Sleeve B breakout slots with actual state.positions and prune closed slots into cooldown."""
+    clear_unfilled_pending: bool = False,
+) -> bool:
+    """Sync tracked/pending Sleeve B breakout slots with state.positions without advancing peak_price prematurely."""
+    mutated = False
+    before_cd_len = len(state.breakout_cooldown_until_ms)
     state.breakout_cooldown_until_ms = {
         s: ts for s, ts in state.breakout_cooldown_until_ms.items() if ts > now_ms
     }
+    if len(state.breakout_cooldown_until_ms) != before_cd_len:
+        mutated = True
+
+    for sym in list(state.pending_breakout_entries.keys()):
+        pend = state.pending_breakout_entries[sym]
+        pos = state.positions.get(sym)
+        min_q = (
+            float(min_qty_by_sym[sym])
+            if (min_qty_by_sym is not None and sym in min_qty_by_sym)
+            else 1e-9
+        )
+        if pos is not None and pos.qty >= max(min_q * 0.5, 1e-12):
+            ep = (
+                pos.entry_price
+                if pos.entry_price > 0.0
+                else (pend.entry_price if pend.entry_price > 0.0 else pos.last_mark_price)
+            )
+            if sym not in state.breakout_positions:
+                state.breakout_positions[sym] = BreakoutPositionState(
+                    symbol=sym,
+                    bybit_symbol=pos.bybit_symbol,
+                    qty=pos.qty,
+                    entry_price=ep,
+                    peak_price=max(ep, pend.peak_price),
+                    sl_price=ep * (1.0 - hard_sl_pct),
+                    opened_at_ms=pend.opened_at_ms,
+                    deadline_ms=pend.deadline_ms,
+                    last_peak_check_ms=pend.last_peak_check_ms,
+                    entry_oi_chg_7d=pend.entry_oi_chg_7d,
+                    entry_prem_24h_bps=pend.entry_prem_24h_bps,
+                )
+            state.pending_breakout_entries.pop(sym, None)
+            mutated = True
+        elif clear_unfilled_pending:
+            state.pending_breakout_entries.pop(sym, None)
+            mutated = True
+
     cooldown_ms = int(cooldown_hours) * ONE_H_MS
     for sym in list(state.breakout_positions.keys()):
         bp = state.breakout_positions[sym]
@@ -308,10 +349,12 @@ def _reconcile_breakout_positions_with_holdings(
                 state.breakout_cooldown_until_ms.get(sym, 0),
                 now_ms + cooldown_ms,
             )
+            mutated = True
         else:
-            bp.qty = pos.qty
-            if pos.last_mark_price > bp.peak_price:
-                bp.peak_price = pos.last_mark_price
+            if abs(bp.qty - pos.qty) > 1e-12:
+                bp.qty = pos.qty
+                mutated = True
+    return mutated
 
 
 def run_rebalance_cycle(
@@ -413,7 +456,13 @@ def run_rebalance_cycle(
             bo_snap = fetch_4h_breakout_overlay_snapshot(
                 now_utc=start_now,
                 extra_symbols=tuple(
-                    dict.fromkeys((*pre_state.positions.keys(), *pre_state.breakout_positions.keys()))
+                    dict.fromkeys(
+                        (
+                            *pre_state.positions.keys(),
+                            *pre_state.breakout_positions.keys(),
+                            *pre_state.pending_breakout_entries.keys(),
+                        )
+                    )
                 ),
             )
 
@@ -466,13 +515,22 @@ def _execute_breakout_overlay_scan_under_lock(
     eval_now = now_utc if now_utc is not None else datetime.datetime.now(tz=datetime.timezone.utc)
     eval_now_ms = int(eval_now.timestamp() * 1000)
     bo_params = dual_sleeve_breakout_params(profile)
-    _reconcile_breakout_positions_with_holdings(state, eval_now_ms, bo_params.symbol_cooldown_hours)
+    _reconcile_breakout_positions_with_holdings(
+        state, eval_now_ms, bo_params.symbol_cooldown_hours, hard_sl_pct=bo_params.hard_sl_pct
+    )
 
     if state.last_breakout_scan_4h_ms == bo_snap.last_closed_4h_bar_ms and not force_same_bar:
         return None
 
     bo_all_syms = tuple(
-        dict.fromkeys((*bo_snap.alt_series_by_symbol.keys(), *bo_snap.instruments.keys(), *state.positions.keys()))
+        dict.fromkeys(
+            (
+                *bo_snap.alt_series_by_symbol.keys(),
+                *bo_snap.instruments.keys(),
+                *state.positions.keys(),
+                *state.pending_breakout_entries.keys(),
+            )
+        )
     )
     bo_bybit_map, bo_canon_by_bb = _build_symbol_maps(profile, state, bo_all_syms)
 
@@ -506,7 +564,33 @@ def _execute_breakout_overlay_scan_under_lock(
     else:
         ShadowBroker().mark_to_market(state, bo_snap.live_bbo, funding_rates_since_last=None)
 
-    _reconcile_breakout_positions_with_holdings(state, eval_now_ms, bo_params.symbol_cooldown_hours)
+    bo_min_q = {s: inst.min_order_qty for s, inst in bo_snap.instruments.items()}
+    if _reconcile_breakout_positions_with_holdings(
+        state,
+        eval_now_ms,
+        bo_params.symbol_cooldown_hours,
+        hard_sl_pct=bo_params.hard_sl_pct,
+        min_qty_by_sym=bo_min_q,
+        clear_unfilled_pending=True,
+    ):
+        atomic_write_json(state_path, state.to_dict())
+
+    # Re-evaluate portfolio & single-coin intraday risk gates AFTER refreshing live equity/positions
+    # so breakout entries can NEVER open when intraday drawdown has crossed halve/kill-switch gates!
+    dec_pre_bo = guard.evaluate_intraday_risk(state, bo_snap.live_bbo, now_ms=eval_now_ms)
+    if dec_pre_bo.latch_pause or dec_pre_bo.action != "ok":
+        if dec_pre_bo.latch_pause:
+            state.paused = True
+            state.pause_reason = dec_pre_bo.pause_reason
+        for o_pre in dec_pre_bo.reduce_only_intents:
+            if o_pre.reason.startswith("single_coin_hard_stop") and o_pre.symbol not in state.pending_coin_stops:
+                state.pending_coin_stops.append(o_pre.symbol)
+        if dec_pre_bo.action == "emergency_halve" and not state.halved_today and not state.halve_target_abs_qty:
+            state.halve_target_abs_qty = {
+                s: abs(p.qty) * 0.5 for s, p in state.positions.items() if abs(p.qty) > 1e-12
+            }
+        atomic_write_json(state_path, state.to_dict())
+        return None
     if any(bp.pending_exit_reason is not None for bp in state.breakout_positions.values()):
         return None
 
@@ -628,7 +712,27 @@ def _execute_breakout_overlay_scan_under_lock(
             authenticated_account_id=verified_acct_id,
         )
         check_now_ms = int(check_now.timestamp() * 1000)
-        next_full_hour_ms = ((check_now_ms // ONE_H_MS) + 1) * ONE_H_MS
+        next_full_hour_ms = ((check_now_ms // ONE_H_MS) + 2) * ONE_H_MS
+        # Persist recoverable pending_breakout_entries BEFORE submitting orders so a mid-batch
+        # crash or readback timeout never orphans a filled breakout long without SL/trail/TTL!
+        for o_bo in bo_intents:
+            c_meta = cand_by_sym[o_bo.symbol]
+            est_px = o_bo.ask_price if o_bo.ask_price > 0.0 else o_bo.ref_price
+            state.pending_breakout_entries[o_bo.symbol] = BreakoutPositionState(
+                symbol=o_bo.symbol,
+                bybit_symbol=o_bo.bybit_symbol,
+                qty=o_bo.delta_qty,
+                entry_price=est_px,
+                peak_price=est_px,
+                sl_price=est_px * (1.0 - bo_params.hard_sl_pct),
+                opened_at_ms=check_now_ms,
+                deadline_ms=check_now_ms + bo_params.max_hold_hours * ONE_H_MS,
+                last_peak_check_ms=next_full_hour_ms,
+                entry_oi_chg_7d=float(getattr(c_meta, "oi_chg_7d_coin", 0.0)),
+                entry_prem_24h_bps=float(getattr(c_meta, "prem_24h_bps", 0.0)),
+            )
+        atomic_write_json(state_path, state.to_dict())
+
         if mode == ExecutionMode.LIVE_SMALL:
             assert live_broker is not None
             eff_chase = chase_policy
@@ -641,6 +745,51 @@ def _execute_breakout_overlay_scan_under_lock(
                     _, fresh = fetch_bybit_instruments_and_bbo(tuple(syms), sub_map)
                     return fresh
                 eff_bbo_fetcher = _fetch_bo_chase_bbo
+            pre_wave_bo_cb = None
+            if eff_chase is not None:
+                bo_canon_chase = dict(bo_canon_by_bb)
+
+                def _check_bo_intraday_risk_before_wave(fresh_bbo: Mapping[str, Tuple[float, float]]) -> None:
+                    live_eq_w, live_pos_w = live_broker.fetch_account_equity_and_positions(
+                        bo_canon_chase, reject_unmanaged=False
+                    )
+                    prev_pos_w = state.positions
+                    for s_w, p_w in live_pos_w.items():
+                        if s_w in prev_pos_w:
+                            p_w.day_ref_price = prev_pos_w[s_w].day_ref_price
+                            p_w.stopped_today = prev_pos_w[s_w].stopped_today
+                        elif s_w in state.daily_ref_prices and state.daily_ref_prices[s_w] > 0.0:
+                            p_w.day_ref_price = state.daily_ref_prices[s_w]
+                        elif p_w.entry_price > 0.0:
+                            p_w.day_ref_price = p_w.entry_price
+                    state.equity_usd = live_eq_w
+                    state.positions = live_pos_w
+                    if live_eq_w > state.peak_equity_usd:
+                        state.peak_equity_usd = live_eq_w
+                    if live_eq_w > state.day_peak_equity_usd:
+                        state.day_peak_equity_usd = live_eq_w
+                    _reconcile_breakout_positions_with_holdings(
+                        state,
+                        int(datetime.datetime.now(tz=datetime.timezone.utc).timestamp() * 1000),
+                        bo_params.symbol_cooldown_hours,
+                        hard_sl_pct=bo_params.hard_sl_pct,
+                        min_qty_by_sym=bo_min_q,
+                        clear_unfilled_pending=False,
+                    )
+                    merged_bbo = {**bo_snap.live_bbo, **fresh_bbo}
+                    dec_w = guard.evaluate_intraday_risk(state, merged_bbo)
+                    if dec_w.latch_pause or dec_w.action != "ok":
+                        if dec_w.latch_pause:
+                            state.paused = True
+                            state.pause_reason = dec_w.pause_reason
+                        atomic_write_json(state_path, state.to_dict())
+                        live_broker.cancel_all_open_orders()
+                        raise RiskRejectionError(
+                            f"Breakout PostOnly chase aborted: intraday risk triggered ({dec_w.action}: {dec_w.pause_reason or dec_w.triggered_symbols})"
+                        )
+
+                pre_wave_bo_cb = _check_bo_intraday_risk_before_wave
+
             bo_fills = live_broker.submit_orders(
                 sized_bo,
                 bo_snap.instruments,
@@ -650,6 +799,7 @@ def _execute_breakout_overlay_scan_under_lock(
                 chase_policy=eff_chase,
                 bbo_fetcher=eff_bbo_fetcher,
                 sleep_fn=sleep_fn,
+                pre_wave_risk_check=pre_wave_bo_cb,
             )
             for f in bo_fills:
                 if f.qty > 0.0 and f.fee_usd is not None and math.isfinite(float(f.fee_usd)):
@@ -673,26 +823,23 @@ def _execute_breakout_overlay_scan_under_lock(
         else:
             bo_fills = ShadowBroker().execute_intents(state, sized_bo, check_now, reset_day_refs=False)
 
-        for sym_e, c_obj in cand_by_sym.items():
-            pos_opened = state.positions.get(sym_e)
-            if pos_opened is not None and pos_opened.qty > 1e-12:
-                ep = pos_opened.entry_price if pos_opened.entry_price > 0.0 else pos_opened.last_mark_price
-                state.breakout_positions[sym_e] = BreakoutPositionState(
-                    symbol=sym_e,
-                    bybit_symbol=pos_opened.bybit_symbol,
-                    qty=pos_opened.qty,
-                    entry_price=ep,
-                    peak_price=max(ep, pos_opened.last_mark_price),
-                    sl_price=ep * (1.0 - bo_params.hard_sl_pct),
-                    opened_at_ms=check_now_ms,
-                    deadline_ms=check_now_ms + bo_params.max_hold_hours * ONE_H_MS,
-                    last_peak_check_ms=next_full_hour_ms,
-                    entry_oi_chg_7d=float(getattr(c_obj, "oi_chg_7d_coin", 0.0)),
-                    entry_prem_24h_bps=float(getattr(c_obj, "prem_24h_bps", 0.0)),
-                )
+        admitted_bo_set = frozenset({"New", "PartiallyFilled", "Filled", "Untriggered"})
+        has_resting_bo = any(
+            f.order_status in ("New", "PartiallyFilled", "Untriggered", "CancelUnconfirmed")
+            for f in bo_fills
+        )
+        _reconcile_breakout_positions_with_holdings(
+            state,
+            check_now_ms,
+            bo_params.symbol_cooldown_hours,
+            hard_sl_pct=bo_params.hard_sl_pct,
+            min_qty_by_sym=bo_min_q,
+            clear_unfilled_pending=(not has_resting_bo),
+        )
+        failed_bo = [f for f in bo_fills if f.order_status not in admitted_bo_set]
+    else:
+        failed_bo = []
 
-    admitted_statuses = frozenset({"New", "PartiallyFilled", "Filled", "Untriggered"})
-    failed_bo = [f for f in bo_fills if f.order_status not in admitted_statuses]
     if not failed_bo:
         state.last_breakout_scan_4h_ms = bo_snap.last_closed_4h_bar_ms
     atomic_write_json(state_path, state.to_dict())
@@ -992,10 +1139,13 @@ def _execute_rebalance_under_lock(
 
     active_breakout_syms: set[str] = set()
     if is_dual_sleeve_breakout_profile(profile):
+        bo_p_reb = dual_sleeve_breakout_params(profile)
         _reconcile_breakout_positions_with_holdings(
             state,
             int(eval_now.timestamp() * 1000),
-            dual_sleeve_breakout_params(profile).symbol_cooldown_hours,
+            bo_p_reb.symbol_cooldown_hours,
+            hard_sl_pct=bo_p_reb.hard_sl_pct,
+            clear_unfilled_pending=(mode == ExecutionMode.LIVE_SMALL),
         )
         active_breakout_syms = set(state.breakout_positions.keys())
 
@@ -1497,15 +1647,24 @@ def _execute_monitor_under_lock(
         bo_params_mon = dual_sleeve_breakout_params(profile)
         min_q_map = {s: inst.min_order_qty for s, inst in fetched_insts.items()}
         _reconcile_breakout_positions_with_holdings(
-            state, mon_now_ms, bo_params_mon.symbol_cooldown_hours, min_qty_by_sym=min_q_map
+            state,
+            mon_now_ms,
+            bo_params_mon.symbol_cooldown_hours,
+            hard_sl_pct=bo_params_mon.hard_sl_pct,
+            min_qty_by_sym=min_q_map,
         )
         if closed_1h_bars_by_sym is None and live_bbo is None and state.breakout_positions:
             next_full_hour_ms = ((mon_now_ms // ONE_H_MS) + 1) * ONE_H_MS
             for sym_bp, bp in state.breakout_positions.items():
                 if mon_now_ms >= bp.last_peak_check_ms:
                     since_ms = max(bp.opened_at_ms, bp.last_peak_check_ms - ONE_H_MS)
-                    eff_1h_bars[sym_bp] = fetch_closed_1h_bars_since(sym_bp, since_ms, now_utc=now)
-                    bp.last_peak_check_ms = next_full_hour_ms
+                    fetched_1h = fetch_closed_1h_bars_since(sym_bp, since_ms, now_utc=now)
+                    if fetched_1h is not None:
+                        eff_1h_bars[sym_bp] = fetched_1h
+                        if fetched_1h:
+                            bp.last_peak_check_ms = fetched_1h[-1][0] + 2 * ONE_H_MS
+                        else:
+                            bp.last_peak_check_ms = next_full_hour_ms
 
     def _latch_and_persist_decision(dec: IntradayRiskDecision) -> None:
         dirty = False
@@ -1751,12 +1910,15 @@ def _execute_monitor_under_lock(
         state.pause_reason = decision.pause_reason
 
     if is_dual_sleeve_breakout_profile(profile):
+        bo_p_end = dual_sleeve_breakout_params(profile)
         min_q_end = {s: inst.min_order_qty for s, inst in fetched_insts.items()}
         _reconcile_breakout_positions_with_holdings(
             state,
             mon_now_ms,
-            dual_sleeve_breakout_params(profile).symbol_cooldown_hours,
+            bo_p_end.symbol_cooldown_hours,
+            hard_sl_pct=bo_p_end.hard_sl_pct,
             min_qty_by_sym=min_q_end,
+            clear_unfilled_pending=already_cancelled_all,
         )
 
     atomic_write_json(state_path, state.to_dict())

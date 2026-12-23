@@ -127,6 +127,7 @@ class RuntimeState:
     last_breakout_scan_4h_ms: Optional[int] = None
     breakout_cooldown_until_ms: Dict[str, int] = field(default_factory=dict)
     breakout_positions: Dict[str, BreakoutPositionState] = field(default_factory=dict)
+    pending_breakout_entries: Dict[str, BreakoutPositionState] = field(default_factory=dict)
 
     def to_dict(self) -> dict:
         d = asdict(self)
@@ -146,6 +147,12 @@ class RuntimeState:
             for k, v in bo_raw.items():
                 if isinstance(v, Mapping):
                     breakout_positions[str(k)] = BreakoutPositionState(**v)  # type: ignore[arg-type]
+        pbo_raw = raw.get("pending_breakout_entries", {})
+        pending_breakout_entries: Dict[str, BreakoutPositionState] = {}
+        if isinstance(pbo_raw, Mapping):
+            for k, v in pbo_raw.items():
+                if isinstance(v, Mapping):
+                    pending_breakout_entries[str(k)] = BreakoutPositionState(**v)  # type: ignore[arg-type]
         return cls(
             mode=str(raw.get("mode", ExecutionMode.SHADOW.value)),
             profile=str(raw.get("profile", StrategyProfile.MAIN_B_ALLWEATHER_4F.value)),
@@ -217,6 +224,7 @@ class RuntimeState:
                 for k, v in dict(raw.get("breakout_cooldown_until_ms", {})).items()  # type: ignore[arg-type]
             },
             breakout_positions=breakout_positions,
+            pending_breakout_entries=pending_breakout_entries,
         )
 
 

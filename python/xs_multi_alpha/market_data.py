@@ -575,14 +575,17 @@ def _fetch_one_4h_overlay_series(
                 turnover[idx] = float(it[6])
 
     if fetch_oi_and_premium:
-        oi_start = bar_grid_ms[max(0, n - 55)]
+        # Bybit intervalTime=4h stamps point-in-time snapshots, so closed 4h candle [B, B + FOUR_H_MS)
+        # ends with snapshot B + FOUR_H_MS (aligned with close[B]).
+        oi_start = bar_grid_ms[max(0, n - 55)] + FOUR_H_MS
+        oi_end = bar_grid_ms[-1] + FOUR_H_MS
         oi_d = _http_get_json(
-            f"https://api.bybit.com/v5/market/open-interest?category=linear&symbol={sym}&intervalTime=4h&startTime={oi_start}&endTime={end_ms}&limit=200"
+            f"https://api.bybit.com/v5/market/open-interest?category=linear&symbol={sym}&intervalTime=4h&startTime={oi_start}&endTime={oi_end}&limit=200"
         )
         if isinstance(oi_d, dict) and oi_d.get("retCode") == 0:
             for it in oi_d["result"]["list"]:
                 t = (int(it["timestamp"]) // FOUR_H_MS) * FOUR_H_MS
-                idx = b_idx.get(t)
+                idx = b_idx.get(t - FOUR_H_MS)
                 if idx is not None:
                     oi[idx] = float(it["openInterest"])
 
@@ -689,8 +692,8 @@ def fetch_closed_1h_bars_since(
     symbol: str,
     since_ms_inclusive: int,
     now_utc: Optional[datetime.datetime] = None,
-) -> Tuple[Tuple[int, float, float], ...]:
-    """Fetch strictly closed 1h (bar_open_ms, high, low) bars sorted ascending for trailing-stop checks."""
+) -> Optional[Tuple[Tuple[int, float, float], ...]]:
+    """Fetch strictly closed 1h (bar_open_ms, high, low) bars sorted ascending; returns None on HTTP/API failure."""
     now = now_utc or datetime.datetime.now(tz=datetime.timezone.utc)
     now_ms = int(now.timestamp() * 1000)
     last_closed_1h_open = ((now_ms // ONE_H_MS) - 1) * ONE_H_MS
@@ -701,7 +704,7 @@ def fetch_closed_1h_bars_since(
         f"https://api.bybit.com/v5/market/kline?category=linear&symbol={symbol}&interval=60&start={since_ms_inclusive}&end={end_ms}&limit=200"
     )
     if not isinstance(kl, dict) or kl.get("retCode") != 0:
-        return ()
+        return None
     rows: list[Tuple[int, float, float]] = []
     for it in kl["result"]["list"]:
         t = int(it[0])

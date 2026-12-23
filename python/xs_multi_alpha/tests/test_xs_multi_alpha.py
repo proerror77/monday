@@ -4852,6 +4852,132 @@ class TestXsMultiAlpha(unittest.TestCase):
                 int(t_mon.timestamp() * 1000) + 23 * ONE_H_MS,
             )
 
+        # 6) Regression for all 5 Codex review findings on dual-sleeve:
+        #    (a) 4h OI aligns snapshot B + FOUR_H_MS to bar B (no 4h lag);
+        #    (b) 1h kline HTTP failure returns None and does NOT advance last_peak_check_ms cursor;
+        #    (c) Live mark 149 does NOT retroactively poison historical 1h bars (105, 100) -> (150, 145);
+        #    (d) Intraday DD >= 7% blocks new 4h breakout entries fail-closed;
+        #    (e) Crash after 1st breakout fill recovers BreakoutPositionState from pending_breakout_entries on monitor.
+        from python.xs_multi_alpha import market_data as md_mod
+        from python.xs_multi_alpha.risk import BreakoutPositionState
+        from python.xs_multi_alpha.runner import _reconcile_breakout_positions_with_holdings
+
+        # (a) 4h OI close alignment
+        b_last = compute_last_closed_4h_bar_open_ms(self.now)
+        b_grid = (b_last - FOUR_H_MS, b_last)
+        seen_4h_oi_urls: list[str] = []
+
+        def fake_4h_get(url: str, timeout_sec: float = 15.0, retries: int = 3) -> object:
+            if "/v5/market/kline" in url and "interval=240" in url:
+                return {"retCode": 0, "result": {"list": [[str(t), "1", "2", "1", "1.5", "10", "5000000"] for t in b_grid]}}
+            if "/v5/market/open-interest" in url:
+                seen_4h_oi_urls.append(url)
+                return {
+                    "retCode": 0,
+                    "result": {
+                        "list": [
+                            {"timestamp": str(b_grid[0] + FOUR_H_MS), "openInterest": "777"},
+                            {"timestamp": str(b_grid[1] + FOUR_H_MS), "openInterest": "888"},
+                        ]
+                    },
+                }
+            if "/v5/market/premium-index-price-kline" in url:
+                return {"retCode": 0, "result": {"list": [[str(t), "0", "0", "0", "-0.0002"] for t in b_grid]}}
+            if "/v5/market/kline" in url and "interval=60" in url:
+                return None  # simulate HTTP timeout
+            raise AssertionError(url)
+
+        with mock.patch.object(md_mod, "_http_get_json", side_effect=fake_4h_get):
+            _, bs_test = md_mod._fetch_one_4h_overlay_series("DEMON01USDT", b_grid, True)
+            self.assertIn(f"endTime={b_last + FOUR_H_MS}", seen_4h_oi_urls[0])
+            self.assertEqual(bs_test.oi_contracts, (777.0, 888.0))
+            # (b) 1h fetch failure returns None (not empty tuple)
+            self.assertIsNone(md_mod.fetch_closed_1h_bars_since("DEMON01USDT", b_last - 2 * ONE_H_MS, now_utc=self.now))
+
+        # (c) Non-retroactive peak reconciliation: peak=100, bars [(105, 100), (150, 145)], live mark=149 -> NO false stop!
+        st_nr = RuntimeState(
+            mode=ExecutionMode.SHADOW.value,
+            profile=prof.value,
+            equity_usd=100.0,
+            peak_equity_usd=100.0,
+            day_peak_equity_usd=100.0,
+            positions={"RUNNERUSDT": PositionState("RUNNERUSDT", "RUNNERUSDT", 1.0, 100.0, 100.0, 149.0)},
+            breakout_positions={
+                "RUNNERUSDT": BreakoutPositionState(
+                    symbol="RUNNERUSDT",
+                    bybit_symbol="RUNNERUSDT",
+                    qty=1.0,
+                    entry_price=100.0,
+                    peak_price=100.0,
+                    sl_price=90.0,
+                    opened_at_ms=1000,
+                    deadline_ms=999_999_999_999,
+                    last_peak_check_ms=2000,
+                )
+            },
+        )
+        _reconcile_breakout_positions_with_holdings(st_nr, 5000, 24)
+        self.assertAlmostEqual(st_nr.breakout_positions["RUNNERUSDT"].peak_price, 100.0)
+        g_ds = RiskGuard(ExecutionMode.SHADOW, prof)
+        dec_nr = g_ds.evaluate_intraday_risk(
+            st_nr,
+            {"RUNNERUSDT": (148.95, 149.05)},
+            now_ms=5000,
+            closed_1h_bars_by_sym={"RUNNERUSDT": ((2000, 105.0, 100.0), (3000, 150.0, 145.0))},
+        )
+        self.assertEqual(dec_nr.action, "ok")
+        self.assertAlmostEqual(st_nr.breakout_positions["RUNNERUSDT"].peak_price, 150.0)
+
+        # (d) Intraday DD >= 7% blocks breakout scan from adding exposure;
+        # (e) Pending breakout entry promotes into breakout_positions upon monitor reconciliation!
+        with tempfile.TemporaryDirectory() as td_rec:
+            d_dd, bo_dd = _make_daily_and_4h(self.now, btc_bull=True)
+            st_dd = RuntimeState(
+                mode=ExecutionMode.SHADOW.value,
+                profile=prof.value,
+                equity_usd=100.0,
+                peak_equity_usd=110.0,
+                day_peak_equity_usd=110.0,  # 9.09% intraday DD >= 7% halve threshold!
+                last_rebalance_day_utc=datetime.datetime.fromtimestamp(
+                    d_dd.last_closed_day_ms / 1000.0, tz=datetime.timezone.utc
+                ).strftime("%Y-%m-%d"),
+                daily_refs_day_utc=datetime.datetime.fromtimestamp(
+                    d_dd.last_closed_day_ms / 1000.0, tz=datetime.timezone.utc
+                ).strftime("%Y-%m-%d"),
+                positions={"DU001USDT": PositionState("DU001USDT", "DU001USDT", 1.0, 1.1, 1.1, 1.1)},
+                pending_breakout_entries={
+                    "RECOVUSDT": BreakoutPositionState(
+                        symbol="RECOVUSDT",
+                        bybit_symbol="RECOVUSDT",
+                        qty=10.0,
+                        entry_price=2.0,
+                        peak_price=2.0,
+                        sl_price=1.8,
+                        opened_at_ms=1000,
+                        deadline_ms=999_999_999_999,
+                    )
+                },
+            )
+            st_dd.positions["RECOVUSDT"] = PositionState("RECOVUSDT", "RECOVUSDT", 10.0, 2.0, 2.0, 2.0)
+            with open(os.path.join(td_rec, "state.json"), "w", encoding="utf-8") as f:
+                json.dump(st_dd.to_dict(), f)
+            r_blocked = run_rebalance_cycle(
+                state_dir=td_rec,
+                mode=ExecutionMode.SHADOW,
+                profile=prof,
+                initial_nav_usd=100.0,
+                snapshot=d_dd,
+                breakout_snapshot=bo_dd,
+                now_utc=self.now,
+            )
+            self.assertNotIn("breakout_overlay", r_blocked)
+            with open(os.path.join(td_rec, "state.json"), "r", encoding="utf-8") as f:
+                st_after_dd = RuntimeState.from_dict(json.load(f))
+            # RECOVUSDT was promoted from pending_breakout_entries into breakout_positions, and DEMON01USDT was NOT opened!
+            self.assertIn("RECOVUSDT", st_after_dd.breakout_positions)
+            self.assertEqual(len(st_after_dd.pending_breakout_entries), 0)
+            self.assertNotIn("DEMON01USDT", st_after_dd.positions)
+
 
 if __name__ == "__main__":
     unittest.main()
