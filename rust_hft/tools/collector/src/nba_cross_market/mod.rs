@@ -19,8 +19,8 @@ mod tests {
     use tempfile::tempdir;
 
     use super::foundry_v3::{
-        batch_requires_index_poll, build_monday_v3_batches, ProjectionBuildInput,
-        SubmittedBatchReceipt,
+        batch_requires_index_poll, build_monday_v3_batches, push_projection_to_foundry,
+        FoundryTargetConfig, ProjectionBuildInput, SubmittedBatchReceipt,
     };
     use super::ledger::{
         load_replayed_shadow_ledger, persist_acquisition_failure_cancel,
@@ -2059,5 +2059,123 @@ mod tests {
             .iter()
             .any(|c| c.quote_key == "nba-lal-sac-2026-12-23:SAC"
                 && c.reason == "preempted_by_game_budget"));
+    }
+
+    #[tokio::test]
+    async fn rfc8785_jcs_float_canonicalization_and_truncated_foundry_body_fail_closed() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        use tokio::net::TcpListener;
+
+        // 1. RFC 8785 / ECMA-262 Number::toString & UTF-16 key order vectors
+        assert_eq!(
+            canonical_jcs_string(&json!({"net_maker_edge": 0.000001})),
+            "{\"net_maker_edge\":0.000001}"
+        );
+        assert_eq!(
+            canonical_jcs_string(&json!({"neg_micro": -0.000001, "nano": 1e-7})),
+            "{\"nano\":1e-7,\"neg_micro\":-0.000001}"
+        );
+        assert_eq!(
+            canonical_jcs_string(&json!({"e20": 1e20, "e21": 1e21, "zero": -0.0})),
+            "{\"e20\":100000000000000000000,\"e21\":1e+21,\"zero\":0}"
+        );
+        assert_eq!(
+            canonical_jcs_string(&json!({"\u{E000}": 1, "\u{1F600}": 2})),
+            "{\"😀\":2,\"\u{E000}\":1}"
+        );
+
+        // Cross-language verification against Node.js V8 ECMAScript JSON.stringify + UTF-16 sort
+        let sample = json!({
+            "edge_1e6": 0.000001,
+            "edge_1e7": 0.0000001,
+            "neg_edge": -0.000042,
+            "int_float": 150.0,
+            "big_20": 1e20,
+            "big_21": 1e21,
+            "mid": 0.593132
+        });
+        let rust_jcs = canonical_jcs_string(&sample);
+        if let Ok(output) = std::process::Command::new("node")
+            .arg("-e")
+            .arg(
+                "const v = JSON.parse(process.argv[1]); \
+                 const keys = Object.keys(v).sort(); \
+                 const sorted = {}; for (const k of keys) sorted[k] = v[k]; \
+                 process.stdout.write(JSON.stringify(sorted));",
+            )
+            .arg(&rust_jcs)
+            .output()
+        {
+            if output.status.success() {
+                let js_jcs = String::from_utf8(output.stdout).expect("valid utf8 from node");
+                assert_eq!(rust_jcs, js_jcs, "Rust JCS must match ECMAScript V8 output");
+            }
+        }
+
+        // 2. Truncated HTTP 200 response body from Foundry must fail closed (never unwrap_or_default -> Ok({}))
+        let tmp_dir = tempdir().expect("tempdir");
+        let spec = NbaCrossMarketSpec::default();
+        let (empty_frame, empty_ledger, cnt) = persist_scan_frame_and_ledger(
+            tmp_dir.path(),
+            "2026-12-23",
+            &spec,
+            Vec::new(),
+            1_798_060_800_000,
+        )
+        .expect("persist empty frame");
+        let built = build_monday_v3_batches(&ProjectionBuildInput {
+            frame: &empty_frame,
+            ledger: &empty_ledger,
+            frame_count: cnt,
+            code_digest: &"c".repeat(64),
+            now_utc_ms: 1_798_060_805_000,
+            max_stale_ms: 900_000,
+        })
+        .expect("build projection");
+
+        let listener = TcpListener::bind("127.0.0.1:0")
+            .await
+            .expect("bind loopback");
+        let addr = listener.local_addr().expect("local addr");
+        let server_task = tokio::spawn(async move {
+            while let Ok((mut stream, _)) = listener.accept().await {
+                let mut buf = [0u8; 4096];
+                let n = stream.read(&mut buf).await.unwrap_or(0);
+                let req_str = String::from_utf8_lossy(&buf[..n]);
+                if req_str.contains("/ontology/services/submit_stream_batch") {
+                    let ok_body = b"{\"transactionId\":\"tx-1\",\"state\":\"applied\"}";
+                    let hdr = format!(
+                        "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                        ok_body.len()
+                    );
+                    let _ = stream.write_all(hdr.as_bytes()).await;
+                    let _ = stream.write_all(ok_body).await;
+                    let _ = stream.shutdown().await;
+                } else {
+                    // Declare Content-Length: 200 on HTTP 200 OK with 0 bytes sent and drop socket:
+                    // old `unwrap_or_default()` converted this empty string to `Ok({})`!
+                    let _ = stream
+                        .write_all(
+                            b"HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: 200\r\nConnection: close\r\n\r\n",
+                        )
+                        .await;
+                    let _ = stream.shutdown().await;
+                    break;
+                }
+            }
+        });
+
+        let cfg = FoundryTargetConfig {
+            foundry_url: format!("http://{addr}"),
+            bearer_token: "test-token".to_owned(),
+            organization: "monday".to_owned(),
+            ontology: "MondayV3".to_owned(),
+        };
+        let push_res = push_projection_to_foundry(&cfg, &built).await;
+        let _ = server_task.await;
+        assert!(
+            push_res.is_err(),
+            "truncated HTTP 200 body must propagate error instead of succeeding as empty JSON"
+        );
     }
 }

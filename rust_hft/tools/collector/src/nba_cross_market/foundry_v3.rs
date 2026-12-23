@@ -1462,13 +1462,20 @@ async fn foundry_post(
         .await
         .with_context(|| format!("Foundry POST failed on {path}"))?;
     let status = resp.status();
-    let text = resp.text().await.unwrap_or_default();
     if !status.is_success() {
+        let err_text = resp
+            .text()
+            .await
+            .unwrap_or_else(|err| format!("<failed reading error body: {err}>"));
         bail!(
             "Foundry POST {path} failed (HTTP {status}): {}",
-            text.chars().take(320).collect::<String>()
+            err_text.chars().take(320).collect::<String>()
         );
     }
+    let text = resp
+        .text()
+        .await
+        .with_context(|| format!("Failed reading Foundry HTTP {status} response body on {path}"))?;
     if text.trim().is_empty() {
         Ok(json!({}))
     } else {

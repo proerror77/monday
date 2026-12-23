@@ -208,8 +208,9 @@ pub fn build_kalshi_nba_event_ticker(date_iso: &str, away_team: &str, home_team:
     ))
 }
 
-/// Serializes a JSON `Value` using deterministic sorted keys and RFC-8785 integer-float normalization
-/// (`0.0 -> 0`, `-0.0 -> 0`) so SHA-256 digests match JavaScript `JSON.stringify` identically.
+/// Serializes a JSON `Value` in strict compliance with RFC 8785 (JSON Canonicalization Scheme / JCS):
+/// UTF-16 code-unit object key ordering and ECMA-262 §6.1.6.1.20 IEEE-754 `Number::toString` formatting
+/// (`0.0 -> 0`, `-0.0 -> 0`, `1e-6 -> 0.000001`, `1e-7 -> 1e-7`, `1e21 -> 1e+21`).
 pub fn canonical_jcs_string(value: &Value) -> String {
     let mut out = String::new();
     write_jcs_value(value, &mut out);
@@ -227,27 +228,87 @@ pub fn sha256_jcs_value(value: &Value) -> String {
     sha256_hex(canonical.as_bytes())
 }
 
+/// Formats a finite `f64` according to ECMA-262 `Number::toString` / RFC 8785 §3.2.2.3.
+pub fn format_jcs_f64(value: f64) -> String {
+    if !value.is_finite() {
+        return "null".to_owned();
+    }
+    if value == 0.0 {
+        return "0".to_owned();
+    }
+    let negative = value.is_sign_negative();
+    let abs_val = value.abs();
+    let sci = format!("{abs_val:e}");
+    let (mantissa, exp_part) = sci
+        .split_once('e')
+        .expect("Rust {:e} format always contains 'e'");
+    let sci_exp: i32 = exp_part
+        .parse()
+        .expect("Rust {:e} exponent is a valid i32");
+
+    let mut digits: String = mantissa.chars().filter(|c| *c != '.').collect();
+    while digits.len() > 1 && digits.ends_with('0') {
+        digits.pop();
+    }
+    let k = digits.len() as i32;
+    let n = sci_exp + 1;
+
+    let mut out = String::with_capacity(digits.len() + 8);
+    if negative {
+        out.push('-');
+    }
+    if k <= n && n <= 21 {
+        out.push_str(&digits);
+        for _ in 0..(n - k) {
+            out.push('0');
+        }
+    } else if 0 < n && n < k {
+        let split_idx = n as usize;
+        out.push_str(&digits[..split_idx]);
+        out.push('.');
+        out.push_str(&digits[split_idx..]);
+    } else if -6 < n && n <= 0 {
+        out.push_str("0.");
+        for _ in 0..(-n) {
+            out.push('0');
+        }
+        out.push_str(&digits);
+    } else {
+        out.push_str(&digits[..1]);
+        if k > 1 {
+            out.push('.');
+            out.push_str(&digits[1..]);
+        }
+        out.push('e');
+        if sci_exp >= 0 {
+            out.push('+');
+            out.push_str(&sci_exp.to_string());
+        } else {
+            out.push_str(&sci_exp.to_string());
+        }
+    }
+    out
+}
+
 fn write_jcs_value(value: &Value, out: &mut String) {
     match value {
         Value::Null => out.push_str("null"),
         Value::Bool(b) => out.push_str(if *b { "true" } else { "false" }),
         Value::Number(n) => {
             if let Some(i) = n.as_i64() {
-                out.push_str(&i.to_string());
-            } else if let Some(u) = n.as_u64() {
-                out.push_str(&u.to_string());
-            } else if let Some(f) = n.as_f64() {
-                if !f.is_finite() {
-                    out.push_str("null");
-                } else if f == 0.0 {
-                    out.push('0');
-                } else if f.fract() == 0.0 && f.abs() <= 9_007_199_254_740_991.0 {
-                    out.push_str(&(f as i64).to_string());
+                if i.unsigned_abs() <= 9_007_199_254_740_991 {
+                    out.push_str(&i.to_string());
                 } else {
-                    out.push_str(
-                        &serde_json::to_string(&f).unwrap_or_else(|_| "0".to_owned()),
-                    );
+                    out.push_str(&format_jcs_f64(i as f64));
                 }
+            } else if let Some(u) = n.as_u64() {
+                if u <= 9_007_199_254_740_991 {
+                    out.push_str(&u.to_string());
+                } else {
+                    out.push_str(&format_jcs_f64(u as f64));
+                }
+            } else if let Some(f) = n.as_f64() {
+                out.push_str(&format_jcs_f64(f));
             } else {
                 out.push_str(&n.to_string());
             }
@@ -268,7 +329,7 @@ fn write_jcs_value(value: &Value, out: &mut String) {
         Value::Object(map) => {
             out.push('{');
             let mut keys: Vec<&String> = map.keys().collect();
-            keys.sort();
+            keys.sort_by(|a, b| a.encode_utf16().cmp(b.encode_utf16()));
             for (idx, key) in keys.iter().enumerate() {
                 if idx > 0 {
                     out.push(',');
