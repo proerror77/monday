@@ -1022,11 +1022,10 @@ pub fn extract_polymarket_moneyline_tokens(
         .and_then(Value::as_str)
         .is_some_and(|s| s.eq_ignore_ascii_case("resolved"));
     let poly_venue_settled = mkt_closed && uma_resolved;
-    let poly_accepting_orders = !mkt_closed
-        && target_mkt
-            .get("acceptingOrders")
-            .and_then(Value::as_bool)
-            .unwrap_or(true);
+    let mkt_explicitly_open = target_mkt.get("closed").and_then(Value::as_bool) == Some(false)
+        && ev.get("closed").and_then(Value::as_bool) != Some(true);
+    let poly_accepting_orders = mkt_explicitly_open
+        && target_mkt.get("acceptingOrders").and_then(Value::as_bool) == Some(true);
 
     Some(ExtractedPolymarketMoneyline {
         away_token_id: away_tok,

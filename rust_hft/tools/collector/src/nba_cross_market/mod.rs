@@ -1233,6 +1233,54 @@ mod tests {
         )
         .expect("matched moneyline tokens");
         assert_eq!(extracted.volume_24h_usd, None);
+        assert!(
+            !extracted.poly_accepting_orders,
+            "missing acceptingOrders/closed must fail closed"
+        );
+
+        let null_accepting_ev = json!({
+            "slug": "nba-lal-sac-2026-12-23",
+            "closed": false,
+            "markets": [{
+                "slug": "nba-lal-sac-2026-12-23",
+                "closed": false,
+                "acceptingOrders": null,
+                "clobTokenIds": ["tok-lal", "tok-sac"],
+                "outcomes": ["Lakers", "Kings"]
+            }]
+        });
+        assert!(
+            !extract_polymarket_moneyline_tokens(
+                &null_accepting_ev,
+                "nba-lal-sac-2026-12-23",
+                "LAL",
+                "SAC",
+            )
+            .expect("matched moneyline tokens")
+            .poly_accepting_orders
+        );
+
+        let explicit_open_ev = json!({
+            "slug": "nba-lal-sac-2026-12-23",
+            "closed": false,
+            "markets": [{
+                "slug": "nba-lal-sac-2026-12-23",
+                "closed": false,
+                "acceptingOrders": true,
+                "clobTokenIds": ["tok-lal", "tok-sac"],
+                "outcomes": ["Lakers", "Kings"]
+            }]
+        });
+        assert!(
+            extract_polymarket_moneyline_tokens(
+                &explicit_open_ev,
+                "nba-lal-sac-2026-12-23",
+                "LAL",
+                "SAC",
+            )
+            .expect("matched moneyline tokens")
+            .poly_accepting_orders
+        );
 
         // 8. Acquisition failure persists hash-chained cancel-all frame and survives crash replay
         let fail_dir = tempdir().expect("fail tempdir");
