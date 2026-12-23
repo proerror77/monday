@@ -666,7 +666,9 @@ pub fn verify_l2_tape_chain(tape_dir: &Path) -> Result<(TapeVerificationSummary,
 
 /// Recovers an uncommitted partial tail record (bytes after the last `\n` that are not a valid
 /// complete JSON frame) or repairs a missing trailing `\n` on a valid tail record before append.
-fn recover_tail_commit_boundary(tape_path: &Path) -> Result<()> {
+/// Never truncates `l2_tape.jsonl` unless the preserved `\n`-committed prefix still satisfies
+/// any existing `inplay_shadow_state.json` checkpoint (fail-closed preservation of disk evidence).
+fn recover_tail_commit_boundary(tape_path: &Path, state_path: &Path) -> Result<()> {
     if !tape_path.exists() {
         return Ok(());
     }
@@ -686,6 +688,42 @@ fn recover_tail_commit_boundary(tape_path: &Path) -> Result<()> {
         .is_some_and(|frame| {
             compute_tape_frame_hash(&frame).is_ok_and(|h| h == frame.frame_sha256)
         });
+
+    if !tail_is_complete_frame && state_path.exists() {
+        let loaded: InPlayShadowStateMachine =
+            serde_json::from_str(&fs::read_to_string(state_path)?)?;
+        let genesis = "0".repeat(64);
+        if !loaded.last_frame_sha256.is_empty() && loaded.last_frame_sha256 != genesis {
+            let prefix_str = std::str::from_utf8(&bytes[..split_pos]).with_context(|| {
+                format!(
+                    "non-UTF8 prefix in {} before corrupted tail; refusing to truncate",
+                    tape_path.display()
+                )
+            })?;
+            let mut checkpoint_in_prefix = false;
+            for line in prefix_str.lines() {
+                let trimmed = line.trim();
+                if trimmed.is_empty() {
+                    continue;
+                }
+                if let Ok(frame) = serde_json::from_str::<NbaL2TapeFrame>(trimmed) {
+                    if frame.frame_sha256 == loaded.last_frame_sha256
+                        && compute_tape_frame_hash(&frame).is_ok_and(|h| h == frame.frame_sha256)
+                    {
+                        checkpoint_in_prefix = true;
+                        break;
+                    }
+                }
+            }
+            if !checkpoint_in_prefix {
+                bail!(
+                    "refusing to truncate corrupted tail of {}: state checkpoint '{}' is not present in the preserved prefix",
+                    tape_path.display(),
+                    loaded.last_frame_sha256
+                );
+            }
+        }
+    }
 
     let mut fh = OpenOptions::new()
         .read(true)
@@ -742,7 +780,7 @@ fn persist_l2_tape_frame_inner(
     let tape_path = tape_dir.join("l2_tape.jsonl");
     let state_path = tape_dir.join("inplay_shadow_state.json");
 
-    recover_tail_commit_boundary(&tape_path)?;
+    recover_tail_commit_boundary(&tape_path, &state_path)?;
 
     let (prev_hash, mut state) = if tape_path.exists() && fs::metadata(&tape_path)?.len() > 0 {
         let (summary, frames) = verify_l2_tape_chain(tape_dir)?;

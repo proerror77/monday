@@ -2882,7 +2882,21 @@ mod tests {
         let (ver5, _) = verify_l2_tape_chain(td4.path()).expect("verify chain after partial tail recovery");
         assert_eq!(ver5.frame_count, 3);
 
-        // Regression 7: Missing/empty l2_tape.jsonl with existing state checkpoint refuses to reset history
+        // Regression 7: Corrupted committed checkpoint tail is NOT truncated on disk (fails closed!)
+        let orig_bytes = fs::read(&tape4_path).expect("read tape4 bytes");
+        let corrupted_committed = &orig_bytes[..orig_bytes.len() - 12];
+        fs::write(&tape4_path, corrupted_committed).expect("corrupt committed checkpoint tail");
+        assert!(
+            persist_l2_tape_frame(td4.path(), "2026-12-23", now_ms + 65_000, Vec::new()).is_err(),
+            "corrupted committed checkpoint tail must fail closed"
+        );
+        assert_eq!(
+            fs::read(&tape4_path).expect("re-read tape4"),
+            corrupted_committed,
+            "corrupted committed checkpoint tail must remain untouched on disk"
+        );
+
+        // Regression 8: Missing/empty l2_tape.jsonl with existing state checkpoint refuses to reset history
         fs::write(&tape4_path, "").expect("truncate tape4 to empty");
         assert!(
             persist_l2_tape_frame(td4.path(), "2026-12-23", now_ms + 70_000, Vec::new()).is_err(),
