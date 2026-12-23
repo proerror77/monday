@@ -71,6 +71,8 @@ class StrategyProfile(str, Enum):
     SOLO_CARRY7D = "solo_carry7d"
     FULL_MARKET_OI_MOM_V1 = "full_market_oi_mom_v1"
     FULL_MARKET_OI_MOM_MICRO_100 = "full_market_oi_mom_micro_100"
+    FULL_MARKET_DUAL_SLEEVE_V1 = "full_market_dual_sleeve_v1"
+    FULL_MARKET_DUAL_SLEEVE_MICRO_100 = "full_market_dual_sleeve_micro_100"
 
 
 # Non-crypto perpetuals (stables, commodities, and Bybit equity perps) excluded from dynamic full-market scans.
@@ -147,12 +149,80 @@ FULL_MARKET_OI_MOM_MICRO_100_PARAMS = FullMarketOiMomParams(
     short_oi_7d_cap=0.25,
 )
 
+FULL_MARKET_DUAL_SLEEVE_V1_PARAMS = FullMarketOiMomParams(
+    top_k_per_side=15,
+    rebalance_cadence_days=7,
+    min_turn_24h_usd=5_000_000.0,
+    min_oi_usd=1_000_000.0,
+    short_fr24_floor_bps=-10.0,
+    target_gross_leverage=0.96,
+    short_oi_7d_cap=0.25,
+)
+
+FULL_MARKET_DUAL_SLEEVE_MICRO_100_PARAMS = FullMarketOiMomParams(
+    top_k_per_side=5,
+    rebalance_cadence_days=7,
+    min_turn_24h_usd=5_000_000.0,
+    min_oi_usd=1_000_000.0,
+    short_fr24_floor_bps=-10.0,
+    target_gross_leverage=0.90,
+    short_oi_7d_cap=0.25,
+)
+
+
+@dataclass(frozen=True)
+class DualSleeveBreakoutOverlayParams:
+    """Engine 3A 4h spot-led demon-coin OI breakout long overlay parameters."""
+
+    bar_interval_hours: int = 4
+    btc_ema_bars: int = 120
+    min_listing_bars: int = 42
+    min_turn_24h_usd: float = 5_000_000.0
+    min_oi_usd: float = 1_000_000.0
+    min_coin_oi_chg_7d: float = 0.30
+    max_prem_24h_bps: float = 0.0
+    breakout_lookback_bars: int = 84
+    max_slots: int = 4
+    slot_weight: float = 0.12
+    hard_sl_pct: float = 0.10
+    trailing_stop_pct: float = 0.20
+    max_hold_hours: int = 168
+    symbol_cooldown_hours: int = 24
+
+
+DUAL_SLEEVE_BREAKOUT_V1_PARAMS = DualSleeveBreakoutOverlayParams(
+    max_slots=4,
+    slot_weight=0.12,
+)
+
+DUAL_SLEEVE_BREAKOUT_MICRO_100_PARAMS = DualSleeveBreakoutOverlayParams(
+    max_slots=2,
+    slot_weight=0.24,
+)
+
+
+def is_dual_sleeve_breakout_profile(profile: StrategyProfile) -> bool:
+    """Return True for unified single-account Sleeve-A (XS OI+Mom) + Sleeve-B (4h Demon Breakout) profiles."""
+    return profile in (
+        StrategyProfile.FULL_MARKET_DUAL_SLEEVE_V1,
+        StrategyProfile.FULL_MARKET_DUAL_SLEEVE_MICRO_100,
+    )
+
+
+def dual_sleeve_breakout_params(profile: StrategyProfile) -> DualSleeveBreakoutOverlayParams:
+    """Return frozen 4h breakout overlay contract for a dual-sleeve profile."""
+    if profile == StrategyProfile.FULL_MARKET_DUAL_SLEEVE_MICRO_100:
+        return DUAL_SLEEVE_BREAKOUT_MICRO_100_PARAMS
+    return DUAL_SLEEVE_BREAKOUT_V1_PARAMS
+
 
 def is_full_market_oi_mom_profile(profile: StrategyProfile) -> bool:
-    """Return True for Engine 3C full-market survivorship-free OI + Momentum + Premium profiles."""
+    """Return True for Engine 3C full-market survivorship-free OI + Momentum + Premium (incl. dual-sleeve) profiles."""
     return profile in (
         StrategyProfile.FULL_MARKET_OI_MOM_V1,
         StrategyProfile.FULL_MARKET_OI_MOM_MICRO_100,
+        StrategyProfile.FULL_MARKET_DUAL_SLEEVE_V1,
+        StrategyProfile.FULL_MARKET_DUAL_SLEEVE_MICRO_100,
     )
 
 
@@ -160,6 +230,10 @@ def full_market_oi_mom_params(profile: StrategyProfile) -> FullMarketOiMomParams
     """Return frozen parameter contract for a full-market OI+Momentum+Premium profile."""
     if profile == StrategyProfile.FULL_MARKET_OI_MOM_MICRO_100:
         return FULL_MARKET_OI_MOM_MICRO_100_PARAMS
+    if profile == StrategyProfile.FULL_MARKET_DUAL_SLEEVE_V1:
+        return FULL_MARKET_DUAL_SLEEVE_V1_PARAMS
+    if profile == StrategyProfile.FULL_MARKET_DUAL_SLEEVE_MICRO_100:
+        return FULL_MARKET_DUAL_SLEEVE_MICRO_100_PARAMS
     return FULL_MARKET_OI_MOM_V1_PARAMS
 
 
@@ -274,6 +348,42 @@ FULL_MARKET_OI_MOM_MICRO_RISK_LIMITS = RiskLimits(
     emergency_max_slippage_bps=120.0,
 )
 
+FULL_MARKET_DUAL_SLEEVE_RISK_LIMITS = RiskLimits(
+    max_gross_leverage=1.50,
+    max_single_coin_weight=0.15,
+    cs_single_coin_cap=0.08,
+    tsmom_single_coin_cap=0.0,
+    single_coin_intraday_hard_stop_pct=0.35,
+    portfolio_intraday_emergency_halve_dd_pct=0.07,
+    portfolio_hard_kill_switch_dd_pct=0.15,
+    max_slippage_bps=35.0,
+    stale_data_max_age_sec=900,
+    min_valid_universe_symbols=40,
+    deadband_min_delta_w=0.008,
+    ema_smoothing=1.0,
+    recommended_min_nav_usd=1500.0,
+    single_coin_hard_stop_short_only=True,
+    emergency_max_slippage_bps=120.0,
+)
+
+FULL_MARKET_DUAL_SLEEVE_MICRO_RISK_LIMITS = RiskLimits(
+    max_gross_leverage=1.46,
+    max_single_coin_weight=0.28,
+    cs_single_coin_cap=0.12,
+    tsmom_single_coin_cap=0.0,
+    single_coin_intraday_hard_stop_pct=0.35,
+    portfolio_intraday_emergency_halve_dd_pct=0.07,
+    portfolio_hard_kill_switch_dd_pct=0.15,
+    max_slippage_bps=35.0,
+    stale_data_max_age_sec=900,
+    min_valid_universe_symbols=40,
+    deadband_min_delta_w=0.015,
+    ema_smoothing=1.0,
+    recommended_min_nav_usd=70.0,
+    single_coin_hard_stop_short_only=True,
+    emergency_max_slippage_bps=120.0,
+)
+
 
 def risk_limits_for_profile(profile: StrategyProfile) -> RiskLimits:
     """Return canonical RiskLimits bound to the given strategy profile."""
@@ -285,6 +395,10 @@ def risk_limits_for_profile(profile: StrategyProfile) -> RiskLimits:
         return FULL_MARKET_OI_MOM_RISK_LIMITS
     if profile == StrategyProfile.FULL_MARKET_OI_MOM_MICRO_100:
         return FULL_MARKET_OI_MOM_MICRO_RISK_LIMITS
+    if profile == StrategyProfile.FULL_MARKET_DUAL_SLEEVE_V1:
+        return FULL_MARKET_DUAL_SLEEVE_RISK_LIMITS
+    if profile == StrategyProfile.FULL_MARKET_DUAL_SLEEVE_MICRO_100:
+        return FULL_MARKET_DUAL_SLEEVE_MICRO_RISK_LIMITS
     return DEFAULT_RISK_LIMITS
 
 
@@ -292,7 +406,7 @@ def build_frozen_spec(profile: StrategyProfile = StrategyProfile.MAIN_B_ALLWEATH
     """Return canonical deterministic spec dictionary for hashing and envelope binding."""
     if is_full_market_oi_mom_profile(profile):
         fm = full_market_oi_mom_params(profile)
-        return {
+        out = {
             "spec_version": SPEC_VERSION,
             "profile": profile.value,
             "universe": {
@@ -315,6 +429,9 @@ def build_frozen_spec(profile: StrategyProfile = StrategyProfile.MAIN_B_ALLWEATH
             "full_market_oi_mom": asdict(fm),
             "risk_limits": asdict(risk_limits_for_profile(profile)),
         }
+        if is_dual_sleeve_breakout_profile(profile):
+            out["breakout_overlay"] = asdict(dual_sleeve_breakout_params(profile))
+        return out
     canon_limits = asdict(risk_limits_for_profile(profile))
     if not canon_limits.get("single_coin_hard_stop_short_only", False):
         canon_limits.pop("single_coin_hard_stop_short_only", None)

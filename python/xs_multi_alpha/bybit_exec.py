@@ -15,7 +15,7 @@ import urllib.parse
 import urllib.request
 from dataclasses import asdict, dataclass
 from decimal import Decimal, ROUND_CEILING, ROUND_DOWN
-from typing import Callable, Dict, List, Mapping, Optional, Sequence, Tuple
+from typing import Callable, Collection, Dict, List, Mapping, Optional, Sequence, Tuple
 
 ALLOWED_BYBIT_HOSTS = frozenset({"api.bybit.com", "api-testnet.bybit.com"})
 _TLS_CONTEXT = ssl.create_default_context()
@@ -115,13 +115,17 @@ def build_rebalance_intents(
     live_bbo: Mapping[str, Tuple[float, float]],
     instruments: Mapping[str, InstrumentMeta],
     bybit_map: Mapping[str, str],
+    preserved_symbols: Collection[str] = (),
 ) -> List[OrderIntent]:
     """Convert target weights + current positions into lot-size-valid OrderIntents."""
     intents: List[OrderIntent] = []
     nav = state.equity_usd
+    preserved_set = set(preserved_symbols)
     all_syms = sorted(set(target_weights.keys()) | set(state.positions.keys()))
 
     for sym in all_syms:
+        if sym in preserved_set:
+            continue
         tgt_w = float(target_weights.get(sym, 0.0))
         cur_qty = state.positions[sym].qty if sym in state.positions else 0.0
         if abs(tgt_w) <= 1e-12 and abs(cur_qty) <= 1e-12:

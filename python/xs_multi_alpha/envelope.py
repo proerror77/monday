@@ -62,9 +62,15 @@ MAX_ENVELOPE_TTL_DAYS = 30.0
 
 def nav_bounds_for_profile(profile: StrategyProfile) -> tuple[float, float]:
     """Return canonical (min_clean_nav_usd, max_nav_usd) bounds for the given profile."""
-    if is_micro_10c_profile(profile) or profile == StrategyProfile.FULL_MARKET_OI_MOM_MICRO_100:
+    if is_micro_10c_profile(profile) or profile in (
+        StrategyProfile.FULL_MARKET_OI_MOM_MICRO_100,
+        StrategyProfile.FULL_MARKET_DUAL_SLEEVE_MICRO_100,
+    ):
         return (risk_limits_for_profile(profile).recommended_min_nav_usd, MAX_MICRO_10C_NAV_USD)
-    if profile == StrategyProfile.FULL_MARKET_OI_MOM_V1:
+    if profile in (
+        StrategyProfile.FULL_MARKET_OI_MOM_V1,
+        StrategyProfile.FULL_MARKET_DUAL_SLEEVE_V1,
+    ):
         return (risk_limits_for_profile(profile).recommended_min_nav_usd, MAX_LIVE_SMALL_NAV_USD)
     return (MIN_CLEAN_LIVE_SMALL_NAV_USD, MAX_LIVE_SMALL_NAV_USD)
 

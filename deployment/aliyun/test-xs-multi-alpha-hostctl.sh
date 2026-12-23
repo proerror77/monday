@@ -31,7 +31,7 @@ grep -qx 'OnActiveSec=1m' "${REPO_ROOT}/deployment/aliyun/xs-multi-alpha-live-sm
 grep -qx 'OnUnitActiveSec=1m' "${REPO_ROOT}/deployment/aliyun/xs-multi-alpha-live-small-monitor.timer"
 # Verify valid systemd OnCalendar syntax (exact form + systemd-analyze when present on Linux CI)
 CAL_SPEC=$(awk -F= '/^OnCalendar=/{print $2}' "${REPO_ROOT}/deployment/aliyun/xs-multi-alpha-live-small-rebalance.timer")
-[[ $CAL_SPEC == "*-*-* 00:05,15,25:00 UTC" ]]
+[[ $CAL_SPEC == "*-*-* 00,04,08,12,16,20:05,15,25:00 UTC" ]]
 if command -v systemd-analyze >/dev/null 2>&1; then
   systemd-analyze calendar "$CAL_SPEC" >/dev/null
 fi
@@ -437,8 +437,8 @@ assert d["profile"] == "main_b_micro_10c_3x", d
 assert d["state"]["equity_usd"] == 86.82, d
 ' "$MICRO3X_EXPORT"
 
-# 10) Engine 3C full-market OI+Mom+Prem profiles (full_market_oi_mom_v1 & full_market_oi_mom_micro_100)
-for FM_PROF in full_market_oi_mom_v1 full_market_oi_mom_micro_100; do
+# 10) Engine 3C full-market & unified dual-sleeve profiles
+for FM_PROF in full_market_oi_mom_v1 full_market_oi_mom_micro_100 full_market_dual_sleeve_v1 full_market_dual_sleeve_micro_100; do
   FM_ROOT="${TMP}/${FM_PROF}"
   FM_STAGE_OUT=$(XS_TEST_SYSTEMCTL="$FRESH_255_SYSCTL" \
     bash "$HOSTCTL_LINK" --test-root "$FM_ROOT" stage --profile "$FM_PROF" "$TARBALL" "$TAR_SHA" "$DUMMY_COMMIT")

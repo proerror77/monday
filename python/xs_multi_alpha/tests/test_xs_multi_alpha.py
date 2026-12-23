@@ -4627,6 +4627,640 @@ class TestXsMultiAlpha(unittest.TestCase):
                 )
                 self.assertEqual(len(st_disk.positions), len(exchange_positions))
 
+    def test_unified_dual_sleeve_single_account_breakout_overlay_preservation_and_exits(self) -> None:
+        from python.xs_multi_alpha.market_data import (
+            Breakout4hOverlaySnapshot,
+            FOUR_H_MS,
+            ONE_H_MS,
+            compute_last_closed_4h_bar_open_ms,
+        )
+        from python.xs_multi_alpha.signals import Bar4hOverlaySeries
+        from python.xs_multi_alpha.spec import spec_sha256
+
+        # 1) All 7 existing profile spec_sha256 digests MUST remain strictly unchanged!
+        self.assertEqual(
+            spec_sha256(StrategyProfile.FULL_MARKET_OI_MOM_V1),
+            "0c640b19f32d6d87631d8532d95b72e08fbd7cf9e4abec67aef7042c0d7042cc",
+        )
+        self.assertEqual(
+            spec_sha256(StrategyProfile.FULL_MARKET_OI_MOM_MICRO_100),
+            "8a5792bcc3496c4aafaa19952a0680355ac8232715afeaea6bdd0227f5ca19d6",
+        )
+
+        prof = StrategyProfile.FULL_MARKET_DUAL_SLEEVE_MICRO_100
+        hmac_key = hashlib.sha256(b"monday-xs-dual-sleeve-single-acct").hexdigest()
+        signed_env = envelope_mod.sign_live_small_envelope(
+            profile=prof,
+            account_id="226708813",
+            max_nav_usd=200.0,
+            max_order_usd=50.0,
+            ttl_days=14.0,
+            hmac_secret=hmac_key,
+            now_utc=self.now,
+        )
+        self.assertEqual(signed_env.max_gross_leverage, 1.46)
+        self.assertEqual(signed_env.max_single_coin_weight, 0.28)
+        self.assertEqual(signed_env.max_emergency_slippage_bps, 120.0)
+
+        def _make_daily_and_4h(eval_dt: datetime.datetime, btc_bull: bool) -> tuple[LiveMarketSnapshot, Breakout4hOverlaySnapshot]:
+            n_syms = 55
+            n_days = 40
+            last_d = compute_last_closed_utc_day_ms(eval_dt)
+            day_grid = tuple(last_d - (n_days - 1 - i) * DAY_MS for i in range(n_days))
+            series: dict[str, DailySeries] = {}
+            bbo: dict[str, tuple[float, float]] = {}
+            insts: dict[str, InstrumentMeta] = {}
+            for idx in range(n_syms):
+                sym = "DEMON01USDT" if idx == 27 else f"DU{idx:03d}USDT"
+                px = 2.0 if sym == "DEMON01USDT" else (1.0 + idx * 0.1)
+                oi_val = 5_000_000.0 / px
+                closes, highs, ois, turns, prems, fr_bb, fr_bn = [], [], [], [], [], [], []
+                for d in range(n_days):
+                    # DEMON01USDT sits in middle of 30d XS score so Sleeve A does NOT pick it,
+                    # allowing clean proof that Sleeve B opens DEMON01USDT and next week's Sleeve A
+                    # rebalance preserves DEMON01USDT even if DEMON01USDT is NOT in Sleeve A Top-5!
+                    drift = 0.0 if sym == "DEMON01USDT" else (idx - n_syms / 2.0) * 0.001
+                    px = max(0.05, px * (1.0 + drift + 0.01 * math.sin(0.5 * d + idx)))
+                    closes.append(px)
+                    highs.append(px * 1.01)
+                    ois.append(oi_val)
+                    turns.append(10_000_000.0)
+                    prems.append(0.0 if sym == "DEMON01USDT" else (idx - n_syms / 2.0) * 0.0001)
+                    fr_bb.append(0.0001)
+                    fr_bn.append(float("nan"))
+                if sym == "DEMON01USDT":
+                    closes[-1] = 2.0
+                    highs[-1] = 2.02
+                series[sym] = DailySeries(
+                    symbol=sym,
+                    day_ts_ms=day_grid,
+                    high=tuple(highs),
+                    close=tuple(closes),
+                    oi_contracts=tuple(ois),
+                    fr_bybit_daily=tuple(fr_bb),
+                    fr_binance_daily=tuple(fr_bn),
+                    turnover_usd=tuple(turns),
+                    premium_daily=tuple(prems),
+                )
+                mid = closes[-1]
+                bbo[sym] = (mid * 0.9995, mid * 1.0005)
+                insts[sym] = InstrumentMeta(sym, sym, "Trading", "0.1", 0.1, 5.0, "0.0001")
+
+            last_4h = compute_last_closed_4h_bar_open_ms(eval_dt)
+            btc_grid = tuple(last_4h - (180 - 1 - i) * FOUR_H_MS for i in range(180))
+            btc_closes = [48000.0] * 179 + ([50000.0] if btc_bull else [46500.0])
+            btc_4h = Bar4hOverlaySeries(
+                symbol="BTCUSDT",
+                bar_ts_ms=btc_grid,
+                high=tuple(c * 1.005 for c in btc_closes),
+                low=tuple(c * 0.995 for c in btc_closes),
+                close=tuple(btc_closes),
+                turnover_usd=tuple([500_000_000.0] * 180),
+                oi_contracts=tuple([50000.0] * 180),
+                premium_close=tuple([0.0] * 180),
+            )
+            alt_grid = tuple(last_4h - (96 - 1 - i) * FOUR_H_MS for i in range(96))
+            alt_4h: dict[str, Bar4hOverlaySeries] = {}
+            for sym in series:
+                mid = 0.5 * (bbo[sym][0] + bbo[sym][1])
+                if sym == "DEMON01USDT":
+                    # +55% 7d coin-OI surge, -4bp spot-led negative perp premium, breaking 14d high!
+                    c_arr = [1.80] * 95 + [2.00]
+                    h_arr = [1.85] * 95 + [2.02]
+                    l_arr = [1.75] * 95 + [1.80]
+                    oi_arr = [1_000_000.0] * 60 + [1_550_000.0] * 36
+                    pr_arr = [-0.0004] * 96
+                else:
+                    c_arr = [mid] * 96
+                    h_arr = [mid * 1.02] * 96
+                    l_arr = [mid * 0.98] * 96
+                    oi_arr = [2_000_000.0 / max(mid, 0.01)] * 96
+                    pr_arr = [0.0005] * 96
+                alt_4h[sym] = Bar4hOverlaySeries(
+                    symbol=sym,
+                    bar_ts_ms=alt_grid,
+                    high=tuple(h_arr),
+                    low=tuple(l_arr),
+                    close=tuple(c_arr),
+                    turnover_usd=tuple([2_000_000.0] * 96),
+                    oi_contracts=tuple(oi_arr),
+                    premium_close=tuple(pr_arr),
+                )
+            bbo_4h = {**bbo, "BTCUSDT": (49995.0, 50005.0)}
+            insts_4h = {**insts, "BTCUSDT": InstrumentMeta("BTCUSDT", "BTCUSDT", "Trading", "0.001", 0.001, 5.0, "0.1")}
+            d_snap = LiveMarketSnapshot(
+                fetched_at_utc=eval_dt,
+                last_closed_day_ms=last_d,
+                series_by_symbol=series,
+                live_bbo=bbo,
+                instruments=insts,
+                recent_funding_24h={s: 0.0001 for s in series},
+            )
+            bo_snap = Breakout4hOverlaySnapshot(
+                fetched_at_utc=eval_dt,
+                last_closed_4h_bar_ms=last_4h,
+                btc_series=btc_4h,
+                alt_series_by_symbol=alt_4h,
+                live_bbo=bbo_4h,
+                instruments=insts_4h,
+            )
+            return d_snap, bo_snap
+
+        with tempfile.TemporaryDirectory() as td:
+            # 2) Cold start at $91 NAV when BTC < 20d EMA: Sleeve A opens 5L/5S (10 legs), Sleeve B opens 0!
+            d0, bo0_bear = _make_daily_and_4h(self.now, btc_bull=False)
+            r0 = run_rebalance_cycle(
+                state_dir=td,
+                mode=ExecutionMode.SHADOW,
+                profile=prof,
+                initial_nav_usd=91.0,
+                snapshot=d0,
+                breakout_snapshot=bo0_bear,
+                now_utc=self.now,
+            )
+            self.assertEqual(r0["event"], "rebalance_executed")
+            self.assertEqual(r0["confirmed_fills_count"], 10)
+            self.assertFalse(r0["breakout_overlay"]["btc_regime_ok"])
+            self.assertEqual(r0["breakout_overlay"]["confirmed_fills_count"], 0)
+
+            # 3) Next 4h bar (+4h): BTC reclaims 20d EMA -> Sleeve A skips idempotently, Sleeve B opens DEMON01USDT!
+            t_plus_4h = self.now + datetime.timedelta(hours=4)
+            d1, bo1_bull = _make_daily_and_4h(t_plus_4h, btc_bull=True)
+            r1 = run_rebalance_cycle(
+                state_dir=td,
+                mode=ExecutionMode.SHADOW,
+                profile=prof,
+                initial_nav_usd=91.0,
+                snapshot=d1,
+                breakout_snapshot=bo1_bull,
+                now_utc=t_plus_4h,
+            )
+            self.assertEqual(r1["event"], "rebalance_skipped_idempotent")
+            self.assertTrue(r1["breakout_overlay"]["btc_regime_ok"])
+            self.assertEqual(r1["breakout_overlay"]["confirmed_fills_count"], 1)
+            self.assertEqual(r1["breakout_overlay"]["active_breakout_positions"], ["DEMON01USDT"])
+
+            # 4) Day +7 weekly Sleeve A rebalance: MUST preserve active DEMON01USDT breakout runner untouched!
+            t_plus_7d = self.now + datetime.timedelta(days=7)
+            d7, bo7_bull = _make_daily_and_4h(t_plus_7d, btc_bull=True)
+            with open(os.path.join(td, "state.json"), "r", encoding="utf-8") as f:
+                st_before_w2 = RuntimeState.from_dict(json.load(f))
+            demon_qty_before = st_before_w2.positions["DEMON01USDT"].qty
+            self.assertGreater(demon_qty_before, 0.0)
+
+            r7 = run_rebalance_cycle(
+                state_dir=td,
+                mode=ExecutionMode.SHADOW,
+                profile=prof,
+                initial_nav_usd=91.0,
+                snapshot=d7,
+                breakout_snapshot=bo7_bull,
+                now_utc=t_plus_7d,
+            )
+            self.assertEqual(r7["event"], "rebalance_executed")
+            # Zero Sleeve A rebalance orders touched DEMON01USDT!
+            rebal_syms = {f["symbol"] for f in r7["fills"]}
+            self.assertNotIn("DEMON01USDT", rebal_syms)
+            with open(os.path.join(td, "state.json"), "r", encoding="utf-8") as f:
+                st_after_w2 = RuntimeState.from_dict(json.load(f))
+            self.assertAlmostEqual(st_after_w2.positions["DEMON01USDT"].qty, demon_qty_before, places=8)
+            self.assertIn("DEMON01USDT", st_after_w2.breakout_positions)
+
+            # 5) DEMON01USDT rallies from $2.00 to $3.00 (+50%), then drops -22% to $2.34 -> monitor triggers
+            #    trailing_stop_20pct, closes DEMON01USDT, and sets 24h cooldown!
+            t_mon = t_plus_7d + datetime.timedelta(hours=2)
+            bbo_trail = {**d7.live_bbo, "DEMON01USDT": (2.339, 2.341)}
+            bars_1h = {"DEMON01USDT": ((int((t_plus_7d + datetime.timedelta(hours=1)).timestamp() * 1000), 3.00, 2.60),)}
+            rec_mon = run_monitor_cycle(
+                state_dir=td,
+                mode=ExecutionMode.SHADOW,
+                profile=prof,
+                live_bbo=bbo_trail,
+                instruments=d7.instruments,
+                now_utc=t_mon,
+                funding_rates_since_last={s: 0.0 for s in st_after_w2.positions},
+                closed_1h_bars_by_sym=bars_1h,
+            )
+            self.assertEqual(rec_mon["action"], "single_coin_stop")
+            self.assertEqual(rec_mon["triggered_symbols"], ["DEMON01USDT"])
+            with open(os.path.join(td, "state.json"), "r", encoding="utf-8") as f:
+                st_closed = RuntimeState.from_dict(json.load(f))
+            self.assertNotIn("DEMON01USDT", st_closed.breakout_positions)
+            self.assertIn("DEMON01USDT", st_closed.breakout_cooldown_until_ms)
+            self.assertGreater(
+                st_closed.breakout_cooldown_until_ms["DEMON01USDT"],
+                int(t_mon.timestamp() * 1000) + 23 * ONE_H_MS,
+            )
+
+        # 6) Regression for all 5 Codex review findings on dual-sleeve:
+        #    (a) 4h OI aligns snapshot B + FOUR_H_MS to bar B (no 4h lag);
+        #    (b) 1h kline HTTP failure returns None and does NOT advance last_peak_check_ms cursor;
+        #    (c) Live mark 149 does NOT retroactively poison historical 1h bars (105, 100) -> (150, 145);
+        #    (d) Intraday DD >= 7% blocks new 4h breakout entries fail-closed;
+        #    (e) Crash after 1st breakout fill recovers BreakoutPositionState from pending_breakout_entries on monitor.
+        from python.xs_multi_alpha import market_data as md_mod
+        from python.xs_multi_alpha.risk import BreakoutPositionState
+        from python.xs_multi_alpha.runner import _reconcile_breakout_positions_with_holdings
+
+        # (a) 4h OI close alignment
+        b_last = compute_last_closed_4h_bar_open_ms(self.now)
+        b_grid = (b_last - FOUR_H_MS, b_last)
+        seen_4h_oi_urls: list[str] = []
+
+        def fake_4h_get(url: str, timeout_sec: float = 15.0, retries: int = 3) -> object:
+            if "/v5/market/kline" in url and "interval=240" in url:
+                return {"retCode": 0, "result": {"list": [[str(t), "1", "2", "1", "1.5", "10", "5000000"] for t in b_grid]}}
+            if "/v5/market/open-interest" in url:
+                seen_4h_oi_urls.append(url)
+                return {
+                    "retCode": 0,
+                    "result": {
+                        "list": [
+                            {"timestamp": str(b_grid[0] + FOUR_H_MS), "openInterest": "777"},
+                            {"timestamp": str(b_grid[1] + FOUR_H_MS), "openInterest": "888"},
+                        ]
+                    },
+                }
+            if "/v5/market/premium-index-price-kline" in url:
+                return {"retCode": 0, "result": {"list": [[str(t), "0", "0", "0", "-0.0002"] for t in b_grid]}}
+            if "/v5/market/kline" in url and "interval=60" in url:
+                return None  # simulate HTTP timeout
+            raise AssertionError(url)
+
+        with mock.patch.object(md_mod, "_http_get_json", side_effect=fake_4h_get):
+            _, bs_test = md_mod._fetch_one_4h_overlay_series("DEMON01USDT", b_grid, True)
+            self.assertIn(f"endTime={b_last + FOUR_H_MS}", seen_4h_oi_urls[0])
+            self.assertEqual(bs_test.oi_contracts, (777.0, 888.0))
+            # (b) 1h fetch failure returns None (not empty tuple)
+            self.assertIsNone(md_mod.fetch_closed_1h_bars_since("DEMON01USDT", b_last - 2 * ONE_H_MS, now_utc=self.now))
+
+        # (c) Non-retroactive peak reconciliation & monotonic intra-hour pump safety:
+        #     peak=100, sl=90, single 1h pump bar (high=150, low=100), live mark=149 -> NO false stop, peak=150;
+        #     subsequent 1h pullback bar (high=148, low=119 <= 120) -> triggers trailing_stop_20pct!
+        st_nr = RuntimeState(
+            mode=ExecutionMode.SHADOW.value,
+            profile=prof.value,
+            equity_usd=100.0,
+            peak_equity_usd=100.0,
+            day_peak_equity_usd=100.0,
+            positions={"RUNNERUSDT": PositionState("RUNNERUSDT", "RUNNERUSDT", 0.20, 100.0, 100.0, 149.0)},
+            breakout_positions={
+                "RUNNERUSDT": BreakoutPositionState(
+                    symbol="RUNNERUSDT",
+                    bybit_symbol="RUNNERUSDT",
+                    qty=0.20,
+                    entry_price=100.0,
+                    peak_price=100.0,
+                    sl_price=90.0,
+                    opened_at_ms=1000,
+                    deadline_ms=999_999_999_999,
+                    last_peak_check_ms=2000,
+                )
+            },
+        )
+        _reconcile_breakout_positions_with_holdings(st_nr, 5000, 24)
+        self.assertAlmostEqual(st_nr.breakout_positions["RUNNERUSDT"].peak_price, 100.0)
+        g_ds = RiskGuard(ExecutionMode.SHADOW, prof)
+        dec_nr = g_ds.evaluate_intraday_risk(
+            st_nr,
+            {"RUNNERUSDT": (148.95, 149.05)},
+            now_ms=5000,
+            closed_1h_bars_by_sym={"RUNNERUSDT": ((2000, 105.0, 100.0), (3000, 150.0, 100.0))},
+        )
+        self.assertEqual(dec_nr.action, "ok")
+        self.assertAlmostEqual(st_nr.breakout_positions["RUNNERUSDT"].peak_price, 150.0)
+        dec_nr_pullback = g_ds.evaluate_intraday_risk(
+            st_nr,
+            {"RUNNERUSDT": (124.95, 125.05)},
+            now_ms=6000,
+            closed_1h_bars_by_sym={"RUNNERUSDT": ((4000, 148.0, 119.0),)},
+        )
+        self.assertEqual(dec_nr_pullback.action, "single_coin_stop")
+        self.assertEqual(dec_nr_pullback.triggered_symbols, ("RUNNERUSDT",))
+
+        # (d) Intraday DD >= 7% blocks breakout scan from adding exposure;
+        # (e) Pending breakout entry promotes into breakout_positions upon monitor reconciliation!
+        with tempfile.TemporaryDirectory() as td_rec:
+            d_dd, bo_dd = _make_daily_and_4h(self.now, btc_bull=True)
+            st_dd = RuntimeState(
+                mode=ExecutionMode.SHADOW.value,
+                profile=prof.value,
+                equity_usd=100.0,
+                peak_equity_usd=110.0,
+                day_peak_equity_usd=110.0,  # 9.09% intraday DD >= 7% halve threshold!
+                last_rebalance_day_utc=datetime.datetime.fromtimestamp(
+                    d_dd.last_closed_day_ms / 1000.0, tz=datetime.timezone.utc
+                ).strftime("%Y-%m-%d"),
+                daily_refs_day_utc=datetime.datetime.fromtimestamp(
+                    d_dd.last_closed_day_ms / 1000.0, tz=datetime.timezone.utc
+                ).strftime("%Y-%m-%d"),
+                positions={"DU001USDT": PositionState("DU001USDT", "DU001USDT", 1.0, 1.1, 1.1, 1.1)},
+                pending_breakout_entries={
+                    "RECOVUSDT": BreakoutPositionState(
+                        symbol="RECOVUSDT",
+                        bybit_symbol="RECOVUSDT",
+                        qty=10.0,
+                        entry_price=2.0,
+                        peak_price=2.0,
+                        sl_price=1.8,
+                        opened_at_ms=1000,
+                        deadline_ms=999_999_999_999,
+                    )
+                },
+            )
+            st_dd.positions["RECOVUSDT"] = PositionState("RECOVUSDT", "RECOVUSDT", 10.0, 2.0, 2.0, 2.0)
+            with open(os.path.join(td_rec, "state.json"), "w", encoding="utf-8") as f:
+                json.dump(st_dd.to_dict(), f)
+            r_blocked = run_rebalance_cycle(
+                state_dir=td_rec,
+                mode=ExecutionMode.SHADOW,
+                profile=prof,
+                initial_nav_usd=100.0,
+                snapshot=d_dd,
+                breakout_snapshot=bo_dd,
+                now_utc=self.now,
+            )
+            self.assertNotIn("breakout_overlay", r_blocked)
+            with open(os.path.join(td_rec, "state.json"), "r", encoding="utf-8") as f:
+                st_after_dd = RuntimeState.from_dict(json.load(f))
+            # RECOVUSDT was promoted from pending_breakout_entries into breakout_positions, and DEMON01USDT was NOT opened!
+            self.assertIn("RECOVUSDT", st_after_dd.breakout_positions)
+            self.assertEqual(len(st_after_dd.pending_breakout_entries), 0)
+            self.assertNotIn("DEMON01USDT", st_after_dd.positions)
+
+        # (f) Same-day stopped_symbols_today CANNOT reopen via 4h breakout overlay on the same UTC trading day!
+        with tempfile.TemporaryDirectory() as td_stop:
+            d_st, bo_st = _make_daily_and_4h(self.now, btc_bull=True)
+            day_str_st = datetime.datetime.fromtimestamp(
+                d_st.last_closed_day_ms / 1000.0, tz=datetime.timezone.utc
+            ).strftime("%Y-%m-%d")
+            st_stop = RuntimeState(
+                mode=ExecutionMode.SHADOW.value,
+                profile=prof.value,
+                equity_usd=100.0,
+                peak_equity_usd=100.0,
+                day_peak_equity_usd=100.0,
+                last_rebalance_day_utc=day_str_st,
+                daily_refs_day_utc=day_str_st,
+                stopped_symbols_today=["DEMON01USDT"],
+                positions={},
+            )
+            with open(os.path.join(td_stop, "state.json"), "w", encoding="utf-8") as f:
+                json.dump(st_stop.to_dict(), f)
+            r_stop_bo = run_rebalance_cycle(
+                state_dir=td_stop,
+                mode=ExecutionMode.SHADOW,
+                profile=prof,
+                initial_nav_usd=100.0,
+                snapshot=d_st,
+                breakout_snapshot=bo_st,
+                now_utc=self.now,
+            )
+            self.assertEqual(r_stop_bo["breakout_overlay"]["confirmed_fills_count"], 0)
+            with open(os.path.join(td_stop, "state.json"), "r", encoding="utf-8") as f:
+                st_after_stop = RuntimeState.from_dict(json.load(f))
+            self.assertNotIn("DEMON01USDT", st_after_stop.positions)
+
+        # (g) Mid-epoch breakout position settles Shadow funding ONLY from its actual opened_at_ms (12:05 UTC),
+        #     while Sleeve A position settles from epoch start (00:05 UTC)!
+        from python.xs_multi_alpha.runner import _settle_shadow_funding_and_mtm
+
+        day0_ms = compute_last_closed_utc_day_ms(self.now)
+        epoch_0005_ms = day0_ms + 5 * 60 * 1000
+        bo_1205_ms = day0_ms + (12 * 60 + 5) * 60 * 1000
+        ds_1pct_bo = DailySeries(
+            symbol="DEMON01USDT",
+            day_ts_ms=(day0_ms,),
+            high=(2.38,),
+            close=(2.38,),
+            oi_contracts=(1_000_000.0,),
+            fr_bybit_daily=(0.01,),  # +1%/day funding
+            fr_binance_daily=(float("nan"),),
+            turnover_usd=(5_000_000.0,),
+            premium_daily=(0.0,),
+        )
+        ds_1pct_a = DailySeries(
+            symbol="DU001USDT",
+            day_ts_ms=(day0_ms,),
+            high=(1.0,),
+            close=(1.0,),
+            oi_contracts=(1_000_000.0,),
+            fr_bybit_daily=(0.01,),  # +1%/day funding
+            fr_binance_daily=(float("nan"),),
+            turnover_usd=(5_000_000.0,),
+            premium_daily=(0.0,),
+        )
+        snap_fund = LiveMarketSnapshot(
+            fetched_at_utc=self.now + datetime.timedelta(days=1),
+            last_closed_day_ms=day0_ms,
+            series_by_symbol={"DEMON01USDT": ds_1pct_bo, "DU001USDT": ds_1pct_a},
+            live_bbo={"DEMON01USDT": (2.379, 2.381), "DU001USDT": (0.999, 1.001)},
+            instruments={},
+            recent_funding_24h={},
+        )
+        st_fund = RuntimeState(
+            mode=ExecutionMode.SHADOW.value,
+            profile=prof.value,
+            equity_usd=200.0,
+            peak_equity_usd=200.0,
+            day_peak_equity_usd=200.0,
+            funding_epoch_start_ms=epoch_0005_ms,
+            last_funding_settled_ms=epoch_0005_ms,
+            positions={
+                # Sleeve A long $100 opened at 00:05 UTC -> pays 100 * 0.01 * (23h55m / 24h) = $0.996528
+                "DU001USDT": PositionState("DU001USDT", "DU001USDT", 100.0, 1.0, 1.0, 1.0),
+                # Sleeve B long $47.60 (20 * $2.38) opened at 12:05 UTC -> pays 47.6 * 0.01 * (11h55m / 24h) = $0.236347
+                "DEMON01USDT": PositionState("DEMON01USDT", "DEMON01USDT", 20.0, 2.38, 2.38, 2.38),
+            },
+            breakout_positions={
+                "DEMON01USDT": BreakoutPositionState(
+                    symbol="DEMON01USDT",
+                    bybit_symbol="DEMON01USDT",
+                    qty=20.0,
+                    entry_price=2.38,
+                    peak_price=2.38,
+                    sl_price=2.142,
+                    opened_at_ms=bo_1205_ms,
+                    deadline_ms=bo_1205_ms + 168 * ONE_H_MS,
+                )
+            },
+        )
+        _settle_shadow_funding_and_mtm(
+            st_fund, snap_fund, self.now + datetime.timedelta(days=1), online_mode=False
+        )
+        expected_a_fund = -100.0 * 0.01 * ((86400 - 300) / 86400.0)
+        expected_bo_fund = -47.6 * 0.01 * ((86400 - 43500) / 86400.0)
+        self.assertAlmostEqual(expected_bo_fund, -0.236347, places=5)
+        self.assertAlmostEqual(st_fund.cumulative_funding_usd, expected_a_fund + expected_bo_fund, places=6)
+
+        # (h) 1h closed bar low <= SL latches pending_exit_reason even when live BBO is missing at 09:01,
+        #     so 09:02 rebound to 105 still executes the latched hard_sl_10pct exit!
+        with tempfile.TemporaryDirectory() as td_nobbo:
+            st_nb = RuntimeState(
+                mode=ExecutionMode.SHADOW.value,
+                profile=prof.value,
+                equity_usd=100.0,
+                peak_equity_usd=100.0,
+                day_peak_equity_usd=100.0,
+                positions={"RUNNERUSDT": PositionState("RUNNERUSDT", "RUNNERUSDT", 0.20, 100.0, 100.0, 100.0)},
+                breakout_positions={
+                    "RUNNERUSDT": BreakoutPositionState(
+                        symbol="RUNNERUSDT",
+                        bybit_symbol="RUNNERUSDT",
+                        qty=0.20,
+                        entry_price=100.0,
+                        peak_price=100.0,
+                        sl_price=90.0,
+                        opened_at_ms=1000,
+                        deadline_ms=int(self.now.timestamp() * 1000) + 168 * ONE_H_MS,
+                        last_peak_check_ms=2000,
+                    )
+                },
+            )
+            with open(os.path.join(td_nobbo, "state.json"), "w", encoding="utf-8") as f:
+                json.dump(st_nb.to_dict(), f)
+            m_nobbo = run_monitor_cycle(
+                state_dir=td_nobbo,
+                mode=ExecutionMode.SHADOW,
+                profile=prof,
+                live_bbo={},
+                now_utc=self.now,
+                funding_rates_since_last={"RUNNERUSDT": 0.0},
+                closed_1h_bars_by_sym={"RUNNERUSDT": ((2000, 101.0, 85.0),)},
+            )
+            self.assertEqual(m_nobbo["action"], "single_coin_stop")
+            self.assertEqual(m_nobbo["missing_bbo_symbols"], ["RUNNERUSDT"])
+            with open(os.path.join(td_nobbo, "state.json"), "r", encoding="utf-8") as f:
+                st_latched = RuntimeState.from_dict(json.load(f))
+            self.assertEqual(st_latched.breakout_positions["RUNNERUSDT"].pending_exit_reason, "hard_sl_10pct")
+            # Next tick at 09:02: price bounced to 105 and no new 1h bar -> latched exit still closes RUNNERUSDT!
+            m_rebound = run_monitor_cycle(
+                state_dir=td_nobbo,
+                mode=ExecutionMode.SHADOW,
+                profile=prof,
+                live_bbo={"RUNNERUSDT": (104.95, 105.05)},
+                now_utc=self.now + datetime.timedelta(minutes=1),
+                funding_rates_since_last={"RUNNERUSDT": 0.0},
+                closed_1h_bars_by_sym={},
+            )
+            self.assertEqual(m_rebound["action"], "single_coin_stop")
+            self.assertEqual(m_rebound["confirmed_fills_count"], 1)
+            with open(os.path.join(td_nobbo, "state.json"), "r", encoding="utf-8") as f:
+                st_closed_nb = RuntimeState.from_dict(json.load(f))
+            self.assertNotIn("RUNNERUSDT", st_closed_nb.breakout_positions)
+
+        # (i) Repeated evaluate_intraday_risk with the same 1h bars (as during LiveSmall post-cancel re-check
+        #     when sibling B triggers a hard stop) is idempotent and does NOT retroactively stop coin A!
+        st_idem = RuntimeState(
+            mode=ExecutionMode.LIVE_SMALL.value,
+            profile=prof.value,
+            equity_usd=200.0,
+            peak_equity_usd=200.0,
+            day_peak_equity_usd=200.0,
+            positions={
+                "AUSDT": PositionState("AUSDT", "AUSDT", 0.20, 100.0, 100.0, 149.0),
+                "BUSDT": PositionState("BUSDT", "BUSDT", 0.20, 100.0, 100.0, 88.0),
+            },
+            breakout_positions={
+                "AUSDT": BreakoutPositionState(
+                    symbol="AUSDT",
+                    bybit_symbol="AUSDT",
+                    qty=0.20,
+                    entry_price=100.0,
+                    peak_price=100.0,
+                    sl_price=90.0,
+                    opened_at_ms=1000,
+                    deadline_ms=999_999_999_999,
+                    last_peak_check_ms=2000,
+                ),
+                "BUSDT": BreakoutPositionState(
+                    symbol="BUSDT",
+                    bybit_symbol="BUSDT",
+                    qty=0.20,
+                    entry_price=100.0,
+                    peak_price=100.0,
+                    sl_price=90.0,
+                    opened_at_ms=1000,
+                    deadline_ms=999_999_999_999,
+                    last_peak_check_ms=2000,
+                ),
+            },
+        )
+        same_bars = {
+            "AUSDT": ((3000, 150.0, 100.0),),
+            "BUSDT": ((3000, 101.0, 88.0),),
+        }
+        same_bbo = {"AUSDT": (148.95, 149.05), "BUSDT": (87.95, 88.05)}
+        d_pass1 = g_ds.evaluate_intraday_risk(st_idem, same_bbo, now_ms=5000, closed_1h_bars_by_sym=same_bars)
+        self.assertEqual(d_pass1.action, "single_coin_stop")
+        self.assertEqual(d_pass1.triggered_symbols, ("BUSDT",))
+        self.assertAlmostEqual(st_idem.breakout_positions["AUSDT"].peak_price, 150.0)
+        self.assertIsNone(st_idem.breakout_positions["AUSDT"].pending_exit_reason)
+        # Pass 2 (identical eff_1h_bars after cancel_all_open_orders + position sync): AUSDT MUST remain unstopped!
+        d_pass2 = g_ds.evaluate_intraday_risk(st_idem, same_bbo, now_ms=5000, closed_1h_bars_by_sym=same_bars)
+        self.assertEqual(d_pass2.action, "single_coin_stop")
+        self.assertEqual(d_pass2.triggered_symbols, ("BUSDT",))
+        self.assertIsNone(st_idem.breakout_positions["AUSDT"].pending_exit_reason)
+
+        # (j) Two-tick live vs historical peak isolation:
+        #     08:59 monitor sees live=149 (no closed 08:00 bar yet -> peak_price=149, bar_peak_price stays 100);
+        #     09:01 monitor evaluates closed 08:00 bar (high=150, low=100) with live=149 -> NO false stop!
+        with tempfile.TemporaryDirectory() as td_2tick:
+            st_2t = RuntimeState(
+                mode=ExecutionMode.SHADOW.value,
+                profile=prof.value,
+                equity_usd=100.0,
+                peak_equity_usd=100.0,
+                day_peak_equity_usd=100.0,
+                positions={"PUMPUSDT": PositionState("PUMPUSDT", "PUMPUSDT", 0.20, 100.0, 100.0, 100.0)},
+                breakout_positions={
+                    "PUMPUSDT": BreakoutPositionState(
+                        symbol="PUMPUSDT",
+                        bybit_symbol="PUMPUSDT",
+                        qty=0.20,
+                        entry_price=100.0,
+                        peak_price=100.0,
+                        sl_price=90.0,
+                        opened_at_ms=1000,
+                        deadline_ms=int(self.now.timestamp() * 1000) + 168 * ONE_H_MS,
+                        last_peak_check_ms=2000,
+                    )
+                },
+            )
+            with open(os.path.join(td_2tick, "state.json"), "w", encoding="utf-8") as f:
+                json.dump(st_2t.to_dict(), f)
+            # Tick 1 (08:59): live_mid=149, no closed 1h bar yet
+            m_0859 = run_monitor_cycle(
+                state_dir=td_2tick,
+                mode=ExecutionMode.SHADOW,
+                profile=prof,
+                live_bbo={"PUMPUSDT": (148.95, 149.05)},
+                now_utc=self.now,
+                funding_rates_since_last={"PUMPUSDT": 0.0},
+                closed_1h_bars_by_sym={},
+            )
+            self.assertEqual(m_0859["action"], "ok")
+            with open(os.path.join(td_2tick, "state.json"), "r", encoding="utf-8") as f:
+                st_after_0859 = RuntimeState.from_dict(json.load(f))
+            self.assertAlmostEqual(st_after_0859.breakout_positions["PUMPUSDT"].peak_price, 149.0)
+            self.assertAlmostEqual(st_after_0859.breakout_positions["PUMPUSDT"].bar_peak_price, 100.0)
+            # Tick 2 (09:01): closed 08:00 bar (high=150, low=100) arrives while live_mid=149 -> MUST stay open!
+            m_0901 = run_monitor_cycle(
+                state_dir=td_2tick,
+                mode=ExecutionMode.SHADOW,
+                profile=prof,
+                live_bbo={"PUMPUSDT": (148.95, 149.05)},
+                now_utc=self.now + datetime.timedelta(minutes=2),
+                funding_rates_since_last={"PUMPUSDT": 0.0},
+                closed_1h_bars_by_sym={"PUMPUSDT": ((2000, 150.0, 100.0),)},
+            )
+            self.assertEqual(m_0901["action"], "ok")
+            with open(os.path.join(td_2tick, "state.json"), "r", encoding="utf-8") as f:
+                st_after_0901 = RuntimeState.from_dict(json.load(f))
+            self.assertIn("PUMPUSDT", st_after_0901.breakout_positions)
+            self.assertAlmostEqual(st_after_0901.breakout_positions["PUMPUSDT"].peak_price, 150.0)
+            self.assertAlmostEqual(st_after_0901.breakout_positions["PUMPUSDT"].bar_peak_price, 150.0)
+
 
 if __name__ == "__main__":
     unittest.main()
