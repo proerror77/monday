@@ -5,8 +5,11 @@ use hft_factor_dsl::{model_program::FrozenFactorModelV1, validate_live_formula, 
 use hft_model_runtime::{
     gbdt::LightGbmEnsembleV1,
     micro_transformer::{MicroToxicityGuardConfig, MicroToxicityMode, MicroTransformer30s2mV1},
-    xs_policy::FrozenXsAllocatorPolicyV1,
-    ArtifactRef, ManifestId,
+    ArtifactRef,
+};
+pub use hft_model_runtime::{
+    xs_policy::{FrozenXsAllocatorPolicyV1, XsFactorSignal, XsFeatureNorm, XsRuntimeFeature},
+    ManifestId,
 };
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};

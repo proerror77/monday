@@ -368,7 +368,7 @@ pub fn verify_deployment_envelope_file(
     })
 }
 
-fn verify_bundle_envelope_binding(
+pub(crate) fn verify_bundle_envelope_binding(
     bundle: &RuntimeBundle,
     envelope: &DeploymentEnvelope,
 ) -> Result<(), SeamError> {

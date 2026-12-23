@@ -601,6 +601,14 @@ struct TickerWsData {
     mark_price: Option<String>,
     #[serde(rename = "indexPrice", default)]
     index_price: Option<String>,
+    #[serde(rename = "fundingRate", default)]
+    funding_rate: Option<String>,
+    #[serde(rename = "nextFundingTime", default)]
+    next_funding_time: Option<String>,
+    #[serde(rename = "fundingIntervalHour", default)]
+    funding_interval_hour: Option<String>,
+    #[serde(rename = "turnover24h", default)]
+    turnover_24h: Option<String>,
 }
 
 pub fn build_subscribe_chunks(
@@ -1252,7 +1260,42 @@ fn convert_message_with_options_and_fallback(
             .and_then(|s| parse_decimal_field("ticker indexPrice", s).ok())
             .filter(|d| *d > Decimal::ZERO)
             .map(Price);
-        if open_interest_usd.is_none() && mark_price.is_none() && index_price.is_none() {
+        let funding_rate = item
+            .funding_rate
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .and_then(|s| s.parse::<f64>().ok())
+            .filter(|v| v.is_finite());
+        let next_funding_time_ms = item
+            .next_funding_time
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .and_then(|s| s.parse::<u64>().ok())
+            .filter(|v| *v > 0);
+        let funding_interval_hours = item
+            .funding_interval_hour
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .and_then(|s| s.parse::<f64>().ok())
+            .filter(|v| v.is_finite() && *v > 0.0 && *v <= 24.0);
+        let turnover_24h_usd = item
+            .turnover_24h
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .and_then(|s| s.parse::<f64>().ok())
+            .filter(|v| v.is_finite() && *v >= 0.0);
+        if open_interest_usd.is_none()
+            && mark_price.is_none()
+            && index_price.is_none()
+            && funding_rate.is_none()
+            && next_funding_time_ms.is_none()
+            && funding_interval_hours.is_none()
+            && turnover_24h_usd.is_none()
+        {
             return Ok(Vec::new());
         }
         let exchange_event_us = message.ts.map(|ms| ms.saturating_mul(1000));
@@ -1263,6 +1306,10 @@ fn convert_message_with_options_and_fallback(
             open_interest_usd,
             mark_price,
             index_price,
+            funding_rate,
+            next_funding_time_ms,
+            funding_interval_hours,
+            turnover_24h_usd,
             source_venue: Some(venue_id),
             timestamps: MarketDataTimestamps {
                 exchange_event: exchange_publish,

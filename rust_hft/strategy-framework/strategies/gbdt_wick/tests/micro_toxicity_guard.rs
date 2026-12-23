@@ -883,6 +883,10 @@ fn strategy_enforces_venue_scope_primary_liq_canonical_l1_and_ticker_meta() {
         open_interest_usd: Some(50_000_000.0),
         mark_price: Some(Price(Decimal::new(10010, 2))), // 100.10
         index_price: Some(Price(Decimal::from(100))),    // 100.00 -> +10 bps
+        funding_rate: None,
+        next_funding_time_ms: None,
+        funding_interval_hours: None,
+        turnover_24h_usd: None,
         source_venue: Some(VenueId::BYBIT_LINEAR),
         timestamps: MarketDataTimestamps::default(),
     });
@@ -903,6 +907,10 @@ fn strategy_enforces_venue_scope_primary_liq_canonical_l1_and_ticker_meta() {
         open_interest_usd: None,
         mark_price: Some(Price(Decimal::new(10020, 2))),
         index_price: None,
+        funding_rate: None,
+        next_funding_time_ms: None,
+        funding_interval_hours: None,
+        turnover_24h_usd: None,
         source_venue: Some(VenueId::BYBIT_LINEAR),
         timestamps: MarketDataTimestamps::default(),
     });

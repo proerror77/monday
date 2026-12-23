@@ -417,6 +417,14 @@ struct FastTickerWsData<'a> {
     mark_price: Option<Cow<'a, str>>,
     #[serde(rename = "indexPrice", borrow, default)]
     index_price: Option<Cow<'a, str>>,
+    #[serde(rename = "fundingRate", borrow, default)]
+    funding_rate: Option<Cow<'a, str>>,
+    #[serde(rename = "nextFundingTime", borrow, default)]
+    next_funding_time: Option<Cow<'a, str>>,
+    #[serde(rename = "fundingIntervalHour", borrow, default)]
+    funding_interval_hour: Option<Cow<'a, str>>,
+    #[serde(rename = "turnover24h", borrow, default)]
+    turnover_24h: Option<Cow<'a, str>>,
 }
 
 enum FastBybitData<'a> {
@@ -1131,7 +1139,42 @@ fn convert_ticker_fast(
         .and_then(|s| parse_decimal_field_fast("ticker indexPrice", s).ok())
         .filter(|d| *d > Decimal::ZERO)
         .map(Price);
-    if open_interest_usd.is_none() && mark_price.is_none() && index_price.is_none() {
+    let funding_rate = item
+        .funding_rate
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .and_then(|s| s.parse::<f64>().ok())
+        .filter(|v| v.is_finite());
+    let next_funding_time_ms = item
+        .next_funding_time
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .and_then(|s| s.parse::<u64>().ok())
+        .filter(|v| *v > 0);
+    let funding_interval_hours = item
+        .funding_interval_hour
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .and_then(|s| s.parse::<f64>().ok())
+        .filter(|v| v.is_finite() && *v > 0.0 && *v <= 24.0);
+    let turnover_24h_usd = item
+        .turnover_24h
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .and_then(|s| s.parse::<f64>().ok())
+        .filter(|v| v.is_finite() && *v >= 0.0);
+    if open_interest_usd.is_none()
+        && mark_price.is_none()
+        && index_price.is_none()
+        && funding_rate.is_none()
+        && next_funding_time_ms.is_none()
+        && funding_interval_hours.is_none()
+        && turnover_24h_usd.is_none()
+    {
         return Ok(ParsedEvents::empty());
     }
     let exchange_event_us = envelope_ts.map(|ms| ms.saturating_mul(1000));
@@ -1144,6 +1187,10 @@ fn convert_ticker_fast(
             open_interest_usd,
             mark_price,
             index_price,
+            funding_rate,
+            next_funding_time_ms,
+            funding_interval_hours,
+            turnover_24h_usd,
             source_venue: Some(venue_id),
             timestamps: MarketDataTimestamps {
                 exchange_event: exchange_publish,

@@ -659,6 +659,8 @@ fn xs_policy_bundle_sign_cli_roundtrip_and_fail_closed_envelope_binding() {
             vec![0.3, 0.4, 0.2],
             vec![-0.2, 0.1, 0.3],
         ],
+        lgbm_models_by_horizon: None,
+        lgbm_blend_weight: None,
         calibrator: XsReturnCalibratorV1 {
             effective_slope_step_bps: 12.0,
             residual_mad_bps: 35.0,
@@ -674,6 +676,9 @@ fn xs_policy_bundle_sign_cli_roundtrip_and_fail_closed_envelope_binding() {
             max_symbol_weight: 0.50,
             max_gross_leverage: 1.0,
             no_trade_deadband: 0.002,
+            btc_beta_risk_multiplier: None,
+            spread_cost_multiplier: None,
+            impact_bps_at_unit_turnover: None,
         },
     };
     let raw_bundle = RuntimeBundle {
@@ -808,7 +813,7 @@ fn xs_policy_bundle_sign_cli_roundtrip_and_fail_closed_envelope_binding() {
 
     let verify_out = verify_deployment_envelope_file(&VerifyEnvelopeRequest {
         envelope_path: signed_path,
-        trusted_keys_path: pub_keys_path,
+        trusted_keys_path: pub_keys_path.clone(),
         policy_path: Some(policy_path),
         runtime_config_hash: None,
         risk_policy_hash: None,
@@ -876,4 +881,510 @@ fn xs_policy_bundle_sign_cli_roundtrip_and_fail_closed_envelope_binding() {
         Some(&sealed_bundle_path),
     )
     .is_err());
+
+    // End-to-end MondayV3 CompileMandateToRustBundle + promoted PolicyBundleV1 + FrozenXsAllocatorPolicyV1 materialization
+    let v3_mandate_path = root.join("v3-compiled-mandate.json");
+    let v3_mandate_json = serde_json::json!({
+        "schemaVersion": "monday.ontology_compiled_bundle.v3_1",
+        "mandateId": "gov:m:xs-r28-shadow",
+        "programId": "gov:prog:r28-xs",
+        "environment": "shadow",
+        "rustExecutionArchetype": "TargetExposure",
+        "compatible": true,
+        "compatibilityIssues": [],
+        "configDigest": "7".repeat(64),
+        "sealedEvaluationHash": "8".repeat(64),
+        "runtimeContract": {
+            "schemaVersion": "monday.runtime_bundle.v1",
+            "environment": "shadow",
+            "allowLiveExecution": false,
+            "artifactKind": "XsPolicy"
+        },
+        "xsPolicyAllocatorSpec": {
+            "artifactKind": "XsPolicy",
+            "venue": "bybit",
+            "market": "linear",
+            "symbols": ["BTCUSDT", "ETHUSDT"],
+            "symbol_precisions": [
+                {"symbol": "BTCUSDT", "tick_size": 0.1, "qty_step": 0.001, "min_order_qty": 0.001, "min_notional_value": 5.0},
+                {"symbol": "ETHUSDT", "tick_size": 0.01, "qty_step": 0.01, "min_order_qty": 0.01, "min_notional_value": 5.0}
+            ],
+            "starting_balance_usd": 1000.0,
+            "allowed_intent_types": ["LoadAllocatorPolicy", "StartShadow"],
+            "live_execution_permitted": false,
+            "risk": {
+                "max_gross_leverage": 1.0,
+                "max_portfolio_notional": 1000.0,
+                "max_symbol_weight": 0.50,
+                "max_symbol_exposure_usd": 400.0,
+                "max_order_notional": 250.0,
+                "max_slippage_bps": 12.0
+            }
+        }
+    });
+    fs::write(
+        &v3_mandate_path,
+        serde_json::to_vec_pretty(&v3_mandate_json).unwrap(),
+    )
+    .unwrap();
+
+    let alloc_pol_path = root.join("frozen-xs-allocator-policy.json");
+    let mut mat_policy = FrozenXsAllocatorPolicyV1 {
+        schema_version: XS_ALLOCATOR_POLICY_SCHEMA_V1.to_string(),
+        policy_id: "r28-xs-factor-aware-v1".to_string(),
+        policy_sha256: "0".repeat(64),
+        feature_names: vec![
+            "cs_r28_oi_ret_24h".to_string(),
+            "cs_xvenue_funding_spread_bps".to_string(),
+        ],
+        horizons_hours: vec![4, 12, 24],
+        horizon_blend_weights: vec![0.25, 0.50, 0.25],
+        linear_weights: vec![vec![0.4, 0.6, 0.8], vec![-0.2, -0.3, -0.5]],
+        lgbm_models_by_horizon: None,
+        lgbm_blend_weight: None,
+        calibrator: XsReturnCalibratorV1 {
+            effective_slope_step_bps: 10.0,
+            residual_mad_bps: 20.0,
+            max_abs_mu_bps: 150.0,
+            funding_already_deducted_in_target: true,
+        },
+        optimizer: XsCostAwareOptimizerConfigV1 {
+            rebalance_interval_millis: 4 * 3_600_000,
+            one_way_cost_bps: 3.0,
+            risk_aversion: 0.0025,
+            uncertainty_aversion: 0.20,
+            turnover_amortization: 0.50,
+            max_symbol_weight: 0.50,
+            max_gross_leverage: 1.0,
+            no_trade_deadband: 0.002,
+            btc_beta_risk_multiplier: Some(3.0),
+            spread_cost_multiplier: Some(0.5),
+            impact_bps_at_unit_turnover: Some(6.0),
+        },
+    };
+    let pre_bytes = serde_json::to_vec(&mat_policy).unwrap();
+    let true_pol_sha =
+        hft_foundry_seam::xs_policy_bundle::compute_canonical_xs_allocator_policy_sha256(&pre_bytes)
+            .expect("canonical allocator sha256");
+    mat_policy.policy_sha256 = true_pol_sha.clone();
+    mat_policy.validate().expect("valid mat_policy");
+    fs::write(
+        &alloc_pol_path,
+        serde_json::to_vec_pretty(&mat_policy).unwrap(),
+    )
+    .unwrap();
+
+    let pb_path = root.join("policy_bundle_v1.json");
+    let sign_pb_doc = |mut doc: serde_json::Value| -> serde_json::Value {
+        let sha = hft_foundry_seam::xs_policy_bundle::compute_canonical_policy_bundle_sha256(
+            &serde_json::to_vec(&doc).unwrap(),
+        )
+        .expect("canonical PolicyBundleV1 sha256");
+        doc["policy_bundle_sha256"] = serde_json::Value::String(sha);
+        doc
+    };
+    let pb_json = sign_pb_doc(serde_json::json!({
+        "schema_version": "monday.policy_bundle.v1",
+        "study_id": "foundry-r28-xs-dl-4h-v1",
+        "dataset_snapshot_digest": "5".repeat(64),
+        "promotion_status": "PROMOTED_TO_SHADOW_CANDIDATE",
+        "promotable": true,
+        "winning_arm": "arm0b_purged_cv_xs_ridge",
+        "policy_bundle_sha256": "0".repeat(64),
+        "winning_allocator_policy_sha256": true_pol_sha,
+        "multiple_testing": {
+            "gate_passed": true,
+            "effective_trial_count": 12,
+            "deflated_sharpe_ratio": 0.94,
+            "min_dsr_gate": 0.65
+        }
+    }));
+    fs::write(&pb_path, serde_json::to_vec_pretty(&pb_json).unwrap()).unwrap();
+
+    let mat_bundle_out = root.join("mat-xs-bundle.json");
+    let mat_env_out = root.join("mat-xs-envelope.signed.json");
+    let mat_att_out = root.join("mat-xs-bundle.sig.json");
+    let cli_out = std::process::Command::new(env!("CARGO_BIN_EXE_monday-bundle-sign"))
+        .args([
+            "compile-v3-xs-policy-bundle",
+            "--mandate-bundle",
+            v3_mandate_path.to_str().unwrap(),
+            "--policy-bundle",
+            pb_path.to_str().unwrap(),
+            "--allocator-policy",
+            alloc_pol_path.to_str().unwrap(),
+            "--signing-key",
+            priv_key_path.to_str().unwrap(),
+            "--key-id",
+            "xs-key-1",
+            "--bundle-out",
+            mat_bundle_out.to_str().unwrap(),
+            "--envelope-out",
+            mat_env_out.to_str().unwrap(),
+            "--attestation-out",
+            mat_att_out.to_str().unwrap(),
+            "--now",
+            "2026-12-23T06:00:00Z",
+        ])
+        .output()
+        .expect("run compile-v3-xs-policy-bundle");
+    assert!(
+        cli_out.status.success(),
+        "stderr: {}",
+        String::from_utf8_lossy(&cli_out.stderr)
+    );
+    let verified_mat = verify_deployment_envelope_file(&VerifyEnvelopeRequest {
+        envelope_path: mat_env_out,
+        trusted_keys_path: pub_keys_path.clone(),
+        policy_path: None,
+        runtime_config_hash: None,
+        risk_policy_hash: None,
+        bundle_path: Some(mat_bundle_out),
+        now: ts("2026-12-23T12:00:00Z"),
+    })
+    .expect("verify materialized V3 XsPolicy bundle + signed envelope");
+    assert!(verified_mat.verified && verified_mat.bundle_checked);
+
+    // Fail-closed: failing Deflated Sharpe Ratio multiple-testing gate MUST reject materialization!
+    let pb_dsr_fail_path = root.join("policy_bundle_dsr_fail.json");
+    let mut pb_fail_json = pb_json.clone();
+    pb_fail_json["multiple_testing"]["gate_passed"] = serde_json::json!(false);
+    pb_fail_json["multiple_testing"]["deflated_sharpe_ratio"] = serde_json::json!(0.41);
+    let pb_fail_json = sign_pb_doc(pb_fail_json);
+    fs::write(
+        &pb_dsr_fail_path,
+        serde_json::to_vec_pretty(&pb_fail_json).unwrap(),
+    )
+    .unwrap();
+    let dsr_fail_cli = std::process::Command::new(env!("CARGO_BIN_EXE_monday-bundle-sign"))
+        .args([
+            "compile-v3-xs-policy-bundle",
+            "--mandate-bundle",
+            v3_mandate_path.to_str().unwrap(),
+            "--policy-bundle",
+            pb_dsr_fail_path.to_str().unwrap(),
+            "--allocator-policy",
+            alloc_pol_path.to_str().unwrap(),
+            "--signing-key",
+            priv_key_path.to_str().unwrap(),
+            "--key-id",
+            "xs-key-1",
+            "--bundle-out",
+            root.join("fail-bundle.json").to_str().unwrap(),
+            "--envelope-out",
+            root.join("fail-env.json").to_str().unwrap(),
+            "--now",
+            "2026-12-23T06:00:00Z",
+        ])
+        .output()
+        .expect("run failing DSR cli");
+    assert!(!dsr_fail_cli.status.success());
+
+    // Fail-closed: omitting/nulling `multiple_testing` MUST ALSO reject materialization!
+    let pb_no_mt_path = root.join("policy_bundle_no_mt.json");
+    let mut pb_no_mt_json = pb_json.clone();
+    pb_no_mt_json.as_object_mut().unwrap().remove("multiple_testing");
+    let pb_no_mt_json = sign_pb_doc(pb_no_mt_json);
+    fs::write(
+        &pb_no_mt_path,
+        serde_json::to_vec_pretty(&pb_no_mt_json).unwrap(),
+    )
+    .unwrap();
+    let no_mt_cli = std::process::Command::new(env!("CARGO_BIN_EXE_monday-bundle-sign"))
+        .args([
+            "compile-v3-xs-policy-bundle",
+            "--mandate-bundle",
+            v3_mandate_path.to_str().unwrap(),
+            "--policy-bundle",
+            pb_no_mt_path.to_str().unwrap(),
+            "--allocator-policy",
+            alloc_pol_path.to_str().unwrap(),
+            "--signing-key",
+            priv_key_path.to_str().unwrap(),
+            "--key-id",
+            "xs-key-1",
+            "--bundle-out",
+            root.join("fail-nomt-bundle.json").to_str().unwrap(),
+            "--envelope-out",
+            root.join("fail-nomt-env.json").to_str().unwrap(),
+            "--now",
+            "2026-12-23T06:00:00Z",
+        ])
+        .output()
+        .expect("run missing multiple_testing cli");
+    assert!(!no_mt_cli.status.success());
+
+    // Fail-closed: mandate risk.max_gross_leverage stricter than allocator_policy MUST reject!
+    let strict_mandate_path = root.join("v3-strict-mandate.json");
+    let mut strict_mandate_json = v3_mandate_json.clone();
+    strict_mandate_json["xsPolicyAllocatorSpec"]["risk"]["max_gross_leverage"] =
+        serde_json::json!(0.20);
+    fs::write(
+        &strict_mandate_path,
+        serde_json::to_vec_pretty(&strict_mandate_json).unwrap(),
+    )
+    .unwrap();
+    let strict_lev_cli = std::process::Command::new(env!("CARGO_BIN_EXE_monday-bundle-sign"))
+        .args([
+            "compile-v3-xs-policy-bundle",
+            "--mandate-bundle",
+            strict_mandate_path.to_str().unwrap(),
+            "--policy-bundle",
+            pb_path.to_str().unwrap(),
+            "--allocator-policy",
+            alloc_pol_path.to_str().unwrap(),
+            "--signing-key",
+            priv_key_path.to_str().unwrap(),
+            "--key-id",
+            "xs-key-1",
+            "--bundle-out",
+            root.join("fail-lev-bundle.json").to_str().unwrap(),
+            "--envelope-out",
+            root.join("fail-lev-env.json").to_str().unwrap(),
+            "--now",
+            "2026-12-23T06:00:00Z",
+        ])
+        .output()
+        .expect("run stricter mandate leverage cli");
+    assert!(!strict_lev_cli.status.success());
+
+    // Fail-closed: missing or null `winning_allocator_policy_sha256` MUST reject materialization!
+    let pb_no_win_sha_path = root.join("policy_bundle_no_win_sha.json");
+    let mut pb_no_win_sha = pb_json.clone();
+    pb_no_win_sha["winning_allocator_policy_sha256"] = serde_json::Value::Null;
+    let pb_no_win_sha = sign_pb_doc(pb_no_win_sha);
+    fs::write(
+        &pb_no_win_sha_path,
+        serde_json::to_vec_pretty(&pb_no_win_sha).unwrap(),
+    )
+    .unwrap();
+    let no_win_sha_cli = std::process::Command::new(env!("CARGO_BIN_EXE_monday-bundle-sign"))
+        .args([
+            "compile-v3-xs-policy-bundle",
+            "--mandate-bundle",
+            v3_mandate_path.to_str().unwrap(),
+            "--policy-bundle",
+            pb_no_win_sha_path.to_str().unwrap(),
+            "--allocator-policy",
+            alloc_pol_path.to_str().unwrap(),
+            "--signing-key",
+            priv_key_path.to_str().unwrap(),
+            "--key-id",
+            "xs-key-1",
+            "--bundle-out",
+            root.join("fail-nowinsha-bundle.json").to_str().unwrap(),
+            "--envelope-out",
+            root.join("fail-nowinsha-env.json").to_str().unwrap(),
+            "--now",
+            "2026-12-23T06:00:00Z",
+        ])
+        .output()
+        .expect("run missing winning_allocator_policy_sha256 cli");
+    assert!(!no_win_sha_cli.status.success());
+
+    // Mandate `risk.max_order_notional` tighter than symbol exposure MUST bound the signed envelope
+    // so runtime `intent_max_order_notional` and strategy `max_order_notional` cannot exceed it!
+    let small_ord_mandate_path = root.join("v3-small-order-mandate.json");
+    let mut small_ord_mandate = v3_mandate_json.clone();
+    small_ord_mandate["xsPolicyAllocatorSpec"]["risk"]["max_symbol_exposure_usd"] =
+        serde_json::json!(250.0);
+    small_ord_mandate["xsPolicyAllocatorSpec"]["risk"]["max_order_notional"] =
+        serde_json::json!(10.0);
+    fs::write(
+        &small_ord_mandate_path,
+        serde_json::to_vec_pretty(&small_ord_mandate).unwrap(),
+    )
+    .unwrap();
+    let small_ord_env_path = root.join("small-ord-env.signed.json");
+    let small_ord_cli = std::process::Command::new(env!("CARGO_BIN_EXE_monday-bundle-sign"))
+        .args([
+            "compile-v3-xs-policy-bundle",
+            "--mandate-bundle",
+            small_ord_mandate_path.to_str().unwrap(),
+            "--policy-bundle",
+            pb_path.to_str().unwrap(),
+            "--allocator-policy",
+            alloc_pol_path.to_str().unwrap(),
+            "--signing-key",
+            priv_key_path.to_str().unwrap(),
+            "--key-id",
+            "xs-key-1",
+            "--bundle-out",
+            root.join("small-ord-bundle.json").to_str().unwrap(),
+            "--envelope-out",
+            small_ord_env_path.to_str().unwrap(),
+            "--now",
+            "2026-12-23T06:00:00Z",
+        ])
+        .output()
+        .expect("run small max_order_notional cli");
+    assert!(small_ord_cli.status.success());
+    let small_ord_env: hft_governance_contracts::SignedDeploymentEnvelope =
+        serde_json::from_slice(&fs::read(&small_ord_env_path).unwrap()).unwrap();
+    assert!(
+        (small_ord_env.envelope.max_symbol_exposure - 10.0).abs() < 1e-9,
+        "envelope max_symbol_exposure must enforce mandate max_order_notional=10.0, got {}",
+        small_ord_env.envelope.max_symbol_exposure
+    );
+
+    // Fail-closed: mandate `allowed_intent_types` omitting required `StartShadow` / `LoadAllocatorPolicy` MUST reject!
+    let unauth_intent_path = root.join("v3-unauth-intent-mandate.json");
+    let mut unauth_intent_mandate = v3_mandate_json.clone();
+    unauth_intent_mandate["xsPolicyAllocatorSpec"]["allowed_intent_types"] =
+        serde_json::json!(["LoadAllocatorPolicy"]);
+    fs::write(
+        &unauth_intent_path,
+        serde_json::to_vec_pretty(&unauth_intent_mandate).unwrap(),
+    )
+    .unwrap();
+    let unauth_intent_cli = std::process::Command::new(env!("CARGO_BIN_EXE_monday-bundle-sign"))
+        .args([
+            "compile-v3-xs-policy-bundle",
+            "--mandate-bundle",
+            unauth_intent_path.to_str().unwrap(),
+            "--policy-bundle",
+            pb_path.to_str().unwrap(),
+            "--allocator-policy",
+            alloc_pol_path.to_str().unwrap(),
+            "--signing-key",
+            priv_key_path.to_str().unwrap(),
+            "--key-id",
+            "xs-key-1",
+            "--bundle-out",
+            root.join("fail-intent-bundle.json").to_str().unwrap(),
+            "--envelope-out",
+            root.join("fail-intent-env.json").to_str().unwrap(),
+            "--now",
+            "2026-12-23T06:00:00Z",
+        ])
+        .output()
+        .expect("run unauthorized allowed_intent_types cli");
+    assert!(!unauth_intent_cli.status.success());
+
+    // Security fail-closed: tampering with `linear_weights` while preserving self-declared `policy_sha256`
+    // MUST be caught by canonical payload digest recomputation before signing!
+    let tampered_pol_path = root.join("tampered-weights-policy.json");
+    let mut tampered_pol = mat_policy.clone();
+    tampered_pol.linear_weights[0][0] = 999.0;
+    fs::write(
+        &tampered_pol_path,
+        serde_json::to_vec_pretty(&tampered_pol).unwrap(),
+    )
+    .unwrap();
+    let tampered_pol_cli = std::process::Command::new(env!("CARGO_BIN_EXE_monday-bundle-sign"))
+        .args([
+            "compile-v3-xs-policy-bundle",
+            "--mandate-bundle",
+            v3_mandate_path.to_str().unwrap(),
+            "--policy-bundle",
+            pb_path.to_str().unwrap(),
+            "--allocator-policy",
+            tampered_pol_path.to_str().unwrap(),
+            "--signing-key",
+            priv_key_path.to_str().unwrap(),
+            "--key-id",
+            "xs-key-1",
+            "--bundle-out",
+            root.join("fail-tamper-bundle.json").to_str().unwrap(),
+            "--envelope-out",
+            root.join("fail-tamper-env.json").to_str().unwrap(),
+            "--now",
+            "2026-12-23T06:00:00Z",
+        ])
+        .output()
+        .expect("run tampered weights allocator cli");
+    assert!(!tampered_pol_cli.status.success());
+
+    // Security fail-closed: tampering with `PolicyBundleV1` fields while preserving self-declared
+    // `policy_bundle_sha256` MUST ALSO be rejected before promotion/signing!
+    let tampered_pb_path = root.join("tampered-study-pb.json");
+    let mut tampered_pb = pb_json.clone();
+    tampered_pb["study_id"] = serde_json::json!("forged-study-id");
+    fs::write(
+        &tampered_pb_path,
+        serde_json::to_vec_pretty(&tampered_pb).unwrap(),
+    )
+    .unwrap();
+    let tampered_pb_cli = std::process::Command::new(env!("CARGO_BIN_EXE_monday-bundle-sign"))
+        .args([
+            "compile-v3-xs-policy-bundle",
+            "--mandate-bundle",
+            v3_mandate_path.to_str().unwrap(),
+            "--policy-bundle",
+            tampered_pb_path.to_str().unwrap(),
+            "--allocator-policy",
+            alloc_pol_path.to_str().unwrap(),
+            "--signing-key",
+            priv_key_path.to_str().unwrap(),
+            "--key-id",
+            "xs-key-1",
+            "--bundle-out",
+            root.join("fail-tamper-pb-bundle.json").to_str().unwrap(),
+            "--envelope-out",
+            root.join("fail-tamper-pb-env.json").to_str().unwrap(),
+            "--now",
+            "2026-12-23T06:00:00Z",
+        ])
+        .output()
+        .expect("run tampered PolicyBundleV1 cli");
+    assert!(!tampered_pb_cli.status.success());
+
+    // Pinned CPython golden vectors containing `1e-05`, `1e-06`, `-2.5e-06`, `2.5e-05`, and `0.0001`
+    // (produced directly by `build_frozen_xs_allocator_policy_v1` and `build_policy_bundle_v1` in
+    // `monday-foundry-solution/research-pipeline/lib/weak_signal_optimizer.py`) MUST match byte-for-byte
+    // and materialize end-to-end even after `serde_json` re-formatting!
+    const PINNED_PY_POL_SHA: &str =
+        "0a7f55afd9a5402b474356eef080585f7d687c5dcbb4136a7dfcab8675172edf";
+    const PINNED_PY_PB_SHA: &str =
+        "91adcfc190cf9ecd4fcd97d4ed928e5965f8256389bcc98155510a92661f7f0e";
+    let py_pol_raw = r#"{"calibrator": {"effective_slope_step_bps": 1e-05, "funding_already_deducted_in_target": true, "max_abs_mu_bps": 150.0, "residual_mad_bps": 15.0}, "feature_names": ["cs_r28_oi_ret_24h", "cs_xvenue_funding_spread_bps"], "horizon_blend_weights": [0.25, 0.5, 0.25], "horizons_hours": [4, 12, 24], "linear_weights": [[1e-05, -2.5e-06, 0.8], [-0.2, 0.0001, -0.5]], "optimizer": {"btc_beta_risk_multiplier": 3.0, "impact_bps_at_unit_turnover": 6.0, "max_gross_leverage": 1.0, "max_symbol_weight": 0.5, "no_trade_deadband": 1e-05, "one_way_cost_bps": 3.0, "rebalance_interval_millis": 14400000, "risk_aversion": 1e-06, "spread_cost_multiplier": 0.5, "turnover_amortization": 0.5, "uncertainty_aversion": 2.5e-05}, "policy_id": "r28-py-golden-sci-float", "policy_sha256": "0a7f55afd9a5402b474356eef080585f7d687c5dcbb4136a7dfcab8675172edf", "schema_version": "monday.xs_allocator_policy.v1"}"#;
+    let py_pb_raw = r#"{"best_evaluated_arm": "arm_sci", "calibrator": {"effective_slope_step_bps": 1e-05, "funding_already_deducted_in_target": true, "max_abs_mu_bps": 150.0, "residual_mad_bps": 15.0}, "cost_model": {"fee_rt_bps": 6.0, "funding_deducted_in_return_target": true, "market": "linear", "one_way_cost_bps": 3.0, "primary_gate_tier": "vip0_maker_slip_6bp", "venue": "bybit"}, "data_window": ["2026-06-01T00:00:00Z", "2026-12-01T00:00:00Z"], "dataset_snapshot_digest": "5555555555555555555555555555555555555555555555555555555555555555", "feature_spec": {"eps": 1e-06, "n_features": 2}, "independent_evaluation_summary": {"arm_sci": {"blind_oos_net_metrics_6bp": {"max_fold_dd_pct": 2.5e-06, "mean_fold_sharpe": 2.1, "ret_91d_pct": 7.2}, "model_family": "ridge_sci", "val_net_metrics_6bp": {"max_dd_pct": 1e-05, "ret_pct": 4.5, "sharpe": 9.5}}}, "model_family": "ridge_sci", "multiple_testing": {"deflated_sharpe_ratio": 0.968844, "effective_trial_count": 3, "expected_max_null_ann_sharpe": 2.9767, "gate_passed": true, "min_dsr_gate": 0.65, "n_obs": 720, "observed_ann_sharpe": 9.5, "required_ann_sharpe_hurdle": 4.3217}, "optimizer_policy": {"max_gross_leverage": 1.0, "max_weight": 0.5}, "policy_bundle_sha256": "91adcfc190cf9ecd4fcd97d4ed928e5965f8256389bcc98155510a92661f7f0e", "promotable": true, "promotion_status": "PROMOTED_TO_SHADOW_CANDIDATE", "rejection_reasons": [], "risk_constraints": {"dollar_neutral": true, "max_gross_leverage": 1.0, "max_symbol_weight": 0.5, "max_val_dd_pct_gate": 15.0}, "schema_version": "monday.policy_bundle.v1", "sealed_holdout_from": "2026-12-08T00:00:00Z", "selection_basis": "purged_validation_vip0_maker_slip_6bp", "study_id": "foundry-r28-py-golden-v1", "symbols": ["BTCUSDT", "ETHUSDT"], "winning_allocator_policy_sha256": "0a7f55afd9a5402b474356eef080585f7d687c5dcbb4136a7dfcab8675172edf", "winning_arm": "arm_sci", "winning_artifact_files": {"frozen_xs_allocator_policy_v1.json": {"bytes": 512, "sha256": "0a7f55afd9a5402b474356eef080585f7d687c5dcbb4136a7dfcab8675172edf"}}}"#;
+    assert_eq!(
+        hft_foundry_seam::xs_policy_bundle::compute_canonical_xs_allocator_policy_sha256(
+            py_pol_raw.as_bytes()
+        )
+        .unwrap(),
+        PINNED_PY_POL_SHA
+    );
+    assert_eq!(
+        hft_foundry_seam::xs_policy_bundle::compute_canonical_policy_bundle_sha256(
+            py_pb_raw.as_bytes()
+        )
+        .unwrap(),
+        PINNED_PY_PB_SHA
+    );
+    // Re-serialize via `serde_json::to_vec_pretty` (which formats `1e-05` as `0.00001`) and confirm CLI still matches CPython's digest!
+    let py_pol_reformatted = root.join("py-golden-pol.json");
+    let py_pb_reformatted = root.join("py-golden-pb.json");
+    let pol_v: serde_json::Value = serde_json::from_str(py_pol_raw).unwrap();
+    let pb_v: serde_json::Value = serde_json::from_str(py_pb_raw).unwrap();
+    fs::write(&py_pol_reformatted, serde_json::to_vec_pretty(&pol_v).unwrap()).unwrap();
+    fs::write(&py_pb_reformatted, serde_json::to_vec_pretty(&pb_v).unwrap()).unwrap();
+    let py_golden_cli = std::process::Command::new(env!("CARGO_BIN_EXE_monday-bundle-sign"))
+        .args([
+            "compile-v3-xs-policy-bundle",
+            "--mandate-bundle",
+            v3_mandate_path.to_str().unwrap(),
+            "--policy-bundle",
+            py_pb_reformatted.to_str().unwrap(),
+            "--allocator-policy",
+            py_pol_reformatted.to_str().unwrap(),
+            "--signing-key",
+            priv_key_path.to_str().unwrap(),
+            "--key-id",
+            "xs-key-1",
+            "--bundle-out",
+            root.join("py-golden-bundle.json").to_str().unwrap(),
+            "--envelope-out",
+            root.join("py-golden-env.json").to_str().unwrap(),
+            "--now",
+            "2026-12-23T06:00:00Z",
+        ])
+        .output()
+        .expect("run CPython golden sci-float cli");
+    assert!(
+        py_golden_cli.status.success(),
+        "CPython scientific-float golden vector failed: {}",
+        String::from_utf8_lossy(&py_golden_cli.stderr)
+    );
 }

@@ -199,6 +199,18 @@ pub struct TickerMetaEvent {
     pub mark_price: Option<Price>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub index_price: Option<Price>,
+    /// Live perpetual funding rate as a raw decimal fraction (e.g. `0.0001` = `+1.0 bps`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub funding_rate: Option<f64>,
+    /// Exchange next funding settlement UTC timestamp in milliseconds, when reported.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub next_funding_time_ms: Option<u64>,
+    /// Exchange funding settlement interval in hours (e.g. `4.0` or `8.0`), when reported.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub funding_interval_hours: Option<f64>,
+    /// Trailing 24h quote turnover in USD, when reported on ticker stream.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub turnover_24h_usd: Option<f64>,
     #[serde(default)]
     pub source_venue: Option<VenueId>,
     #[serde(default)]
