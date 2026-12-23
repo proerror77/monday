@@ -474,7 +474,9 @@ pub fn build_monday_v3_batches(input: &ProjectionBuildInput<'_>) -> Result<Built
 
             let poly_regime_state = match g.clock_window {
                 ClockSafetyWindow::PreGameSafe if has_two_sided => "normal",
-                ClockSafetyWindow::PreGameSafe | ClockSafetyWindow::PostGame => "illiquid",
+                ClockSafetyWindow::PreGameSafe
+                | ClockSafetyWindow::PostGame
+                | ClockSafetyWindow::UnknownClock => "illiquid",
                 ClockSafetyWindow::TipoffFreeze => "pre_resolution_jump",
                 ClockSafetyWindow::InPlayLive => "toxic_flow_spike",
             };

@@ -163,6 +163,8 @@ async fn execute_single_scan(
         let eg = espn_ctx.games_by_pair.get(&pair);
         let away_out = espn_ctx.verified_out_count(&pg.away_team);
         let home_out = espn_ctx.verified_out_count(&pg.home_team);
+        let away_key = format!("{}:{}", pg.slug, pg.away_team);
+        let home_key = format!("{}:{}", pg.slug, pg.home_team);
         reports.push(evaluate_aligned_game(
             &AlignedGameInput {
                 poly: pg,
@@ -171,6 +173,8 @@ async fn execute_single_scan(
                 away_out_count: away_out,
                 home_out_count: home_out,
                 existing_filled_game_usd: current_ledger.game_filled_usd(&pg.slug),
+                existing_away_filled_usd: current_ledger.quote_filled_usd(&away_key),
+                existing_home_filled_usd: current_ledger.quote_filled_usd(&home_key),
                 existing_away_open_usd: current_ledger.quote_open_usd(&pg.slug, &pg.away_team),
                 existing_home_open_usd: current_ledger.quote_open_usd(&pg.slug, &pg.home_team),
                 now_utc_ms: captured_utc_ms,

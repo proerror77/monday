@@ -17,6 +17,7 @@ pub enum ClockSafetyWindow {
     TipoffFreeze,
     InPlayLive,
     PostGame,
+    UnknownClock,
 }
 
 impl ClockSafetyWindow {
@@ -26,6 +27,7 @@ impl ClockSafetyWindow {
             Self::TipoffFreeze => "tipoff_freeze",
             Self::InPlayLive => "in_play_live",
             Self::PostGame => "post_game",
+            Self::UnknownClock => "unknown_clock",
         }
     }
 }

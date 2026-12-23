@@ -788,6 +788,8 @@ mod tests {
                 away_out_count: Some(0),
                 home_out_count: Some(0),
                 existing_filled_game_usd: 0.0,
+                existing_away_filled_usd: 0.0,
+                existing_home_filled_usd: 0.0,
                 existing_away_open_usd: 0.0,
                 existing_home_open_usd: 0.0,
                 now_utc_ms: now_ms,
@@ -817,6 +819,8 @@ mod tests {
                 away_out_count: Some(0),
                 home_out_count: Some(0),
                 existing_filled_game_usd: 145.0,
+                existing_away_filled_usd: 145.0,
+                existing_home_filled_usd: 0.0,
                 existing_away_open_usd: 0.0,
                 existing_home_open_usd: 0.0,
                 now_utc_ms: now_ms,
@@ -893,6 +897,8 @@ mod tests {
                 away_out_count: Some(0),
                 home_out_count: Some(0),
                 existing_filled_game_usd: 0.0,
+                existing_away_filled_usd: 0.0,
+                existing_home_filled_usd: 0.0,
                 existing_away_open_usd: 150.0,
                 existing_home_open_usd: 0.0,
                 now_utc_ms: now_ms + 30_000,
@@ -921,6 +927,8 @@ mod tests {
                 away_out_count: None,
                 home_out_count: None,
                 existing_filled_game_usd: 0.62,
+                existing_away_filled_usd: 0.62,
+                existing_home_filled_usd: 0.0,
                 existing_away_open_usd: remaining_open.notional_usd,
                 existing_home_open_usd: 0.0,
                 now_utc_ms: now_ms + 60_000,
@@ -934,5 +942,110 @@ mod tests {
             .iter()
             .any(|c| c.quote_key == "nba-lal-sac-2026-12-23:LAL"
                 && c.reason == "unverified_injury_feed"));
+
+        // 4. Unknown tipoff clock blocks execution and Kalshi overtime mismatch fails closed
+        assert_eq!(
+            classify_clock_window(None, None, now_ms, 180),
+            ClockSafetyWindow::UnknownClock
+        );
+        let bad_kalshi = KalshiNbaGame {
+            event_ticker: "KXNBAGAME-26DEC23LALSAC".to_owned(),
+            away_team: "LAL".to_owned(),
+            home_team: "SAC".to_owned(),
+            away_mid: Some(0.75),
+            home_mid: Some(0.25),
+            rules_primary: "Settles on regulation only (excluding overtime).".to_owned(),
+        };
+        let kalshi_verdict = verify_rule_alignment("Includes overtime.", Some(&bad_kalshi));
+        assert!(!kalshi_verdict.passed);
+        assert!(!kalshi_verdict.kalshi_aligned);
+        assert_eq!(
+            kalshi_verdict.block_reason.as_deref(),
+            Some("kalshi_excludes_overtime")
+        );
+
+        // 5. Incremental top-up after $100 historical fill when raw Kelly strengthens to $150 records $50 (no double deduction!)
+        let strong_poly = PolymarketNbaGame {
+            away_book: OutcomeOrderBook::from_unsorted_levels(
+                "lal-tok",
+                vec![BookLevel {
+                    price: 0.51,
+                    size_shares: 5_000.0,
+                }],
+                vec![BookLevel {
+                    price: 0.52,
+                    size_shares: 5_000.0,
+                }],
+            ),
+            home_book: OutcomeOrderBook::from_unsorted_levels(
+                "sac-tok",
+                vec![BookLevel {
+                    price: 0.47,
+                    size_shares: 5_000.0,
+                }],
+                vec![BookLevel {
+                    price: 0.48,
+                    size_shares: 5_000.0,
+                }],
+            ),
+            ..two_sided_poly
+        };
+        let strong_kalshi = KalshiNbaGame {
+            away_mid: Some(0.75),
+            home_mid: Some(0.25),
+            rules_primary: "Includes overtime.".to_owned(),
+            ..bad_kalshi
+        };
+        let strong_espn = EspnGameAnchor {
+            away_sportsbook_prob: Some(0.75),
+            home_sportsbook_prob: Some(0.25),
+            away_bpi_prob: Some(0.75),
+            home_bpi_prob: Some(0.25),
+            ..high_espn
+        };
+        let mut inc_ledger = ShadowLedger::default();
+        inc_ledger
+            .filled_positions
+            .push(super::ledger::FilledShadowPosition {
+                quote_key: "nba-lal-sac-2026-12-23:LAL".to_owned(),
+                poly_slug: "nba-lal-sac-2026-12-23".to_owned(),
+                team: "LAL".to_owned(),
+                token_id: "lal-tok".to_owned(),
+                fill_mode: "taker_shock_snipe".to_owned(),
+                entry_price: 0.52,
+                fee_per_share: 0.01248,
+                notional_usd: 100.0,
+                fair_prob_l2: 0.65,
+                filled_utc_ms: now_ms,
+                realized_pnl_usd: None,
+            });
+        let topup_scan = evaluate_aligned_game(
+            &AlignedGameInput {
+                poly: &strong_poly,
+                kalshi: Some(&strong_kalshi),
+                espn: Some(&strong_espn),
+                away_out_count: Some(0),
+                home_out_count: Some(0),
+                existing_filled_game_usd: 100.0,
+                existing_away_filled_usd: 100.0,
+                existing_home_filled_usd: 0.0,
+                existing_away_open_usd: 0.0,
+                existing_home_open_usd: 0.0,
+                now_utc_ms: now_ms + 90_000,
+            },
+            &spec,
+        );
+        assert_eq!(topup_scan.away_report.action, ExecutionAction::TakerShockSnipe);
+        assert!(
+            (topup_scan.away_report.recommended_usd - 50.0).abs() < 1e-6,
+            "expected $50 incremental top-up, got {}",
+            topup_scan.away_report.recommended_usd
+        );
+        reconcile_shadow_ledger(&mut inc_ledger, &[topup_scan], now_ms + 90_000);
+        assert_eq!(inc_ledger.filled_positions.len(), 2);
+        assert!(
+            (inc_ledger.game_filled_usd("nba-lal-sac-2026-12-23") - 150.0).abs() < 1e-6,
+            "expected $150 total filled after $50 top-up"
+        );
     }
 }

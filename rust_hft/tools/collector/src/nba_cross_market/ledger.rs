@@ -141,6 +141,7 @@ pub fn reconcile_shadow_ledger(
     for g in games {
         for side in [&g.away_report, &g.home_report] {
             let quote_key = format!("{}:{}", g.poly_slug, side.team);
+            let mut intra_cycle_fill_usd = 0.0;
 
             if let Some(existing) = ledger.open_maker_quotes.get(&quote_key).cloned() {
                 // 1. Hard fail-closed safety gates pull resting Maker quotes before any fill check.
@@ -183,6 +184,7 @@ pub fn reconcile_shadow_ledger(
                         let fillable_usd = round2_floor(fillable_shares * existing.bid_price);
                         let fill_usd = round2_floor(existing.notional_usd.min(fillable_usd));
                         if fill_usd >= 0.01 {
+                            intra_cycle_fill_usd = fill_usd;
                             ledger.filled_positions.push(FilledShadowPosition {
                                 quote_key: quote_key.clone(),
                                 poly_slug: existing.poly_slug.clone(),
@@ -227,11 +229,11 @@ pub fn reconcile_shadow_ledger(
                 }
             }
 
-            // 4. Record new or updated cost-matched Shadow signals within shared per-game budget.
+            // 4. `side.recommended_usd` is incremental above prior fills; deduct only `intra_cycle_fill_usd`
+            // from step 2 and cap against remaining shared per-game budget.
             let other_and_filled = ledger.game_committed_excluding_key(&g.poly_slug, &quote_key);
             let remaining_game_budget =
                 round2_floor((g.max_per_game_usd - other_and_filled).max(0.0));
-            let filled_for_key = ledger.quote_filled_usd(&quote_key);
 
             match side.action {
                 ExecutionAction::MakerZeroFeeBid => {
@@ -239,7 +241,7 @@ pub fn reconcile_shadow_ledger(
                         (side.maker_bid_quote, side.fair_prob_l2)
                     {
                         let desired_open_usd = round2_floor(
-                            (side.recommended_usd - filled_for_key)
+                            (side.recommended_usd - intra_cycle_fill_usd)
                                 .max(0.0)
                                 .min(remaining_game_budget),
                         );
@@ -270,7 +272,7 @@ pub fn reconcile_shadow_ledger(
                         (side.taker_vwap_ask, side.taker_v2_fee, side.fair_prob_l2)
                     {
                         let fill_usd = round2_floor(
-                            (side.recommended_usd - filled_for_key)
+                            (side.recommended_usd - intra_cycle_fill_usd)
                                 .max(0.0)
                                 .min(remaining_game_budget),
                         );

@@ -29,25 +29,28 @@ pub fn sigmoid(x: f64) -> f64 {
 }
 
 /// Classifies the NBA game clock window to enforce pre-tipoff resting-quote cancellation.
+/// Fails closed (`UnknownClock`) whenever tipoff time is missing or ESPN reports an unknown state.
 pub fn classify_clock_window(
     espn_state: Option<&str>,
     tipoff_utc_ms: Option<i64>,
     now_utc_ms: i64,
     tipoff_freeze_seconds: i64,
 ) -> ClockSafetyWindow {
-    match espn_state.unwrap_or("pre") {
-        "post" => return ClockSafetyWindow::PostGame,
-        "in" => return ClockSafetyWindow::InPlayLive,
-        _ => {}
+    match espn_state {
+        Some("post") => return ClockSafetyWindow::PostGame,
+        Some("in") => return ClockSafetyWindow::InPlayLive,
+        Some("pre") | None => {}
+        Some(_) => return ClockSafetyWindow::UnknownClock,
     }
-    if let Some(tip_ms) = tipoff_utc_ms {
-        let secs_to_tip = (tip_ms - now_utc_ms) / 1_000;
-        if secs_to_tip <= 0 {
-            return ClockSafetyWindow::InPlayLive;
-        }
-        if secs_to_tip <= tipoff_freeze_seconds {
-            return ClockSafetyWindow::TipoffFreeze;
-        }
+    let Some(tip_ms) = tipoff_utc_ms else {
+        return ClockSafetyWindow::UnknownClock;
+    };
+    let secs_to_tip = (tip_ms - now_utc_ms) / 1_000;
+    if secs_to_tip <= 0 {
+        return ClockSafetyWindow::InPlayLive;
+    }
+    if secs_to_tip <= tipoff_freeze_seconds {
+        return ClockSafetyWindow::TipoffFreeze;
     }
     ClockSafetyWindow::PreGameSafe
 }
@@ -63,10 +66,13 @@ pub fn verify_rule_alignment(
         || desc_low.contains("excludes overtime");
     let poly_includes_overtime = !explicitly_excludes_ot;
 
-    let kalshi_aligned = kalshi_game.is_some_and(|kg| {
+    let kalshi_excludes_ot = kalshi_game.is_some_and(|kg| {
         let k_low = kg.rules_primary.to_ascii_lowercase();
-        !k_low.contains("regulation only") && !k_low.contains("excluding overtime")
+        k_low.contains("regulation only")
+            || k_low.contains("excluding overtime")
+            || k_low.contains("excludes overtime")
     });
+    let kalshi_aligned = !kalshi_excludes_ot;
 
     if !poly_includes_overtime {
         return RuleAlignmentVerdict {
@@ -80,10 +86,22 @@ pub fn verify_rule_alignment(
         };
     }
 
+    if !kalshi_aligned {
+        return RuleAlignmentVerdict {
+            passed: false,
+            poly_includes_overtime: true,
+            kalshi_aligned: false,
+            postponement_clause_note:
+                "Kalshi rule text excludes overtime; cross-venue settlement parity broken"
+                    .to_owned(),
+            block_reason: Some("kalshi_excludes_overtime".to_owned()),
+        };
+    }
+
     RuleAlignmentVerdict {
         passed: true,
         poly_includes_overtime: true,
-        kalshi_aligned: kalshi_game.is_none() || kalshi_aligned,
+        kalshi_aligned: true,
         postponement_clause_note:
             "Both venues include overtime; single-venue Polymarket execution avoids cross-venue postponement capital lock"
                 .to_owned(),
@@ -157,6 +175,8 @@ pub struct GameScanReport {
 }
 
 /// Input context for evaluating both outcomes of a single NBA game under a shared per-game budget.
+/// `OutcomeDecisionReport::recommended_usd` emitted by `evaluate_aligned_game` represents the
+/// incremental order notional (`delta_usd`) for this cycle after deducting side-level fills.
 pub struct AlignedGameInput<'a> {
     pub poly: &'a PolymarketNbaGame,
     pub kalshi: Option<&'a KalshiNbaGame>,
@@ -164,6 +184,8 @@ pub struct AlignedGameInput<'a> {
     pub away_out_count: Option<u32>,
     pub home_out_count: Option<u32>,
     pub existing_filled_game_usd: f64,
+    pub existing_away_filled_usd: f64,
+    pub existing_home_filled_usd: f64,
     pub existing_away_open_usd: f64,
     pub existing_home_open_usd: f64,
     pub now_utc_ms: i64,
@@ -410,9 +432,13 @@ pub fn evaluate_aligned_game(
     let rule_verdict = verify_rule_alignment(&poly.description, kalshi);
     let injuries_verified = input.away_out_count.is_some() && input.home_out_count.is_some();
 
-    let away_kalshi = kalshi.and_then(|k| k.away_mid);
+    let away_kalshi = kalshi
+        .filter(|_| rule_verdict.kalshi_aligned)
+        .and_then(|k| k.away_mid);
     let away_sb = espn.and_then(|e| e.away_sportsbook_prob);
-    let home_kalshi = kalshi.and_then(|k| k.home_mid);
+    let home_kalshi = kalshi
+        .filter(|_| rule_verdict.kalshi_aligned)
+        .and_then(|k| k.home_mid);
     let home_sb = espn.and_then(|e| e.home_sportsbook_prob);
 
     let away_input = OutcomeSignalInput {
@@ -445,10 +471,45 @@ pub fn evaluate_aligned_game(
 
     let away_max_anchor = away_kalshi.into_iter().chain(away_sb).fold(0.0_f64, f64::max);
     let home_max_anchor = home_kalshi.into_iter().chain(home_sb).fold(0.0_f64, f64::max);
-    let available_after_fills =
-        round2_floor((spec.max_per_game_usd - input.existing_filled_game_usd.max(0.0)).max(0.0));
 
-    match (away_report.action != ExecutionAction::NoTrade, home_report.action != ExecutionAction::NoTrade) {
+    // Convert raw target Kelly notional into incremental new notional above each side's own prior fills.
+    if away_report.action != ExecutionAction::NoTrade && input.existing_away_filled_usd > 0.0 {
+        let away_inc = round2_floor(
+            (away_report.recommended_usd - input.existing_away_filled_usd.max(0.0)).max(0.0),
+        );
+        cap_outcome_report_to_budget(
+            &mut away_report,
+            &poly.away_book,
+            away_max_anchor,
+            away_inc,
+            spec,
+            "position_target_already_filled",
+        );
+    }
+    if home_report.action != ExecutionAction::NoTrade && input.existing_home_filled_usd > 0.0 {
+        let home_inc = round2_floor(
+            (home_report.recommended_usd - input.existing_home_filled_usd.max(0.0)).max(0.0),
+        );
+        cap_outcome_report_to_budget(
+            &mut home_report,
+            &poly.home_book,
+            home_max_anchor,
+            home_inc,
+            spec,
+            "position_target_already_filled",
+        );
+    }
+
+    let total_existing_filled = input
+        .existing_filled_game_usd
+        .max(input.existing_away_filled_usd.max(0.0) + input.existing_home_filled_usd.max(0.0));
+    let available_after_fills =
+        round2_floor((spec.max_per_game_usd - total_existing_filled).max(0.0));
+
+    match (
+        away_report.action != ExecutionAction::NoTrade,
+        home_report.action != ExecutionAction::NoTrade,
+    ) {
         (true, true) => {
             if active_net_edge(&away_report) >= active_net_edge(&home_report) {
                 cap_outcome_report_to_budget(
@@ -457,14 +518,17 @@ pub fn evaluate_aligned_game(
                     away_max_anchor,
                     available_after_fills,
                     spec,
+                    "game_budget_exhausted",
                 );
-                let rem = round2_floor((available_after_fills - away_report.recommended_usd).max(0.0));
+                let rem =
+                    round2_floor((available_after_fills - away_report.recommended_usd).max(0.0));
                 cap_outcome_report_to_budget(
                     &mut home_report,
                     &poly.home_book,
                     home_max_anchor,
                     rem,
                     spec,
+                    "game_budget_exhausted",
                 );
             } else {
                 cap_outcome_report_to_budget(
@@ -473,14 +537,17 @@ pub fn evaluate_aligned_game(
                     home_max_anchor,
                     available_after_fills,
                     spec,
+                    "game_budget_exhausted",
                 );
-                let rem = round2_floor((available_after_fills - home_report.recommended_usd).max(0.0));
+                let rem =
+                    round2_floor((available_after_fills - home_report.recommended_usd).max(0.0));
                 cap_outcome_report_to_budget(
                     &mut away_report,
                     &poly.away_book,
                     away_max_anchor,
                     rem,
                     spec,
+                    "game_budget_exhausted",
                 );
             }
         }
@@ -494,6 +561,7 @@ pub fn evaluate_aligned_game(
                 away_max_anchor,
                 away_budget,
                 spec,
+                "game_budget_exhausted",
             );
         }
         (false, true) => {
@@ -506,6 +574,7 @@ pub fn evaluate_aligned_game(
                 home_max_anchor,
                 home_budget,
                 spec,
+                "game_budget_exhausted",
             );
         }
         (false, false) => {}
@@ -543,6 +612,7 @@ fn cap_outcome_report_to_budget(
     max_live_anchor: f64,
     budget_usd: f64,
     spec: &NbaCrossMarketSpec,
+    exhausted_reason: &str,
 ) {
     if rep.recommended_usd <= budget_usd {
         return;
@@ -550,7 +620,7 @@ fn cap_outcome_report_to_budget(
     if budget_usd < 10.0 {
         rep.action = ExecutionAction::NoTrade;
         rep.recommended_usd = 0.0;
-        rep.reason = "game_budget_exhausted".to_owned();
+        rep.reason = exhausted_reason.to_owned();
         return;
     }
     match rep.action {
@@ -569,7 +639,7 @@ fn cap_outcome_report_to_budget(
             } else {
                 rep.action = ExecutionAction::NoTrade;
                 rep.recommended_usd = 0.0;
-                rep.reason = "game_budget_exhausted".to_owned();
+                rep.reason = exhausted_reason.to_owned();
             }
         }
         ExecutionAction::NoTrade => {}
