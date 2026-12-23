@@ -246,6 +246,10 @@ impl SystemBuilder {
                 StrategyParams::GbdtWick {
                     target_venue: VenueId::BINANCE_FUTURES,
                     ..
+                }
+                | StrategyParams::XsPolicy {
+                    target_venue: VenueId::BINANCE_FUTURES,
+                    ..
                 } => {
                     engine.add_venue_spec(
                         VenueId::BINANCE_FUTURES,

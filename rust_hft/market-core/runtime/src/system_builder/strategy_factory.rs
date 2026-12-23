@@ -29,7 +29,38 @@ pub(super) fn create_strategy_instances_from_config_with_risk(
         StrategyType::Formula | StrategyType::FrozenModel => create_formula_strategies(config),
         StrategyType::ProbabilityReversal => create_probability_reversal(config),
         StrategyType::GbdtWick => create_gbdt_wick_strategy(config, risk_config),
+        StrategyType::XsPolicy => create_xs_policy_strategy(config),
     }
+}
+
+fn create_xs_policy_strategy(
+    config: &RuntimeStrategyConfig,
+) -> HftResult<Vec<Box<dyn StrategyTrait>>> {
+    let StrategyParams::XsPolicy {
+        policy,
+        precisions,
+        initial_equity_usd,
+        target_venue,
+        cross_spread,
+        max_order_notional,
+    } = &config.params
+    else {
+        return Err(
+            StrategyFactoryError::InvalidParams("XsPolicy parameters required".into()).into(),
+        );
+    };
+    let strategy = super::xs_policy_strategy::XsPolicyShadowStrategy::new(
+        super::xs_policy_strategy::XsPolicyStrategyInit {
+            name: config.name.clone(),
+            policy: (**policy).clone(),
+            precisions: precisions.clone(),
+            initial_equity_usd: *initial_equity_usd,
+            target_venue: *target_venue,
+            cross_spread: *cross_spread,
+            max_order_notional: *max_order_notional,
+        },
+    )?;
+    Ok(vec![Box::new(strategy)])
 }
 
 #[cfg(feature = "strategy-gbdt-wick")]

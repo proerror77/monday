@@ -423,4 +423,13 @@ pub enum StrategyParams {
         #[serde(default, skip_serializing_if = "Option::is_none")]
         dual_depth_routing: Option<GbdtWickDualDepthRoutingConfig>,
     },
+    XsPolicy {
+        policy: Box<hft_model_runtime::xs_policy::FrozenXsAllocatorPolicyV1>,
+        precisions: Vec<GbdtWickSymbolPrecisionConfig>,
+        initial_equity_usd: f64,
+        target_venue: VenueId,
+        #[serde(default)]
+        cross_spread: bool,
+        max_order_notional: Decimal,
+    },
 }

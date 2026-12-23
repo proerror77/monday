@@ -2,7 +2,7 @@ use chrono::{DateTime, Utc};
 use ed25519_dalek::{SigningKey, VerifyingKey};
 use governance::attribution::{sign_runtime_attribution_event, RuntimeAttributionEvent};
 use governance::runtime_bundle::{
-    RuntimeArtifact, RuntimeBundle, RuntimeCosts, RuntimeGbdtWickStrategy,
+    RuntimeArtifact, RuntimeBundle, RuntimeCosts, RuntimeGbdtWickStrategy, RuntimeXsPolicyStrategy,
     GBDT_WICK_EXPECTED_SYMBOL_COUNT, GBDT_WICK_REQUIRED_ANCHOR_SYMBOL,
 };
 use governance::{
@@ -56,6 +56,7 @@ pub enum ActivationArtifact {
     Formula,
     FrozenModel,
     GbdtWick,
+    XsPolicy,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -326,6 +327,7 @@ impl SystemConfigActivationAdapter<'_> {
             }
             RuntimeArtifact::FrozenModel { strategy } => Some(strategy.program.market.clone()),
             RuntimeArtifact::GbdtWick { strategy } => Some(strategy.market.clone()),
+            RuntimeArtifact::XsPolicy { strategy } => Some(strategy.market.clone()),
             _ => None,
         };
         *self.config = proposed;
@@ -661,12 +663,57 @@ fn apply_strategy_bundle(
                 vec![strategy_name.clone()],
             )
         }
+        (ActivationArtifact::XsPolicy, RuntimeArtifact::XsPolicy { strategy }) => {
+            let target_venue = xs_policy_execution_contract(config, request, strategy)?;
+            let xs_symbols = strategy
+                .symbols
+                .iter()
+                .map(hft_core::Symbol::new)
+                .collect::<Vec<_>>();
+            let precisions = strategy
+                .symbol_precisions
+                .iter()
+                .map(|precision| runtime::GbdtWickSymbolPrecisionConfig {
+                    symbol: precision.symbol.clone(),
+                    tick_size: precision.tick_size,
+                    qty_step: precision.qty_step,
+                    min_order_qty: precision.min_order_qty,
+                    min_notional_value: precision.min_notional_value,
+                })
+                .collect::<Vec<_>>();
+            let xs_risk_limits = runtime::StrategyRiskLimits {
+                max_notional: portfolio_notional,
+                max_position: config.risk.global_position_limit,
+                daily_loss_limit: config.risk.max_daily_loss,
+                cooldown_ms: 100,
+            };
+            (
+                runtime::RuntimeStrategyConfig {
+                    name: strategy_name.clone(),
+                    strategy_type: runtime::StrategyType::XsPolicy,
+                    symbols: xs_symbols,
+                    risk_limits: xs_risk_limits,
+                    params: runtime::StrategyParams::XsPolicy {
+                        policy: Box::new(strategy.policy.clone()),
+                        precisions,
+                        initial_equity_usd: strategy.starting_balance_usd,
+                        target_venue,
+                        cross_spread: strategy.cross_spread,
+                        max_order_notional: total_notional,
+                    },
+                },
+                vec![strategy_name.clone()],
+            )
+        }
         _ => {
             return Err("deployment artifact intent does not match the strategy bundle".to_string())
         }
     };
 
-    let effective_global_notional = if matches!(request.artifact, ActivationArtifact::GbdtWick) {
+    let effective_global_notional = if matches!(
+        request.artifact,
+        ActivationArtifact::GbdtWick | ActivationArtifact::XsPolicy
+    ) {
         portfolio_notional
     } else {
         total_notional
@@ -784,6 +831,124 @@ fn cex_execution_contract(
         },
         cross_spread: contract.costs.cross_spread,
     })
+}
+
+fn xs_policy_execution_contract(
+    config: &mut runtime::SystemConfig,
+    request: &ActivationRequest,
+    strategy: &RuntimeXsPolicyStrategy,
+) -> Result<hft_core::VenueId, String> {
+    if !matches!(request.mode, ActivationMode::Paper | ActivationMode::Shadow) {
+        return Err(
+            "XS allocator policy strategy is limited to Bybit Linear or Binance USD-M Paper/Shadow"
+                .to_string(),
+        );
+    }
+    strategy.validate().map_err(|error| error.to_string())?;
+
+    let target_venue = match (strategy.venue.as_str(), strategy.market.as_str()) {
+        ("bybit", "linear") => {
+            if !request.venue.eq_ignore_ascii_case("bybit") {
+                return Err(
+                    "XS allocator policy deployment requires venue 'bybit' and market 'linear'"
+                        .to_string(),
+                );
+            }
+            hft_core::VenueId::BYBIT_LINEAR
+        }
+        ("binance", "usdm") => {
+            if !request.venue.eq_ignore_ascii_case("binance") {
+                return Err(
+                    "XS allocator policy deployment requires venue 'binance' and market 'usdm'"
+                        .to_string(),
+                );
+            }
+            hft_core::VenueId::BINANCE_FUTURES
+        }
+        _ => {
+            return Err(
+                "XS allocator policy deployment requires venue/market ('bybit', 'linear') or ('binance', 'usdm')"
+                    .to_string(),
+            );
+        }
+    };
+
+    let requested_set = request
+        .instruments
+        .iter()
+        .map(String::as_str)
+        .collect::<BTreeSet<_>>();
+    let expected_set = strategy
+        .symbols
+        .iter()
+        .map(String::as_str)
+        .collect::<BTreeSet<_>>();
+    if request.instruments.len() != strategy.symbols.len()
+        || requested_set != expected_set
+        || !requested_set.contains(GBDT_WICK_REQUIRED_ANCHOR_SYMBOL)
+    {
+        return Err(
+            "XS allocator policy deployment instruments must match the exact bundle universe including BTCUSDT"
+                .to_string(),
+        );
+    }
+
+    let venue = config
+        .venues
+        .iter_mut()
+        .find(|venue| {
+            venue.name.eq_ignore_ascii_case(&request.venue)
+                && venue.account_id.as_deref().unwrap_or(&venue.name) == request.account_id
+        })
+        .ok_or_else(|| {
+            "XS allocator policy deployment has no exact runtime venue/account".to_string()
+        })?;
+
+    match target_venue {
+        hft_core::VenueId::BYBIT_LINEAR => {
+            if !matches!(venue.venue_type, runtime::VenueType::Bybit)
+                || venue.inst_type.as_deref() != Some("linear")
+                || venue.rest.as_deref() != Some("https://api.bybit.com")
+                || venue.ws_public.as_deref() != Some("wss://stream.bybit.com/v5/public/linear")
+            {
+                return Err(
+                    "XS allocator policy Paper/Shadow requires Bybit Linear with canonical https://api.bybit.com and wss://stream.bybit.com/v5/public/linear endpoints"
+                        .to_string(),
+                );
+            }
+        }
+        hft_core::VenueId::BINANCE_FUTURES => {
+            if !matches!(venue.venue_type, runtime::VenueType::Binance)
+                || venue.inst_type.as_deref() != Some("usdm")
+                || venue.rest.as_deref() != Some("https://fapi.binance.com")
+                || venue.ws_public.as_deref() != Some("wss://fstream.binance.com/ws")
+            {
+                return Err(
+                    "XS allocator policy Paper/Shadow requires Binance USD-M with canonical https://fapi.binance.com and wss://fstream.binance.com/ws endpoints"
+                        .to_string(),
+                );
+            }
+        }
+        _ => {
+            return Err("unsupported XS allocator policy target venue".to_string());
+        }
+    }
+
+    for symbol in &strategy.symbols {
+        let present = venue
+            .symbol_catalog
+            .iter()
+            .any(|entry| entry.symbol().is_some_and(|s| s.as_str() == symbol));
+        if !present {
+            return Err(format!(
+                "XS allocator policy symbol {symbol} is absent from the venue symbol catalog"
+            ));
+        }
+    }
+
+    venue.simulate_execution = true;
+    venue.execution_mode = Some("Paper".to_string());
+    Ok(target_venue)
 }
 
 fn gbdt_wick_execution_contract(
@@ -1502,19 +1667,13 @@ fn activation_request(
             AllowedIntentType::LoadProbabilityReversal => {
                 Some(ActivationArtifact::ProbabilityReversal)
             }
+            AllowedIntentType::LoadAllocatorPolicy => Some(ActivationArtifact::XsPolicy),
             _ => None,
         })
         .collect::<Vec<_>>();
     let [artifact] = artifacts.as_slice() else {
         return Err(IntakeError::InvalidArtifactIntent);
     };
-    if verified
-        .0
-        .allowed_intent_types
-        .contains(&AllowedIntentType::LoadAllocatorPolicy)
-    {
-        return Err(IntakeError::InvalidArtifactIntent);
-    }
     if verified.0.instruments.iter().collect::<BTreeSet<_>>().len() != verified.0.instruments.len()
     {
         return Err(IntakeError::DuplicateInstrument);

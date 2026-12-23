@@ -5,6 +5,7 @@ use hft_factor_dsl::{model_program::FrozenFactorModelV1, validate_live_formula, 
 use hft_model_runtime::{
     gbdt::LightGbmEnsembleV1,
     micro_transformer::{MicroToxicityGuardConfig, MicroToxicityMode, MicroTransformer30s2mV1},
+    xs_policy::FrozenXsAllocatorPolicyV1,
     ArtifactRef, ManifestId,
 };
 use serde::{Deserialize, Serialize};
@@ -18,6 +19,8 @@ pub const GBDT_WICK_EXPECTED_SYMBOL_COUNT: usize = 36;
 pub const GBDT_WICK_EXPECTED_FEATURE_COUNT: usize = 51;
 pub const GBDT_WICK_REQUIRED_ANCHOR_SYMBOL: &str = "BTCUSDT";
 pub const GBDT_WICK_CB_MODE: &str = "cb_moderate_60m";
+pub const XS_POLICY_MIN_SYMBOL_COUNT: usize = 2;
+pub const XS_POLICY_MAX_SYMBOL_COUNT: usize = 128;
 
 #[derive(Debug, thiserror::Error, Clone, PartialEq, Eq)]
 pub enum RuntimeBundleError {
@@ -526,6 +529,69 @@ impl RuntimeGbdtWickStrategy {
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct RuntimeXsPolicyStrategy {
+    pub study_id: String,
+    pub precommit_id: String,
+    pub venue: String,
+    pub market: String,
+    pub symbols: Vec<String>,
+    pub symbol_precisions: Vec<RuntimeSymbolPrecision>,
+    pub starting_balance_usd: f64,
+    #[serde(default)]
+    pub cross_spread: bool,
+    pub policy: FrozenXsAllocatorPolicyV1,
+}
+
+impl RuntimeXsPolicyStrategy {
+    pub fn validate(&self) -> Result<(), RuntimeBundleError> {
+        let valid_venue_market_precommit = match (self.venue.as_str(), self.market.as_str()) {
+            ("bybit", "linear") => {
+                self.precommit_id == format!("bybit-xs-policy-precommit:{}", self.study_id)
+            }
+            ("binance", "usdm") => {
+                self.precommit_id == format!("binance-xs-policy-precommit:{}", self.study_id)
+            }
+            _ => false,
+        };
+        require(
+            !self.study_id.trim().is_empty()
+                && valid_venue_market_precommit
+                && (XS_POLICY_MIN_SYMBOL_COUNT..=XS_POLICY_MAX_SYMBOL_COUNT)
+                    .contains(&self.symbols.len())
+                && self.symbol_precisions.len() == self.symbols.len()
+                && self.starting_balance_usd.is_finite()
+                && self.starting_balance_usd > 0.0,
+        )?;
+        self.policy
+            .validate()
+            .map_err(|_| RuntimeBundleError::Invalid)?;
+
+        let mut symbol_set = BTreeSet::new();
+        for symbol in &self.symbols {
+            require(
+                !symbol.trim().is_empty()
+                    && *symbol == symbol.to_ascii_uppercase()
+                    && !symbol.chars().any(char::is_whitespace)
+                    && symbol_set.insert(symbol.as_str()),
+            )?;
+        }
+        require(symbol_set.contains(GBDT_WICK_REQUIRED_ANCHOR_SYMBOL))?;
+
+        let mut precision_set = BTreeSet::new();
+        for precision in &self.symbol_precisions {
+            precision.validate()?;
+            require(
+                symbol_set.contains(precision.symbol.as_str())
+                    && precision_set.insert(precision.symbol.as_str()),
+            )?;
+        }
+        require(precision_set == symbol_set)?;
+        Ok(())
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub enum RuntimeArtifact {
     ProbabilityReversal {
         spec: Box<hft_model_runtime::prediction_probability::ProbabilityReversalSpecV1>,
@@ -545,6 +611,9 @@ pub enum RuntimeArtifact {
     GbdtWick {
         strategy: Box<RuntimeGbdtWickStrategy>,
     },
+    XsPolicy {
+        strategy: Box<RuntimeXsPolicyStrategy>,
+    },
 }
 impl RuntimeArtifact {
     fn validate(&self) -> Result<(), RuntimeBundleError> {
@@ -562,6 +631,7 @@ impl RuntimeArtifact {
             Self::CexFourStage { strategy } => strategy.validate(),
             Self::FrozenModel { strategy } => strategy.validate(),
             Self::GbdtWick { strategy } => strategy.validate(),
+            Self::XsPolicy { strategy } => strategy.validate(),
         }
     }
 }

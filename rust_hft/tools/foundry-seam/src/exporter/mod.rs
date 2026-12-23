@@ -5,7 +5,9 @@ mod directories;
 mod feedback;
 mod ledger_projection;
 
-use self::directories::{ingest_collector_receipts_dir, ingest_host_health_dir, ingest_research_dir};
+use self::directories::{
+    ingest_collector_receipts_dir, ingest_host_health_dir, ingest_research_dir,
+};
 use self::feedback::ingest_feedback_log;
 use self::ledger_projection::{ingest_ledger_projections_dir, preindex_ledger_projections};
 use crate::redact::{assert_no_secrets, redact_text};
@@ -100,8 +102,16 @@ impl ExportLookupContext {
             let slug = sanitize_key_fragment(&venue.name.to_ascii_lowercase());
             let name_norm = normalize_venue_token(&venue.name);
             let type_norm = normalize_venue_token(venue.venue_type.as_str());
-            Self::insert_unique(&mut self.venue_slug_by_norm, name_norm.clone(), slug.clone());
-            Self::insert_unique(&mut self.venue_slug_by_norm, type_norm.clone(), slug.clone());
+            Self::insert_unique(
+                &mut self.venue_slug_by_norm,
+                name_norm.clone(),
+                slug.clone(),
+            );
+            Self::insert_unique(
+                &mut self.venue_slug_by_norm,
+                type_norm.clone(),
+                slug.clone(),
+            );
             if let Some(ref account_id) = venue.account_id {
                 Self::insert_unique(
                     &mut self.venue_slug_by_norm_account,
@@ -113,11 +123,7 @@ impl ExportLookupContext {
                     (type_norm, account_id.clone()),
                     slug.clone(),
                 );
-                Self::insert_unique(
-                    &mut self.venue_slug_by_account,
-                    account_id.clone(),
-                    slug,
-                );
+                Self::insert_unique(&mut self.venue_slug_by_account, account_id.clone(), slug);
             }
         }
         for portfolio in &config.portfolios {
@@ -158,7 +164,10 @@ impl ExportLookupContext {
         history.sort_by_key(|e| (e.projected_at, e.ledger_sequence));
         Self::insert_unique(
             &mut self.venue_slug_by_norm_account,
-            (normalize_venue_token(&proj.venue_id), proj.account_id.clone()),
+            (
+                normalize_venue_token(&proj.venue_id),
+                proj.account_id.clone(),
+            ),
             slug.clone(),
         );
         Self::insert_unique(
@@ -281,10 +290,8 @@ impl ExportLookupContext {
                     .projection_history_by_venue_account
                     .get(&(venue_slug, acct.to_string()))
                 {
-                    if let Some(entry) = history
-                        .iter()
-                        .rev()
-                        .find(|e| e.projected_at <= observed_at)
+                    if let Some(entry) =
+                        history.iter().rev().find(|e| e.projected_at <= observed_at)
                     {
                         return Some(entry.portfolio_ref.clone());
                     }
@@ -554,7 +561,8 @@ fn emit_system_config_records(
         emit_strategy_record(strategy, domains)?;
     }
 
-    let all_simulated = !config.venues.is_empty() && config.venues.iter().all(|v| v.simulate_execution);
+    let all_simulated =
+        !config.venues.is_empty() && config.venues.iter().all(|v| v.simulate_execution);
     let portfolio_kind = if all_simulated { "simulated" } else { "live" };
     for portfolio in &config.portfolios {
         let portfolio_id = format!("src:portfolio:{}", sanitize_key_fragment(&portfolio.name));
@@ -687,6 +695,7 @@ fn emit_strategy_record(
         StrategyType::FrozenModel => "frozen_model",
         StrategyType::ProbabilityReversal => "probability_reversal",
         StrategyType::GbdtWick => "gbdt_wick",
+        StrategyType::XsPolicy => "xs_policy",
     };
     let markets = strategy
         .symbols
@@ -815,7 +824,11 @@ fn emit_risk_config_records(
     }
     if let Some(ref enhanced) = risk.enhanced {
         if enhanced.circuit_breaker_enabled {
-            if let Some(cb_loss) = enhanced.cb_daily_loss_threshold.to_f64().filter(|v| v.is_finite() && *v > 0.0) {
+            if let Some(cb_loss) = enhanced
+                .cb_daily_loss_threshold
+                .to_f64()
+                .filter(|v| v.is_finite() && *v > 0.0)
+            {
                 risk_domain.push_record(
                     DomainName::Risk,
                     "RiskLimit",
@@ -892,7 +905,9 @@ fn emit_risk_config_records(
 }
 
 /// Decodes a `BTreeMap<key_id, hex_verifying_key>` JSON file matching `hft-live`.
-pub fn load_trusted_verifying_keys(path: &Path) -> Result<BTreeMap<String, VerifyingKey>, SeamError> {
+pub fn load_trusted_verifying_keys(
+    path: &Path,
+) -> Result<BTreeMap<String, VerifyingKey>, SeamError> {
     let bytes = read_bound_regular(path, 1024 * 1024)?;
     let encoded: BTreeMap<String, String> = serde_json::from_slice(&bytes)?;
     let mut out = BTreeMap::new();
@@ -917,4 +932,3 @@ pub fn load_trusted_verifying_keys(path: &Path) -> Result<BTreeMap<String, Verif
     }
     Ok(out)
 }
-

@@ -1148,9 +1148,9 @@ fn expected_strategy_id(activation: &ActivationRequest, symbol: &str) -> Option<
         ActivationArtifact::Formula | ActivationArtifact::FrozenModel => {
             format!("{}:{symbol}", activation.bundle_id)
         }
-        ActivationArtifact::ProbabilityReversal | ActivationArtifact::GbdtWick => {
-            activation.bundle_id.clone()
-        }
+        ActivationArtifact::ProbabilityReversal
+        | ActivationArtifact::GbdtWick
+        | ActivationArtifact::XsPolicy => activation.bundle_id.clone(),
     })
 }
 
@@ -1177,7 +1177,9 @@ fn strategy_targets(
                 );
             }
         }
-        ActivationArtifact::ProbabilityReversal | ActivationArtifact::GbdtWick => {
+        ActivationArtifact::ProbabilityReversal
+        | ActivationArtifact::GbdtWick
+        | ActivationArtifact::XsPolicy => {
             targets.insert(
                 activation.bundle_id.clone(),
                 StrategyTarget {
