@@ -432,5 +432,7 @@ pub enum StrategyParams {
         cross_spread: bool,
         max_symbol_exposure: Decimal,
         max_order_notional: Decimal,
+        #[serde(default)]
+        max_portfolio_notional: Option<Decimal>,
     },
 }

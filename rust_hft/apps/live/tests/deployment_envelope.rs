@@ -1593,6 +1593,13 @@ fn xs_allocator_policy_multi_symbol_bybit_shadow_activates_and_blocks_live_small
         active_config.strategies[0].strategy_type,
         runtime::StrategyType::XsPolicy
     ));
+    assert!(matches!(
+        &active_config.strategies[0].params,
+        runtime::StrategyParams::XsPolicy {
+            max_portfolio_notional: Some(cap),
+            ..
+        } if *cap == active_config.risk.global_notional_limit
+    ));
     assert!(active_config.venues[0].simulate_execution);
     assert_eq!(
         active_config.risk.starting_balance,

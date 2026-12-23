@@ -42,6 +42,7 @@ pub struct XsPolicyStrategyInit {
     pub cross_spread: bool,
     pub max_symbol_exposure: Decimal,
     pub max_order_notional: Decimal,
+    pub max_portfolio_notional: Option<Decimal>,
 }
 
 #[derive(Debug, Clone)]
@@ -321,10 +322,12 @@ pub struct XsPolicyShadowStrategy {
     cross_spread: bool,
     max_symbol_exposure: f64,
     max_order_notional: f64,
+    max_portfolio_notional: Option<f64>,
     last_rebalance_ts_us: Option<Timestamp>,
     open_orders: HashMap<OrderId, Symbol>,
     canceling_orders: HashSet<OrderId>,
     deferred_rebalance_symbols: HashSet<Symbol>,
+    last_reduce_only_intents: HashSet<(Symbol, bool, Decimal)>,
     pending_cancels: Vec<OrderId>,
 }
 
@@ -364,6 +367,18 @@ impl XsPolicyShadowStrategy {
             .to_f64()
             .filter(|v| v.is_finite() && *v > 0.0)
             .unwrap_or(max_symbol_exposure);
+        let max_portfolio_notional = match init.max_portfolio_notional {
+            Some(cap) => {
+                let val = cap
+                    .to_f64()
+                    .filter(|v| v.is_finite() && *v > 0.0)
+                    .ok_or_else(|| {
+                        HftError::Config("invalid XsPolicy max_portfolio_notional".to_string())
+                    })?;
+                Some(val)
+            }
+            None => None,
+        };
         Ok(Self {
             name: init.name,
             policy: init.policy,
@@ -375,10 +390,12 @@ impl XsPolicyShadowStrategy {
             cross_spread: init.cross_spread,
             max_symbol_exposure,
             max_order_notional,
+            max_portfolio_notional,
             last_rebalance_ts_us: None,
             open_orders: HashMap::new(),
             canceling_orders: HashSet::new(),
             deferred_rebalance_symbols: HashSet::new(),
+            last_reduce_only_intents: HashSet::new(),
             pending_cancels: Vec::new(),
         })
     }
@@ -524,7 +541,7 @@ impl XsPolicyShadowStrategy {
     }
 
     fn compute_orders_for_allowed_symbols(
-        &self,
+        &mut self,
         eval_min: Option<u64>,
         account: &AccountView,
         allowed_symbols: &HashSet<Symbol>,
@@ -563,12 +580,18 @@ impl XsPolicyShadowStrategy {
         let runtime_caps = (equity_usd > 0.0).then(|| XsRuntimeExposureCaps {
             max_symbol_weight_cap: self.max_symbol_exposure / equity_usd,
             max_order_weight_delta_cap: self.max_order_notional / equity_usd,
+            max_gross_leverage_cap: self
+                .max_portfolio_notional
+                .map_or(self.policy.optimizer.max_gross_leverage, |cap| {
+                    cap / equity_usd
+                }),
         });
         let decision = self
             .policy
             .optimize_target_weights_with_caps(&scores, &rv_bps, &current_weights, runtime_caps)
             .ok()?;
 
+        self.last_reduce_only_intents.clear();
         let mut intents = Vec::new();
         for (idx, st) in self.states.iter().enumerate() {
             if !allowed_symbols.contains(&st.symbol) {
@@ -615,6 +638,21 @@ impl XsPolicyShadowStrategy {
             {
                 continue;
             }
+            let side = if is_buy { Side::Buy } else { Side::Sell };
+            let cur_qty_dec = account
+                .positions
+                .get(&st.symbol)
+                .map(|p| p.quantity.0)
+                .unwrap_or(Decimal::ZERO);
+            let strictly_reduces =
+                (cur_qty_dec > Decimal::ZERO && side == Side::Sell && dec_qty <= cur_qty_dec)
+                    || (cur_qty_dec < Decimal::ZERO
+                        && side == Side::Buy
+                        && dec_qty <= cur_qty_dec.abs());
+            if strictly_reduces {
+                self.last_reduce_only_intents
+                    .insert((st.symbol.clone(), is_buy, dec_qty));
+            }
             let tif = if self.cross_spread {
                 TimeInForce::IOC
             } else {
@@ -625,7 +663,7 @@ impl XsPolicyShadowStrategy {
                 asset_class: AssetClass::Crypto,
                 product_type: ProductType::Perp,
                 compliance_context: ComplianceContext::default(),
-                side: if is_buy { Side::Buy } else { Side::Sell },
+                side,
                 quantity: Quantity(dec_qty),
                 order_type: OrderType::Limit,
                 price: Some(limit_price),
@@ -822,6 +860,14 @@ impl XsPolicyShadowStrategy {
 }
 
 impl Strategy for XsPolicyShadowStrategy {
+    fn intent_is_reduce_only(&self, intent: &OrderIntent) -> bool {
+        self.last_reduce_only_intents.contains(&(
+            intent.symbol.clone(),
+            matches!(intent.side, Side::Buy),
+            intent.quantity.0,
+        ))
+    }
+
     fn drain_cancel_requests(&mut self) -> Vec<OrderId> {
         std::mem::take(&mut self.pending_cancels)
     }
@@ -1088,6 +1134,7 @@ mod tests {
             cross_spread: false,
             max_symbol_exposure: Decimal::from(100),
             max_order_notional: Decimal::from(100),
+            max_portfolio_notional: Some(Decimal::from(200)),
         })
         .unwrap();
 
@@ -1344,5 +1391,46 @@ mod tests {
                 .unwrap();
         assert_eq!(q_ioc_buy.0, ask_100_1);
         assert_eq!(q_post_buy.0, ask_100_1);
+    }
+
+    #[test]
+    fn ioc_portfolio_notional_cap_scales_both_legs_jointly_within_global_limit() {
+        let mut strat = XsPolicyShadowStrategy::new(XsPolicyStrategyInit {
+            name: "xs-ioc-cap-test".to_string(),
+            policy: test_policy(),
+            precisions: test_precisions(),
+            initial_equity_usd: 1000.0,
+            target_venue: VenueId::BYBIT_LINEAR,
+            cross_spread: true,
+            max_symbol_exposure: Decimal::from(100),
+            max_order_notional: Decimal::from(100),
+            max_portfolio_notional: Some(Decimal::from(100)),
+        })
+        .unwrap();
+        let acct = AccountView {
+            cash_balance: Decimal::from(1000),
+            ..AccountView::default()
+        };
+        let base_ts = 1_765_100_000_000_000_u64;
+        let full_72h_mins = 72 * 60_u64;
+        for min_i in 0..=full_72h_mins {
+            let ts = base_ts + min_i * MINUTE_US;
+            let btc_px = 100.0 * (1.0 + 0.08 * (min_i as f64 / (full_72h_mins as f64)));
+            let eth_px = 100.0 * (1.0 - 0.08 * (min_i as f64 / (full_72h_mins as f64)));
+            feed_minute_bar(&mut strat, &acct, ts, btc_px, eth_px);
+        }
+        let end_ts = base_ts + full_72h_mins * MINUTE_US;
+        feed_l2_bbo(&mut strat, &acct, end_ts, (107.9, 108.1), (91.9, 92.1));
+
+        let intents = strat.on_clock(end_ts, &acct);
+        assert_eq!(intents.len(), 2, "{intents:?}");
+        let total_gross_notional: Decimal = intents
+            .iter()
+            .map(|i| i.quantity.0 * i.price.unwrap().0)
+            .sum();
+        assert!(
+            total_gross_notional <= Decimal::from(100),
+            "summed IOC legs exceeded max_portfolio_notional=$100: {total_gross_notional} ({intents:?})"
+        );
     }
 }

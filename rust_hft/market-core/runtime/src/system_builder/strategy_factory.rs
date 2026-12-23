@@ -29,12 +29,13 @@ pub(super) fn create_strategy_instances_from_config_with_risk(
         StrategyType::Formula | StrategyType::FrozenModel => create_formula_strategies(config),
         StrategyType::ProbabilityReversal => create_probability_reversal(config),
         StrategyType::GbdtWick => create_gbdt_wick_strategy(config, risk_config),
-        StrategyType::XsPolicy => create_xs_policy_strategy(config),
+        StrategyType::XsPolicy => create_xs_policy_strategy(config, risk_config),
     }
 }
 
 fn create_xs_policy_strategy(
     config: &RuntimeStrategyConfig,
+    risk_config: Option<&super::RiskConfig>,
 ) -> HftResult<Vec<Box<dyn StrategyTrait>>> {
     let StrategyParams::XsPolicy {
         policy,
@@ -44,12 +45,27 @@ fn create_xs_policy_strategy(
         cross_spread,
         max_symbol_exposure,
         max_order_notional,
+        max_portfolio_notional,
     } = &config.params
     else {
         return Err(
             StrategyFactoryError::InvalidParams("XsPolicy parameters required".into()).into(),
         );
     };
+    let mut portfolio_cap = max_portfolio_notional.filter(|d| *d > rust_decimal::Decimal::ZERO);
+    for cand in [
+        Some(config.risk_limits.max_notional),
+        risk_config.map(|r| r.global_notional_limit),
+        risk_config
+            .and_then(|r| r.strategy_overrides.get(&config.name))
+            .and_then(|o| o.max_notional),
+    ]
+    .into_iter()
+    .flatten()
+    .filter(|d| *d > rust_decimal::Decimal::ZERO)
+    {
+        portfolio_cap = Some(portfolio_cap.map_or(cand, |cur| cur.min(cand)));
+    }
     let strategy = super::xs_policy_strategy::XsPolicyShadowStrategy::new(
         super::xs_policy_strategy::XsPolicyStrategyInit {
             name: config.name.clone(),
@@ -60,6 +76,7 @@ fn create_xs_policy_strategy(
             cross_spread: *cross_spread,
             max_symbol_exposure: *max_symbol_exposure,
             max_order_notional: *max_order_notional,
+            max_portfolio_notional: portfolio_cap,
         },
     )?;
     Ok(vec![Box::new(strategy)])

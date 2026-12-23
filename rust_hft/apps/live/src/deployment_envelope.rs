@@ -701,6 +701,7 @@ fn apply_strategy_bundle(
                         cross_spread: strategy.cross_spread,
                         max_symbol_exposure: total_notional,
                         max_order_notional: total_notional,
+                        max_portfolio_notional: Some(portfolio_notional),
                     },
                 },
                 vec![strategy_name.clone()],

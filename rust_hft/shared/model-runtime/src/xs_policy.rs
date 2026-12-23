@@ -190,6 +190,7 @@ pub enum XsRebalanceAction {
 pub struct XsRuntimeExposureCaps {
     pub max_symbol_weight_cap: f64,
     pub max_order_weight_delta_cap: f64,
+    pub max_gross_leverage_cap: f64,
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -353,7 +354,13 @@ impl FrozenXsAllocatorPolicyV1 {
                 .min(caps.max_symbol_weight_cap.max(0.0)),
             _ => self.optimizer.max_symbol_weight,
         };
-        let max_g = self.optimizer.max_gross_leverage;
+        let max_g = match runtime_caps {
+            Some(caps) if caps.max_gross_leverage_cap.is_finite() => self
+                .optimizer
+                .max_gross_leverage
+                .min(caps.max_gross_leverage_cap.max(0.0)),
+            _ => self.optimizer.max_gross_leverage,
+        };
         let (lb, ub) = build_per_asset_weight_bounds(&w0_raw, max_w, runtime_caps);
         let w_hold = project_dollar_neutral_general_box(&w0_raw, &lb, &ub, max_g);
 
@@ -1000,6 +1007,7 @@ mod tests {
                 Some(XsRuntimeExposureCaps {
                     max_symbol_weight_cap: 0.20,
                     max_order_weight_delta_cap: 0.20,
+                    max_gross_leverage_cap: 1.0,
                 }),
             )
             .unwrap();
@@ -1008,6 +1016,33 @@ mod tests {
         assert!(
             capped.weights.iter().all(|w| w.abs() <= 0.20 + 1e-12),
             "exceeded runtime exposure cap: {capped:?}"
+        );
+
+        // Portfolio notional cap ($100 / $1000 = 0.10 gross leverage) jointly scales down two
+        // ±0.10 legs to ±0.05 so total gross notional never exceeds $100 across both legs.
+        let gross_capped = policy
+            .optimize_target_weights_with_caps(
+                &[45.0, -45.0],
+                &[20.0, 20.0],
+                &[0.0, 0.0],
+                Some(XsRuntimeExposureCaps {
+                    max_symbol_weight_cap: 0.10,
+                    max_order_weight_delta_cap: 0.10,
+                    max_gross_leverage_cap: 0.10,
+                }),
+            )
+            .unwrap();
+        assert!(
+            (gross_capped.weights[0] - 0.05).abs() < 1e-9,
+            "{gross_capped:?}"
+        );
+        assert!(
+            (gross_capped.weights[1] + 0.05).abs() < 1e-9,
+            "{gross_capped:?}"
+        );
+        assert!(
+            gross_capped.gross_leverage <= 0.10 + 1e-12,
+            "{gross_capped:?}"
         );
     }
 }
