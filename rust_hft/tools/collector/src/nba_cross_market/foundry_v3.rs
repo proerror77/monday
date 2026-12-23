@@ -1,10 +1,15 @@
-//! Pure-Rust `MondayV3 3.5.9` stream projector, TimeSeries sync, key-scoped chunked
-//! `RelateV3DomainRecords` linker, and live `ScanCrossVenuePredictionOpportunities` readback.
+//! Pure-Rust `MondayV3 3.7.0` stream projector, Research ETL Shadow boundary isolator,
+//! TimeSeries sync, key-scoped chunked `RelateV3DomainRecords` linker, and live
+//! `ScanCrossVenuePredictionOpportunities` readback.
 
+use std::fs::{self, OpenOptions};
+use std::io::Write;
+use std::path::{Path, PathBuf};
 use std::time::Duration;
 
 use anyhow::{bail, Context, Result};
 use chrono::{DateTime, Utc};
+use hft_fs_safety::{write_json_atomic, WritePolicy};
 use reqwest::{redirect, Client, Url};
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Map, Value};
@@ -14,7 +19,38 @@ use super::ledger::{FilledShadowPosition, ScanFrame, ShadowLedger};
 use super::spec::{sha256_jcs_value, ClockSafetyWindow, ExecutionAction, SPEC_VERSION};
 
 pub const DEFAULT_MAX_STALE_MS: i64 = 15 * 60 * 1_000;
+pub const ONTOLOGY_VERSION: &str = "3.7.0";
+pub const SHADOW_ETL_SCHEMA_VERSION: &str = "monday.shadow_etl_snapshot.v1";
+pub const STREAM_NAME: &str = "nba-cross-market-rust-v370";
 const RELATE_KEY_CHUNK_SIZE: usize = 16;
+
+/// Simulated Shadow/Paper sources that MUST NEVER be written into live `MondayV3` Ontology;
+/// they are strictly isolated into local append-only Research ETL (`monday.shadow_etl_snapshot.v1`).
+pub const FORBIDDEN_LIVE_SHADOW_SOURCES: &[&str] = &[
+    "ExecutionReceiptSource",
+    "PortfolioSource",
+    "MarginAccountSource",
+    "BalanceSource",
+    "TradingMandateSource",
+    "ExecutionTelemetrySource",
+];
+
+pub const FORBIDDEN_LIVE_SHADOW_OBJECT_TYPES: &[&str] = &[
+    "ExecutionReceipt",
+    "Portfolio",
+    "MarginAccount",
+    "Balance",
+    "TradingMandate",
+    "ExecutionTelemetry",
+];
+
+pub const NBA_ADDRESSED_DIRECTIVES: &[&str] = &[
+    "gov:dir:polymarket-v2-taker-fee-dominates-quiet-1c-nba-spread",
+    "gov:dir:mute-stale-bpi-when-team-injuries-exceed-opponent",
+    "gov:dir:cancel-passive-prediction-makers-60s-before-tipoff",
+    "gov:dir:nba-pregame-t3m-static-taker-falsified",
+    "gov:dir:nba-inplay-halftime-stern-taker-falsified",
+];
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct StreamBatchSpec {
@@ -54,9 +90,29 @@ pub struct BuiltMondayV3Projection {
     pub actionable_signals: usize,
     pub open_makers_count: usize,
     pub filled_count: usize,
+    /// Live `MondayV3 3.7.0` Ontology batches ONLY (9 real market/program/opportunity sources).
     pub ordered_batches: Vec<StreamBatchSpec>,
+    /// Isolated Shadow/Paper Research ETL batches ONLY (6 simulated account/balance/mandate/telemetry sources).
+    pub shadow_etl_batches: Vec<StreamBatchSpec>,
+    /// Real market `TimeSeries` points (`market-mid-price` on `MarketSource`).
     pub time_series_points: Vec<TimeSeriesPointSpec>,
+    /// Isolated Shadow `TimeSeries` points (`portfolio-equity-usd`, `mandate-net-bps`).
+    pub shadow_time_series_points: Vec<TimeSeriesPointSpec>,
     pub relate_plans: Vec<RelateTypePlan>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct ShadowEtlReceipt {
+    pub schema_version: &'static str,
+    pub sink: &'static str,
+    pub ontology_write_blocked: bool,
+    pub stream: &'static str,
+    pub snapshot_digest: String,
+    pub snapshot_path: PathBuf,
+    pub ledger_path: PathBuf,
+    pub redirected_source_count: usize,
+    pub total_rows: usize,
+    pub time_series_point_count: usize,
 }
 
 #[derive(Debug, Clone)]
@@ -732,7 +788,6 @@ pub fn build_monday_v3_batches(input: &ProjectionBuildInput<'_>) -> Result<Built
                 "key": opp_id,
                 "properties": {
                     "title": opp_title,
-                    "mandateRef": mandate_id,
                     "programRef": program_id,
                     "paradigm": "prediction_parity",
                     "opportunityFamily": if is_maker { "market_making" } else { "prediction_arb" },
@@ -874,6 +929,7 @@ pub fn build_monday_v3_batches(input: &ProjectionBuildInput<'_>) -> Result<Built
             "archetype": "ContinuousQuoting",
             "paradigm": "prediction_parity",
             "targetUnderlyingRefs": target_underlying_refs,
+            "addressedDirectiveRefs": NBA_ADDRESSED_DIRECTIVES,
             "objective": "Single-venue Polymarket Protocol V2 NBA execution anchored by Kalshi CFTC orderbooks, vig-free sportsbook moneylines, and structured injury gates via Logit-Offset L2 shrinkage (SHADOW_ONLY_ZERO_REAL_MONEY)",
             "executionRules": {
                 "toxicityGuardMode": "pull_quotes",
@@ -1079,21 +1135,26 @@ pub fn build_monday_v3_batches(input: &ProjectionBuildInput<'_>) -> Result<Built
         }
     })];
 
-    time_series_points.push(TimeSeriesPointSpec {
-        sync: "portfolio-equity-usd",
-        datasource: "PortfolioSource",
-        series_id: portfolio_id.clone(),
-        ts: observed_iso.clone(),
-        value: nav_usd,
-    });
-    time_series_points.push(TimeSeriesPointSpec {
-        sync: "mandate-net-bps",
-        datasource: "TradingMandateSource",
-        series_id: mandate_id.clone(),
-        ts: observed_iso.clone(),
-        value: ret_bps,
-    });
+    let shadow_time_series_points = vec![
+        TimeSeriesPointSpec {
+            sync: "portfolio-equity-usd",
+            datasource: "PortfolioSource",
+            series_id: portfolio_id.clone(),
+            ts: observed_iso.clone(),
+            value: nav_usd,
+        },
+        TimeSeriesPointSpec {
+            sync: "mandate-net-bps",
+            datasource: "TradingMandateSource",
+            series_id: mandate_id.clone(),
+            ts: observed_iso.clone(),
+            value: ret_bps,
+        },
+    ];
 
+    // Live MondayV3 Ontology receives ONLY real cross-venue market/regime observations,
+    // PlaybookProgram metadata, and non-executable research Opportunity records (9 sources).
+    // Simulated Shadow accounts/balances/mandates/receipts/telemetry stay strictly in Research ETL (6 sources).
     let ordered_batches = vec![
         StreamBatchSpec {
             source: "ExecutionVenueSource",
@@ -1124,6 +1185,17 @@ pub fn build_monday_v3_batches(input: &ProjectionBuildInput<'_>) -> Result<Built
             rows: programs,
         },
         StreamBatchSpec {
+            source: "OpportunitySource",
+            rows: opportunities,
+        },
+        StreamBatchSpec {
+            source: "OpportunityLegSource",
+            rows: opportunity_legs,
+        },
+    ];
+
+    let shadow_etl_batches = vec![
+        StreamBatchSpec {
             source: "ExecutionReceiptSource",
             rows: receipts,
         },
@@ -1146,14 +1218,6 @@ pub fn build_monday_v3_batches(input: &ProjectionBuildInput<'_>) -> Result<Built
         StreamBatchSpec {
             source: "ExecutionTelemetrySource",
             rows: telemetry,
-        },
-        StreamBatchSpec {
-            source: "OpportunitySource",
-            rows: opportunities,
-        },
-        StreamBatchSpec {
-            source: "OpportunityLegSource",
-            rows: opportunity_legs,
         },
     ];
 
@@ -1186,32 +1250,7 @@ pub fn build_monday_v3_batches(input: &ProjectionBuildInput<'_>) -> Result<Built
             domain: "Strategy",
             object_type: "PlaybookProgram",
             object_ids: vec![program_id.clone()],
-            relation_names: Some(vec!["targetUnderlyings"]),
-        },
-        RelateTypePlan {
-            domain: "Trading",
-            object_type: "MarginAccount",
-            object_ids: vec![account_id],
-            relation_names: None,
-        },
-        RelateTypePlan {
-            domain: "Trading",
-            object_type: "Balance",
-            object_ids: vec![balance_id],
-            relation_names: None,
-        },
-        RelateTypePlan {
-            domain: "Strategy",
-            object_type: "TradingMandate",
-            object_ids: vec![mandate_id.clone()],
-            relation_names: Some(vec![
-                "program",
-                "portfolio",
-                "marginAccounts",
-                "targetMarkets",
-                "lastReceipt",
-                "lastTelemetry",
-            ]),
+            relation_names: Some(vec!["targetUnderlyings", "addressedDirectives"]),
         },
         RelateTypePlan {
             domain: "Opportunity",
@@ -1228,7 +1267,7 @@ pub fn build_monday_v3_batches(input: &ProjectionBuildInput<'_>) -> Result<Built
     ];
 
     Ok(BuiltMondayV3Projection {
-        ontology_version: "3.5.9",
+        ontology_version: ONTOLOGY_VERSION,
         observed_iso,
         now_iso,
         frame_sha256: frame.frame_sha256.clone(),
@@ -1242,8 +1281,142 @@ pub fn build_monday_v3_batches(input: &ProjectionBuildInput<'_>) -> Result<Built
         open_makers_count,
         filled_count,
         ordered_batches,
+        shadow_etl_batches,
         time_series_points,
+        shadow_time_series_points,
         relate_plans,
+    })
+}
+
+/// Fail-closed runtime boundary check refusing to emit simulated Shadow sources, Shadow TimeSeries,
+/// or Shadow object relations into live `MondayV3` Ontology.
+pub fn assert_live_ontology_storage_boundary(built: &BuiltMondayV3Projection) -> Result<()> {
+    for batch in &built.ordered_batches {
+        if !batch.rows.is_empty() && FORBIDDEN_LIVE_SHADOW_SOURCES.contains(&batch.source) {
+            bail!(
+                "Ontology storage boundary violation [{STREAM_NAME}]: refusing to write simulated shadow source {}({}) into live MondayV3 Ontology; use write_shadow_etl_snapshot",
+                batch.source,
+                batch.rows.len()
+            );
+        }
+    }
+    for pt in &built.time_series_points {
+        if FORBIDDEN_LIVE_SHADOW_SOURCES.contains(&pt.datasource) {
+            bail!(
+                "Ontology storage boundary violation [{STREAM_NAME}]: refusing to ingest simulated shadow time series {} ({}) into live MondayV3 Ontology",
+                pt.sync,
+                pt.datasource
+            );
+        }
+    }
+    for plan in &built.relate_plans {
+        if !plan.object_ids.is_empty()
+            && FORBIDDEN_LIVE_SHADOW_OBJECT_TYPES.contains(&plan.object_type)
+        {
+            bail!(
+                "Ontology storage boundary violation [{STREAM_NAME}]: refusing to relate simulated shadow object type {} in live MondayV3 Ontology",
+                plan.object_type
+            );
+        }
+    }
+    Ok(())
+}
+
+/// Writes the 6 isolated simulated Shadow/Paper Research ETL batches and Shadow TimeSeries points
+/// into local append-only Research ETL storage (`monday.shadow_etl_snapshot.v1`), matching
+/// `monday-foundry-solution/research-pipeline/paper_engine/shadow_etl_boundary.mjs`.
+pub fn write_shadow_etl_snapshot(
+    built: &BuiltMondayV3Projection,
+    etl_dir: &Path,
+) -> Result<ShadowEtlReceipt> {
+    let stream_dir = etl_dir.join(STREAM_NAME);
+    fs::create_dir_all(&stream_dir)
+        .with_context(|| format!("failed creating shadow ETL dir {}", stream_dir.display()))?;
+
+    let mut batches_map = Map::new();
+    let mut redirected_sources = Vec::new();
+    let mut total_rows = 0usize;
+    for batch in &built.shadow_etl_batches {
+        if batch.rows.is_empty() {
+            continue;
+        }
+        total_rows += batch.rows.len();
+        batches_map.insert(batch.source.to_owned(), Value::Array(batch.rows.clone()));
+        if FORBIDDEN_LIVE_SHADOW_SOURCES.contains(&batch.source) {
+            redirected_sources.push(json!({
+                "source": batch.source,
+                "count": batch.rows.len(),
+            }));
+        }
+    }
+
+    let ts_values: Vec<Value> = built
+        .shadow_time_series_points
+        .iter()
+        .map(|pt| {
+            json!({
+                "sync": pt.sync,
+                "datasource": pt.datasource,
+                "seriesId": pt.series_id,
+                "ts": pt.ts,
+                "value": pt.value,
+            })
+        })
+        .collect();
+
+    let record_body = json!({
+        "schemaVersion": SHADOW_ETL_SCHEMA_VERSION,
+        "stream": STREAM_NAME,
+        "host": "gcp-tyo-control-plane",
+        "recordedAt": built.now_iso,
+        "sourceUpdatedAt": built.observed_iso,
+        "ontologyVersionTarget": built.ontology_version,
+        "programId": built.program_id,
+        "receiptId": built.receipt_id,
+        "ontologyWriteBlocked": true,
+        "redirectedSources": redirected_sources,
+        "batches": Value::Object(batches_map),
+        "timeSeriesPoints": ts_values,
+    });
+    let snapshot_digest = sha256_jcs_value(&record_body);
+    let mut record = match record_body {
+        Value::Object(m) => m,
+        _ => unreachable!("record_body is a JSON object"),
+    };
+    record.insert("snapshotDigest".to_owned(), json!(snapshot_digest));
+
+    let snapshot_path = stream_dir.join(format!("snapshot-{}.json", &snapshot_digest[0..16]));
+    let ledger_path = stream_dir.join("snapshots.jsonl");
+    write_json_atomic(&snapshot_path, &Value::Object(record), WritePolicy::default())
+        .with_context(|| format!("failed writing shadow ETL snapshot {}", snapshot_path.display()))?;
+
+    let ledger_line = json!({
+        "recordedAt": built.now_iso,
+        "snapshotDigest": snapshot_digest,
+        "receiptId": built.receipt_id,
+    });
+    let mut ledger_file = OpenOptions::new()
+        .create(true)
+        .append(true)
+        .open(&ledger_path)
+        .with_context(|| format!("failed opening shadow ETL ledger {}", ledger_path.display()))?;
+    writeln!(ledger_file, "{}", serde_json::to_string(&ledger_line)?)
+        .with_context(|| format!("failed appending shadow ETL ledger {}", ledger_path.display()))?;
+    ledger_file
+        .sync_all()
+        .with_context(|| format!("failed fsyncing shadow ETL ledger {}", ledger_path.display()))?;
+
+    Ok(ShadowEtlReceipt {
+        schema_version: SHADOW_ETL_SCHEMA_VERSION,
+        sink: "research-etl",
+        ontology_write_blocked: true,
+        stream: STREAM_NAME,
+        snapshot_digest,
+        snapshot_path,
+        ledger_path,
+        redirected_source_count: redirected_sources.len(),
+        total_rows,
+        time_series_point_count: built.shadow_time_series_points.len(),
     })
 }
 
@@ -1263,12 +1436,15 @@ fn validate_foundry_base_url(raw: &str) -> Result<String> {
     Ok(parsed.as_str().trim_end_matches('/').to_owned())
 }
 
-/// Pushes a built `MondayV3 3.5.9` projection to Foundry (`submit_stream_batch` -> `index_status`
-/// -> `ingest_time_series` -> key-scoped chunked `RelateV3DomainRecords` -> `ScanCrossVenuePredictionOpportunities`).
+/// Pushes the 9 live `MondayV3 3.7.0` market/program/opportunity batches & real `market-mid-price`
+/// TimeSeries to Foundry (`submit_stream_batch` -> `index_status` -> `ingest_time_series` ->
+/// key-scoped chunked `RelateV3DomainRecords` -> `ScanCrossVenuePredictionOpportunities`),
+/// failing closed if any simulated Shadow source/series/relation is present.
 pub async fn push_projection_to_foundry(
     cfg: &FoundryTargetConfig,
     built: &BuiltMondayV3Projection,
 ) -> Result<FoundryPushReceipt> {
+    assert_live_ontology_storage_boundary(built)?;
     let base_url = validate_foundry_base_url(&cfg.foundry_url)?;
     if cfg.bearer_token.trim().is_empty() {
         bail!("Foundry bearer token is empty");
@@ -1288,9 +1464,9 @@ pub async fn push_projection_to_foundry(
         }
         let body = json!({
             "source": batch.source,
-            "stream": "nba-cross-market-rust-v359",
+            "stream": STREAM_NAME,
             "observedAt": built.now_iso,
-            "batchId": format!("nba-rust-v359-{}-{run_tag}", batch.source),
+            "batchId": format!("nba-rust-v370-{}-{run_tag}", batch.source),
             "mode": "stream",
             "rows": batch.rows,
             "deleted": [],
