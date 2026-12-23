@@ -1,5 +1,11 @@
 """Read-only Polymarket NBA Shadow settlement, replay, and historical backtest engine."""
 
+from .alpha_study import (
+    ALPHA_DATASET_SCHEMA,
+    ALPHA_REPORT_SCHEMA,
+    fetch_outer_loop_alpha_dataset,
+    run_outer_loop_alpha_study,
+)
 from .inplay import (
     INPLAY_DATA_FIDELITY,
     InPlayModelSpec,
@@ -32,6 +38,8 @@ from .spec import (
 )
 
 __all__ = [
+    "ALPHA_DATASET_SCHEMA",
+    "ALPHA_REPORT_SCHEMA",
     "EXECUTION_MODE",
     "INPLAY_DATA_FIDELITY",
     "InPlayModelSpec",
@@ -49,11 +57,13 @@ __all__ = [
     "extract_dead_ball_checkpoints",
     "fetch_historical_inplay_dataset",
     "fetch_kalshi_inplay_study_dataset",
+    "fetch_outer_loop_alpha_dataset",
     "logit",
     "normalize_espn_team_abbr",
     "polymarket_v2_taker_fee_per_share",
     "run_inplay_backtest",
     "run_kalshi_inplay_falsification_study",
+    "run_outer_loop_alpha_study",
     "sha256_jcs_value",
     "sigmoid",
 ]

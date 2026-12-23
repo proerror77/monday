@@ -51,4 +51,8 @@ python3 -m python.nba_backtest.cli backtest-inplay --dataset /tmp/nba-inplay.jso
 # 5. Multi-month Kalshi 1m top-of-book falsification study (200-400+ NBA games)
 python3 -m python.nba_backtest.cli fetch-inplay-kalshi --start-date 2026-11-01 --end-date 2026-12-22 --out /tmp/nba-kalshi-study.jsonl
 python3 -m python.nba_backtest.cli backtest-inplay-kalshi --dataset /tmp/nba-kalshi-study.jsonl --sigma-full-pts 14.0 --output-json /tmp/nba-kalshi-report.json
+
+# 6. Outer-loop study: pre-game T-6h..T-15m shock drift/reversion & halftime non-score features
+python3 -m python.nba_backtest.cli fetch-alpha-study --start-date 2026-11-01 --end-date 2026-12-22 --out /tmp/nba-alpha-study.jsonl
+python3 -m python.nba_backtest.cli backtest-alpha-study --dataset /tmp/nba-alpha-study.jsonl --output-json /tmp/nba-alpha-report.json
 ```
