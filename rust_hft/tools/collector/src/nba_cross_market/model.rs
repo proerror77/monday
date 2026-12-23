@@ -766,40 +766,50 @@ pub fn verify_taker_at_notional(
     max_live_anchor: f64,
     spec: &NbaCrossMarketSpec,
 ) -> Option<VerifiedTakerExecution> {
-    if candidate_usd < 10.0 {
-        return None;
-    }
-    let raw_exec = book.ask_execution_for_usd(
-        candidate_usd,
-        spec.poly_taker_fee_rate,
-        spec.poly_taker_fee_exponent,
-    )?;
-    let target_total_usd = compute_fractional_kelly_usd(
-        fair_prob,
-        raw_exec.vwap_ask + raw_exec.fee_per_share,
+    resolve_verified_taker_with_budget(
+        book,
+        TakerBudgetTarget {
+            fair_prob,
+            prior_side_filled_usd,
+            budget_cap_usd: candidate_usd,
+            max_live_anchor,
+        },
         spec,
-    );
-    let incremental_kelly_usd =
-        round2_floor((target_total_usd - prior_side_filled_usd.max(0.0)).max(0.0));
-    let sized_usd = incremental_kelly_usd.min(round2_floor(candidate_usd));
-    if sized_usd < 10.0 {
+    )
+}
+
+fn feasible_taker_at_cents(
+    book: &OutcomeOrderBook,
+    target: TakerBudgetTarget,
+    cents: u64,
+    spec: &NbaCrossMarketSpec,
+) -> Option<VerifiedTakerExecution> {
+    if cents < 1000 {
         return None;
     }
-    let sized_exec = book.ask_execution_for_usd(
-        sized_usd,
+    let notional_usd = (cents as f64) / 100.0;
+    let exec = book.ask_execution_for_usd(
+        notional_usd,
         spec.poly_taker_fee_rate,
         spec.poly_taker_fee_exponent,
     )?;
-    let vwap_ask = round6(sized_exec.vwap_ask);
-    let v2_fee = round6(sized_exec.fee_per_share);
-    let eff_cost = vwap_ask + v2_fee;
-    let net_edge = round6(fair_prob - eff_cost);
-    if net_edge >= spec.min_net_taker_edge_prob && max_live_anchor >= eff_cost + 0.005 {
+    let raw_eff_cost = exec.vwap_ask + exec.fee_per_share;
+    let target_total_usd = compute_fractional_kelly_usd(target.fair_prob, raw_eff_cost, spec);
+    let incremental_kelly_usd =
+        round2_floor((target_total_usd - target.prior_side_filled_usd.max(0.0)).max(0.0));
+    let incremental_kelly_cents = ((incremental_kelly_usd * 100.0) + 1e-9).floor() as u64;
+    if cents > incremental_kelly_cents {
+        return None;
+    }
+    let raw_net_edge = target.fair_prob - raw_eff_cost;
+    if raw_net_edge + 1e-12 >= spec.min_net_taker_edge_prob
+        && target.max_live_anchor + 1e-12 >= raw_eff_cost + 0.005
+    {
         Some(VerifiedTakerExecution {
-            notional_usd: sized_usd,
-            vwap_ask,
-            v2_fee,
-            net_edge,
+            notional_usd,
+            vwap_ask: round6(exec.vwap_ask),
+            v2_fee: round6(exec.fee_per_share),
+            net_edge: round6(raw_net_edge),
         })
     } else {
         None
@@ -811,63 +821,48 @@ pub fn resolve_verified_taker_with_budget(
     target: TakerBudgetTarget,
     spec: &NbaCrossMarketSpec,
 ) -> Option<VerifiedTakerExecution> {
-    let available_ask_usd = round2_floor(book.total_ask_usd());
-    let max_executable_usd = available_ask_usd.min(round2_floor(target.budget_cap_usd.max(0.0)));
+    // Marketable limit Taker execution never sweeps ask rungs whose marginal all-in cost
+    // meets or exceeds `fair_prob` (zero or negative marginal expected value).
+    let mut positive_ev_ask_usd = 0.0;
+    for lvl in &book.asks {
+        let lvl_fee = polymarket_v2_taker_fee_per_share(
+            lvl.price,
+            spec.poly_taker_fee_rate,
+            spec.poly_taker_fee_exponent,
+        );
+        if lvl.price + lvl_fee >= target.fair_prob {
+            break;
+        }
+        positive_ev_ask_usd += lvl.price * lvl.size_shares;
+    }
+
+    let max_executable_usd = round2_floor(positive_ev_ask_usd)
+        .min(round2_floor(book.total_ask_usd()))
+        .min(round2_floor(target.budget_cap_usd.max(0.0)))
+        .min(round2_floor(spec.max_per_game_usd.max(0.0)));
     if max_executable_usd < 10.0 {
         return None;
     }
-    let default_probe_notional = (spec.max_per_game_usd * 0.5).max(25.0);
-    let probe_notional = default_probe_notional.min(max_executable_usd);
-    let probe_exec = book.ask_execution_for_usd(
-        probe_notional,
-        spec.poly_taker_fee_rate,
-        spec.poly_taker_fee_exponent,
-    )?;
-    let target_total_usd = compute_fractional_kelly_usd(
-        target.fair_prob,
-        probe_exec.vwap_ask + probe_exec.fee_per_share,
-        spec,
-    );
-    let incremental_desired_usd =
-        round2_floor((target_total_usd - target.prior_side_filled_usd.max(0.0)).max(0.0));
-    let desired_usd = incremental_desired_usd.min(max_executable_usd);
-    if let Some(verified) = verify_taker_at_notional(
-        book,
-        target.fair_prob,
-        target.prior_side_filled_usd,
-        desired_usd,
-        target.max_live_anchor,
-        spec,
-    ) {
-        return Some(verified);
+    let max_cents = ((max_executable_usd * 100.0) + 1e-9).floor() as u64;
+    let mut best = feasible_taker_at_cents(book, target, 1000, spec)?;
+    if max_cents == 1000 {
+        return Some(best);
     }
-    if desired_usd > probe_notional {
-        if let Some(verified) = verify_taker_at_notional(
-            book,
-            target.fair_prob,
-            target.prior_side_filled_usd,
-            probe_notional,
-            target.max_live_anchor,
-            spec,
-        ) {
-            return Some(verified);
+    if let Some(at_max) = feasible_taker_at_cents(book, target, max_cents, spec) {
+        return Some(at_max);
+    }
+    let mut lo = 1000u64;
+    let mut hi = max_cents;
+    while hi - lo > 1 {
+        let mid = lo + (hi - lo) / 2;
+        if let Some(v) = feasible_taker_at_cents(book, target, mid, spec) {
+            lo = mid;
+            best = v;
+        } else {
+            hi = mid;
         }
     }
-    if let Some(top_ask) = book.asks.first() {
-        let top_rung_usd =
-            round2_floor(top_ask.price * top_ask.size_shares).min(max_executable_usd);
-        if top_rung_usd >= 10.0 {
-            return verify_taker_at_notional(
-                book,
-                target.fair_prob,
-                target.prior_side_filled_usd,
-                top_rung_usd,
-                target.max_live_anchor,
-                spec,
-            );
-        }
-    }
-    None
+    Some(best)
 }
 
 pub(crate) fn compute_fractional_kelly_usd(

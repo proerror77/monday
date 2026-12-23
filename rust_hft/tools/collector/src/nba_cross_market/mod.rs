@@ -1814,10 +1814,29 @@ mod tests {
         let mut fee_spec = spec.clone();
         fee_spec.poly_taker_fee_rate = 0.05;
         fee_spec.poly_taker_fee_exponent = 1.0;
+        let positive_ev_split_book = OutcomeOrderBook::from_unsorted_levels(
+            "pos-split-fee-tok",
+            vec![BookLevel {
+                price: 0.19,
+                size_shares: 500.0,
+            }],
+            vec![
+                BookLevel {
+                    price: 0.20,
+                    size_shares: 100.0,
+                },
+                BookLevel {
+                    price: 0.60,
+                    size_shares: 100.0,
+                },
+            ],
+        );
+        // 100 shares @ 0.20 ($20, fee=0.0080/sh) + 100 shares @ 0.60 ($60, fee=0.0120/sh)
+        // => $80 notional, VWAP=0.40, share-weighted fee=0.0100/sh (vs f(0.40) = 0.0120/sh).
         let split_rep = evaluate_outcome_weak_signals(
             &OutcomeSignalInput {
                 team: "BOS",
-                book: &split_book,
+                book: &positive_ev_split_book,
                 kalshi_mid: Some(0.92),
                 sportsbook_prob: Some(0.92),
                 bpi_prob: None,
@@ -1832,7 +1851,53 @@ mod tests {
             &fee_spec,
         );
         assert_eq!(split_rep.action, ExecutionAction::TakerShockSnipe);
-        assert!((split_rep.recommended_usd - 100.0).abs() < 1e-6);
-        assert_eq!(split_rep.taker_v2_fee, Some(0.0045));
+        assert!((split_rep.recommended_usd - 80.0).abs() < 1e-6);
+        assert_eq!(split_rep.taker_v2_fee, Some(0.01));
+
+        // 17. Multi-rung cheap depth (<$10 first rung) followed by expensive 0.90 cliff executes exact $20.30 slice
+        let cliff_book = OutcomeOrderBook::from_unsorted_levels(
+            "cliff-tok",
+            vec![BookLevel {
+                price: 0.49,
+                size_shares: 500.0,
+            }],
+            vec![
+                BookLevel {
+                    price: 0.50,
+                    size_shares: 10.0,
+                },
+                BookLevel {
+                    price: 0.51,
+                    size_shares: 30.0,
+                },
+                BookLevel {
+                    price: 0.90,
+                    size_shares: 1_000.0,
+                },
+            ],
+        );
+        let cliff_rep = evaluate_outcome_weak_signals(
+            &OutcomeSignalInput {
+                team: "BOS",
+                book: &cliff_book,
+                kalshi_mid: Some(0.75),
+                sportsbook_prob: None,
+                bpi_prob: None,
+                team_out_count: Some(0),
+                opp_out_count: Some(0),
+                volume_24h_usd: Some(25_000.0),
+                existing_side_filled_usd: 0.0,
+                poly_accepting_orders: true,
+                clock_window: ClockSafetyWindow::PreGameSafe,
+                rule_verdict: &passing_rules(),
+            },
+            &spec,
+        );
+        assert_eq!(cliff_rep.action, ExecutionAction::TakerShockSnipe);
+        assert!(
+            (cliff_rep.recommended_usd - 20.30).abs() < 1e-6,
+            "expected $20.30 across first two positive-EV rungs without sweeping 0.90 cliff, got {}",
+            cliff_rep.recommended_usd
+        );
     }
 }
