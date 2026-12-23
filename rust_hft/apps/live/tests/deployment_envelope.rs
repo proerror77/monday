@@ -1411,3 +1411,281 @@ fn onnx_handoff_is_fail_closed_rejected_before_runtime_build() {
 
     std::fs::remove_dir_all(directory).unwrap();
 }
+
+fn xs_policy_bundle_fixture(now: chrono::DateTime<Utc>, symbols: &[&str]) -> RuntimeBundle {
+    let precisions: Vec<serde_json::Value> = symbols
+        .iter()
+        .map(|s| {
+            serde_json::json!({
+                "symbol": s,
+                "tick_size": 0.01,
+                "qty_step": 0.001,
+                "min_order_qty": 0.001,
+                "min_notional_value": 5.0
+            })
+        })
+        .collect();
+    serde_json::from_value::<RuntimeBundle>(serde_json::json!({
+        "schema_version": "monday.runtime_bundle.v1",
+        "source_bundle_hash": "7".repeat(64),
+        "bundle_id": "bundle-xs-policy-r28",
+        "candidate_id": "candidate-xs-policy-r28",
+        "candidate_content_hash": "8".repeat(64),
+        "dataset_manifest_id": "dataset-r28-183d",
+        "evaluator_version": "purged-walk-forward-v2",
+        "evaluation_protocol_hash": "5".repeat(64),
+        "evaluator_config_hash": "3".repeat(64),
+        "evaluation_metrics_hash": "4".repeat(64),
+        "sealed_evaluation_hash": "2".repeat(64),
+        "artifact": {
+            "XsPolicy": {
+                "strategy": {
+                    "study_id": "r28-xs-ridge-cv",
+                    "precommit_id": "bybit-xs-policy-precommit:r28-xs-ridge-cv",
+                    "venue": "bybit",
+                    "market": "linear",
+                    "symbols": symbols,
+                    "symbol_precisions": precisions,
+                    "starting_balance_usd": 1000.0,
+                    "cross_spread": false,
+                    "policy": {
+                        "schema_version": "monday.xs_allocator_policy.v1",
+                        "policy_id": "r28-arm0b-purged-cv-ridge",
+                        "policy_sha256": "9".repeat(64),
+                        "feature_names": ["cs_ret_1h", "cs_ret_4h", "cs_ret_12h", "cs_ret_72h", "spread_bps"],
+                        "horizons_hours": [4, 12, 24],
+                        "horizon_blend_weights": [0.0, 0.4, 0.6],
+                        "linear_weights": [
+                            [0.2, 0.5, 0.8],
+                            [0.3, 0.7, 1.1],
+                            [0.4, 0.9, 1.4],
+                            [0.1, 0.4, 0.6],
+                            [-0.1, -0.2, -0.3]
+                        ],
+                        "calibrator": {
+                            "effective_slope_step_bps": 1.25,
+                            "residual_mad_bps": 14.0,
+                            "max_abs_mu_bps": 200.0,
+                            "funding_already_deducted_in_target": true
+                        },
+                        "optimizer": {
+                            "rebalance_interval_millis": 28800000,
+                            "one_way_cost_bps": 3.0,
+                            "risk_aversion": 0.0025,
+                            "uncertainty_aversion": 0.25,
+                            "turnover_amortization": 0.5,
+                            "max_symbol_weight": 0.12,
+                            "max_gross_leverage": 1.0,
+                            "no_trade_deadband": 0.002
+                        }
+                    }
+                }
+            }
+        },
+        "bundle_hash": "",
+        "created_at": now,
+    }))
+    .unwrap()
+    .finalize()
+    .unwrap()
+}
+
+#[test]
+fn xs_allocator_policy_multi_symbol_bybit_shadow_activates_and_blocks_live_small_or_mixed_intents()
+{
+    let now = Utc::now();
+    let key = SigningKey::from_bytes(&[9_u8; 32]);
+    let trusted = trusted(&key);
+    let directory = directory("xs-allocator-shadow");
+    let symbols_36 = [
+        "BTCUSDT",
+        "ETHUSDT",
+        "SOLUSDT",
+        "BNBUSDT",
+        "XRPUSDT",
+        "DOGEUSDT",
+        "ADAUSDT",
+        "AVAXUSDT",
+        "SUIUSDT",
+        "LINKUSDT",
+        "LTCUSDT",
+        "BCHUSDT",
+        "NEARUSDT",
+        "UNIUSDT",
+        "AAVEUSDT",
+        "TAOUSDT",
+        "HYPEUSDT",
+        "ENAUSDT",
+        "WLDUSDT",
+        "XMRUSDT",
+        "ZECUSDT",
+        "1000PEPEUSDT",
+        "ARBUSDT",
+        "INJUSDT",
+        "TRUMPUSDT",
+        "FARTCOINUSDT",
+        "PENGUUSDT",
+        "MEMEUSDT",
+        "STRKUSDT",
+        "ONDOUSDT",
+        "TIAUSDT",
+        "ETHFIUSDT",
+        "OPUSDT",
+        "APTUSDT",
+        "JUPUSDT",
+        "WIFUSDT",
+    ];
+    let bundle = xs_policy_bundle_fixture(now, &symbols_36);
+
+    let mut config = configured_runtime();
+    config.venues[0].name = "bybit".to_string();
+    config.venues[0].account_id = Some("account-bybit-shadow".to_string());
+    config.venues[0].venue_type = runtime::VenueType::Bybit;
+    config.venues[0].inst_type = Some("linear".to_string());
+    config.venues[0].rest = Some("https://api.bybit.com".to_string());
+    config.venues[0].ws_public = Some("wss://stream.bybit.com/v5/public/linear".to_string());
+    config.venues[0].symbol_catalog = symbols_36
+        .iter()
+        .map(|s| serde_json::from_value(serde_json::json!(format!("{s}@BYBIT_LINEAR"))).unwrap())
+        .collect();
+
+    let mut unsigned = envelope(
+        now,
+        "deploy-xs-r28-shadow",
+        "nonce-xs-r28-shadow-1",
+        AllowedIntentType::StartShadow,
+        ApprovalClass::Shadow,
+    );
+    unsigned.asset_revision_id = bundle.candidate_id.clone();
+    unsigned.bundle_id = bundle.bundle_id.clone();
+    unsigned.bundle_hash = bundle.bundle_hash.clone();
+    unsigned.account_id = "account-bybit-shadow".to_string();
+    unsigned.venue = "bybit".to_string();
+    unsigned.instruments = symbols_36.iter().map(|s| (*s).to_string()).collect();
+    unsigned.allowed_intent_types = vec![
+        AllowedIntentType::LoadAllocatorPolicy,
+        AllowedIntentType::StartShadow,
+    ];
+    let mut xs_policy = policy(&unsigned);
+    xs_policy.allowed_intent_types = vec![
+        AllowedIntentType::LoadAllocatorPolicy,
+        AllowedIntentType::LoadModel,
+        AllowedIntentType::StartPaper,
+        AllowedIntentType::StartShadow,
+        AllowedIntentType::StartLiveSmall,
+    ];
+
+    let signed = sign_envelope(unsigned.clone(), "key-1", &key).unwrap();
+    let bundle_path = directory.join("xs-bundle.json");
+    let mut active_config = config.clone();
+    let mut adapter =
+        SystemConfigActivationAdapter::new(&mut active_config, bundle.clone(), &bundle_path);
+    let request = intake(&signed, &trusted, &xs_policy, now, &directory, &mut adapter).unwrap();
+
+    assert_eq!(
+        request.artifact,
+        hft_live::deployment_envelope::ActivationArtifact::XsPolicy
+    );
+    assert_eq!(request.mode, ActivationMode::Shadow);
+    assert_eq!(request.market.as_deref(), Some("linear"));
+    assert_eq!(active_config.strategies.len(), 1);
+    assert!(matches!(
+        active_config.strategies[0].strategy_type,
+        runtime::StrategyType::XsPolicy
+    ));
+    assert!(matches!(
+        &active_config.strategies[0].params,
+        runtime::StrategyParams::XsPolicy {
+            max_portfolio_notional: Some(cap),
+            max_order_quantity: Some(qty_cap),
+            ..
+        } if *cap == active_config.risk.global_notional_limit
+            && *qty_cap > rust_decimal::Decimal::ZERO
+    ));
+    assert!(active_config.venues[0].simulate_execution);
+    let exec_map = active_config.venues[0]
+        .execution_config
+        .as_ref()
+        .and_then(serde_yaml::Value::as_mapping)
+        .expect("trade_through execution_config mapping");
+    assert_eq!(
+        exec_map
+            .get(serde_yaml::Value::String("simulation_mode".to_string()))
+            .and_then(serde_yaml::Value::as_str),
+        Some("trade_through")
+    );
+    let tt_cfg = serde_yaml::from_value::<runtime::TradeThroughPaperConfig>(
+        exec_map
+            .get(serde_yaml::Value::String("trade_through".to_string()))
+            .expect("trade_through config")
+            .clone(),
+    )
+    .expect("valid TradeThroughPaperConfig");
+    assert!(tt_cfg.post_only_reject_on_cross);
+    assert!(tt_cfg.strict_trade_through);
+    assert_eq!(tt_cfg.symbol_qty_steps.len(), 36);
+    assert_eq!(
+        active_config.risk.starting_balance,
+        Some(rust_decimal::Decimal::from(1000))
+    );
+
+    // 2. Ambiguous mixed artifact intents ([LoadModel, LoadAllocatorPolicy, StartShadow]) fail closed
+    let mut mixed = unsigned.clone();
+    mixed.deployment_id = "deploy-xs-mixed".to_string();
+    mixed.nonce = "nonce-xs-mixed".to_string();
+    mixed.allowed_intent_types = vec![
+        AllowedIntentType::LoadModel,
+        AllowedIntentType::LoadAllocatorPolicy,
+        AllowedIntentType::StartShadow,
+    ];
+    let mut mixed_policy = policy(&mixed);
+    mixed_policy.allowed_intent_types = xs_policy.allowed_intent_types.clone();
+    let signed_mixed = sign_envelope(mixed, "key-1", &key).unwrap();
+    let mut mixed_cfg = config.clone();
+    let mut mixed_adapter =
+        SystemConfigActivationAdapter::new(&mut mixed_cfg, bundle.clone(), &bundle_path);
+    let mixed_err = intake(
+        &signed_mixed,
+        &trusted,
+        &mixed_policy,
+        now,
+        &directory,
+        &mut mixed_adapter,
+    )
+    .unwrap_err();
+    assert!(matches!(
+        mixed_err,
+        hft_live::deployment_envelope::IntakeError::InvalidArtifactIntent
+    ));
+
+    // 3. LiveSmall activation of XsPolicy fails closed
+    let mut live_small = unsigned;
+    live_small.deployment_id = "deploy-xs-livesmall".to_string();
+    live_small.nonce = "nonce-xs-livesmall".to_string();
+    live_small.approval_class = ApprovalClass::HumanApprovedLiveSmall;
+    live_small.allowed_intent_types = vec![
+        AllowedIntentType::LoadAllocatorPolicy,
+        AllowedIntentType::StartLiveSmall,
+    ];
+    let mut live_policy = policy(&live_small);
+    live_policy.allowed_intent_types = xs_policy.allowed_intent_types;
+    let signed_live = sign_envelope(live_small, "key-1", &key).unwrap();
+    let mut live_cfg = config;
+    let mut live_adapter = SystemConfigActivationAdapter::new(&mut live_cfg, bundle, &bundle_path);
+    let live_err = intake(
+        &signed_live,
+        &trusted,
+        &live_policy,
+        now,
+        &directory,
+        &mut live_adapter,
+    )
+    .unwrap_err()
+    .to_string();
+    assert!(
+        live_err.contains("live-small activation is disabled"),
+        "unexpected LiveSmall rejection: {live_err}"
+    );
+
+    std::fs::remove_dir_all(directory).unwrap();
+}

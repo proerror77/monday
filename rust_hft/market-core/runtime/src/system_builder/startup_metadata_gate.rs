@@ -111,6 +111,14 @@ pub fn derive_strategy_execution_requirements(
                 StrategyParams::GbdtWick { .. } => {
                     (vec![TimeInForce::PostOnly, TimeInForce::IOC], true, 36)
                 }
+                StrategyParams::XsPolicy { cross_spread, .. } => {
+                    let tif = if *cross_spread {
+                        TimeInForce::IOC
+                    } else {
+                        TimeInForce::PostOnly
+                    };
+                    (vec![tif], false, 36)
+                }
                 StrategyParams::ProbabilityReversal { .. } => {
                     (vec![TimeInForce::GTC, TimeInForce::IOC], false, 48)
                 }
@@ -188,7 +196,8 @@ fn resolve_strategy_instance_venues(
     instance_id: &str,
 ) -> HftResult<Vec<VenueId>> {
     match &strategy.params {
-        StrategyParams::GbdtWick { target_venue, .. } => Ok(vec![*target_venue]),
+        StrategyParams::GbdtWick { target_venue, .. }
+        | StrategyParams::XsPolicy { target_venue, .. } => Ok(vec![*target_venue]),
         StrategyParams::ProbabilityReversal { .. } => Ok(vec![VenueId::POLYMARKET]),
         StrategyParams::Formula {
             execution_contract: Some(contract),
@@ -311,6 +320,11 @@ fn collect_strategy_bundles(
         }
         match &strategy.params {
             StrategyParams::GbdtWick {
+                precisions,
+                target_venue,
+                ..
+            }
+            | StrategyParams::XsPolicy {
                 precisions,
                 target_venue,
                 ..

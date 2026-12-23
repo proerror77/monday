@@ -100,7 +100,8 @@ impl SystemBuilder {
                     ..
                 } => Some(contract.venue),
                 StrategyParams::ProbabilityReversal { .. } => Some(VenueId::POLYMARKET),
-                StrategyParams::GbdtWick { target_venue, .. } => Some(*target_venue),
+                StrategyParams::GbdtWick { target_venue, .. }
+                | StrategyParams::XsPolicy { target_venue, .. } => Some(*target_venue),
                 _ => None,
             };
             let instances = match strategy.strategy_type {

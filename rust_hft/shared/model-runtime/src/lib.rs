@@ -12,6 +12,7 @@ pub mod micro_transformer;
 pub mod mlp_training;
 pub mod model;
 pub mod prediction_probability;
+pub mod xs_policy;
 
 use serde::{Deserialize, Serialize};
 use thiserror::Error;

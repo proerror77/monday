@@ -113,6 +113,7 @@ pub enum StrategyType {
     FrozenModel,
     ProbabilityReversal,
     GbdtWick,
+    XsPolicy,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, Default)]
@@ -134,6 +135,10 @@ pub enum StrategyParams {
         fields: HashMap<String, YamlValue>,
     },
     GbdtWick {
+        #[serde(flatten)]
+        fields: HashMap<String, YamlValue>,
+    },
+    XsPolicy {
         #[serde(flatten)]
         fields: HashMap<String, YamlValue>,
     },

@@ -26,6 +26,7 @@ mod startup_precision_provider;
 mod strategy_factory;
 mod venue_registry;
 mod venue_validation;
+mod xs_policy_strategy;
 
 #[cfg(test)]
 mod tests;
