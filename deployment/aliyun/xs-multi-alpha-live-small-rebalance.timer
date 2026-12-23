@@ -1,8 +1,8 @@
 [Unit]
-Description=Daily 00:05 UTC LiveSmall Rebalance (+00:15/00:25 Idempotent Phase-2 Retries)
+Description=4h Breakout Overlay & Daily 00:05 UTC LiveSmall Rebalance (+05/15/25 Retries)
 
 [Timer]
-OnCalendar=*-*-* 00:05,15,25:00 UTC
+OnCalendar=*-*-* 00,04,08,12,16,20:05,15,25:00 UTC
 RandomizedDelaySec=10s
 Persistent=false
 

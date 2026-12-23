@@ -12,7 +12,16 @@ from dataclasses import asdict, dataclass, field
 from enum import Enum
 from typing import Dict, List, Mapping, Optional, Sequence, Tuple
 
-from .spec import SPEC_VERSION, RiskLimits, StrategyProfile, risk_limits_for_profile, spec_sha256
+from .spec import (
+    SPEC_VERSION,
+    DualSleeveBreakoutOverlayParams,
+    RiskLimits,
+    StrategyProfile,
+    dual_sleeve_breakout_params,
+    is_dual_sleeve_breakout_profile,
+    risk_limits_for_profile,
+    spec_sha256,
+)
 
 
 class ExecutionMode(str, Enum):
@@ -70,6 +79,24 @@ class PositionState:
 
 
 @dataclass
+class BreakoutPositionState:
+    """Tracked 4h Sleeve B demon-coin OI breakout long overlay position."""
+
+    symbol: str
+    bybit_symbol: str
+    qty: float
+    entry_price: float
+    peak_price: float
+    sl_price: float
+    opened_at_ms: int
+    deadline_ms: int
+    last_peak_check_ms: int = 0
+    entry_oi_chg_7d: float = 0.0
+    entry_prem_24h_bps: float = 0.0
+    pending_exit_reason: Optional[str] = None
+
+
+@dataclass
 class RuntimeState:
     """Durable state persisted atomically across daily and intraday cycles."""
 
@@ -97,6 +124,9 @@ class RuntimeState:
     intraday_funding_settled_rates: Dict[str, float] = field(default_factory=dict)
     funding_settled_by_day: Dict[str, Dict[str, float]] = field(default_factory=dict)
     positions: Dict[str, PositionState] = field(default_factory=dict)
+    last_breakout_scan_4h_ms: Optional[int] = None
+    breakout_cooldown_until_ms: Dict[str, int] = field(default_factory=dict)
+    breakout_positions: Dict[str, BreakoutPositionState] = field(default_factory=dict)
 
     def to_dict(self) -> dict:
         d = asdict(self)
@@ -110,6 +140,12 @@ class RuntimeState:
             for k, v in pos_raw.items():
                 if isinstance(v, Mapping):
                     positions[str(k)] = PositionState(**v)  # type: ignore[arg-type]
+        bo_raw = raw.get("breakout_positions", {})
+        breakout_positions: Dict[str, BreakoutPositionState] = {}
+        if isinstance(bo_raw, Mapping):
+            for k, v in bo_raw.items():
+                if isinstance(v, Mapping):
+                    breakout_positions[str(k)] = BreakoutPositionState(**v)  # type: ignore[arg-type]
         return cls(
             mode=str(raw.get("mode", ExecutionMode.SHADOW.value)),
             profile=str(raw.get("profile", StrategyProfile.MAIN_B_ALLWEATHER_4F.value)),
@@ -171,6 +207,16 @@ class RuntimeState:
                 for day_k, day_v in dict(raw.get("funding_settled_by_day", {})).items()  # type: ignore[arg-type]
             },
             positions=positions,
+            last_breakout_scan_4h_ms=(
+                int(raw["last_breakout_scan_4h_ms"])  # type: ignore[arg-type]
+                if raw.get("last_breakout_scan_4h_ms") is not None
+                else None
+            ),
+            breakout_cooldown_until_ms={
+                str(k): int(v)
+                for k, v in dict(raw.get("breakout_cooldown_until_ms", {})).items()  # type: ignore[arg-type]
+            },
+            breakout_positions=breakout_positions,
         )
 
 
@@ -211,6 +257,39 @@ def _parse_iso_utc(ts: str) -> datetime.datetime:
     if dt.tzinfo is None:
         dt = dt.replace(tzinfo=datetime.timezone.utc)
     return dt.astimezone(datetime.timezone.utc)
+
+
+def evaluate_breakout_position_exit(
+    bp: BreakoutPositionState,
+    bars_1h: Sequence[Tuple[int, float, float]],
+    live_mid: float,
+    now_ms: int,
+    params: DualSleeveBreakoutOverlayParams,
+) -> Tuple[float, Optional[str]]:
+    """Evaluate hard SL (-10%), trailing stop (-20% from peak), and 168h max hold chronologically."""
+    peak = bp.peak_price
+    if bp.pending_exit_reason is not None:
+        return max(peak, live_mid), bp.pending_exit_reason
+
+    for _ts, h, l in sorted(bars_1h, key=lambda x: x[0]):
+        if not (math.isfinite(h) and math.isfinite(l) and h > 0.0 and l > 0.0):
+            continue
+        if l <= bp.sl_price:
+            return peak, "hard_sl_10pct"
+        if h > peak:
+            peak = h
+        if l <= peak * (1.0 - params.trailing_stop_pct):
+            return peak, "trailing_stop_20pct"
+
+    if live_mid <= bp.sl_price:
+        return peak, "hard_sl_10pct"
+    if live_mid > peak:
+        peak = live_mid
+    if live_mid <= peak * (1.0 - params.trailing_stop_pct):
+        return peak, "trailing_stop_20pct"
+    if now_ms >= bp.deadline_ms:
+        return peak, "max_hold_168h"
+    return peak, None
 
 
 class RiskGuard:
@@ -479,8 +558,10 @@ class RiskGuard:
         self,
         state: RuntimeState,
         live_bbo: Mapping[str, Tuple[float, float]],
+        now_ms: Optional[int] = None,
+        closed_1h_bars_by_sym: Optional[Mapping[str, Sequence[Tuple[int, float, float]]]] = None,
     ) -> IntradayRiskDecision:
-        """Evaluate 25% single-coin hard squeeze stop, -5% halve breaker, and -10% kill-switch."""
+        """Evaluate 25%/35% coin stop, Sleeve B breakout SL/trail/TTL, -5%/-7% halve, and kill-switch."""
 
         def _valid_bbo(sym: str) -> Optional[Tuple[float, float]]:
             bbo = live_bbo.get(sym)
@@ -647,6 +728,49 @@ class RiskGuard:
                     reduce_only=True,
                     reason=reason_tag,
                 )
+
+        # 2b) Evaluate Sleeve B 4h Breakout Overlay exits (-10% hard SL, -20% trailing stop, 168h TTL)
+        if is_dual_sleeve_breakout_profile(self.profile) and state.breakout_positions:
+            bo_params = dual_sleeve_breakout_params(self.profile)
+            eff_now_ms = (
+                now_ms
+                if now_ms is not None
+                else int(datetime.datetime.now(tz=datetime.timezone.utc).timestamp() * 1000)
+            )
+            for sym, bp in state.breakout_positions.items():
+                pos = state.positions.get(sym)
+                if pos is None or pos.qty <= 1e-12 or sym in stop_orders_by_sym:
+                    continue
+                valid = _valid_bbo(sym)
+                if valid is None:
+                    if bp.pending_exit_reason is not None and sym not in missing_stop_bbo_syms:
+                        missing_stop_bbo_syms.append(sym)
+                    continue
+                bid, ask = valid
+                mid = 0.5 * (bid + ask)
+                bars_1h = (
+                    closed_1h_bars_by_sym.get(sym, ())
+                    if closed_1h_bars_by_sym is not None
+                    else ()
+                )
+                new_peak, exit_reason = evaluate_breakout_position_exit(
+                    bp, bars_1h, mid, eff_now_ms, bo_params
+                )
+                bp.peak_price = new_peak
+                if exit_reason is not None:
+                    bp.pending_exit_reason = exit_reason
+                    stop_orders_by_sym[sym] = OrderIntent(
+                        symbol=sym,
+                        bybit_symbol=pos.bybit_symbol,
+                        side="Sell",
+                        delta_qty=abs(pos.qty),
+                        notional_usd=abs(pos.qty) * mid,
+                        ref_price=mid,
+                        bid_price=bid,
+                        ask_price=ask,
+                        reduce_only=True,
+                        reason=f"breakout_exit_{exit_reason}",
+                    )
 
         # 3) Emergency Halve Breaker (-5% intraday DD, or active partial-halve retry):
         #    merge full-close single-coin stops (priority) with remaining 50% halve targets!

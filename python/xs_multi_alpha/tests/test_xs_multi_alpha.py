@@ -4627,6 +4627,231 @@ class TestXsMultiAlpha(unittest.TestCase):
                 )
                 self.assertEqual(len(st_disk.positions), len(exchange_positions))
 
+    def test_unified_dual_sleeve_single_account_breakout_overlay_preservation_and_exits(self) -> None:
+        from python.xs_multi_alpha.market_data import (
+            Breakout4hOverlaySnapshot,
+            FOUR_H_MS,
+            ONE_H_MS,
+            compute_last_closed_4h_bar_open_ms,
+        )
+        from python.xs_multi_alpha.signals import Bar4hOverlaySeries
+        from python.xs_multi_alpha.spec import spec_sha256
+
+        # 1) All 7 existing profile spec_sha256 digests MUST remain strictly unchanged!
+        self.assertEqual(
+            spec_sha256(StrategyProfile.FULL_MARKET_OI_MOM_V1),
+            "0c640b19f32d6d87631d8532d95b72e08fbd7cf9e4abec67aef7042c0d7042cc",
+        )
+        self.assertEqual(
+            spec_sha256(StrategyProfile.FULL_MARKET_OI_MOM_MICRO_100),
+            "8a5792bcc3496c4aafaa19952a0680355ac8232715afeaea6bdd0227f5ca19d6",
+        )
+
+        prof = StrategyProfile.FULL_MARKET_DUAL_SLEEVE_MICRO_100
+        hmac_key = hashlib.sha256(b"monday-xs-dual-sleeve-single-acct").hexdigest()
+        signed_env = envelope_mod.sign_live_small_envelope(
+            profile=prof,
+            account_id="226708813",
+            max_nav_usd=200.0,
+            max_order_usd=50.0,
+            ttl_days=14.0,
+            hmac_secret=hmac_key,
+            now_utc=self.now,
+        )
+        self.assertEqual(signed_env.max_gross_leverage, 1.46)
+        self.assertEqual(signed_env.max_single_coin_weight, 0.28)
+        self.assertEqual(signed_env.max_emergency_slippage_bps, 120.0)
+
+        def _make_daily_and_4h(eval_dt: datetime.datetime, btc_bull: bool) -> tuple[LiveMarketSnapshot, Breakout4hOverlaySnapshot]:
+            n_syms = 55
+            n_days = 40
+            last_d = compute_last_closed_utc_day_ms(eval_dt)
+            day_grid = tuple(last_d - (n_days - 1 - i) * DAY_MS for i in range(n_days))
+            series: dict[str, DailySeries] = {}
+            bbo: dict[str, tuple[float, float]] = {}
+            insts: dict[str, InstrumentMeta] = {}
+            for idx in range(n_syms):
+                sym = "DEMON01USDT" if idx == 27 else f"DU{idx:03d}USDT"
+                px = 2.0 if sym == "DEMON01USDT" else (1.0 + idx * 0.1)
+                oi_val = 5_000_000.0 / px
+                closes, highs, ois, turns, prems, fr_bb, fr_bn = [], [], [], [], [], [], []
+                for d in range(n_days):
+                    # DEMON01USDT sits in middle of 30d XS score so Sleeve A does NOT pick it,
+                    # allowing clean proof that Sleeve B opens DEMON01USDT and next week's Sleeve A
+                    # rebalance preserves DEMON01USDT even if DEMON01USDT is NOT in Sleeve A Top-5!
+                    drift = 0.0 if sym == "DEMON01USDT" else (idx - n_syms / 2.0) * 0.001
+                    px = max(0.05, px * (1.0 + drift + 0.01 * math.sin(0.5 * d + idx)))
+                    closes.append(px)
+                    highs.append(px * 1.01)
+                    ois.append(oi_val)
+                    turns.append(10_000_000.0)
+                    prems.append(0.0 if sym == "DEMON01USDT" else (idx - n_syms / 2.0) * 0.0001)
+                    fr_bb.append(0.0001)
+                    fr_bn.append(float("nan"))
+                if sym == "DEMON01USDT":
+                    closes[-1] = 2.0
+                    highs[-1] = 2.02
+                series[sym] = DailySeries(
+                    symbol=sym,
+                    day_ts_ms=day_grid,
+                    high=tuple(highs),
+                    close=tuple(closes),
+                    oi_contracts=tuple(ois),
+                    fr_bybit_daily=tuple(fr_bb),
+                    fr_binance_daily=tuple(fr_bn),
+                    turnover_usd=tuple(turns),
+                    premium_daily=tuple(prems),
+                )
+                mid = closes[-1]
+                bbo[sym] = (mid * 0.9995, mid * 1.0005)
+                insts[sym] = InstrumentMeta(sym, sym, "Trading", "0.1", 0.1, 5.0, "0.0001")
+
+            last_4h = compute_last_closed_4h_bar_open_ms(eval_dt)
+            btc_grid = tuple(last_4h - (180 - 1 - i) * FOUR_H_MS for i in range(180))
+            btc_closes = [48000.0] * 179 + ([50000.0] if btc_bull else [46500.0])
+            btc_4h = Bar4hOverlaySeries(
+                symbol="BTCUSDT",
+                bar_ts_ms=btc_grid,
+                high=tuple(c * 1.005 for c in btc_closes),
+                low=tuple(c * 0.995 for c in btc_closes),
+                close=tuple(btc_closes),
+                turnover_usd=tuple([500_000_000.0] * 180),
+                oi_contracts=tuple([50000.0] * 180),
+                premium_close=tuple([0.0] * 180),
+            )
+            alt_grid = tuple(last_4h - (96 - 1 - i) * FOUR_H_MS for i in range(96))
+            alt_4h: dict[str, Bar4hOverlaySeries] = {}
+            for sym in series:
+                mid = 0.5 * (bbo[sym][0] + bbo[sym][1])
+                if sym == "DEMON01USDT":
+                    # +55% 7d coin-OI surge, -4bp spot-led negative perp premium, breaking 14d high!
+                    c_arr = [1.80] * 95 + [2.00]
+                    h_arr = [1.85] * 95 + [2.02]
+                    l_arr = [1.75] * 95 + [1.80]
+                    oi_arr = [1_000_000.0] * 60 + [1_550_000.0] * 36
+                    pr_arr = [-0.0004] * 96
+                else:
+                    c_arr = [mid] * 96
+                    h_arr = [mid * 1.02] * 96
+                    l_arr = [mid * 0.98] * 96
+                    oi_arr = [2_000_000.0 / max(mid, 0.01)] * 96
+                    pr_arr = [0.0005] * 96
+                alt_4h[sym] = Bar4hOverlaySeries(
+                    symbol=sym,
+                    bar_ts_ms=alt_grid,
+                    high=tuple(h_arr),
+                    low=tuple(l_arr),
+                    close=tuple(c_arr),
+                    turnover_usd=tuple([2_000_000.0] * 96),
+                    oi_contracts=tuple(oi_arr),
+                    premium_close=tuple(pr_arr),
+                )
+            bbo_4h = {**bbo, "BTCUSDT": (49995.0, 50005.0)}
+            insts_4h = {**insts, "BTCUSDT": InstrumentMeta("BTCUSDT", "BTCUSDT", "Trading", "0.001", 0.001, 5.0, "0.1")}
+            d_snap = LiveMarketSnapshot(
+                fetched_at_utc=eval_dt,
+                last_closed_day_ms=last_d,
+                series_by_symbol=series,
+                live_bbo=bbo,
+                instruments=insts,
+                recent_funding_24h={s: 0.0001 for s in series},
+            )
+            bo_snap = Breakout4hOverlaySnapshot(
+                fetched_at_utc=eval_dt,
+                last_closed_4h_bar_ms=last_4h,
+                btc_series=btc_4h,
+                alt_series_by_symbol=alt_4h,
+                live_bbo=bbo_4h,
+                instruments=insts_4h,
+            )
+            return d_snap, bo_snap
+
+        with tempfile.TemporaryDirectory() as td:
+            # 2) Cold start at $91 NAV when BTC < 20d EMA: Sleeve A opens 5L/5S (10 legs), Sleeve B opens 0!
+            d0, bo0_bear = _make_daily_and_4h(self.now, btc_bull=False)
+            r0 = run_rebalance_cycle(
+                state_dir=td,
+                mode=ExecutionMode.SHADOW,
+                profile=prof,
+                initial_nav_usd=91.0,
+                snapshot=d0,
+                breakout_snapshot=bo0_bear,
+                now_utc=self.now,
+            )
+            self.assertEqual(r0["event"], "rebalance_executed")
+            self.assertEqual(r0["confirmed_fills_count"], 10)
+            self.assertFalse(r0["breakout_overlay"]["btc_regime_ok"])
+            self.assertEqual(r0["breakout_overlay"]["confirmed_fills_count"], 0)
+
+            # 3) Next 4h bar (+4h): BTC reclaims 20d EMA -> Sleeve A skips idempotently, Sleeve B opens DEMON01USDT!
+            t_plus_4h = self.now + datetime.timedelta(hours=4)
+            d1, bo1_bull = _make_daily_and_4h(t_plus_4h, btc_bull=True)
+            r1 = run_rebalance_cycle(
+                state_dir=td,
+                mode=ExecutionMode.SHADOW,
+                profile=prof,
+                initial_nav_usd=91.0,
+                snapshot=d1,
+                breakout_snapshot=bo1_bull,
+                now_utc=t_plus_4h,
+            )
+            self.assertEqual(r1["event"], "rebalance_skipped_idempotent")
+            self.assertTrue(r1["breakout_overlay"]["btc_regime_ok"])
+            self.assertEqual(r1["breakout_overlay"]["confirmed_fills_count"], 1)
+            self.assertEqual(r1["breakout_overlay"]["active_breakout_positions"], ["DEMON01USDT"])
+
+            # 4) Day +7 weekly Sleeve A rebalance: MUST preserve active DEMON01USDT breakout runner untouched!
+            t_plus_7d = self.now + datetime.timedelta(days=7)
+            d7, bo7_bull = _make_daily_and_4h(t_plus_7d, btc_bull=True)
+            with open(os.path.join(td, "state.json"), "r", encoding="utf-8") as f:
+                st_before_w2 = RuntimeState.from_dict(json.load(f))
+            demon_qty_before = st_before_w2.positions["DEMON01USDT"].qty
+            self.assertGreater(demon_qty_before, 0.0)
+
+            r7 = run_rebalance_cycle(
+                state_dir=td,
+                mode=ExecutionMode.SHADOW,
+                profile=prof,
+                initial_nav_usd=91.0,
+                snapshot=d7,
+                breakout_snapshot=bo7_bull,
+                now_utc=t_plus_7d,
+            )
+            self.assertEqual(r7["event"], "rebalance_executed")
+            # Zero Sleeve A rebalance orders touched DEMON01USDT!
+            rebal_syms = {f["symbol"] for f in r7["fills"]}
+            self.assertNotIn("DEMON01USDT", rebal_syms)
+            with open(os.path.join(td, "state.json"), "r", encoding="utf-8") as f:
+                st_after_w2 = RuntimeState.from_dict(json.load(f))
+            self.assertAlmostEqual(st_after_w2.positions["DEMON01USDT"].qty, demon_qty_before, places=8)
+            self.assertIn("DEMON01USDT", st_after_w2.breakout_positions)
+
+            # 5) DEMON01USDT rallies from $2.00 to $3.00 (+50%), then drops -22% to $2.34 -> monitor triggers
+            #    trailing_stop_20pct, closes DEMON01USDT, and sets 24h cooldown!
+            t_mon = t_plus_7d + datetime.timedelta(hours=2)
+            bbo_trail = {**d7.live_bbo, "DEMON01USDT": (2.339, 2.341)}
+            bars_1h = {"DEMON01USDT": ((int((t_plus_7d + datetime.timedelta(hours=1)).timestamp() * 1000), 3.00, 2.60),)}
+            rec_mon = run_monitor_cycle(
+                state_dir=td,
+                mode=ExecutionMode.SHADOW,
+                profile=prof,
+                live_bbo=bbo_trail,
+                instruments=d7.instruments,
+                now_utc=t_mon,
+                funding_rates_since_last={s: 0.0 for s in st_after_w2.positions},
+                closed_1h_bars_by_sym=bars_1h,
+            )
+            self.assertEqual(rec_mon["action"], "single_coin_stop")
+            self.assertEqual(rec_mon["triggered_symbols"], ["DEMON01USDT"])
+            with open(os.path.join(td, "state.json"), "r", encoding="utf-8") as f:
+                st_closed = RuntimeState.from_dict(json.load(f))
+            self.assertNotIn("DEMON01USDT", st_closed.breakout_positions)
+            self.assertIn("DEMON01USDT", st_closed.breakout_cooldown_until_ms)
+            self.assertGreater(
+                st_closed.breakout_cooldown_until_ms["DEMON01USDT"],
+                int(t_mon.timestamp() * 1000) + 23 * ONE_H_MS,
+            )
+
 
 if __name__ == "__main__":
     unittest.main()

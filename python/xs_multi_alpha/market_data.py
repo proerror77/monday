@@ -16,9 +16,11 @@ from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass
 from typing import Dict, Mapping, Optional, Sequence, Tuple
 
-from .signals import DailySeries
+from .signals import Bar4hOverlaySeries, DailySeries
 from .spec import BINANCE_SYMBOL_MAP, BYBIT_SYMBOL_MAP, CANON_40_SYMBOLS, is_pure_crypto_symbol
 
+ONE_H_MS = 3_600_000
+FOUR_H_MS = 4 * ONE_H_MS
 DAY_MS = 86_400_000
 ALLOWED_MARKET_DATA_HOSTS = frozenset({"api.bybit.com", "fapi.binance.com"})
 _TLS_CONTEXT = ssl.create_default_context()
@@ -54,6 +56,16 @@ class LiveMarketSnapshot:
     live_bbo: Dict[str, Tuple[float, float]]  # canonical_sym -> (bid1, ask1)
     instruments: Dict[str, InstrumentMeta]
     recent_funding_24h: Dict[str, float]  # canonical_sym -> last 24h Bybit funding sum
+
+
+@dataclass(frozen=True)
+class Breakout4hOverlaySnapshot:
+    fetched_at_utc: datetime.datetime
+    last_closed_4h_bar_ms: int
+    btc_series: Bar4hOverlaySeries
+    alt_series_by_symbol: Dict[str, Bar4hOverlaySeries]
+    live_bbo: Dict[str, Tuple[float, float]]
+    instruments: Dict[str, InstrumentMeta]
 
 
 def _http_get_json(url: str, timeout_sec: float = 15.0, retries: int = 3) -> Optional[object]:
@@ -524,3 +536,176 @@ def fetch_full_market_bybit_snapshot(
         instruments=instruments,
         recent_funding_24h=recent_funding_24h,
     )
+
+
+def compute_last_closed_4h_bar_open_ms(now_utc: datetime.datetime) -> int:
+    """Return open timestamp (ms) of the most recently CLOSED UTC 4h candle."""
+    now_ms = int(now_utc.timestamp() * 1000)
+    cur_bar_open_ms = (now_ms // FOUR_H_MS) * FOUR_H_MS
+    return cur_bar_open_ms - FOUR_H_MS
+
+
+def _fetch_one_4h_overlay_series(
+    sym: str,
+    bar_grid_ms: Tuple[int, ...],
+    fetch_oi_and_premium: bool,
+) -> Tuple[str, Bar4hOverlaySeries]:
+    start_ms = bar_grid_ms[0]
+    end_ms = bar_grid_ms[-1] + FOUR_H_MS - 1
+    b_idx = {t: i for i, t in enumerate(bar_grid_ms)}
+    n = len(bar_grid_ms)
+    high = [float("nan")] * n
+    low = [float("nan")] * n
+    close = [float("nan")] * n
+    turnover = [float("nan")] * n
+    oi = [float("nan")] * n
+    prem = [float("nan")] * n
+
+    kl = _http_get_json(
+        f"https://api.bybit.com/v5/market/kline?category=linear&symbol={sym}&interval=240&start={start_ms}&end={end_ms}&limit=200"
+    )
+    if isinstance(kl, dict) and kl.get("retCode") == 0:
+        for it in kl["result"]["list"]:
+            t = int(it[0])
+            idx = b_idx.get(t)
+            if idx is not None:
+                high[idx] = float(it[2])
+                low[idx] = float(it[3])
+                close[idx] = float(it[4])
+                turnover[idx] = float(it[6])
+
+    if fetch_oi_and_premium:
+        oi_start = bar_grid_ms[max(0, n - 55)]
+        oi_d = _http_get_json(
+            f"https://api.bybit.com/v5/market/open-interest?category=linear&symbol={sym}&intervalTime=4h&startTime={oi_start}&endTime={end_ms}&limit=200"
+        )
+        if isinstance(oi_d, dict) and oi_d.get("retCode") == 0:
+            for it in oi_d["result"]["list"]:
+                t = (int(it["timestamp"]) // FOUR_H_MS) * FOUR_H_MS
+                idx = b_idx.get(t)
+                if idx is not None:
+                    oi[idx] = float(it["openInterest"])
+
+        pr_start = bar_grid_ms[max(0, n - 18)]
+        pr_d = _http_get_json(
+            f"https://api.bybit.com/v5/market/premium-index-price-kline?category=linear&symbol={sym}&interval=240&start={pr_start}&end={end_ms}&limit=200"
+        )
+        if isinstance(pr_d, dict) and pr_d.get("retCode") == 0:
+            for it in pr_d["result"]["list"]:
+                t = int(it[0])
+                idx = b_idx.get(t)
+                if idx is not None:
+                    prem[idx] = float(it[4])
+
+    return sym, Bar4hOverlaySeries(
+        symbol=sym,
+        bar_ts_ms=bar_grid_ms,
+        high=tuple(high),
+        low=tuple(low),
+        close=tuple(close),
+        turnover_usd=tuple(turnover),
+        oi_contracts=tuple(oi),
+        premium_close=tuple(prem),
+    )
+
+
+def fetch_4h_breakout_overlay_snapshot(
+    now_utc: Optional[datetime.datetime] = None,
+    btc_lookback_bars: int = 180,
+    alt_lookback_bars: int = 96,
+    min_ticker_turn24_usd: float = 3_000_000.0,
+    extra_symbols: Sequence[str] = (),
+    max_workers: int = 8,
+) -> Breakout4hOverlaySnapshot:
+    """Fetch strictly closed 4h history for BTCUSDT and liquid pure-crypto altcoins for Sleeve B."""
+    now = now_utc or datetime.datetime.now(tz=datetime.timezone.utc)
+    last_bar_ms = compute_last_closed_4h_bar_open_ms(now)
+    btc_grid = tuple(
+        last_bar_ms - (btc_lookback_bars - 1 - i) * FOUR_H_MS for i in range(btc_lookback_bars)
+    )
+    alt_grid = tuple(
+        last_bar_ms - (alt_lookback_bars - 1 - i) * FOUR_H_MS for i in range(alt_lookback_bars)
+    )
+
+    inst_by_bb, tick_by_bb = _fetch_all_bybit_linear_instruments_and_tickers()
+    extra_set = {s.strip().upper() for s in extra_symbols if s and s.strip()}
+
+    alt_syms: list[str] = []
+    for sym, it in sorted(inst_by_bb.items()):
+        if it.get("contractType") != "LinearPerpetual":
+            continue
+        if it.get("quoteCoin") != "USDT":
+            continue
+        if it.get("status") != "Trading":
+            continue
+        if bool(it.get("isPreListing", False)):
+            continue
+        sym_type = str(it.get("symbolType") or "").strip().lower()
+        if sym_type not in ("", "innovation"):
+            continue
+        if not is_pure_crypto_symbol(sym) or sym in ("BTCUSDT", "ETHUSDT"):
+            continue
+        tk = tick_by_bb.get(sym)
+        try:
+            turn24 = float(tk.get("turnover24h") or 0.0) if tk is not None else 0.0
+        except (TypeError, ValueError):
+            turn24 = 0.0
+        if turn24 >= min_ticker_turn24_usd or sym in extra_set:
+            alt_syms.append(sym)
+
+    for sym in sorted(extra_set):
+        if sym not in ("BTCUSDT", "ETHUSDT") and sym not in alt_syms and sym in inst_by_bb:
+            alt_syms.append(sym)
+
+    _, btc_series = _fetch_one_4h_overlay_series("BTCUSDT", btc_grid, fetch_oi_and_premium=False)
+
+    alt_series: Dict[str, Bar4hOverlaySeries] = {}
+    with ThreadPoolExecutor(max_workers=max_workers) as pool:
+        futs = [
+            pool.submit(_fetch_one_4h_overlay_series, sym, alt_grid, True)
+            for sym in alt_syms
+        ]
+        for fut in futs:
+            sym, bs = fut.result()
+            alt_series[sym] = bs
+
+    bbo_extra = [s for s in sorted(extra_set) if s not in alt_syms and s != "BTCUSDT" and s in inst_by_bb]
+    all_syms = ["BTCUSDT", *alt_syms, *bbo_extra]
+    id_map = {s: s for s in all_syms}
+    instruments, live_bbo = fetch_bybit_instruments_and_bbo(all_syms, id_map)
+    captured_at = datetime.datetime.now(tz=datetime.timezone.utc)
+
+    return Breakout4hOverlaySnapshot(
+        fetched_at_utc=captured_at,
+        last_closed_4h_bar_ms=last_bar_ms,
+        btc_series=btc_series,
+        alt_series_by_symbol=alt_series,
+        live_bbo=live_bbo,
+        instruments=instruments,
+    )
+
+
+def fetch_closed_1h_bars_since(
+    symbol: str,
+    since_ms_inclusive: int,
+    now_utc: Optional[datetime.datetime] = None,
+) -> Tuple[Tuple[int, float, float], ...]:
+    """Fetch strictly closed 1h (bar_open_ms, high, low) bars sorted ascending for trailing-stop checks."""
+    now = now_utc or datetime.datetime.now(tz=datetime.timezone.utc)
+    now_ms = int(now.timestamp() * 1000)
+    last_closed_1h_open = ((now_ms // ONE_H_MS) - 1) * ONE_H_MS
+    if last_closed_1h_open < since_ms_inclusive:
+        return ()
+    end_ms = last_closed_1h_open + ONE_H_MS - 1
+    kl = _http_get_json(
+        f"https://api.bybit.com/v5/market/kline?category=linear&symbol={symbol}&interval=60&start={since_ms_inclusive}&end={end_ms}&limit=200"
+    )
+    if not isinstance(kl, dict) or kl.get("retCode") != 0:
+        return ()
+    rows: list[Tuple[int, float, float]] = []
+    for it in kl["result"]["list"]:
+        t = int(it[0])
+        if since_ms_inclusive <= t <= last_closed_1h_open:
+            rows.append((t, float(it[2]), float(it[3])))
+    rows.sort(key=lambda x: x[0])
+    return tuple(rows)

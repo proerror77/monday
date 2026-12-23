@@ -176,9 +176,9 @@ assert_all_units_stopped_and_disabled() {
 validate_profile_name() {
   local prof=${1:-}
   case "$prof" in
-    main_b_allweather_4f|main_b_micro_10c|main_b_micro_10c_3x|full_market_oi_mom_v1|full_market_oi_mom_micro_100) return 0 ;;
+    main_b_allweather_4f|main_b_micro_10c|main_b_micro_10c_3x|full_market_oi_mom_v1|full_market_oi_mom_micro_100|full_market_dual_sleeve_v1|full_market_dual_sleeve_micro_100) return 0 ;;
     *)
-      echo "ERROR: unsupported LiveSmall profile '$prof' (allowed: main_b_allweather_4f, main_b_micro_10c, main_b_micro_10c_3x, full_market_oi_mom_v1, full_market_oi_mom_micro_100)" >&2
+      echo "ERROR: unsupported LiveSmall profile '$prof' (allowed: main_b_allweather_4f, main_b_micro_10c, main_b_micro_10c_3x, full_market_oi_mom_v1, full_market_oi_mom_micro_100, full_market_dual_sleeve_v1, full_market_dual_sleeve_micro_100)" >&2
       exit 2
       ;;
   esac
@@ -203,6 +203,8 @@ try:
         "main_b_micro_10c_3x",
         "full_market_oi_mom_v1",
         "full_market_oi_mom_micro_100",
+        "full_market_dual_sleeve_v1",
+        "full_market_dual_sleeve_micro_100",
     ):
         raise ValueError(f"unsupported profile: {p!r}")
     print(p)
@@ -256,7 +258,7 @@ cmd_stage() {
   local git_commit=${3:-}
 
   if [[ -z $tarball || -z $expected_sha || -z $git_commit ]]; then
-    echo "Usage: $0 stage [--profile main_b_allweather_4f|main_b_micro_10c|main_b_micro_10c_3x|full_market_oi_mom_v1|full_market_oi_mom_micro_100] <release-tarball> <expected-sha256> <git-commit-40hex>" >&2
+    echo "Usage: $0 stage [--profile main_b_allweather_4f|main_b_micro_10c|main_b_micro_10c_3x|full_market_oi_mom_v1|full_market_oi_mom_micro_100|full_market_dual_sleeve_v1|full_market_dual_sleeve_micro_100] <release-tarball> <expected-sha256> <git-commit-40hex>" >&2
     exit 2
   fi
   if [[ ! $expected_sha =~ ^[a-f0-9]{64}$ ]]; then
@@ -626,6 +628,8 @@ active_profile = (
         "main_b_micro_10c_3x",
         "full_market_oi_mom_v1",
         "full_market_oi_mom_micro_100",
+        "full_market_dual_sleeve_v1",
+        "full_market_dual_sleeve_micro_100",
     )
     else default_profile
 )
