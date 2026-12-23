@@ -648,10 +648,12 @@ def _evaluate_trade_list(
             stake = float(tr["fixed_stake_usd"])
         else:
             stake = compute_fractional_kelly_usd(
-                fair_prob=max(fair, eff + 0.01),
+                fair_prob=fair,
                 entry_cost=eff,
                 spec=kelly_spec,
             )
+            if stake <= 0.0:
+                continue
         shares = stake / ask
         pnl = (shares * (1.0 if won else 0.0)) - stake - (shares * fee)
         total_pnl += pnl
@@ -702,7 +704,7 @@ def _evaluate_shock_hypothesis(
 ) -> dict[str, Any]:
     """Evaluate Hypothesis 3A: Pre-game T-6h..T-15m shock drift vs mean-reversion."""
     shock_rows = [r for r in rows if r.get("pregame_shock") is not None]
-    shock_rows.sort(key=lambda r: (r["date_iso"], r["tipoff_utc_s"], r["poly_slug"]))
+    shock_rows.sort(key=lambda r: (int(r["tipoff_utc_s"]), r["date_iso"], r["poly_slug"]))
 
     def _run_subset(subset: list[dict[str, Any]]) -> dict[str, Any]:
         by_thresh: dict[str, Any] = {}
@@ -845,19 +847,43 @@ def _evaluate_shock_hypothesis(
     }
 
 
+def _l2_logistic_loss(
+    w: list[float],
+    x_rows: list[list[float]],
+    offsets: list[float],
+    y_vals: list[float],
+    *,
+    l2_lambda: float,
+) -> float:
+    total = 0.0
+    for xi, off, yi in zip(x_rows, offsets, y_vals):
+        eta = off + sum(wj * xij for wj, xij in zip(w, xi))
+        # Numerically stable log(1 + exp(eta)) - yi * eta
+        if eta >= 0.0:
+            total += eta + math.log1p(math.exp(-min(eta, 60.0))) - yi * eta
+        else:
+            total += math.log1p(math.exp(max(eta, -60.0))) - yi * eta
+    for j, wj in enumerate(w):
+        reg = 1e-3 if j == 0 else l2_lambda
+        total += 0.5 * reg * wj * wj
+    return total
+
+
 def _fit_l2_logistic_residual(
     x_rows: list[list[float]],
     offsets: list[float],
     y_vals: list[float],
     *,
     l2_lambda: float = 10.0,
-    iters: int = 25,
-) -> list[float]:
-    """Pure-stdlib L2-regularized logistic regression with fixed logit offset via Newton-IRLS."""
+    iters: int = 40,
+) -> tuple[list[float], bool]:
+    """Pure-stdlib damped Newton-IRLS L2 logistic regression with backtracking line search."""
     if not x_rows:
-        return []
+        return [], False
     d = len(x_rows[0])
     w = [0.0] * d
+    cur_loss = _l2_logistic_loss(w, x_rows, offsets, y_vals, l2_lambda=l2_lambda)
+    converged = False
 
     for _ in range(iters):
         grad = [0.0] * d
@@ -877,12 +903,19 @@ def _fit_l2_logistic_residual(
             grad[j] += reg * w[j]
             hess[j][j] += reg
 
+        grad_inf = max(abs(g) for g in grad)
+        if grad_inf < 1e-6:
+            converged = True
+            break
+
         # Gaussian elimination with partial pivoting on small d x d system (d <= 6)
         aug = [hess[j][:] + [-grad[j]] for j in range(d)]
+        singular = False
         for col in range(d):
             piv = max(range(col, d), key=lambda r: abs(aug[r][col]))
             if abs(aug[piv][col]) < 1e-12:
-                return w
+                singular = True
+                break
             aug[col], aug[piv] = aug[piv], aug[col]
             pv = aug[col][col]
             for k in range(col, d + 1):
@@ -893,11 +926,48 @@ def _fit_l2_logistic_residual(
                 fac = aug[r][col]
                 for k in range(col, d + 1):
                     aug[r][k] -= fac * aug[col][k]
+        if singular:
+            return w, False
+
         step = [aug[j][d] for j in range(d)]
-        w = [wj + sj for wj, sj in zip(w, step)]
-        if max(abs(s) for s in step) < 1e-7:
+        if not all(math.isfinite(s) for s in step):
+            return w, False
+        directional_deriv = sum(gj * sj for gj, sj in zip(grad, step))
+        if directional_deriv >= 0.0:
+            # Fallback to steepest descent direction if numerical Hessian is non-descent
+            step = [-gj for gj in grad]
+            directional_deriv = -sum(gj * gj for gj in grad)
+
+        # Backtracking Armijo line search to guarantee monotonic decrease and prevent divergence
+        alpha = 1.0
+        accepted = False
+        for _ in range(30):
+            cand = [wj + alpha * sj for wj, sj in zip(w, step)]
+            cand_loss = _l2_logistic_loss(cand, x_rows, offsets, y_vals, l2_lambda=l2_lambda)
+            if math.isfinite(cand_loss) and cand_loss <= cur_loss + 1e-4 * alpha * directional_deriv:
+                w = cand
+                cur_loss = cand_loss
+                accepted = True
+                break
+            alpha *= 0.5
+        if not accepted:
+            return w, False
+        if max(abs(alpha * s) for s in step) < 1e-7:
+            converged = True
             break
-    return w
+
+    if not converged:
+        # Final gradient check after last step
+        grad = [0.0] * d
+        for xi, off, yi in zip(x_rows, offsets, y_vals):
+            p = _sigmoid(off + sum(wj * xij for wj, xij in zip(w, xi)))
+            err = p - yi
+            for j in range(d):
+                grad[j] += err * xi[j]
+        for j in range(d):
+            grad[j] += (1e-3 if j == 0 else l2_lambda) * w[j]
+        converged = max(abs(g) for g in grad) < 1e-4
+    return w, converged
 
 
 def _evaluate_halftime_nonscore_hypothesis(
@@ -908,7 +978,7 @@ def _evaluate_halftime_nonscore_hypothesis(
 ) -> dict[str, Any]:
     """Evaluate Hypothesis 3B: Halftime strict-PIT 3PT shooting-variance & foul-trouble features."""
     ht_rows = [r for r in rows if r.get("halftime") is not None]
-    ht_rows.sort(key=lambda r: (r["date_iso"], r["tipoff_utc_s"], r["poly_slug"]))
+    ht_rows.sort(key=lambda r: (int(r["tipoff_utc_s"]), r["date_iso"], r["poly_slug"]))
 
     def _run_zero_fit_priors(subset: list[dict[str, Any]]) -> dict[str, Any]:
         fade_3pt_6: list[dict[str, Any]] = []
@@ -977,12 +1047,30 @@ def _evaluate_halftime_nonscore_hypothesis(
         }
 
     split_idx = int(len(ht_rows) * 0.6)
-    train_rows = ht_rows[:split_idx]
+    raw_train_rows = ht_rows[:split_idx]
     oos_rows = ht_rows[split_idx:]
+    # Strict PIT label availability purge: drop any training game whose final settlement timestamp
+    # exceeds the earliest OOS halftime decision timestamp so zero future labels leak across the split.
+    if oos_rows:
+        first_oos_decision_ms = min(
+            int(r["halftime"]["kalshi_live_candle_end_ts"]) * 1000 for r in oos_rows
+        )
+        train_rows = [
+            r for r in raw_train_rows if int(r["settled_utc_ms"]) <= first_oos_decision_ms
+        ]
+        purged_train_games = len(raw_train_rows) - len(train_rows)
+    else:
+        train_rows = raw_train_rows
+        purged_train_games = 0
 
     # Train-only L2 logistic residual over Kalshi halftime market logit
     feat_names = ["three_pt_luck_diff", "key_foul_trouble_diff", "tov_diff"]
-    model_oos_summary: dict[str, Any] = {"status": "insufficient_samples"}
+    model_oos_summary: dict[str, Any] = {
+        "status": "insufficient_samples",
+        "train_games": len(train_rows),
+        "purged_train_games": purged_train_games,
+        "oos_games": len(oos_rows),
+    }
 
     if len(train_rows) >= 20 and len(oos_rows) >= 10:
         means: dict[str, float] = {}
@@ -1001,82 +1089,103 @@ def _evaluate_halftime_nonscore_hypothesis(
         x_train = [_row_x(r) for r in train_rows]
         off_train = [_logit(float(r["halftime"]["kalshi_away_mid"])) for r in train_rows]
         y_train = [1.0 if r["winner_team"] == r["away_team"] else 0.0 for r in train_rows]
-        weights = _fit_l2_logistic_residual(x_train, off_train, y_train, l2_lambda=l2_lambda)
+        weights, converged = _fit_l2_logistic_residual(
+            x_train, off_train, y_train, l2_lambda=l2_lambda
+        )
+        if not converged:
+            model_oos_summary = {
+                "status": "failed_to_converge",
+                "train_games": len(train_rows),
+                "purged_train_games": purged_train_games,
+                "oos_games": len(oos_rows),
+                "l2_lambda": l2_lambda,
+            }
+        else:
+            mkt_briers: list[float] = []
+            mod_briers: list[float] = []
+            oos_trades_v2: list[dict[str, Any]] = []
+            oos_trades_kalshi: list[dict[str, Any]] = []
+            min_edge = min_model_edge_bps / 10_000.0
 
-        mkt_briers: list[float] = []
-        mod_briers: list[float] = []
-        oos_trades_v2: list[dict[str, Any]] = []
-        oos_trades_kalshi: list[dict[str, Any]] = []
-        min_edge = min_model_edge_bps / 10_000.0
+            for r in oos_rows:
+                ht = r["halftime"]
+                y = 1.0 if r["winner_team"] == r["away_team"] else 0.0
+                mkt_p = float(ht["kalshi_away_mid"])
+                xi = _row_x(r)
+                mod_p = _sigmoid(_logit(mkt_p) + sum(wj * xij for wj, xij in zip(weights, xi)))
+                mkt_briers.append((mkt_p - y) ** 2)
+                mod_briers.append((mod_p - y) ** 2)
 
-        for r in oos_rows:
-            ht = r["halftime"]
-            y = 1.0 if r["winner_team"] == r["away_team"] else 0.0
-            mkt_p = float(ht["kalshi_away_mid"])
-            xi = _row_x(r)
-            mod_p = _sigmoid(_logit(mkt_p) + sum(wj * xij for wj, xij in zip(weights, xi)))
-            mkt_briers.append((mkt_p - y) ** 2)
-            mod_briers.append((mod_p - y) ** 2)
+                away_ask = round(float(ht["kalshi_away_ask"]), 6)
+                home_ask = round(1.0 - float(ht["kalshi_away_bid"]), 6)
+                post5 = ht.get("kalshi_post_5m_away_mid")
 
-            away_ask = round(float(ht["kalshi_away_ask"]), 6)
-            home_ask = round(1.0 - float(ht["kalshi_away_bid"]), 6)
-            post5 = ht.get("kalshi_post_5m_away_mid")
-
-            for fee_r, bucket in (
-                (POLYMARKET_V2_TAKER_FEE_RATE, oos_trades_v2),
-                (KALSHI_TAKER_FEE_RATE, oos_trades_kalshi),
-            ):
-                away_eff = min(0.999, away_ask + polymarket_v2_taker_fee_per_share(away_ask, rate=fee_r))
-                home_eff = min(0.999, home_ask + polymarket_v2_taker_fee_per_share(home_ask, rate=fee_r))
-                away_edge = mod_p - away_eff
-                home_edge = (1.0 - mod_p) - home_eff
-                if away_edge >= min_edge and away_edge >= home_edge and is_valid_prob(away_ask):
-                    mk = (float(post5) - away_ask) * 10_000.0 if post5 is not None else None
-                    bucket.append(
-                        {
-                            "poly_slug": r["poly_slug"],
-                            "settled_utc_ms": r["settled_utc_ms"],
-                            "entry_ask": away_ask,
-                            "fair_prob": mod_p,
-                            "won": y == 1.0,
-                            "markout_bps": mk,
-                        }
+                for fee_r, bucket in (
+                    (POLYMARKET_V2_TAKER_FEE_RATE, oos_trades_v2),
+                    (KALSHI_TAKER_FEE_RATE, oos_trades_kalshi),
+                ):
+                    away_eff = min(
+                        0.999,
+                        away_ask + polymarket_v2_taker_fee_per_share(away_ask, rate=fee_r),
                     )
-                elif home_edge >= min_edge and is_valid_prob(home_ask):
-                    mk = ((1.0 - float(post5)) - home_ask) * 10_000.0 if post5 is not None else None
-                    bucket.append(
-                        {
-                            "poly_slug": r["poly_slug"],
-                            "settled_utc_ms": r["settled_utc_ms"],
-                            "entry_ask": home_ask,
-                            "fair_prob": 1.0 - mod_p,
-                            "won": y == 0.0,
-                            "markout_bps": mk,
-                        }
+                    home_eff = min(
+                        0.999,
+                        home_ask + polymarket_v2_taker_fee_per_share(home_ask, rate=fee_r),
                     )
+                    away_edge = mod_p - away_eff
+                    home_edge = (1.0 - mod_p) - home_eff
+                    if away_edge >= min_edge and away_edge >= home_edge and is_valid_prob(away_ask):
+                        mk = (float(post5) - away_ask) * 10_000.0 if post5 is not None else None
+                        bucket.append(
+                            {
+                                "poly_slug": r["poly_slug"],
+                                "settled_utc_ms": r["settled_utc_ms"],
+                                "entry_ask": away_ask,
+                                "fair_prob": mod_p,
+                                "won": y == 1.0,
+                                "markout_bps": mk,
+                            }
+                        )
+                    elif home_edge >= min_edge and is_valid_prob(home_ask):
+                        mk = (
+                            ((1.0 - float(post5)) - home_ask) * 10_000.0
+                            if post5 is not None
+                            else None
+                        )
+                        bucket.append(
+                            {
+                                "poly_slug": r["poly_slug"],
+                                "settled_utc_ms": r["settled_utc_ms"],
+                                "entry_ask": home_ask,
+                                "fair_prob": 1.0 - mod_p,
+                                "won": y == 0.0,
+                                "markout_bps": mk,
+                            }
+                        )
 
-        mkt_b = sum(mkt_briers) / len(mkt_briers)
-        mod_b = sum(mod_briers) / len(mod_briers)
-        skill = (mkt_b - mod_b) / mkt_b if mkt_b > 0.0 else 0.0
-        model_oos_summary = {
-            "status": "evaluated",
-            "train_games": len(train_rows),
-            "oos_games": len(oos_rows),
-            "l2_lambda": l2_lambda,
-            "fitted_weights": {
-                "intercept": round(weights[0], 6),
-                **{fn: round(weights[i + 1], 6) for i, fn in enumerate(feat_names)},
-            },
-            "oos_market_brier": round(mkt_b, 6),
-            "oos_model_brier": round(mod_b, 6),
-            "oos_brier_skill_vs_market": round(skill, 6),
-            "oos_real_ask_poly_v2_fee": _evaluate_trade_list(
-                oos_trades_v2, fee_rate=POLYMARKET_V2_TAKER_FEE_RATE
-            ),
-            "oos_real_ask_kalshi_fee": _evaluate_trade_list(
-                oos_trades_kalshi, fee_rate=KALSHI_TAKER_FEE_RATE
-            ),
-        }
+            mkt_b = sum(mkt_briers) / len(mkt_briers)
+            mod_b = sum(mod_briers) / len(mod_briers)
+            skill = (mkt_b - mod_b) / mkt_b if mkt_b > 0.0 else 0.0
+            model_oos_summary = {
+                "status": "evaluated",
+                "train_games": len(train_rows),
+                "purged_train_games": purged_train_games,
+                "oos_games": len(oos_rows),
+                "l2_lambda": l2_lambda,
+                "fitted_weights": {
+                    "intercept": round(weights[0], 6),
+                    **{fn: round(weights[i + 1], 6) for i, fn in enumerate(feat_names)},
+                },
+                "oos_market_brier": round(mkt_b, 6),
+                "oos_model_brier": round(mod_b, 6),
+                "oos_brier_skill_vs_market": round(skill, 6),
+                "oos_real_ask_poly_v2_fee": _evaluate_trade_list(
+                    oos_trades_v2, fee_rate=POLYMARKET_V2_TAKER_FEE_RATE
+                ),
+                "oos_real_ask_kalshi_fee": _evaluate_trade_list(
+                    oos_trades_kalshi, fee_rate=KALSHI_TAKER_FEE_RATE
+                ),
+            }
 
     return {
         "n_halftime_games_total": len(ht_rows),

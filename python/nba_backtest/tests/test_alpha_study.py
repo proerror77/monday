@@ -11,7 +11,11 @@ from python.nba_backtest.alpha_study import (
     ALPHA_DATASET_SCHEMA,
     ALPHA_REPORT_SCHEMA,
     _detect_pregame_shock,
+    _evaluate_trade_list,
     _extract_first_half_nonscore_features,
+    _fit_l2_logistic_residual,
+    _logit,
+    _sigmoid,
     run_outer_loop_alpha_study,
 )
 
@@ -149,7 +153,9 @@ class TestAlphaStudy(unittest.TestCase):
         rows = []
         base_tip = 1_793_570_000
         for i in range(40):
-            date_iso = f"2026-11-{(i % 28) + 1:02d}"
+            month = 11 if i < 30 else 12
+            day = (i + 1) if i < 30 else (i - 29)
+            date_iso = f"2026-{month:02d}-{day:02d}"
             tip = base_tip + i * 86_400
             away_won = (i % 2 == 0)
             rows.append(
@@ -251,6 +257,112 @@ class TestAlphaStudy(unittest.TestCase):
                 ],
                 "evaluated",
             )
+
+    def test_damped_newton_converges_under_large_offset_mismatch(self) -> None:
+        x_rows = [[1.0, 0.0, 0.0, 0.0] for _ in range(20)]
+        offsets = [_logit(0.9) for _ in range(20)]
+        y_vals = [float(i % 2) for i in range(20)]
+        weights, converged = _fit_l2_logistic_residual(x_rows, offsets, y_vals, l2_lambda=10.0)
+        self.assertTrue(converged)
+        pred = _sigmoid(_logit(0.9) + weights[0])
+        self.assertAlmostEqual(pred, 0.5, places=2)
+
+    def test_kelly_sizing_uses_true_fair_prob_without_inflating_small_edge(self) -> None:
+        # ask=0.50 -> V2 fee=0.0125 -> eff=0.5125; fair=0.5135 -> edge=0.0010 -> stake ~= $1.54, NOT $15.38
+        res = _evaluate_trade_list(
+            [
+                {
+                    "poly_slug": "nba-kelly-small-edge",
+                    "settled_utc_ms": 1_793_580_000_000,
+                    "entry_ask": 0.50,
+                    "fair_prob": 0.5135,
+                    "won": True,
+                }
+            ],
+            bankroll_usd=5_000.0,
+            max_single_event_usd=500.0,
+            fractional_kelly=0.15,
+            fee_rate=0.05,
+        )
+        self.assertEqual(res["trades"], 1)
+        # Winning stake ~$1.54 on ask=0.50 with 0.0125 fee => ~$1.50 profit (well below inflated $15 profit)
+        self.assertGreater(res["realized_pnl_usd"], 1.0)
+        self.assertLess(res["realized_pnl_usd"], 2.5)
+
+    def test_same_night_overlapping_train_game_is_purged_from_oos_fit(self) -> None:
+        rows = []
+        base_tip = 1_793_570_000
+        for i in range(40):
+            date_iso = f"2026-11-{(i // 2) + 1:02d}"
+            tip = base_tip + (i // 2) * 86_400 + (i % 2) * 600
+            # Game index 23 (last train row) settles AFTER game index 24 (first OOS row) halftime!
+            settle_ms = (tip + 10_800) * 1000
+            if i == 23:
+                settle_ms = (base_tip + (24 // 2) * 86_400 + 8_000) * 1000
+            rows.append(
+                {
+                    "schema_version": ALPHA_DATASET_SCHEMA,
+                    "data_fidelity": "KALSHI_1M_TOP_OF_BOOK_NO_DEPTH",
+                    "date_iso": date_iso,
+                    "poly_slug": f"nba-purge-{i:02d}",
+                    "kalshi_event_ticker": f"KXNBAGAME-PURGE-{i}",
+                    "away_team": "BOS",
+                    "home_team": "ORL",
+                    "winner_team": "BOS" if i % 2 == 0 else "ORL",
+                    "tipoff_utc_s": tip,
+                    "settled_utc_ms": settle_ms,
+                    "pregame_close_away_prob": 0.50,
+                    "pregame_shock": None,
+                    "halftime": {
+                        "window_start_s": tip + 3600,
+                        "window_end_s": tip + 4200,
+                        "next_play_wallclock_s": tip + 4500,
+                        "away_score": 50,
+                        "home_score": 50,
+                        "score_diff": 0,
+                        "kalshi_live_candle_end_ts": tip + 3660,
+                        "kalshi_away_bid": 0.49,
+                        "kalshi_away_ask": 0.50,
+                        "kalshi_away_mid": 0.495,
+                        "kalshi_spread_bps": 100.0,
+                        "kalshi_post_5m_ts": None,
+                        "kalshi_post_5m_away_mid": None,
+                        "first_half_play_count": 200,
+                        "away_fg3a": 15,
+                        "away_fg3m": 5,
+                        "home_fg3a": 15,
+                        "home_fg3m": 5,
+                        "away_fg2a": 25,
+                        "away_fg2m": 12,
+                        "home_fg2a": 25,
+                        "home_fg2m": 12,
+                        "away_fta": 10,
+                        "away_ftm": 8,
+                        "home_fta": 10,
+                        "home_ftm": 8,
+                        "away_tov": 6,
+                        "home_tov": 6,
+                        "tov_diff": 0,
+                        "fga_diff": 0,
+                        "away_3pt_luck_pts": 0.0,
+                        "home_3pt_luck_pts": 0.0,
+                        "three_pt_luck_diff": 0.0,
+                        "away_fouls_3plus_players": 0,
+                        "home_fouls_3plus_players": 0,
+                        "away_key_foul_trouble": 0,
+                        "home_key_foul_trouble": 0,
+                        "key_foul_trouble_diff": 0,
+                    },
+                }
+            )
+        with tempfile.TemporaryDirectory() as td:
+            p = Path(td) / "purge.jsonl"
+            p.write_text("\n".join(json.dumps(r) for r in rows) + "\n", encoding="utf-8")
+            rep = run_outer_loop_alpha_study(p)
+            oos_fit = rep["hypothesis_3b_halftime_nonscore"]["train_fitted_nonscore_residual_oos"]
+            self.assertEqual(oos_fit["status"], "evaluated")
+            self.assertGreaterEqual(oos_fit["purged_train_games"], 1)
+            self.assertEqual(oos_fit["train_games"] + oos_fit["purged_train_games"], 24)
 
 
 if __name__ == "__main__":
