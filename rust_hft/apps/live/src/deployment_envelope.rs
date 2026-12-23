@@ -967,11 +967,19 @@ fn xs_policy_execution_contract(
         }
     }
 
+    let mut uses_ts_z_168h = false;
+    let mut uses_ret_168h = false;
     for raw in &strategy.policy.feature_names {
         let parsed = governance::runtime_bundle::XsRuntimeFeature::parse(raw)
             .map_err(|error| format!("invalid XS allocator policy feature '{raw}': {error}"))?;
-        if let governance::runtime_bundle::XsRuntimeFeature::Factor { signal, .. } = parsed {
-            use governance::runtime_bundle::XsFactorSignal;
+        if let governance::runtime_bundle::XsRuntimeFeature::Factor { norm, signal } = parsed {
+            use governance::runtime_bundle::{XsFactorSignal, XsFeatureNorm};
+            if matches!(norm, XsFeatureNorm::TimeSeriesZ168h) {
+                uses_ts_z_168h = true;
+            }
+            if matches!(signal, XsFactorSignal::LogRet168h) {
+                uses_ret_168h = true;
+            }
             let requires_peer_feed = matches!(
                 signal,
                 XsFactorSignal::XVenueFundingSpreadBps
@@ -1007,6 +1015,10 @@ fn xs_policy_execution_contract(
         }
     }
 
+    let raw_lookback_hours: u64 = if uses_ret_168h { 168 } else { 72 };
+    let ts_history_hours: u64 = if uses_ts_z_168h { 168 } else { 0 };
+    let required_warmup_bars: u64 = (raw_lookback_hours + ts_history_hours) * 60 + 5;
+
     venue.simulate_execution = true;
     venue.execution_mode = Some("Paper".to_string());
 
@@ -1034,7 +1046,7 @@ fn xs_policy_execution_contract(
         .unwrap_or(0);
     data_map.insert(
         serde_yaml::Value::String("warmup_kline_1m_bars".to_string()),
-        serde_yaml::Value::Number(existing_warmup.max(4325).into()),
+        serde_yaml::Value::Number(existing_warmup.max(required_warmup_bars).into()),
     );
     let existing_depth = data_map
         .get(serde_yaml::Value::String("depth_levels".to_string()))

@@ -1615,6 +1615,64 @@ fn xs_allocator_policy_multi_symbol_bybit_shadow_activates_and_blocks_live_small
         Some(true),
         "Bybit Linear XsPolicy activation must enable subscribe_tickers for live OI/funding/premium TickerMeta"
     );
+    assert_eq!(
+        data_map
+            .get(serde_yaml::Value::String(
+                "warmup_kline_1m_bars".to_string()
+            ))
+            .and_then(serde_yaml::Value::as_u64),
+        Some(4325),
+        "72h cross-sectional XsPolicy activation defaults to 4325 1m warmup bars"
+    );
+
+    // 1b. Policies requesting `ts_r28_*` (168h TS z-score) automatically scale warmup to 14405 bars (or 20165 with 168h return)
+    let mut ts_bundle_val = serde_json::to_value(&bundle).unwrap();
+    ts_bundle_val["artifact"]["XsPolicy"]["strategy"]["policy"]["feature_names"] =
+        serde_json::json!([
+            "ts_r28_ret_4h",
+            "ts_r28_rv_12h",
+            "ts_r28_log_tv24",
+            "cs_ret_72h",
+            "spread_bps"
+        ]);
+    ts_bundle_val["bundle_hash"] = serde_json::Value::String(String::new());
+    let ts_bundle = serde_json::from_value::<RuntimeBundle>(ts_bundle_val)
+        .unwrap()
+        .finalize()
+        .unwrap();
+    let mut ts_unsigned = unsigned.clone();
+    ts_unsigned.deployment_id = "deploy-xs-r28-ts-shadow".to_string();
+    ts_unsigned.nonce = "nonce-xs-r28-ts-shadow".to_string();
+    ts_unsigned.bundle_hash = ts_bundle.bundle_hash.clone();
+    let signed_ts = sign_envelope(ts_unsigned, "key-1", &key).unwrap();
+    let ts_bundle_path = directory.join("xs-ts-bundle.json");
+    let mut ts_cfg = config.clone();
+    let mut ts_adapter =
+        SystemConfigActivationAdapter::new(&mut ts_cfg, ts_bundle, &ts_bundle_path);
+    intake(
+        &signed_ts,
+        &trusted,
+        &xs_policy,
+        now,
+        &directory,
+        &mut ts_adapter,
+    )
+    .unwrap();
+    let ts_warmup = ts_cfg.venues[0]
+        .data_config
+        .as_ref()
+        .and_then(serde_yaml::Value::as_mapping)
+        .and_then(|m| {
+            m.get(serde_yaml::Value::String(
+                "warmup_kline_1m_bars".to_string(),
+            ))
+        })
+        .and_then(serde_yaml::Value::as_u64);
+    assert_eq!(
+        ts_warmup,
+        Some(14_405),
+        "ts_r28_* policies must warm up 14405 1m bars (72h raw lookback + 168h hourly factor snapshots)"
+    );
     let exec_map = active_config.venues[0]
         .execution_config
         .as_ref()
