@@ -1065,4 +1065,71 @@ fn xs_policy_bundle_sign_cli_roundtrip_and_fail_closed_envelope_binding() {
         .output()
         .expect("run failing DSR cli");
     assert!(!dsr_fail_cli.status.success());
+
+    // Fail-closed: omitting/nulling `multiple_testing` MUST ALSO reject materialization!
+    let pb_no_mt_path = root.join("policy_bundle_no_mt.json");
+    let mut pb_no_mt_json = pb_json.clone();
+    pb_no_mt_json.as_object_mut().unwrap().remove("multiple_testing");
+    fs::write(
+        &pb_no_mt_path,
+        serde_json::to_vec_pretty(&pb_no_mt_json).unwrap(),
+    )
+    .unwrap();
+    let no_mt_cli = std::process::Command::new(env!("CARGO_BIN_EXE_monday-bundle-sign"))
+        .args([
+            "compile-v3-xs-policy-bundle",
+            "--mandate-bundle",
+            v3_mandate_path.to_str().unwrap(),
+            "--policy-bundle",
+            pb_no_mt_path.to_str().unwrap(),
+            "--allocator-policy",
+            alloc_pol_path.to_str().unwrap(),
+            "--signing-key",
+            priv_key_path.to_str().unwrap(),
+            "--key-id",
+            "xs-key-1",
+            "--bundle-out",
+            root.join("fail-nomt-bundle.json").to_str().unwrap(),
+            "--envelope-out",
+            root.join("fail-nomt-env.json").to_str().unwrap(),
+            "--now",
+            "2026-12-23T06:00:00Z",
+        ])
+        .output()
+        .expect("run missing multiple_testing cli");
+    assert!(!no_mt_cli.status.success());
+
+    // Fail-closed: mandate risk.max_gross_leverage stricter than allocator_policy MUST reject!
+    let strict_mandate_path = root.join("v3-strict-mandate.json");
+    let mut strict_mandate_json = v3_mandate_json.clone();
+    strict_mandate_json["xsPolicyAllocatorSpec"]["risk"]["max_gross_leverage"] =
+        serde_json::json!(0.20);
+    fs::write(
+        &strict_mandate_path,
+        serde_json::to_vec_pretty(&strict_mandate_json).unwrap(),
+    )
+    .unwrap();
+    let strict_lev_cli = std::process::Command::new(env!("CARGO_BIN_EXE_monday-bundle-sign"))
+        .args([
+            "compile-v3-xs-policy-bundle",
+            "--mandate-bundle",
+            strict_mandate_path.to_str().unwrap(),
+            "--policy-bundle",
+            pb_path.to_str().unwrap(),
+            "--allocator-policy",
+            alloc_pol_path.to_str().unwrap(),
+            "--signing-key",
+            priv_key_path.to_str().unwrap(),
+            "--key-id",
+            "xs-key-1",
+            "--bundle-out",
+            root.join("fail-lev-bundle.json").to_str().unwrap(),
+            "--envelope-out",
+            root.join("fail-lev-env.json").to_str().unwrap(),
+            "--now",
+            "2026-12-23T06:00:00Z",
+        ])
+        .output()
+        .expect("run stricter mandate leverage cli");
+    assert!(!strict_lev_cli.status.success());
 }

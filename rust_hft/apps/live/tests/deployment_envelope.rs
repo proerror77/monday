@@ -1603,6 +1603,18 @@ fn xs_allocator_policy_multi_symbol_bybit_shadow_activates_and_blocks_live_small
             && *qty_cap > rust_decimal::Decimal::ZERO
     ));
     assert!(active_config.venues[0].simulate_execution);
+    let data_map = active_config.venues[0]
+        .data_config
+        .as_ref()
+        .and_then(serde_yaml::Value::as_mapping)
+        .expect("bybit data_config mapping");
+    assert_eq!(
+        data_map
+            .get(serde_yaml::Value::String("subscribe_tickers".to_string()))
+            .and_then(serde_yaml::Value::as_bool),
+        Some(true),
+        "Bybit Linear XsPolicy activation must enable subscribe_tickers for live OI/funding/premium TickerMeta"
+    );
     let exec_map = active_config.venues[0]
         .execution_config
         .as_ref()

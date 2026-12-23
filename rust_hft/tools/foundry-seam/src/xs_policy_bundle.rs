@@ -293,6 +293,18 @@ pub fn compile_v3_xs_policy_bundle(
             "starting_balance_usd must be finite and > 0".to_string(),
         ));
     }
+    if !xs_spec.risk.max_gross_leverage.is_finite()
+        || xs_spec.risk.max_gross_leverage <= 0.0
+        || xs_spec.risk.max_gross_leverage > 5.0
+        || !xs_spec.risk.max_symbol_weight.is_finite()
+        || xs_spec.risk.max_symbol_weight <= 0.0
+        || xs_spec.risk.max_symbol_weight > 1.0
+    {
+        return Err(SeamError::Validation(
+            "mandate risk max_gross_leverage and max_symbol_weight must be finite and positive"
+                .to_string(),
+        ));
+    }
 
     // 2. Validate Research PolicyBundleV1 promotion & DSR multiple-testing gate
     if research_pb.schema != POLICY_BUNDLE_V1_SCHEMA {
@@ -323,23 +335,39 @@ pub fn compile_v3_xs_policy_bundle(
                 .to_string(),
         ));
     }
-    if let Some(mt) = &research_pb.multiple_testing {
-        if !mt.gate_passed
-            || !mt.deflated_sharpe_ratio.is_finite()
-            || !mt.min_dsr_gate.is_finite()
-            || mt.deflated_sharpe_ratio < mt.min_dsr_gate
-        {
-            return Err(SeamError::Validation(format!(
-                "PolicyBundleV1 failed Deflated Sharpe multiple-testing gate (dsr={:.4} < min={:.4}, trials={})",
-                mt.deflated_sharpe_ratio, mt.min_dsr_gate, mt.effective_trial_count
-            )));
-        }
+    let mt = research_pb.multiple_testing.as_ref().ok_or_else(|| {
+        SeamError::Validation(
+            "PolicyBundleV1 missing required multiple_testing Deflated Sharpe Ratio evidence"
+                .to_string(),
+        )
+    })?;
+    if !mt.gate_passed
+        || !mt.deflated_sharpe_ratio.is_finite()
+        || !mt.min_dsr_gate.is_finite()
+        || mt.deflated_sharpe_ratio < mt.min_dsr_gate
+    {
+        return Err(SeamError::Validation(format!(
+            "PolicyBundleV1 failed Deflated Sharpe multiple-testing gate (dsr={:.4} < min={:.4}, trials={})",
+            mt.deflated_sharpe_ratio, mt.min_dsr_gate, mt.effective_trial_count
+        )));
     }
 
-    // 3. Validate FrozenXsAllocatorPolicyV1 and cross-check digest binding
+    // 3. Validate FrozenXsAllocatorPolicyV1 and cross-check digest + mandate risk ceiling binding
     allocator_policy
         .validate()
         .map_err(|err| SeamError::Validation(format!("invalid FrozenXsAllocatorPolicyV1: {err}")))?;
+    if allocator_policy.optimizer.max_gross_leverage > xs_spec.risk.max_gross_leverage + 1e-9 {
+        return Err(SeamError::Validation(format!(
+            "FrozenXsAllocatorPolicyV1 max_gross_leverage ({:.4}) exceeds mandate risk.max_gross_leverage ({:.4})",
+            allocator_policy.optimizer.max_gross_leverage, xs_spec.risk.max_gross_leverage
+        )));
+    }
+    if allocator_policy.optimizer.max_symbol_weight > xs_spec.risk.max_symbol_weight + 1e-9 {
+        return Err(SeamError::Validation(format!(
+            "FrozenXsAllocatorPolicyV1 max_symbol_weight ({:.4}) exceeds mandate risk.max_symbol_weight ({:.4})",
+            allocator_policy.optimizer.max_symbol_weight, xs_spec.risk.max_symbol_weight
+        )));
+    }
     if let Some(expected_pol_sha) = &research_pb.winning_allocator_policy_sha256 {
         if expected_pol_sha != &allocator_policy.policy_sha256 {
             return Err(SeamError::Validation(format!(
@@ -429,10 +457,17 @@ pub fn compile_v3_xs_policy_bundle(
         write_json_atomic(att_path, &att, out_policy)?;
     }
 
-    // 5. Construct and sign matching Shadow/Paper DeploymentEnvelope
-    let strategy_max_gross_usd =
-        starting_balance_usd * allocator_policy.optimizer.max_gross_leverage;
-    let strategy_max_sym_usd = starting_balance_usd * allocator_policy.optimizer.max_symbol_weight;
+    // 5. Construct and sign matching Shadow/Paper DeploymentEnvelope bounded by min(mandate, policy)
+    let eff_max_gross_lev = xs_spec
+        .risk
+        .max_gross_leverage
+        .min(allocator_policy.optimizer.max_gross_leverage);
+    let eff_max_sym_weight = xs_spec
+        .risk
+        .max_symbol_weight
+        .min(allocator_policy.optimizer.max_symbol_weight);
+    let strategy_max_gross_usd = starting_balance_usd * eff_max_gross_lev;
+    let strategy_max_sym_usd = starting_balance_usd * eff_max_sym_weight;
     let max_notional = xs_spec
         .risk
         .max_portfolio_notional

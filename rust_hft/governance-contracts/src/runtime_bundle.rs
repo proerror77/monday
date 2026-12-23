@@ -2,7 +2,10 @@
 //! producer; the runtime consumes its sealed projection and deployment approval.
 use chrono::{DateTime, Utc};
 use hft_factor_dsl::{model_program::FrozenFactorModelV1, validate_live_formula, FactorAst};
-pub use hft_model_runtime::{xs_policy::FrozenXsAllocatorPolicyV1, ManifestId};
+pub use hft_model_runtime::{
+    xs_policy::{FrozenXsAllocatorPolicyV1, XsFactorSignal, XsRuntimeFeature},
+    ManifestId,
+};
 use hft_model_runtime::{
     gbdt::LightGbmEnsembleV1,
     micro_transformer::{MicroToxicityGuardConfig, MicroToxicityMode, MicroTransformer30s2mV1},

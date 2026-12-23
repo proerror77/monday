@@ -3492,6 +3492,10 @@ fn engine_routes_cross_venue_trade_canonical_book_ticker_meta_and_primary_liq_fo
         open_interest_usd: Some(50_000_000.0),
         mark_price: Some(Price(Decimal::new(10010, 2))),
         index_price: Some(Price(Decimal::from(100))),
+        funding_rate: None,
+        next_funding_time_ms: None,
+        funding_interval_hours: None,
+        turnover_24h_usd: None,
         source_venue: Some(VenueId::BYBIT_LINEAR),
         timestamps: hft_core::MarketDataTimestamps {
             exchange_event: Some(hft_core::ExchangeEventTimestamp::new(meta0_us)),
@@ -3542,6 +3546,10 @@ fn engine_routes_cross_venue_trade_canonical_book_ticker_meta_and_primary_liq_fo
         open_interest_usd: Some(50_500_000.0), // +1% OI over 60s -> oi_ret60 ~= +100 bps
         mark_price: Some(Price(Decimal::new(10015, 2))), // +15 bps over index 100.00
         index_price: None,                     // partial delta uses cached index 100.00!
+        funding_rate: None,
+        next_funding_time_ms: None,
+        funding_interval_hours: None,
+        turnover_24h_usd: None,
         source_venue: Some(VenueId::BYBIT_LINEAR),
         timestamps: hft_core::MarketDataTimestamps {
             exchange_event: Some(hft_core::ExchangeEventTimestamp::new(close_ts_us)),

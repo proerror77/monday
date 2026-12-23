@@ -64,27 +64,88 @@ struct MinuteSample {
 
 #[derive(Debug, Clone, Default)]
 struct PeerVenueReferenceState {
-    mid: Option<f64>,
+    mid: Option<(Timestamp, f64)>,
     spread_bps: Option<f64>,
-    spot_mid: Option<f64>,
-    funding_bps_per_hour: Option<f64>,
+    spot_mid: Option<(Timestamp, f64)>,
+    funding_bps_per_hour: Option<(Timestamp, f64)>,
     funding_interval_hours: Option<f64>,
-    turnover_24h_usd: Option<f64>,
+    turnover_24h_usd: Option<(Timestamp, f64)>,
     minute_closes: VecDeque<(u64, f64)>,
 }
 
 impl PeerVenueReferenceState {
+    fn clear_live_quotes(&mut self, is_spot: Option<bool>) {
+        match is_spot {
+            Some(true) => {
+                self.spot_mid = None;
+            }
+            Some(false) => {
+                self.mid = None;
+                self.spread_bps = None;
+            }
+            None => {
+                self.mid = None;
+                self.spot_mid = None;
+                self.spread_bps = None;
+            }
+        }
+    }
+
+    fn fresh_mid(&self, cur_min: u64) -> Option<f64> {
+        let (ts_us, px) = self.mid?;
+        let b = ts_us / MINUTE_US;
+        if cur_min >= b && cur_min.saturating_sub(b) <= MAX_BUCKET_STALENESS_MINS && px > 0.0 {
+            Some(px)
+        } else {
+            None
+        }
+    }
+
+    fn fresh_spot_mid(&self, cur_min: u64) -> Option<f64> {
+        let (ts_us, px) = self.spot_mid?;
+        let b = ts_us / MINUTE_US;
+        if cur_min >= b && cur_min.saturating_sub(b) <= MAX_BUCKET_STALENESS_MINS && px > 0.0 {
+            Some(px)
+        } else {
+            None
+        }
+    }
+
+    fn fresh_funding_bps_per_hour(&self, cur_hour: u64) -> Option<f64> {
+        let (ts_us, val) = self.funding_bps_per_hour?;
+        let h = (ts_us / MINUTE_US) / HOUR_MINS;
+        if cur_hour >= h && cur_hour.saturating_sub(h) <= 12 {
+            Some(val)
+        } else {
+            None
+        }
+    }
+
+    fn fresh_turnover_24h_usd(&self, cur_hour: u64) -> Option<f64> {
+        let (ts_us, val) = self.turnover_24h_usd?;
+        let h = (ts_us / MINUTE_US) / HOUR_MINS;
+        if cur_hour >= h && cur_hour.saturating_sub(h) <= 12 && val >= 0.0 {
+            Some(val)
+        } else {
+            None
+        }
+    }
+
     fn record_price(&mut self, ts_us: Timestamp, px: f64, spread_bps: Option<f64>, is_spot: bool) {
         if !px.is_finite() || px <= 0.0 {
             return;
         }
         if is_spot {
-            self.spot_mid = Some(px);
+            if self.spot_mid.is_none_or(|(prev_ts, _)| ts_us >= prev_ts) {
+                self.spot_mid = Some((ts_us, px));
+            }
             return;
         }
-        self.mid = Some(px);
-        if let Some(sp) = spread_bps.filter(|v| v.is_finite() && *v >= 0.0) {
-            self.spread_bps = Some(sp);
+        if self.mid.is_none_or(|(prev_ts, _)| ts_us >= prev_ts) {
+            self.mid = Some((ts_us, px));
+            if let Some(sp) = spread_bps.filter(|v| v.is_finite() && *v >= 0.0) {
+                self.spread_bps = Some(sp);
+            }
         }
         let bucket = ts_us / MINUTE_US;
         if let Some((last_b, last_px)) = self.minute_closes.back_mut() {
@@ -138,6 +199,11 @@ struct SymbolMarketState {
     hourly_prem_bps: VecDeque<(u64, f64)>,
     hourly_funding: VecDeque<(u64, f64, f64)>,
     funding_interval_hours: f64,
+    has_explicit_funding_interval: bool,
+    last_mark_px: Option<f64>,
+    last_index_px: Option<f64>,
+    last_funding_bps: Option<f64>,
+    last_next_funding_time_ms: Option<u64>,
     hourly_factor_history: VecDeque<(u64, [f64; XS_FACTOR_SIGNAL_COUNT])>,
     peer_venue: PeerVenueReferenceState,
 }
@@ -207,6 +273,11 @@ impl SymbolMarketState {
             hourly_prem_bps: VecDeque::with_capacity(64),
             hourly_funding: VecDeque::with_capacity(64),
             funding_interval_hours: 8.0,
+            has_explicit_funding_interval: false,
+            last_mark_px: None,
+            last_index_px: None,
+            last_funding_bps: None,
+            last_next_funding_time_ms: None,
             hourly_factor_history: VecDeque::with_capacity(172),
             peer_venue: PeerVenueReferenceState::default(),
         })
@@ -452,24 +523,68 @@ impl SymbolMarketState {
         }
     }
 
-    fn record_ticker_meta(
-        &mut self,
-        ts_us: Timestamp,
-        oi_usd: Option<f64>,
-        mark_px: Option<Decimal>,
-        index_px: Option<Decimal>,
-    ) {
+    fn record_ticker_meta_event(&mut self, meta: &ports::TickerMetaEvent) {
+        let ts_us = meta.timestamp;
         let hour_bucket = (ts_us / MINUTE_US) / HOUR_MINS;
-        if let Some(oi) = oi_usd.filter(|v| v.is_finite() && *v > 0.0) {
+        if let Some(oi) = meta.open_interest_usd.filter(|v| v.is_finite() && *v > 0.0) {
             upsert_hourly_scalar(&mut self.hourly_oi_usd, hour_bucket, oi);
         }
-        if let (Some(mk), Some(ix)) = (
-            mark_px.and_then(|d| d.to_f64()),
-            index_px.and_then(|d| d.to_f64()),
-        ) {
-            if mk.is_finite() && ix.is_finite() && ix > 0.0 {
-                let prem = (1e4 * (mk - ix) / ix).clamp(-150.0, 150.0);
-                upsert_hourly_scalar(&mut self.hourly_prem_bps, hour_bucket, prem);
+        if let Some(mk) = meta
+            .mark_price
+            .and_then(|p| p.0.to_f64())
+            .filter(|v| v.is_finite() && *v > 0.0)
+        {
+            self.last_mark_px = Some(mk);
+        }
+        if let Some(ix) = meta
+            .index_price
+            .and_then(|p| p.0.to_f64())
+            .filter(|v| v.is_finite() && *v > 0.0)
+        {
+            self.last_index_px = Some(ix);
+        }
+        if meta.mark_price.is_some() || meta.index_price.is_some() {
+            if let (Some(mk), Some(ix)) = (self.last_mark_px, self.last_index_px) {
+                if ix > 0.0 {
+                    let prem = (1e4 * (mk - ix) / ix).clamp(-150.0, 150.0);
+                    upsert_hourly_scalar(&mut self.hourly_prem_bps, hour_bucket, prem);
+                }
+            }
+        }
+
+        if let Some(ih) = meta
+            .funding_interval_hours
+            .filter(|v| v.is_finite() && *v > 0.0 && *v <= 24.0)
+        {
+            self.funding_interval_hours = ih;
+            self.has_explicit_funding_interval = true;
+        }
+        let new_fl_bps = meta
+            .funding_rate
+            .filter(|v| v.is_finite())
+            .map(|fr| (fr * 1e4).clamp(-50.0, 50.0));
+        let mut settled_bps = 0.0_f64;
+        if let Some(nft) = meta.next_funding_time_ms.filter(|&v| v > 0) {
+            if let Some(prev_nft) = self.last_next_funding_time_ms {
+                if nft > prev_nft {
+                    let dt_h = ((nft - prev_nft) as f64) / 3_600_000.0;
+                    if !self.has_explicit_funding_interval && (1.0..=24.0).contains(&dt_h) {
+                        self.funding_interval_hours = dt_h;
+                        self.has_explicit_funding_interval = true;
+                    }
+                    settled_bps = self.last_funding_bps.or(new_fl_bps).unwrap_or(0.0);
+                    self.last_next_funding_time_ms = Some(nft);
+                }
+            } else {
+                self.last_next_funding_time_ms = Some(nft);
+            }
+        }
+        if let Some(fl_bps) = new_fl_bps {
+            self.last_funding_bps = Some(fl_bps);
+            self.record_funding(ts_us, fl_bps, settled_bps, self.funding_interval_hours);
+        } else if settled_bps != 0.0 {
+            if let Some(prev_fl) = self.last_funding_bps {
+                self.record_funding(ts_us, prev_fl, settled_bps, self.funding_interval_hours);
             }
         }
     }
@@ -483,12 +598,14 @@ impl SymbolMarketState {
     ) {
         if interval_hours.is_finite() && interval_hours > 0.0 && interval_hours <= 24.0 {
             self.funding_interval_hours = interval_hours;
+            self.has_explicit_funding_interval = true;
         }
         if !funding_last_bps.is_finite() {
             return;
         }
         let hour_bucket = (ts_us / MINUTE_US) / HOUR_MINS;
         let last_clamped = funding_last_bps.clamp(-50.0, 50.0);
+        self.last_funding_bps = Some(last_clamped);
         let settled_clean = if settled_funding_bps.is_finite() {
             settled_funding_bps.clamp(-50.0, 50.0)
         } else {
@@ -707,21 +824,19 @@ impl SymbolMarketState {
         let oi_x_ret24 =
             oi_r24.signum() * (1.0 + oi_r24.abs()).ln() * r24.signum() * (1.0 + r24.abs()).ln();
 
-        // Cross-venue relational signals (strictly zero-centered when single-venue)
+        // Cross-venue relational signals with strict 15-minute / 12-hour staleness checks
         let own_fund_h = fund_last_bps / self.funding_interval_hours.max(1.0);
         let xvenue_fund_spread = self
             .peer_venue
-            .funding_bps_per_hour
+            .fresh_funding_bps_per_hour(cur_hour)
             .map_or(0.0, |pf| (own_fund_h - pf).clamp(-50.0, 50.0));
         let xvenue_price_dev = self
             .peer_venue
-            .mid
-            .filter(|&pm| pm > 0.0)
+            .fresh_mid(cur_min)
             .map_or(0.0, |pm| (1e4 * (cur_px - pm) / pm).clamp(-200.0, 200.0));
         let spot_perp_basis = self
             .peer_venue
-            .spot_mid
-            .filter(|&sm| sm > 0.0)
+            .fresh_spot_mid(cur_min)
             .map_or(prem_bps, |sm| (1e4 * (cur_px - sm) / sm).clamp(-300.0, 300.0));
         let xvenue_lead_lag = self
             .peer_venue
@@ -729,8 +844,8 @@ impl SymbolMarketState {
             .map_or(0.0, |pr1| (pr1 - r1).clamp(-200.0, 200.0));
         let xvenue_liq_imb = self
             .peer_venue
-            .turnover_24h_usd
-            .filter(|&ptv| ptv >= 0.0 && (tv24 + ptv) > 1.0)
+            .fresh_turnover_24h_usd(cur_hour)
+            .filter(|&ptv| (tv24 + ptv) > 1.0)
             .map_or(0.0, |ptv| ((tv24 - ptv) / (tv24 + ptv)).clamp(-1.0, 1.0));
         let fund_interval_mismatch = self
             .peer_venue
@@ -778,37 +893,41 @@ impl SymbolMarketState {
             if *last_h == hour_bucket {
                 *last_s = snap;
             } else if hour_bucket > *last_h {
-                if self.hourly_factor_history.len() >= TS_Z_WINDOW_HOURS {
-                    self.hourly_factor_history.pop_front();
-                }
                 self.hourly_factor_history.push_back((hour_bucket, snap));
             }
         } else {
             self.hourly_factor_history.push_back((hour_bucket, snap));
         }
+        while self
+            .hourly_factor_history
+            .front()
+            .is_some_and(|&(h, _)| hour_bucket.saturating_sub(h) >= (TS_Z_WINDOW_HOURS as u64))
+        {
+            self.hourly_factor_history.pop_front();
+        }
     }
 
-    fn time_series_z_168h(&self, slot: usize, current_val: f64) -> f64 {
-        let n = self.hourly_factor_history.len();
-        if n < 2 {
+    fn time_series_z_168h(&self, slot: usize, cur_hour: u64, current_val: f64) -> f64 {
+        let mut cnt = 0_usize;
+        let mut sum = 0.0_f64;
+        for &(h, ref arr) in &self.hourly_factor_history {
+            if h <= cur_hour && cur_hour.saturating_sub(h) < (TS_Z_WINDOW_HOURS as u64) {
+                sum += arr[slot];
+                cnt += 1;
+            }
+        }
+        if cnt < 2 {
             return 0.0;
         }
-        let mean = self
-            .hourly_factor_history
-            .iter()
-            .map(|(_, arr)| arr[slot])
-            .sum::<f64>()
-            / (n as f64);
-        let var = self
-            .hourly_factor_history
-            .iter()
-            .map(|(_, arr)| {
+        let mean = sum / (cnt as f64);
+        let mut var_sum = 0.0_f64;
+        for &(h, ref arr) in &self.hourly_factor_history {
+            if h <= cur_hour && cur_hour.saturating_sub(h) < (TS_Z_WINDOW_HOURS as u64) {
                 let d = arr[slot] - mean;
-                d * d
-            })
-            .sum::<f64>()
-            / (n as f64);
-        let sd = var.sqrt();
+                var_sum += d * d;
+            }
+        }
+        let sd = (var_sum / (cnt as f64)).sqrt();
         ((current_val - mean) / sd.max(1e-4)).clamp(-4.0, 4.0)
     }
 
@@ -866,6 +985,86 @@ impl SymbolMarketState {
             _ => None,
         }
     }
+
+    fn has_fresh_oi_lookback(&self, cur_hour: u64, hours_back: u64) -> bool {
+        let fresh_now = self
+            .hourly_oi_usd
+            .back()
+            .is_some_and(|&(h, o)| cur_hour >= h && cur_hour.saturating_sub(h) <= 12 && o > 0.0);
+        let has_past = cur_hour
+            .checked_sub(hours_back)
+            .and_then(|th| lookup_hourly_at_or_before(&self.hourly_oi_usd, th))
+            .is_some_and(|o0| o0 > 0.0);
+        fresh_now && has_past
+    }
+
+    fn has_fresh_funding(&self, cur_hour: u64) -> bool {
+        self.hourly_funding
+            .back()
+            .is_some_and(|&(h, _, _)| cur_hour >= h && cur_hour.saturating_sub(h) <= 12)
+    }
+
+    fn has_fresh_premium(&self, cur_hour: u64) -> bool {
+        self.hourly_prem_bps
+            .back()
+            .is_some_and(|&(h, _)| cur_hour >= h && cur_hour.saturating_sub(h) <= 12)
+    }
+}
+
+#[derive(Debug, Clone, Copy, Default)]
+struct XsFeatureStreamRequirements {
+    ret_168h: bool,
+    oi_max_lookback_hours: Option<u64>,
+    funding: bool,
+    premium: bool,
+    peer_price: bool,
+    peer_spot: bool,
+    peer_funding: bool,
+    peer_lead_lag: bool,
+    peer_liquidity: bool,
+    peer_interval: bool,
+}
+
+impl XsFeatureStreamRequirements {
+    fn from_features(features: &[XsRuntimeFeature]) -> Self {
+        let mut reqs = Self::default();
+        for f in features {
+            if let XsRuntimeFeature::Factor { signal, .. } = f {
+                match signal {
+                    XsFactorSignal::LogRet168h => reqs.ret_168h = true,
+                    XsFactorSignal::OiRet4h => {
+                        reqs.oi_max_lookback_hours =
+                            Some(reqs.oi_max_lookback_hours.unwrap_or(0).max(4));
+                    }
+                    XsFactorSignal::OiRet24h | XsFactorSignal::OiXRet24h => {
+                        reqs.oi_max_lookback_hours =
+                            Some(reqs.oi_max_lookback_hours.unwrap_or(0).max(24));
+                    }
+                    XsFactorSignal::OiRet72h => {
+                        reqs.oi_max_lookback_hours =
+                            Some(reqs.oi_max_lookback_hours.unwrap_or(0).max(72));
+                    }
+                    XsFactorSignal::FundLastBps
+                    | XsFactorSignal::FundCum24h
+                    | XsFactorSignal::FundCum72h => reqs.funding = true,
+                    XsFactorSignal::PremBps
+                    | XsFactorSignal::PremMa24h
+                    | XsFactorSignal::PremDiff24h => reqs.premium = true,
+                    XsFactorSignal::XVenueFundingSpreadBps => {
+                        reqs.funding = true;
+                        reqs.peer_funding = true;
+                    }
+                    XsFactorSignal::XVenuePriceDevBps => reqs.peer_price = true,
+                    XsFactorSignal::SpotPerpBasisBps => reqs.peer_spot = true,
+                    XsFactorSignal::XVenueLeadLagBps => reqs.peer_lead_lag = true,
+                    XsFactorSignal::XVenueLiqImbalance => reqs.peer_liquidity = true,
+                    XsFactorSignal::FundingIntervalMismatchHours => reqs.peer_interval = true,
+                    _ => {}
+                }
+            }
+        }
+        reqs
+    }
 }
 
 pub struct XsPolicyShadowStrategy {
@@ -874,7 +1073,8 @@ pub struct XsPolicyShadowStrategy {
     prepared_policy: PreparedXsAllocatorPolicyV1,
     parsed_features: Vec<XsRuntimeFeature>,
     uses_extended_factors: bool,
-    requires_168h_return: bool,
+    stream_reqs: XsFeatureStreamRequirements,
+    last_factor_snapshot_min: Option<u64>,
     states: Vec<SymbolMarketState>,
     index_by_symbol: HashMap<Symbol, usize>,
     btc_index: Option<usize>,
@@ -905,15 +1105,7 @@ impl XsPolicyShadowStrategy {
         let uses_extended_factors = parsed_features
             .iter()
             .any(|f| matches!(f, XsRuntimeFeature::Factor { .. }));
-        let requires_168h_return = parsed_features.iter().any(|f| {
-            matches!(
-                f,
-                XsRuntimeFeature::Factor {
-                    signal: XsFactorSignal::LogRet168h,
-                    ..
-                }
-            )
-        });
+        let stream_reqs = XsFeatureStreamRequirements::from_features(&parsed_features);
         if init.precisions.len() < 2 {
             return Err(HftError::Config(
                 "XsPolicy requires at least 2 symbols".to_string(),
@@ -980,7 +1172,8 @@ impl XsPolicyShadowStrategy {
             prepared_policy,
             parsed_features,
             uses_extended_factors,
-            requires_168h_return,
+            stream_reqs,
+            last_factor_snapshot_min: None,
             states,
             index_by_symbol,
             btc_index,
@@ -1002,50 +1195,92 @@ impl XsPolicyShadowStrategy {
         })
     }
 
-    pub fn record_funding_observation(
-        &mut self,
-        symbol: &Symbol,
-        ts_us: Timestamp,
-        funding_last_bps: f64,
-        settled_funding_bps: f64,
-        interval_hours: f64,
-    ) {
-        if let Some(&idx) = self.index_by_symbol.get(symbol) {
-            self.states[idx].record_funding(
-                ts_us,
-                funding_last_bps,
-                settled_funding_bps,
-                interval_hours,
-            );
+    fn are_required_streams_ready(&self, eval_min: Option<u64>) -> bool {
+        let reqs = self.stream_reqs;
+        for st in &self.states {
+            let Some((cur_min, _)) = st.current_fresh_price(eval_min) else {
+                return false;
+            };
+            let cur_hour = cur_min / HOUR_MINS;
+            if reqs.ret_168h && st.log_return_bps(eval_min, 168, 5_000.0).is_none() {
+                return false;
+            }
+            if reqs
+                .oi_max_lookback_hours
+                .is_some_and(|oi_hrs| !st.has_fresh_oi_lookback(cur_hour, oi_hrs))
+            {
+                return false;
+            }
+            if reqs.funding && !st.has_fresh_funding(cur_hour) {
+                return false;
+            }
+            if reqs.premium && !st.has_fresh_premium(cur_hour) {
+                return false;
+            }
+            if reqs.peer_price && st.peer_venue.fresh_mid(cur_min).is_none() {
+                return false;
+            }
+            if reqs.peer_spot && st.peer_venue.fresh_spot_mid(cur_min).is_none() {
+                return false;
+            }
+            if reqs.peer_funding && st.peer_venue.fresh_funding_bps_per_hour(cur_hour).is_none() {
+                return false;
+            }
+            if reqs.peer_lead_lag && st.peer_venue.return_bps(cur_min, 1).is_none() {
+                return false;
+            }
+            if reqs.peer_liquidity && st.peer_venue.fresh_turnover_24h_usd(cur_hour).is_none() {
+                return false;
+            }
+            if reqs.peer_interval
+                && (!st.has_explicit_funding_interval
+                    || st.peer_venue.funding_interval_hours.is_none())
+            {
+                return false;
+            }
         }
+        true
     }
 
-    pub fn record_peer_funding_and_spot_reference(
-        &mut self,
-        symbol: &Symbol,
-        ts_us: Timestamp,
-        peer_funding_bps_per_hour: Option<f64>,
-        peer_funding_interval_hours: Option<f64>,
-        spot_mid: Option<f64>,
-        peer_turnover_24h_usd: Option<f64>,
-    ) {
-        if let Some(&idx) = self.index_by_symbol.get(symbol) {
-            let pv = &mut self.states[idx].peer_venue;
-            if let Some(pf) = peer_funding_bps_per_hour.filter(|v| v.is_finite()) {
-                pv.funding_bps_per_hour = Some(pf);
-            }
-            if let Some(pih) =
-                peer_funding_interval_hours.filter(|v| v.is_finite() && *v > 0.0 && *v <= 24.0)
-            {
-                pv.funding_interval_hours = Some(pih);
-            }
-            if let Some(sm) = spot_mid.filter(|v| v.is_finite() && *v > 0.0) {
-                pv.record_price(ts_us, sm, None, true);
-            }
-            if let Some(ptv) = peer_turnover_24h_usd.filter(|v| v.is_finite() && *v >= 0.0) {
-                pv.turnover_24h_usd = Some(ptv);
-            }
+    fn maybe_refresh_hourly_factor_snapshots(&mut self, eval_min: u64) {
+        if !self.uses_extended_factors {
+            return;
         }
+        if self
+            .last_factor_snapshot_min
+            .is_some_and(|prev| eval_min <= prev)
+        {
+            return;
+        }
+        if !self.are_required_streams_ready(Some(eval_min)) {
+            return;
+        }
+        let (btc_r4, btc_r24, btc_r72) = match self.btc_index {
+            Some(bi) => {
+                let (Some(r4), Some(r24), Some(r72)) = (
+                    self.states[bi].log_return_bps(Some(eval_min), 4, 1_500.0),
+                    self.states[bi].log_return_bps(Some(eval_min), 24, 2_500.0),
+                    self.states[bi].log_return_bps(Some(eval_min), 72, 3_500.0),
+                ) else {
+                    return;
+                };
+                (r4, r24, r72)
+            }
+            None => (0.0, 0.0, 0.0),
+        };
+        let mut snaps = Vec::with_capacity(self.states.len());
+        for st in &self.states {
+            let Some((cur_hour, snap)) =
+                st.compute_r28_and_relational_raw_factors(Some(eval_min), btc_r4, btc_r24, btc_r72)
+            else {
+                return;
+            };
+            snaps.push((cur_hour, snap));
+        }
+        for (st, (cur_hour, snap)) in self.states.iter_mut().zip(snaps) {
+            st.record_factor_snapshot(cur_hour, snap);
+        }
+        self.last_factor_snapshot_min = Some(eval_min);
     }
 
     fn compute_rolling_btc_betas(&self, eval_min: Option<u64>) -> Vec<f64> {
@@ -1111,13 +1346,9 @@ impl XsPolicyShadowStrategy {
         let mut matrix = vec![vec![0.0_f64; n_feats]; n_syms];
 
         let mut ext_raw_by_sym: Vec<[f64; XS_FACTOR_SIGNAL_COUNT]> = Vec::new();
+        let mut ext_hours_by_sym: Vec<u64> = Vec::new();
         if self.uses_extended_factors {
-            if self.requires_168h_return
-                && self
-                    .states
-                    .iter()
-                    .any(|st| st.log_return_bps(eval_min, 168, 5_000.0).is_none())
-            {
+            if !self.are_required_streams_ready(eval_min) {
                 return None;
             }
             let (btc_r4, btc_r24, btc_r72) = match self.btc_index {
@@ -1129,10 +1360,12 @@ impl XsPolicyShadowStrategy {
                 None => (0.0, 0.0, 0.0),
             };
             ext_raw_by_sym.reserve(n_syms);
+            ext_hours_by_sym.reserve(n_syms);
             for st in &mut self.states {
                 let (cur_hour, snap) =
                     st.compute_r28_and_relational_raw_factors(eval_min, btc_r4, btc_r24, btc_r72)?;
                 st.record_factor_snapshot(cur_hour, snap);
+                ext_hours_by_sym.push(cur_hour);
                 ext_raw_by_sym.push(snap);
             }
         }
@@ -1150,7 +1383,8 @@ impl XsPolicyShadowStrategy {
                     }
                     XsFeatureNorm::TimeSeriesZ168h => {
                         for (si, st) in self.states.iter().enumerate() {
-                            matrix[si][fi] = st.time_series_z_168h(slot, raw_col[si]);
+                            matrix[si][fi] =
+                                st.time_series_z_168h(slot, ext_hours_by_sym[si], raw_col[si]);
                         }
                     }
                     XsFeatureNorm::RawClipped => {
@@ -1727,6 +1961,7 @@ impl XsPolicyShadowStrategy {
         account: &AccountView,
         ledger: Option<&dyn LedgerReadView>,
     ) -> Vec<OrderIntent> {
+        self.maybe_refresh_hourly_factor_snapshots(timestamp / MINUTE_US);
         let interval_us = self
             .policy
             .optimizer
@@ -1812,7 +2047,7 @@ impl XsPolicyShadowStrategy {
     }
 
     fn ingest_market_event(&mut self, event: &MarketEvent) -> Option<Timestamp> {
-        match event {
+        let ev_ts = match event {
             MarketEvent::Quote(q) => {
                 let is_peer = self.is_peer_venue(q.source_venue);
                 if let Some(&idx) = self.index_by_symbol.get(&q.symbol) {
@@ -1891,28 +2126,86 @@ impl XsPolicyShadowStrategy {
                 let is_peer = self.is_peer_venue(meta.source_venue);
                 if let Some(&idx) = self.index_by_symbol.get(&meta.symbol) {
                     if !is_peer {
-                        self.states[idx].record_ticker_meta(
-                            meta.timestamp,
-                            meta.open_interest_usd,
-                            meta.mark_price.map(|p| p.0),
-                            meta.index_price.map(|p| p.0),
-                        );
+                        self.states[idx].record_ticker_meta_event(meta);
+                    } else {
+                        let is_spot = matches!(meta.source_venue, Some(VenueId::BINANCE_SPOT));
+                        let pv = &mut self.states[idx].peer_venue;
+                        if is_spot {
+                            if let Some(px) = meta
+                                .mark_price
+                                .or(meta.index_price)
+                                .and_then(|p| p.0.to_f64())
+                                .filter(|v| v.is_finite() && *v > 0.0)
+                            {
+                                pv.record_price(meta.timestamp, px, None, true);
+                            }
+                        } else {
+                            if let Some(px) = meta
+                                .mark_price
+                                .and_then(|p| p.0.to_f64())
+                                .filter(|v| v.is_finite() && *v > 0.0)
+                            {
+                                pv.record_price(meta.timestamp, px, None, false);
+                            }
+                            if let Some(pih) = meta
+                                .funding_interval_hours
+                                .filter(|v| v.is_finite() && *v > 0.0 && *v <= 24.0)
+                            {
+                                pv.funding_interval_hours = Some(pih);
+                            }
+                            if let Some(fr) = meta.funding_rate.filter(|v| v.is_finite()) {
+                                let interval = pv.funding_interval_hours.unwrap_or(8.0).max(1.0);
+                                pv.funding_bps_per_hour = Some((
+                                    meta.timestamp,
+                                    ((fr * 1e4) / interval).clamp(-50.0, 50.0),
+                                ));
+                            }
+                        }
+                        if let Some(tv) = meta
+                            .turnover_24h_usd
+                            .filter(|v| v.is_finite() && *v >= 0.0)
+                        {
+                            pv.turnover_24h_usd = Some((meta.timestamp, tv));
+                        }
                     }
                 }
                 Some(meta.timestamp)
             }
             MarketEvent::Snapshot(snap) => {
+                let is_peer = self.is_peer_venue(snap.source_venue);
                 if let Some(&idx) = self.index_by_symbol.get(&snap.symbol) {
-                    match (snap.bids.first(), snap.asks.first()) {
-                        (Some(best_b), Some(best_a)) => {
-                            self.states[idx].record_quote_decimal(
-                                Some(snap.timestamp),
-                                best_b.price.0,
-                                best_a.price.0,
-                            );
+                    if is_peer {
+                        let is_spot = matches!(snap.source_venue, Some(VenueId::BINANCE_SPOT));
+                        match (snap.bids.first(), snap.asks.first()) {
+                            (Some(best_b), Some(best_a)) => {
+                                if let (Some(b), Some(a)) =
+                                    (best_b.price.0.to_f64(), best_a.price.0.to_f64())
+                                {
+                                    if b > 0.0 && a >= b {
+                                        let m = 0.5 * (b + a);
+                                        let sp = 1e4 * (a - b) / m;
+                                        self.states[idx]
+                                            .peer_venue
+                                            .record_price(snap.timestamp, m, Some(sp), is_spot);
+                                    }
+                                }
+                            }
+                            _ => {
+                                self.states[idx].peer_venue.clear_live_quotes(Some(is_spot));
+                            }
                         }
-                        _ => {
-                            self.states[idx].clear_bbo_if_not_older(Some(snap.timestamp));
+                    } else {
+                        match (snap.bids.first(), snap.asks.first()) {
+                            (Some(best_b), Some(best_a)) => {
+                                self.states[idx].record_quote_decimal(
+                                    Some(snap.timestamp),
+                                    best_b.price.0,
+                                    best_a.price.0,
+                                );
+                            }
+                            _ => {
+                                self.states[idx].clear_bbo_if_not_older(Some(snap.timestamp));
+                            }
                         }
                     }
                 }
@@ -1925,6 +2218,16 @@ impl XsPolicyShadowStrategy {
                 ..
             } => {
                 if self.is_peer_venue(*source_venue) {
+                    let spot_scope = source_venue.map(|v| v == VenueId::BINANCE_SPOT);
+                    if let Some(sym) = symbol {
+                        if let Some(&idx) = self.index_by_symbol.get(sym) {
+                            self.states[idx].peer_venue.clear_live_quotes(spot_scope);
+                        }
+                    } else {
+                        for st in &mut self.states {
+                            st.peer_venue.clear_live_quotes(spot_scope);
+                        }
+                    }
                     return None;
                 }
                 if let Some(sym) = symbol {
@@ -1951,7 +2254,11 @@ impl XsPolicyShadowStrategy {
                 None
             }
             _ => None,
+        };
+        if let Some(ts) = ev_ts {
+            self.maybe_refresh_hourly_factor_snapshots(ts / MINUTE_US);
         }
+        ev_ts
     }
 }
 
@@ -1986,7 +2293,10 @@ impl Strategy for XsPolicyShadowStrategy {
     ) -> Vec<OrderIntent> {
         // Update canonical BBO from the engine-maintained L2 book on Snapshot and incremental Update events
         if !matches!(event, MarketEvent::Disconnect { .. }) {
-            if let Some(book) = context.book.filter(|b| b.venue == self.target_venue) {
+            if let Some(book) = context
+                .book
+                .filter(|b| Self::same_exec_venue(b.venue, self.target_venue))
+            {
                 if let Some(&idx) = self.index_by_symbol.get(book.symbol) {
                     match (book.bid_prices.first(), book.ask_prices.first()) {
                         (Some(best_b), Some(best_a)) => {
@@ -2975,20 +3285,22 @@ mod tests {
                 min_notional_value: 5.0,
             },
         ];
-        let mut strat = XsPolicyShadowStrategy::new(XsPolicyStrategyInit {
-            name: "xs_r28_lgbm_full".to_string(),
-            policy,
-            precisions: real_px_precisions,
-            initial_equity_usd: 1_000.0,
-            target_venue: VenueId::BYBIT_LINEAR,
-            cross_spread: false,
-            max_symbol_exposure: Decimal::from(300),
-            max_order_notional: Decimal::from(300),
-            max_portfolio_notional: Some(Decimal::from(1_000)),
-            max_order_quantity: None,
-            max_position_quantity: None,
-        })
-        .expect("init R28 LightGBM XsPolicy strategy");
+        let mut strat: Box<dyn Strategy> = Box::new(
+            XsPolicyShadowStrategy::new(XsPolicyStrategyInit {
+                name: "xs_r28_lgbm_full".to_string(),
+                policy,
+                precisions: real_px_precisions.clone(),
+                initial_equity_usd: 1_000.0,
+                target_venue: VenueId::BYBIT_LINEAR,
+                cross_spread: false,
+                max_symbol_exposure: Decimal::from(300),
+                max_order_notional: Decimal::from(300),
+                max_portfolio_notional: Some(Decimal::from(1_000)),
+                max_order_quantity: None,
+                max_position_quantity: None,
+            })
+            .expect("init R28 LightGBM XsPolicy strategy"),
+        );
 
         let acct = AccountView::default();
         let base_ts = 1_780_000_000_000_000_u64;
@@ -2996,12 +3308,33 @@ mod tests {
             let ts = base_ts + m * MINUTE_US;
             let btc_px = 50_000.0 + 15.0 * ((m as f64) * 0.03).sin();
             let eth_px = 2_500.0 + 2.5 * ((m as f64) * 0.03).cos();
-            feed_minute_bar(&mut strat, &acct, ts, btc_px, eth_px);
+            for (sym, px) in [("BTCUSDT", btc_px), ("ETHUSDT", eth_px)] {
+                let p = Price(Decimal::from_f64(px).unwrap());
+                strat.on_market_event(
+                    &MarketEvent::Bar(AggregatedBar {
+                        symbol: Symbol::new(sym),
+                        interval_ms: 60_000,
+                        open_time: ts.saturating_sub(60_000_000),
+                        close_time: ts,
+                        open: p,
+                        high: p,
+                        low: p,
+                        close: p,
+                        volume: Quantity(Decimal::ONE),
+                        quote_volume: None,
+                        trade_count: 1,
+                        source_venue: Some(VenueId::BYBIT_LINEAR),
+                        timestamps: MarketDataTimestamps::default(),
+                    }),
+                    &acct,
+                );
+            }
             if m % 60 == 0 {
                 let hr = m / 60;
                 let btc_oi = 1.0e8 * (1.0 + 0.004 * (hr as f64));
                 let eth_oi = 5.0e7 * (1.0 - 0.002 * (hr as f64));
-                for (sym, oi, mk, ix, fl) in [
+                let next_fund_ms = 1_780_028_800_000 + (hr / 8) * 28_800_000;
+                for (sym, oi, mk, ix, fl_bps) in [
                     ("BTCUSDT", btc_oi, btc_px * 1.0005, btc_px, 1.5),
                     ("ETHUSDT", eth_oi, eth_px * 0.9995, eth_px, -1.0),
                 ] {
@@ -3012,51 +3345,80 @@ mod tests {
                             open_interest_usd: Some(oi),
                             mark_price: Some(Price(Decimal::from_f64(mk).unwrap())),
                             index_price: Some(Price(Decimal::from_f64(ix).unwrap())),
+                            funding_rate: Some(fl_bps * 1e-4),
+                            next_funding_time_ms: Some(next_fund_ms),
+                            funding_interval_hours: Some(8.0),
+                            turnover_24h_usd: Some(1.5e8),
                             source_venue: Some(VenueId::BYBIT_LINEAR),
                             timestamps: MarketDataTimestamps::default(),
                         }),
                         &acct,
                     );
-                    strat.record_funding_observation(&Symbol::new(sym), ts, fl, fl * 0.125, 8.0);
-                    strat.record_peer_funding_and_spot_reference(
-                        &Symbol::new(sym),
-                        ts,
-                        Some(0.10),
-                        Some(8.0),
-                        Some(ix * 0.9998),
-                        Some(2.0e8),
+                    strat.on_market_event(
+                        &MarketEvent::TickerMeta(ports::TickerMetaEvent {
+                            symbol: Symbol::new(sym),
+                            timestamp: ts,
+                            open_interest_usd: None,
+                            mark_price: Some(Price(Decimal::from_f64(ix * 1.0002).unwrap())),
+                            index_price: Some(Price(Decimal::from_f64(ix).unwrap())),
+                            funding_rate: Some(0.8e-4),
+                            next_funding_time_ms: Some(next_fund_ms),
+                            funding_interval_hours: Some(8.0),
+                            turnover_24h_usd: Some(2.0e8),
+                            source_venue: Some(VenueId::BINANCE_FUTURES),
+                            timestamps: MarketDataTimestamps::default(),
+                        }),
+                        &acct,
                     );
                 }
             }
         }
         let end_ts = base_ts + 72 * 60 * MINUTE_US;
-        feed_l2_bbo(
-            &mut strat,
-            &acct,
-            end_ts,
-            (49_999.0, 50_001.0),
-            (2_499.5, 2_500.5),
-        );
-        // Feed peer Binance quote at radically different price ($60,000 BTC): must populate relational
+        for (sym, b_px, a_px) in [
+            ("BTCUSDT", 49_999.0, 50_001.0),
+            ("ETHUSDT", 2_499.5, 2_500.5),
+        ] {
+            strat.on_market_event(
+                &MarketEvent::Quote(ports::TopOfBook {
+                    symbol: Symbol::new(sym),
+                    timestamp: end_ts,
+                    sequence: 10,
+                    bid: BookLevel {
+                        price: Price(Decimal::from_f64(b_px).unwrap()),
+                        quantity: Quantity(Decimal::TEN),
+                    },
+                    ask: BookLevel {
+                        price: Price(Decimal::from_f64(a_px).unwrap()),
+                        quantity: Quantity(Decimal::TEN),
+                    },
+                    source_venue: Some(VenueId::BYBIT_LINEAR),
+                    timestamps: MarketDataTimestamps::default(),
+                }),
+                &acct,
+            );
+        }
+        // Feed fresh peer Binance quote on BOTH symbols ($60,000 BTC, $2,500 ETH): populates relational
         // xvenue_price_dev_bps WITHOUT contaminating Bybit target limit order pricing ($49,999)!
-        strat.on_market_event(
-            &MarketEvent::Quote(ports::TopOfBook {
-                symbol: Symbol::new("BTCUSDT"),
-                timestamp: end_ts,
-                sequence: 99,
-                bid: BookLevel {
-                    price: Price(Decimal::from(59_990)),
-                    quantity: Quantity(Decimal::TEN),
-                },
-                ask: BookLevel {
-                    price: Price(Decimal::from(60_010)),
-                    quantity: Quantity(Decimal::TEN),
-                },
-                source_venue: Some(VenueId::BINANCE_FUTURES),
-                timestamps: MarketDataTimestamps::default(),
-            }),
-            &acct,
-        );
+        for (sym, b_px, a_px) in [("BTCUSDT", 59_990.0, 60_010.0), ("ETHUSDT", 2_499.0, 2_501.0)] {
+            strat.on_market_event(
+                &MarketEvent::Quote(ports::TopOfBook {
+                    symbol: Symbol::new(sym),
+                    timestamp: end_ts,
+                    sequence: 99,
+                    bid: BookLevel {
+                        price: Price(Decimal::from_f64(b_px).unwrap()),
+                        quantity: Quantity(Decimal::TEN),
+                    },
+                    ask: BookLevel {
+                        price: Price(Decimal::from_f64(a_px).unwrap()),
+                        quantity: Quantity(Decimal::TEN),
+                    },
+                    source_venue: Some(VenueId::BINANCE_FUTURES),
+                    timestamps: MarketDataTimestamps::default(),
+                }),
+                &acct,
+            );
+        }
 
         let intents = strat.on_clock(end_ts, &acct);
         assert_eq!(intents.len(), 2, "expected 2 dollar-neutral legs: {intents:?}");
@@ -3070,5 +3432,153 @@ mod tests {
             Decimal::from_str("49999").unwrap(),
             "peer Binance quote must never overwrite Bybit target limit price"
         );
+
+        // Peer Disconnect MUST invalidate peer reference quotes and block cross-venue rebalance fail-closed
+        strat.on_market_event(
+            &MarketEvent::Disconnect {
+                symbol: Some(Symbol::new("BTCUSDT")),
+                source_venue: Some(VenueId::BINANCE_FUTURES),
+                reason: "peer_ws_closed".to_string(),
+                connection_started_at: None,
+            },
+            &acct,
+        );
+        let disconnect_ts = end_ts + 60 * MINUTE_US;
+        for (sym, b_px, a_px) in [
+            ("BTCUSDT", 49_999.0, 50_001.0),
+            ("ETHUSDT", 2_499.5, 2_500.5),
+        ] {
+            let mid = 0.5 * (b_px + a_px);
+            let p = Price(Decimal::from_f64(mid).unwrap());
+            strat.on_market_event(
+                &MarketEvent::Bar(AggregatedBar {
+                    symbol: Symbol::new(sym),
+                    interval_ms: 60_000,
+                    open_time: disconnect_ts.saturating_sub(60_000_000),
+                    close_time: disconnect_ts,
+                    open: p,
+                    high: p,
+                    low: p,
+                    close: p,
+                    volume: Quantity(Decimal::ONE),
+                    quote_volume: None,
+                    trade_count: 1,
+                    source_venue: Some(VenueId::BYBIT_LINEAR),
+                    timestamps: MarketDataTimestamps::default(),
+                }),
+                &acct,
+            );
+            strat.on_market_event(
+                &MarketEvent::Quote(ports::TopOfBook {
+                    symbol: Symbol::new(sym),
+                    timestamp: disconnect_ts,
+                    sequence: 101,
+                    bid: BookLevel {
+                        price: Price(Decimal::from_f64(b_px).unwrap()),
+                        quantity: Quantity(Decimal::TEN),
+                    },
+                    ask: BookLevel {
+                        price: Price(Decimal::from_f64(a_px).unwrap()),
+                        quantity: Quantity(Decimal::TEN),
+                    },
+                    source_venue: Some(VenueId::BYBIT_LINEAR),
+                    timestamps: MarketDataTimestamps::default(),
+                }),
+                &acct,
+            );
+        }
+        let blocked_after_disconnect = strat.on_clock(disconnect_ts, &acct);
+        assert!(
+            blocked_after_disconnect.is_empty(),
+            "peer Disconnect must fail-closed block cs_xvenue_price_dev_bps policy: {blocked_after_disconnect:?}"
+        );
+    }
+
+    #[test]
+    fn hourly_ts_zscore_168h_is_invariant_across_rebalance_cadences_and_missing_funding_fails_closed() {
+        let mut pol_1h = test_policy();
+        pol_1h.feature_names = vec!["ts_r28_ret_4h".to_string(), "ts_r28_fund_last_bps".to_string()];
+        pol_1h.linear_weights = vec![vec![30.0, 30.0], vec![20.0, 20.0]];
+        pol_1h.optimizer.rebalance_interval_millis = 3_600_000;
+
+        let mut pol_8h = pol_1h.clone();
+        pol_8h.optimizer.rebalance_interval_millis = 8 * 3_600_000;
+
+        let mk_strat = |policy: FrozenXsAllocatorPolicyV1| {
+            XsPolicyShadowStrategy::new(XsPolicyStrategyInit {
+                name: "xs_ts_cadence".to_string(),
+                policy,
+                precisions: test_precisions(),
+                initial_equity_usd: 1_000.0,
+                target_venue: VenueId::BYBIT_LINEAR,
+                cross_spread: false,
+                max_symbol_exposure: Decimal::from(300),
+                max_order_notional: Decimal::from(300),
+                max_portfolio_notional: Some(Decimal::from(1_000)),
+                max_order_quantity: None,
+                max_position_quantity: None,
+            })
+            .unwrap()
+        };
+
+        let mut strat_no_fund = mk_strat(pol_1h.clone());
+        let mut strat_1h = mk_strat(pol_1h);
+        let mut strat_8h = mk_strat(pol_8h);
+        let acct = AccountView::default();
+        let base_ts = 1_780_000_000_000_000_u64;
+
+        for m in 0..=(80 * 60_u64) {
+            let ts = base_ts + m * MINUTE_US;
+            let btc_px = 50_000.0 + 40.0 * ((m as f64) * 0.015).sin() + 0.25 * (m as f64);
+            let eth_px = 2_000.0 + 8.0 * ((m as f64) * 0.021).cos() - 0.02 * (m as f64);
+            feed_minute_bar(&mut strat_no_fund, &acct, ts, btc_px, eth_px);
+            feed_minute_bar(&mut strat_1h, &acct, ts, btc_px, eth_px);
+            feed_minute_bar(&mut strat_8h, &acct, ts, btc_px, eth_px);
+            if m % 60 == 0 {
+                let hr = m / 60;
+                for (sym, px, fl_bps) in [
+                    ("BTCUSDT", btc_px, 1.0 + 0.2 * ((hr as f64) * 0.3).sin()),
+                    ("ETHUSDT", eth_px, -1.0 - 0.2 * ((hr as f64) * 0.3).cos()),
+                ] {
+                    let ev = MarketEvent::TickerMeta(ports::TickerMetaEvent {
+                        symbol: Symbol::new(sym),
+                        timestamp: ts,
+                        open_interest_usd: Some(1.0e8),
+                        mark_price: Some(Price(Decimal::from_f64(px).unwrap())),
+                        index_price: Some(Price(Decimal::from_f64(px).unwrap())),
+                        funding_rate: Some(fl_bps * 1e-4),
+                        next_funding_time_ms: Some(1_780_028_800_000 + (hr / 8) * 28_800_000),
+                        funding_interval_hours: Some(8.0),
+                        turnover_24h_usd: Some(1.0e8),
+                        source_venue: Some(VenueId::BYBIT_LINEAR),
+                        timestamps: MarketDataTimestamps::default(),
+                    });
+                    strat_1h.on_market_event(&ev, &acct);
+                    strat_8h.on_market_event(&ev, &acct);
+                }
+                if (72..80).contains(&hr) {
+                    // Poll 1h strategy every hour (with empty BBO so no fills mutate account) while 8h only polls at 72h & 80h
+                    let _ = strat_1h.on_clock(ts, &acct);
+                    if hr == 72 {
+                        let _ = strat_8h.on_clock(ts, &acct);
+                    }
+                }
+            }
+        }
+        let eval_min = (base_ts + 80 * 60 * MINUTE_US) / MINUTE_US;
+        let rv = vec![30.0, 35.0];
+        assert!(
+            strat_no_fund
+                .build_cross_sectional_features(Some(eval_min), &rv)
+                .is_none(),
+            "policy requesting ts_r28_fund_last_bps must fail closed when TickerMeta funding stream is absent"
+        );
+        let f_1h = strat_1h
+            .build_cross_sectional_features(Some(eval_min), &rv)
+            .expect("1h features");
+        let f_8h = strat_8h
+            .build_cross_sectional_features(Some(eval_min), &rv)
+            .expect("8h features");
+        assert_eq!(f_1h, f_8h, "168h time-series z-scores must not depend on rebalance cadence");
     }
 }
