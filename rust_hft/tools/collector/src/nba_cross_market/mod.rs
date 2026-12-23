@@ -2790,5 +2790,82 @@ mod tests {
             1,
             "checkpoint quote must survive crash recovery and fill on suffix frame B"
         );
+
+        // Regression 4: One-sided book (ask without bid) fails closed into FailClosedBlocked and never fills
+        let mut one_sided_poly = make_poly(0.49, 500.0, false);
+        one_sided_poly.away_book.bids.clear();
+        assert_eq!(
+            classify_inplay_shadow_phase(&one_sided_poly, Some(&ht_espn), now_ms, 180),
+            InPlayShadowPhase::FailClosedBlocked
+        );
+        let one_sided_rec = NbaL2GameTapeRecord::build(
+            &one_sided_poly,
+            None,
+            Some(&ht_espn),
+            now_ms + 40_000,
+            180,
+            DEFAULT_L2_TAPE_DEPTH,
+        );
+        let td4 = tempdir().expect("one-sided & acquisition failure tempdir");
+        let (f_os, _) =
+            persist_l2_tape_frame(td4.path(), "2026-12-23", now_ms + 40_000, vec![one_sided_rec])
+                .expect("persist one-sided");
+        let mut sm_os = InPlayShadowStateMachine::default();
+        sm_os
+            .arm_dip_quote(ShadowDipLimitQuote {
+                quote_key: "nba-bos-orl-2026-12-23:BOS:os".to_owned(),
+                poly_slug: "nba-bos-orl-2026-12-23".to_owned(),
+                team: "BOS".to_owned(),
+                token_id: "bos-tok".to_owned(),
+                limit_bid_price: 0.50,
+                notional_usd: 100.0,
+                allow_inplay_dip_fill: true,
+                armed_utc_ms: now_ms,
+            })
+            .expect("arm os quote");
+        sm_os.reconcile_frame(&f_os);
+        assert_eq!(sm_os.shadow_fills.len(), 0);
+        assert_eq!(sm_os.resting_dip_quotes.len(), 0);
+
+        // Regression 5: Acquisition failure cancels resting L2 dip quotes and repairs missing trailing newline
+        use super::l2_inplay_tape::persist_l2_tape_acquisition_failure_cancel;
+        let tape4_path = td4.path().join("l2_tape.jsonl");
+        let stripped_nl = fs::read_to_string(&tape4_path)
+            .expect("read tape4")
+            .trim_end_matches('\n')
+            .to_owned();
+        fs::write(&tape4_path, stripped_nl).expect("strip trailing newline");
+        let mut sm_armed: InPlayShadowStateMachine = serde_json::from_str(
+            &fs::read_to_string(td4.path().join("inplay_shadow_state.json")).expect("read st4"),
+        )
+        .expect("parse st4");
+        sm_armed
+            .arm_dip_quote(ShadowDipLimitQuote {
+                quote_key: "nba-bos-orl-2026-12-23:BOS:err".to_owned(),
+                poly_slug: "nba-bos-orl-2026-12-23".to_owned(),
+                team: "BOS".to_owned(),
+                token_id: "bos-tok".to_owned(),
+                limit_bid_price: 0.50,
+                notional_usd: 100.0,
+                allow_inplay_dip_fill: true,
+                armed_utc_ms: now_ms,
+            })
+            .expect("arm err quote");
+        fs::write(
+            td4.path().join("inplay_shadow_state.json"),
+            serde_json::to_string_pretty(&sm_armed).expect("ser armed"),
+        )
+        .expect("save armed");
+        let (_ferr, canceled_sm) = persist_l2_tape_acquisition_failure_cancel(
+            td4.path(),
+            "2026-12-23",
+            now_ms + 50_000,
+            "simulated_espn_timeout",
+        )
+        .expect("persist acquisition failure cancel after missing newline");
+        assert!(canceled_sm.resting_dip_quotes.is_empty());
+        assert_eq!(canceled_sm.cancel_events.len(), 1);
+        let (ver4, _) = verify_l2_tape_chain(td4.path()).expect("verify chain after newline repair");
+        assert_eq!(ver4.frame_count, 2);
     }
 }

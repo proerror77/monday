@@ -12,7 +12,8 @@ use hft_collector::nba_cross_market::{
         DEFAULT_MAX_STALE_MS,
     },
     l2_inplay_tape::{
-        persist_l2_tape_frame, verify_l2_tape_chain, NbaL2GameTapeRecord, DEFAULT_L2_TAPE_DEPTH,
+        persist_l2_tape_acquisition_failure_cancel, persist_l2_tape_frame, verify_l2_tape_chain,
+        NbaL2GameTapeRecord, DEFAULT_L2_TAPE_DEPTH,
     },
     ledger::{
         load_replayed_shadow_ledger_locked, persist_acquisition_failure_cancel_locked,
@@ -236,6 +237,19 @@ async fn execute_single_scan(
                     "acquisition failed ({fetch_err:#}) and fail-closed quote cancellation persistence also failed"
                 )
             })?;
+            if let Some(tape_dir) = &args.record_l2_tape {
+                persist_l2_tape_acquisition_failure_cancel(
+                    tape_dir,
+                    &date_iso,
+                    failure_utc_ms,
+                    &format!("{fetch_err:#}"),
+                )
+                .with_context(|| {
+                    format!(
+                        "acquisition failed ({fetch_err:#}) and fail-closed L2 tape quote cancellation also failed"
+                    )
+                })?;
+            }
             return Err(fetch_err);
         }
     };

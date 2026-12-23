@@ -8,7 +8,7 @@
 
 use std::collections::BTreeMap;
 use std::fs::{self, File, OpenOptions};
-use std::io::{BufRead, BufReader, Write};
+use std::io::{BufRead, BufReader, Read, Seek, SeekFrom, Write};
 use std::path::{Path, PathBuf};
 
 use anyhow::{bail, Context, Result};
@@ -85,15 +85,10 @@ pub fn classify_inplay_shadow_phase(
     if poly.poly_venue_settled {
         return InPlayShadowPhase::PostGameSettled;
     }
-    let away_crossed = matches!(
-        (poly.away_book.best_bid(), poly.away_book.best_ask()),
-        (Some(b), Some(a)) if b >= a
-    );
-    let home_crossed = matches!(
-        (poly.home_book.best_bid(), poly.home_book.best_ask()),
-        (Some(b), Some(a)) if b >= a
-    );
-    if away_crossed || home_crossed || !poly.poly_accepting_orders {
+    if !poly.away_book.has_valid_two_sided_book()
+        || !poly.home_book.has_valid_two_sided_book()
+        || !poly.poly_accepting_orders
+    {
         return InPlayShadowPhase::FailClosedBlocked;
     }
 
@@ -176,6 +171,15 @@ impl OutcomeL2DepthSnapshot {
         }
     }
 
+    /// Returns true only when both best bid and best ask exist with `0 < bid < ask < 1`.
+    pub fn has_valid_two_sided_book(&self) -> bool {
+        !self.crossed
+            && matches!(
+                (self.best_bid, self.best_ask),
+                (Some(b), Some(a)) if b > 0.0 && a < 1.0 && a > b
+            )
+    }
+
     /// Returns visible USD notional offered on the ask side strictly at or below `max_ask_price`.
     pub fn ask_usd_at_or_below(&self, max_ask_price: f64) -> f64 {
         if self.crossed || !max_ask_price.is_finite() {
@@ -252,6 +256,8 @@ pub struct NbaL2TapeFrame {
     pub captured_utc_ms: i64,
     pub prev_frame_sha256: String,
     pub frame_sha256: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub acquisition_error: Option<String>,
     pub games: Vec<NbaL2GameTapeRecord>,
 }
 
@@ -331,6 +337,15 @@ impl InPlayShadowStateMachine {
     /// Reconciles one verified `NbaL2TapeFrame` into phase transitions, strict L2 trade-through
     /// Shadow fills (zero maker fee), and fail-closed cancellations.
     pub fn reconcile_frame(&mut self, frame: &NbaL2TapeFrame) {
+        if let Some(err_reason) = &frame.acquisition_error {
+            self.cancel_all_on_error(
+                &format!("acquisition_failure:{err_reason}"),
+                frame.captured_utc_ms,
+            );
+            self.last_frame_sha256 = frame.frame_sha256.clone();
+            self.frame_count += 1;
+            return;
+        }
         let mut seen_slugs = std::collections::BTreeSet::new();
         let mut consumed_ask_shares_by_outcome: BTreeMap<(String, String), f64> = BTreeMap::new();
 
@@ -410,11 +425,20 @@ impl InPlayShadowStateMachine {
                         } else {
                             continue;
                         };
+                        // Require a valid two-sided book before any Shadow fill; cancel fail-closed if one-sided/crossed.
+                        if !book.has_valid_two_sided_book() {
+                            self.resting_dip_quotes.remove(&qk);
+                            self.cancel_events.push(ShadowCancelEvent {
+                                quote_key: qk,
+                                reason: "missing_two_sided_book".to_owned(),
+                                canceled_utc_ms: frame.captured_utc_ms,
+                            });
+                            continue;
+                        }
                         // Strict L2 1-cent trade-through fill: best ask <= limit - 0.01 AND
-                        // remaining unconsumed visible ask depth at/below limit - 0.01 covers notional.
+                        // remaining unconsumed visible ask depth at/below limit - 0.01 covers required shares.
                         let trade_through_px = q.limit_bid_price - 0.01;
-                        if !book.crossed
-                            && trade_through_px > 0.0
+                        if trade_through_px > 0.0
                             && book
                                 .best_ask
                                 .is_some_and(|ask| ask <= trade_through_px + 1e-9)
@@ -640,6 +664,32 @@ pub fn verify_l2_tape_chain(tape_dir: &Path) -> Result<(TapeVerificationSummary,
     ))
 }
 
+/// Ensures an existing non-empty `l2_tape.jsonl` ends with `\n` before appending the next frame
+/// so an earlier crash between JSON bytes and newline never concatenates two JSON frames onto one line.
+fn ensure_trailing_newline_if_nonempty(tape_path: &Path) -> Result<()> {
+    if !tape_path.exists() {
+        return Ok(());
+    }
+    let len = fs::metadata(tape_path)?.len();
+    if len == 0 {
+        return Ok(());
+    }
+    let mut fh = OpenOptions::new()
+        .read(true)
+        .write(true)
+        .open(tape_path)
+        .with_context(|| format!("failed opening {} to check trailing newline", tape_path.display()))?;
+    fh.seek(SeekFrom::End(-1))?;
+    let mut last = [0u8; 1];
+    fh.read_exact(&mut last)?;
+    if last[0] != b'\n' {
+        fh.seek(SeekFrom::End(0))?;
+        fh.write_all(b"\n")?;
+        fh.sync_all()?;
+    }
+    Ok(())
+}
+
 /// Appends one verified L2 orderbook tape frame to `l2_tape.jsonl` and atomically updates
 /// `inplay_shadow_state.json` under an exclusive file lock.
 pub fn persist_l2_tape_frame(
@@ -647,6 +697,33 @@ pub fn persist_l2_tape_frame(
     date_iso: &str,
     captured_utc_ms: i64,
     games: Vec<NbaL2GameTapeRecord>,
+) -> Result<(NbaL2TapeFrame, InPlayShadowStateMachine)> {
+    persist_l2_tape_frame_inner(tape_dir, date_iso, captured_utc_ms, games, None)
+}
+
+/// Persists a fail-closed acquisition-failure frame into `l2_tape.jsonl` and cancels all resting
+/// L2 Shadow dip quotes in `inplay_shadow_state.json` under the exclusive tape lock.
+pub fn persist_l2_tape_acquisition_failure_cancel(
+    tape_dir: &Path,
+    date_iso: &str,
+    captured_utc_ms: i64,
+    reason: &str,
+) -> Result<(NbaL2TapeFrame, InPlayShadowStateMachine)> {
+    persist_l2_tape_frame_inner(
+        tape_dir,
+        date_iso,
+        captured_utc_ms,
+        Vec::new(),
+        Some(reason.to_owned()),
+    )
+}
+
+fn persist_l2_tape_frame_inner(
+    tape_dir: &Path,
+    date_iso: &str,
+    captured_utc_ms: i64,
+    games: Vec<NbaL2GameTapeRecord>,
+    acquisition_error: Option<String>,
 ) -> Result<(NbaL2TapeFrame, InPlayShadowStateMachine)> {
     let _lock = acquire_tape_lock(tape_dir)?;
     let tape_path = tape_dir.join("l2_tape.jsonl");
@@ -702,10 +779,12 @@ pub fn persist_l2_tape_frame(
         captured_utc_ms,
         prev_frame_sha256: prev_hash,
         frame_sha256: String::new(),
+        acquisition_error,
         games,
     };
     frame.frame_sha256 = compute_tape_frame_hash(&frame)?;
 
+    ensure_trailing_newline_if_nonempty(&tape_path)?;
     let mut fh = OpenOptions::new()
         .create(true)
         .append(true)
