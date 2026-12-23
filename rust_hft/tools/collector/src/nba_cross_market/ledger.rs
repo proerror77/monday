@@ -11,7 +11,8 @@ use hft_fs_safety::{write_json_atomic, WritePolicy};
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 
-use super::model::GameScanReport;
+use super::market_data::{BookLevel, OutcomeOrderBook};
+use super::model::{verify_taker_at_notional, GameScanReport};
 use super::spec::{
     canonical_jcs_string, sha256_jcs_value, ClockSafetyWindow, ExecutionAction, NbaCrossMarketSpec,
 };
@@ -113,6 +114,7 @@ pub struct ScanFrame {
 pub fn reconcile_shadow_ledger(
     ledger: &mut ShadowLedger,
     games: &[GameScanReport],
+    spec: &NbaCrossMarketSpec,
     now_utc_ms: i64,
 ) {
     let active_quote_keys: BTreeSet<String> = games
@@ -144,6 +146,7 @@ pub fn reconcile_shadow_ledger(
         for side in [&g.away_report, &g.home_report] {
             let quote_key = format!("{}:{}", g.poly_slug, side.team);
             let mut intra_cycle_fill_usd = 0.0;
+            let mut consumed_ask_shares = 0.0;
 
             if let Some(existing) = ledger.open_maker_quotes.get(&quote_key).cloned() {
                 let has_valid_two_sided_book = matches!(
@@ -153,12 +156,19 @@ pub fn reconcile_shadow_ledger(
                 // 1. Hard fail-closed safety gates pull resting Maker quotes before any fill check.
                 let hard_cancel_reason = if !g.rule_verdict.passed {
                     Some("rule_alignment_invalidated".to_owned())
+                } else if g.poly_venue_settled || !g.poly_accepting_orders {
+                    Some("polymarket_not_accepting_orders".to_owned())
                 } else if g.clock_window != ClockSafetyWindow::PreGameSafe {
                     Some(format!("clock_transition:{}", g.clock_window.as_str()))
                 } else if !g.injuries_verified {
                     Some("unverified_injury_feed".to_owned())
                 } else if !has_valid_two_sided_book || side.fair_prob_l2.is_none() {
                     Some("invalid_or_crossed_polymarket_book".to_owned())
+                } else if g
+                    .volume_24h_usd
+                    .is_none_or(|v| v < spec.min_game_volume_usd)
+                {
+                    Some("insufficient_or_missing_24h_volume".to_owned())
                 } else if side.kalshi_mid.is_none() && side.sportsbook_prob.is_none() {
                     Some("no_live_real_money_anchor".to_owned())
                 } else {
@@ -176,7 +186,7 @@ pub fn reconcile_shadow_ledger(
 
                 // 2. Trade-through / ask touch fills only the verified share quantity priced <= bid.
                 if let Some(best_ask) = side.poly_best_ask {
-                    if best_ask <= existing.bid_price {
+                    if best_ask <= existing.bid_price && existing.bid_price > 0.0 {
                         let fillable_shares: f64 = side
                             .poly_ask_levels
                             .iter()
@@ -193,6 +203,8 @@ pub fn reconcile_shadow_ledger(
                         let fill_usd = round2_floor(existing.notional_usd.min(fillable_usd));
                         if fill_usd >= 0.01 {
                             intra_cycle_fill_usd = fill_usd;
+                            consumed_ask_shares =
+                                (fill_usd / existing.bid_price).min(fillable_shares);
                             ledger.filled_positions.push(FilledShadowPosition {
                                 quote_key: quote_key.clone(),
                                 poly_slug: existing.poly_slug.clone(),
@@ -276,29 +288,45 @@ pub fn reconcile_shadow_ledger(
                     }
                 }
                 ExecutionAction::TakerShockSnipe => {
-                    if let (Some(ask_vwap), Some(v2_fee), Some(fair_p)) =
-                        (side.taker_vwap_ask, side.taker_v2_fee, side.fair_prob_l2)
-                    {
-                        let fill_usd = round2_floor(
+                    if let Some(fair_p) = side.fair_prob_l2 {
+                        let candidate_usd = round2_floor(
                             (side.recommended_usd - intra_cycle_fill_usd)
                                 .max(0.0)
                                 .min(remaining_game_budget),
                         );
-                        if fill_usd >= 10.0 {
-                            ledger.open_maker_quotes.remove(&quote_key);
-                            ledger.filled_positions.push(FilledShadowPosition {
-                                quote_key,
-                                poly_slug: g.poly_slug.clone(),
-                                team: side.team.clone(),
-                                token_id: side.token_id.clone(),
-                                fill_mode: "taker_shock_snipe".to_owned(),
-                                entry_price: ask_vwap,
-                                fee_per_share: v2_fee,
-                                notional_usd: fill_usd,
-                                fair_prob_l2: fair_p,
-                                filled_utc_ms: now_utc_ms,
-                                realized_pnl_usd: None,
-                            });
+                        if candidate_usd >= 10.0 {
+                            let residual_book = build_residual_ask_book(
+                                &side.token_id,
+                                &side.poly_ask_levels,
+                                consumed_ask_shares,
+                            );
+                            let max_live_anchor = side
+                                .kalshi_mid
+                                .into_iter()
+                                .chain(side.sportsbook_prob)
+                                .fold(0.0_f64, f64::max);
+                            if let Some(verified) = verify_taker_at_notional(
+                                &residual_book,
+                                fair_p,
+                                candidate_usd,
+                                max_live_anchor,
+                                spec,
+                            ) {
+                                ledger.open_maker_quotes.remove(&quote_key);
+                                ledger.filled_positions.push(FilledShadowPosition {
+                                    quote_key,
+                                    poly_slug: g.poly_slug.clone(),
+                                    team: side.team.clone(),
+                                    token_id: side.token_id.clone(),
+                                    fill_mode: "taker_shock_snipe".to_owned(),
+                                    entry_price: verified.vwap_ask,
+                                    fee_per_share: verified.v2_fee,
+                                    notional_usd: verified.notional_usd,
+                                    fair_prob_l2: fair_p,
+                                    filled_utc_ms: now_utc_ms,
+                                    realized_pnl_usd: None,
+                                });
+                            }
                         }
                     }
                 }
@@ -306,6 +334,38 @@ pub fn reconcile_shadow_ledger(
             }
         }
     }
+}
+
+fn build_residual_ask_book(
+    token_id: &str,
+    ask_levels: &[BookLevel],
+    consumed_shares: f64,
+) -> OutcomeOrderBook {
+    let mut rem_to_deduct = consumed_shares.max(0.0);
+    let mut residual_asks = Vec::with_capacity(ask_levels.len());
+    for lvl in ask_levels {
+        if !lvl.price.is_finite()
+            || !lvl.size_shares.is_finite()
+            || lvl.price <= 0.0
+            || lvl.size_shares <= 0.0
+        {
+            continue;
+        }
+        if rem_to_deduct > 0.0 {
+            let take = rem_to_deduct.min(lvl.size_shares);
+            rem_to_deduct -= take;
+            let left = lvl.size_shares - take;
+            if left > 1e-6 {
+                residual_asks.push(BookLevel {
+                    price: lvl.price,
+                    size_shares: left,
+                });
+            }
+        } else {
+            residual_asks.push(lvl.clone());
+        }
+    }
+    OutcomeOrderBook::from_unsorted_levels(token_id, Vec::new(), residual_asks)
 }
 
 pub fn load_shadow_ledger(state_dir: &Path) -> Result<ShadowLedger> {
@@ -321,11 +381,14 @@ pub fn load_shadow_ledger(state_dir: &Path) -> Result<ShadowLedger> {
 
 /// Loads `shadow_ledger.json` and replays any persisted `snapshots.jsonl` frames not yet recorded
 /// in `last_applied_frame_sha256` so sizing sees exact current per-game exposure.
-pub fn load_replayed_shadow_ledger(state_dir: &Path) -> Result<ShadowLedger> {
+pub fn load_replayed_shadow_ledger(
+    state_dir: &Path,
+    spec: &NbaCrossMarketSpec,
+) -> Result<ShadowLedger> {
     let mut ledger = load_shadow_ledger(state_dir)?;
     let snapshots_path = state_dir.join("snapshots.jsonl");
     let existing_frames = read_verified_frames(&snapshots_path)?;
-    replay_unapplied_frames(&mut ledger, &existing_frames)?;
+    replay_unapplied_frames(&mut ledger, &existing_frames, spec)?;
     Ok(ledger)
 }
 
@@ -383,7 +446,7 @@ fn persist_frame_internal(
         .map_or_else(|| "0".repeat(64), |f| f.frame_sha256.clone());
 
     let mut ledger = load_shadow_ledger(state_dir)?;
-    replay_unapplied_frames(&mut ledger, &existing_frames)?;
+    replay_unapplied_frames(&mut ledger, &existing_frames, spec)?;
 
     let spec_sha256 = spec.sha256()?;
     let mut body_val = json!({
@@ -422,7 +485,7 @@ fn persist_frame_internal(
     file.write_all(line.as_bytes())?;
     file.sync_data()?;
 
-    apply_persisted_frame_to_ledger(&mut ledger, &frame);
+    apply_persisted_frame_to_ledger(&mut ledger, &frame, spec);
 
     let ledger_path = state_dir.join("shadow_ledger.json");
     write_json_atomic(&ledger_path, &ledger, WritePolicy::default())
@@ -431,7 +494,11 @@ fn persist_frame_internal(
     Ok((frame, ledger, prior_count + 1))
 }
 
-fn apply_persisted_frame_to_ledger(ledger: &mut ShadowLedger, frame: &ScanFrame) {
+fn apply_persisted_frame_to_ledger(
+    ledger: &mut ShadowLedger,
+    frame: &ScanFrame,
+    spec: &NbaCrossMarketSpec,
+) {
     if frame.acquisition_error.is_some() {
         let open_keys: Vec<String> = ledger.open_maker_quotes.keys().cloned().collect();
         for quote_key in open_keys {
@@ -443,12 +510,16 @@ fn apply_persisted_frame_to_ledger(ledger: &mut ShadowLedger, frame: &ScanFrame)
             });
         }
     } else {
-        reconcile_shadow_ledger(ledger, &frame.games, frame.captured_utc_ms);
+        reconcile_shadow_ledger(ledger, &frame.games, spec, frame.captured_utc_ms);
     }
     ledger.last_applied_frame_sha256 = frame.frame_sha256.clone();
 }
 
-fn replay_unapplied_frames(ledger: &mut ShadowLedger, existing_frames: &[ScanFrame]) -> Result<()> {
+fn replay_unapplied_frames(
+    ledger: &mut ShadowLedger,
+    existing_frames: &[ScanFrame],
+    spec: &NbaCrossMarketSpec,
+) -> Result<()> {
     if existing_frames.is_empty() {
         return Ok(());
     }
@@ -480,7 +551,7 @@ fn replay_unapplied_frames(ledger: &mut ShadowLedger, existing_frames: &[ScanFra
     };
 
     for unapplied in &existing_frames[replay_start_idx..] {
-        apply_persisted_frame_to_ledger(ledger, unapplied);
+        apply_persisted_frame_to_ledger(ledger, unapplied, spec);
     }
     Ok(())
 }

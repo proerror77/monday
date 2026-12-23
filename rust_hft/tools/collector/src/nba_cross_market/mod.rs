@@ -147,6 +147,7 @@ mod tests {
                 team_out_count: Some(5),
                 opp_out_count: Some(2),
                 volume_24h_usd: Some(25_000.0),
+                poly_accepting_orders: true,
                 clock_window: ClockSafetyWindow::PreGameSafe,
                 rule_verdict: &rules,
             },
@@ -182,6 +183,7 @@ mod tests {
                 team_out_count: Some(0),
                 opp_out_count: Some(0),
                 volume_24h_usd: Some(30_000.0),
+                poly_accepting_orders: true,
                 clock_window: ClockSafetyWindow::PreGameSafe,
                 rule_verdict: &rules,
             },
@@ -210,6 +212,7 @@ mod tests {
                 team_out_count: Some(0),
                 opp_out_count: Some(1),
                 volume_24h_usd: Some(40_000.0),
+                poly_accepting_orders: true,
                 clock_window: ClockSafetyWindow::PreGameSafe,
                 rule_verdict: &rules,
             },
@@ -239,6 +242,7 @@ mod tests {
                 team_out_count: Some(0),
                 opp_out_count: Some(3),
                 volume_24h_usd: Some(40_000.0),
+                poly_accepting_orders: true,
                 clock_window: ClockSafetyWindow::PreGameSafe,
                 rule_verdict: &rules,
             },
@@ -286,6 +290,7 @@ mod tests {
                 team_out_count: Some(3),
                 opp_out_count: Some(0),
                 volume_24h_usd: Some(25_000.0),
+                poly_accepting_orders: true,
                 clock_window: ClockSafetyWindow::PreGameSafe,
                 rule_verdict: &rules,
             },
@@ -301,6 +306,7 @@ mod tests {
                 team_out_count: Some(0),
                 opp_out_count: Some(3),
                 volume_24h_usd: Some(25_000.0),
+                poly_accepting_orders: true,
                 clock_window: ClockSafetyWindow::PreGameSafe,
                 rule_verdict: &rules,
             },
@@ -314,6 +320,8 @@ mod tests {
             poly_slug: "nba-det-atl-2026-12-23".to_owned(),
             kalshi_event_ticker: Some("KXNBAGAME-26DEC23DETATL".to_owned()),
             clock_window: ClockSafetyWindow::PreGameSafe,
+            poly_venue_settled: false,
+            poly_accepting_orders: true,
             rule_verdict: rules,
             volume_24h_usd: Some(25_000.0),
             max_per_game_usd: spec.max_per_game_usd,
@@ -441,7 +449,7 @@ mod tests {
         );
         let mut frozen_game = frame2.games[0].clone();
         frozen_game.clock_window = ClockSafetyWindow::TipoffFreeze;
-        reconcile_shadow_ledger(&mut l, &[frozen_game], now_ms + 70_000);
+        reconcile_shadow_ledger(&mut l, &[frozen_game], &spec, now_ms + 70_000);
         assert!(l.open_maker_quotes.is_empty());
         assert_eq!(l.canceled_quotes.len(), 2);
         assert!(l
@@ -533,6 +541,7 @@ mod tests {
                 team_out_count: None,
                 opp_out_count: None,
                 volume_24h_usd: Some(40_000.0),
+                poly_accepting_orders: true,
                 clock_window: ClockSafetyWindow::PreGameSafe,
                 rule_verdict: &rules,
             },
@@ -563,6 +572,7 @@ mod tests {
                 team_out_count: Some(0),
                 opp_out_count: Some(0),
                 volume_24h_usd: Some(50_000.0),
+                poly_accepting_orders: true,
                 clock_window: ClockSafetyWindow::PreGameSafe,
                 rule_verdict: &rules,
             },
@@ -616,6 +626,7 @@ mod tests {
                     team_out_count: Some(0),
                     opp_out_count: Some(1),
                     volume_24h_usd: Some(40_000.0),
+                    poly_accepting_orders: true,
                     clock_window: ClockSafetyWindow::PreGameSafe,
                     rule_verdict: &rules,
                 },
@@ -631,6 +642,7 @@ mod tests {
                     team_out_count: Some(1),
                     opp_out_count: Some(0),
                     volume_24h_usd: Some(40_000.0),
+                    poly_accepting_orders: true,
                     clock_window: ClockSafetyWindow::PreGameSafe,
                     rule_verdict: &rules,
                 },
@@ -643,6 +655,8 @@ mod tests {
                 poly_slug: "nba-lal-sac-2026-12-23".to_owned(),
                 kalshi_event_ticker: Some("KXNBAGAME-26DEC23LALSAC".to_owned()),
                 clock_window: ClockSafetyWindow::PreGameSafe,
+                poly_venue_settled: false,
+                poly_accepting_orders: true,
                 rule_verdict: rules.clone(),
                 volume_24h_usd: Some(40_000.0),
                 max_per_game_usd: spec.max_per_game_usd,
@@ -740,6 +754,8 @@ mod tests {
             description: "Includes overtime.".to_owned(),
             volume_24h_usd: Some(50_000.0),
             start_time_utc_ms: Some(now_ms + 7_200_000),
+            poly_venue_settled: false,
+            poly_accepting_orders: true,
             away_token_id: "lal-tok".to_owned(),
             home_token_id: "sac-tok".to_owned(),
             away_book: OutcomeOrderBook::from_unsorted_levels(
@@ -808,7 +824,7 @@ mod tests {
         );
 
         let mut shared_ledger = ShadowLedger::default();
-        reconcile_shadow_ledger(&mut shared_ledger, &[shared_report], now_ms);
+        reconcile_shadow_ledger(&mut shared_ledger, &[shared_report], &spec, now_ms);
         assert!(
             (shared_ledger.game_filled_usd("nba-lal-sac-2026-12-23") - 150.0).abs() < 1e-6,
             "ledger game_filled_usd exceeded $150"
@@ -909,7 +925,7 @@ mod tests {
             },
             &spec,
         );
-        reconcile_shadow_ledger(&mut maker_ledger, &[partial_scan], now_ms + 30_000);
+        reconcile_shadow_ledger(&mut maker_ledger, &[partial_scan], &spec, now_ms + 30_000);
         assert_eq!(maker_ledger.filled_positions.len(), 1);
         assert!((maker_ledger.filled_positions[0].notional_usd - 0.62).abs() < 1e-6);
         let remaining_open = maker_ledger
@@ -939,7 +955,7 @@ mod tests {
             },
             &spec,
         );
-        reconcile_shadow_ledger(&mut maker_ledger, &[unverified_scan], now_ms + 60_000);
+        reconcile_shadow_ledger(&mut maker_ledger, &[unverified_scan], &spec, now_ms + 60_000);
         assert!(maker_ledger.open_maker_quotes.is_empty());
         assert!(maker_ledger
             .canceled_quotes
@@ -1045,7 +1061,7 @@ mod tests {
             "expected $50 incremental top-up, got {}",
             topup_scan.away_report.recommended_usd
         );
-        reconcile_shadow_ledger(&mut inc_ledger, &[topup_scan], now_ms + 90_000);
+        reconcile_shadow_ledger(&mut inc_ledger, &[topup_scan], &spec, now_ms + 90_000);
         assert_eq!(inc_ledger.filled_positions.len(), 2);
         assert!(
             (inc_ledger.game_filled_usd("nba-lal-sac-2026-12-23") - 150.0).abs() < 1e-6,
@@ -1098,7 +1114,7 @@ mod tests {
             },
             &spec,
         );
-        reconcile_shadow_ledger(&mut crossed_ledger, &[crossed_scan], now_ms + 120_000);
+        reconcile_shadow_ledger(&mut crossed_ledger, &[crossed_scan], &spec, now_ms + 120_000);
         assert!(crossed_ledger.filled_positions.is_empty());
         assert!(crossed_ledger.open_maker_quotes.is_empty());
         assert!(crossed_ledger
@@ -1187,11 +1203,190 @@ mod tests {
         )
         .expect("persist failure cancel");
         assert_eq!(canceled_cnt, 1);
-        let reloaded = load_replayed_shadow_ledger(fail_dir.path()).expect("reload after failure");
+        let reloaded =
+            load_replayed_shadow_ledger(fail_dir.path(), &spec).expect("reload after failure");
         assert!(reloaded.open_maker_quotes.is_empty());
         assert_eq!(
             reloaded.canceled_quotes[0].reason,
             "acquisition_failure_cancel_all"
         );
+
+        // 9. Missing 24h volume cancels resting Maker quote; intra-cycle Maker fill reprices residual Taker book;
+        // and PostGame clock without venue settlement does NOT publish `settled` Instrument to Foundry.
+        let mut vol_cancel_ledger = ShadowLedger::default();
+        vol_cancel_ledger.open_maker_quotes.insert(
+            "nba-lal-sac-2026-12-23:LAL".to_owned(),
+            super::ledger::OpenMakerQuote {
+                quote_key: "nba-lal-sac-2026-12-23:LAL".to_owned(),
+                poly_slug: "nba-lal-sac-2026-12-23".to_owned(),
+                team: "LAL".to_owned(),
+                token_id: "lal-tok".to_owned(),
+                bid_price: 0.62,
+                notional_usd: 150.0,
+                fair_prob_at_quote: 0.64,
+                created_utc_ms: now_ms,
+                updated_utc_ms: now_ms,
+            },
+        );
+        let missing_vol_poly = PolymarketNbaGame {
+            volume_24h_usd: None,
+            ..resting_poly.clone()
+        };
+        let missing_vol_scan = evaluate_aligned_game(
+            &AlignedGameInput {
+                poly: &missing_vol_poly,
+                kalshi: Some(&resting_kalshi),
+                espn: Some(&resting_espn),
+                away_out_count: Some(0),
+                home_out_count: Some(0),
+                existing_filled_game_usd: 0.0,
+                existing_away_filled_usd: 0.0,
+                existing_home_filled_usd: 0.0,
+                existing_away_open_usd: 150.0,
+                existing_home_open_usd: 0.0,
+                now_utc_ms: now_ms + 30_000,
+            },
+            &spec,
+        );
+        reconcile_shadow_ledger(
+            &mut vol_cancel_ledger,
+            &[missing_vol_scan],
+            &spec,
+            now_ms + 30_000,
+        );
+        assert!(vol_cancel_ledger.open_maker_quotes.is_empty());
+        assert!(vol_cancel_ledger
+            .canceled_quotes
+            .iter()
+            .any(|c| c.reason == "insufficient_or_missing_24h_volume"));
+
+        // Intra-cycle Maker partial fill ($62 on 100 shares @ 0.60) consumes the 0.60 rung;
+        // residual Taker ($88) must be repriced solely against the remaining 0.65 rung!
+        let mut residual_ledger = ShadowLedger::default();
+        residual_ledger.open_maker_quotes.insert(
+            "nba-lal-sac-2026-12-23:LAL".to_owned(),
+            super::ledger::OpenMakerQuote {
+                quote_key: "nba-lal-sac-2026-12-23:LAL".to_owned(),
+                poly_slug: "nba-lal-sac-2026-12-23".to_owned(),
+                team: "LAL".to_owned(),
+                token_id: "lal-tok".to_owned(),
+                bid_price: 0.62,
+                notional_usd: 150.0,
+                fair_prob_at_quote: 0.64,
+                created_utc_ms: now_ms,
+                updated_utc_ms: now_ms,
+            },
+        );
+        let two_rung_poly = PolymarketNbaGame {
+            away_book: OutcomeOrderBook::from_unsorted_levels(
+                "lal-tok",
+                vec![BookLevel {
+                    price: 0.59,
+                    size_shares: 1_000.0,
+                }],
+                vec![
+                    BookLevel {
+                        price: 0.60,
+                        size_shares: 100.0,
+                    },
+                    BookLevel {
+                        price: 0.65,
+                        size_shares: 2_000.0,
+                    },
+                ],
+            ),
+            ..resting_poly
+        };
+        let surge_kalshi = KalshiNbaGame {
+            away_mid: Some(0.80),
+            home_mid: Some(0.20),
+            ..resting_kalshi
+        };
+        let surge_espn = EspnGameAnchor {
+            away_sportsbook_prob: Some(0.80),
+            home_sportsbook_prob: Some(0.20),
+            away_bpi_prob: Some(0.80),
+            home_bpi_prob: Some(0.20),
+            ..resting_espn
+        };
+        let residual_scan = evaluate_aligned_game(
+            &AlignedGameInput {
+                poly: &two_rung_poly,
+                kalshi: Some(&surge_kalshi),
+                espn: Some(&surge_espn),
+                away_out_count: Some(0),
+                home_out_count: Some(0),
+                existing_filled_game_usd: 0.0,
+                existing_away_filled_usd: 0.0,
+                existing_home_filled_usd: 0.0,
+                existing_away_open_usd: 150.0,
+                existing_home_open_usd: 0.0,
+                now_utc_ms: now_ms + 30_000,
+            },
+            &spec,
+        );
+        assert_eq!(
+            residual_scan.away_report.action,
+            ExecutionAction::TakerShockSnipe
+        );
+        reconcile_shadow_ledger(
+            &mut residual_ledger,
+            std::slice::from_ref(&residual_scan),
+            &spec,
+            now_ms + 30_000,
+        );
+        assert_eq!(residual_ledger.filled_positions.len(), 2);
+        assert_eq!(
+            residual_ledger.filled_positions[0].fill_mode,
+            "maker_zero_fee_bid"
+        );
+        assert!((residual_ledger.filled_positions[0].notional_usd - 62.0).abs() < 1e-6);
+        assert_eq!(
+            residual_ledger.filled_positions[1].fill_mode,
+            "taker_shock_snipe"
+        );
+        assert!(
+            (residual_ledger.filled_positions[1].entry_price - 0.65).abs() < 1e-6,
+            "expected residual Taker VWAP 0.65 after 0.60 rung consumed, got {}",
+            residual_ledger.filled_positions[1].entry_price
+        );
+        assert!(
+            residual_ledger.game_filled_usd("nba-lal-sac-2026-12-23") <= 150.0 + 1e-6
+        );
+
+        // PostGame clock with poly_venue_settled == false keeps Instrument status "trading" and resolutionState "open"
+        let mut post_unsettled_game = residual_scan;
+        post_unsettled_game.clock_window = ClockSafetyWindow::PostGame;
+        post_unsettled_game.poly_venue_settled = false;
+        let post_dir = tempdir().expect("post tempdir");
+        let (post_frame, post_ledger, post_cnt) = persist_scan_frame_and_ledger(
+            post_dir.path(),
+            "2026-12-23",
+            &spec,
+            vec![post_unsettled_game],
+            now_ms + 180_000,
+        )
+        .expect("persist post unsettled");
+        let post_proj = build_monday_v3_batches(&ProjectionBuildInput {
+            frame: &post_frame,
+            ledger: &post_ledger,
+            frame_count: post_cnt,
+            code_digest: &"b".repeat(64),
+            now_utc_ms: now_ms + 181_000,
+            max_stale_ms: 900_000,
+        })
+        .expect("build post unsettled");
+        let inst_batch = post_proj
+            .ordered_batches
+            .iter()
+            .find(|b| b.source == "InstrumentSource")
+            .expect("InstrumentSource");
+        for inst_row in &inst_batch.rows {
+            assert_eq!(inst_row.pointer("/properties/status"), Some(&json!("trading")));
+            assert_eq!(
+                inst_row.pointer("/properties/predictionSpec/resolutionState"),
+                Some(&json!("open"))
+            );
+        }
     }
 }

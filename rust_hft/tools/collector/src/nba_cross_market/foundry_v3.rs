@@ -369,7 +369,14 @@ pub fn build_monday_v3_batches(input: &ProjectionBuildInput<'_>) -> Result<Built
                 )
                 .as_bytes(),
             );
-            let is_settled = g.clock_window == ClockSafetyWindow::PostGame;
+            let is_venue_settled = g.poly_venue_settled;
+            let inst_status = if is_venue_settled {
+                "settled"
+            } else if !g.poly_accepting_orders {
+                "halted"
+            } else {
+                "trading"
+            };
             instrument_ids.push(inst_id.clone());
             instruments.push(json!({
                 "key": inst_id,
@@ -389,9 +396,9 @@ pub fn build_monday_v3_batches(input: &ProjectionBuildInput<'_>) -> Result<Built
                         "resolutionSource": "NBA.com Official Final Score (Includes Overtime)",
                         "ruleBasisRiskLevel": rule_risk,
                         "rulesDigest": rules_digest,
-                        "resolutionState": if is_settled { "settled" } else { "open" }
+                        "resolutionState": if is_venue_settled { "settled" } else { "open" }
                     },
-                    "status": if is_settled { "settled" } else { "trading" }
+                    "status": inst_status
                 }
             }));
 
@@ -445,7 +452,11 @@ pub fn build_monday_v3_batches(input: &ProjectionBuildInput<'_>) -> Result<Built
             );
             poly_mkt_props.insert(
                 "status".to_owned(),
-                json!(if is_settled { "halted" } else { "trading" }),
+                json!(if is_venue_settled || !g.poly_accepting_orders {
+                    "halted"
+                } else {
+                    "trading"
+                }),
             );
             poly_mkt_props.insert(
                 "priceSeriesRef".to_owned(),

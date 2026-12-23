@@ -120,6 +120,7 @@ pub struct OutcomeSignalInput<'a> {
     pub team_out_count: Option<u32>,
     pub opp_out_count: Option<u32>,
     pub volume_24h_usd: Option<f64>,
+    pub poly_accepting_orders: bool,
     pub clock_window: ClockSafetyWindow,
     pub rule_verdict: &'a RuleAlignmentVerdict,
 }
@@ -154,6 +155,10 @@ fn default_max_per_game_usd() -> f64 {
     NbaCrossMarketSpec::default().max_per_game_usd
 }
 
+fn default_poly_accepting_orders() -> bool {
+    true
+}
+
 /// Full matchup scan report stored in `snapshots.jsonl` and projected to `MondayV3 3.5.9`.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct GameScanReport {
@@ -163,6 +168,10 @@ pub struct GameScanReport {
     pub poly_slug: String,
     pub kalshi_event_ticker: Option<String>,
     pub clock_window: ClockSafetyWindow,
+    #[serde(default)]
+    pub poly_venue_settled: bool,
+    #[serde(default = "default_poly_accepting_orders")]
+    pub poly_accepting_orders: bool,
     pub rule_verdict: RuleAlignmentVerdict,
     pub volume_24h_usd: Option<f64>,
     #[serde(default = "default_max_per_game_usd")]
@@ -311,6 +320,13 @@ pub fn evaluate_outcome_weak_signals(
                 .unwrap_or("rule_alignment_blocked"),
         );
     }
+    if !input.poly_accepting_orders {
+        return build_rejected_from_metrics(
+            input,
+            rejected_metrics,
+            "polymarket_not_accepting_orders",
+        );
+    }
     if input.clock_window != ClockSafetyWindow::PreGameSafe {
         return build_rejected_from_metrics(
             input,
@@ -453,6 +469,7 @@ pub fn evaluate_aligned_game(
         team_out_count: input.away_out_count,
         opp_out_count: input.home_out_count,
         volume_24h_usd: poly.volume_24h_usd,
+        poly_accepting_orders: !poly.poly_venue_settled && poly.poly_accepting_orders,
         clock_window,
         rule_verdict: &rule_verdict,
     };
@@ -465,6 +482,7 @@ pub fn evaluate_aligned_game(
         team_out_count: input.home_out_count,
         opp_out_count: input.away_out_count,
         volume_24h_usd: poly.volume_24h_usd,
+        poly_accepting_orders: !poly.poly_venue_settled && poly.poly_accepting_orders,
         clock_window,
         rule_verdict: &rule_verdict,
     };
@@ -590,6 +608,8 @@ pub fn evaluate_aligned_game(
         poly_slug: poly.slug.clone(),
         kalshi_event_ticker: kalshi.map(|k| k.event_ticker.clone()),
         clock_window,
+        poly_venue_settled: poly.poly_venue_settled,
+        poly_accepting_orders: poly.poly_accepting_orders,
         rule_verdict,
         volume_24h_usd: poly.volume_24h_usd.map(round2),
         max_per_game_usd: spec.max_per_game_usd,
@@ -649,14 +669,15 @@ fn cap_outcome_report_to_budget(
     }
 }
 
-struct VerifiedTakerExecution {
-    notional_usd: f64,
-    vwap_ask: f64,
-    v2_fee: f64,
-    net_edge: f64,
+#[derive(Debug, Clone, Copy)]
+pub struct VerifiedTakerExecution {
+    pub notional_usd: f64,
+    pub vwap_ask: f64,
+    pub v2_fee: f64,
+    pub net_edge: f64,
 }
 
-fn verify_taker_at_notional(
+pub fn verify_taker_at_notional(
     book: &OutcomeOrderBook,
     fair_prob: f64,
     candidate_usd: f64,

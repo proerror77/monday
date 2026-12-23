@@ -1,5 +1,5 @@
 use std::fs;
-use std::path::{Path, PathBuf};
+use std::path::PathBuf;
 use std::time::Duration;
 
 use anyhow::{bail, Context, Result};
@@ -16,7 +16,7 @@ use hft_collector::nba_cross_market::{
     },
     market_data::NbaMarketDataClient,
     model::{evaluate_aligned_game, AlignedGameInput, GameScanReport},
-    spec::{sha256_hex, NbaCrossMarketSpec},
+    spec::{sha256_hex, ExecutionAction, NbaCrossMarketSpec},
 };
 use hft_collector::polymarket_live_recorder::install_tls_crypto_provider;
 use hft_fs_safety::{write_json_atomic, WritePolicy};
@@ -139,12 +139,11 @@ fn is_verified_hex_revision(rev: &str) -> bool {
         && trimmed.bytes().all(|b| b.is_ascii_hexdigit())
 }
 
-fn resolve_verified_code_digest(
-    source_revision: Option<&str>,
-    require_bound_source: bool,
-    exe_path: &Path,
-) -> Result<String> {
-    if let Some(rev) = source_revision.map(str::trim).filter(|r| is_verified_hex_revision(r)) {
+fn resolve_verified_code_digest(source_revision: Option<&str>) -> Result<String> {
+    if let Some(rev) = source_revision
+        .map(str::trim)
+        .filter(|r| is_verified_hex_revision(r))
+    {
         let low = rev.to_ascii_lowercase();
         return if low.len() == 64 {
             Ok(low)
@@ -152,15 +151,28 @@ fn resolve_verified_code_digest(
             Ok(sha256_hex(format!("git:{low}").as_bytes()))
         };
     }
-    if require_bound_source {
-        bail!(
-            "Refusing --push-foundry from an unbound build (MONDAY_SOURCE_REVISION='{}'); compile with MONDAY_SOURCE_REVISION=<40-char-git-sha>",
-            source_revision.unwrap_or("unbound-source-revision")
-        );
-    }
-    let exe_bytes = fs::read(exe_path)
-        .with_context(|| format!("failed reading binary artifact {}", exe_path.display()))?;
-    Ok(sha256_hex(&exe_bytes))
+    bail!(
+        "Refusing --push-foundry from an unbound build (MONDAY_SOURCE_REVISION='{}'); compile with MONDAY_SOURCE_REVISION=<40-char-git-sha>",
+        source_revision.unwrap_or("unbound-source-revision")
+    )
+}
+
+fn count_actionable_signals(games: &[GameScanReport]) -> usize {
+    games
+        .iter()
+        .flat_map(|g| [&g.away_report, &g.home_report])
+        .filter(|side| {
+            let has_two_sided = matches!(
+                (side.poly_best_bid, side.poly_best_ask),
+                (Some(b), Some(a)) if a > b && b > 0.0 && a < 1.0
+            );
+            has_two_sided
+                && matches!(
+                    side.action,
+                    ExecutionAction::MakerZeroFeeBid | ExecutionAction::TakerShockSnipe
+                )
+        })
+        .count()
 }
 
 async fn execute_single_scan(
@@ -168,12 +180,13 @@ async fn execute_single_scan(
     spec: &NbaCrossMarketSpec,
     args: &ScanArgs,
 ) -> Result<CliRunSummary> {
-    let exe_path = std::env::current_exe().context("failed resolving current_exe path")?;
-    let code_digest = resolve_verified_code_digest(
-        option_env!("MONDAY_SOURCE_REVISION"),
-        args.push_foundry,
-        &exe_path,
-    )?;
+    let bound_code_digest = if args.push_foundry {
+        Some(resolve_verified_code_digest(option_env!(
+            "MONDAY_SOURCE_REVISION"
+        ))?)
+    } else {
+        None
+    };
 
     let date_iso = match &args.date {
         Some(d) => validate_date_iso(d)?,
@@ -200,7 +213,7 @@ async fn execute_single_scan(
         }
     };
     let (captured_utc_ms, _) = boundary_utc_now();
-    let current_ledger = load_replayed_shadow_ledger(&args.state_dir)?;
+    let current_ledger = load_replayed_shadow_ledger(&args.state_dir, spec)?;
 
     let mut reports = Vec::with_capacity(poly_games.len());
     for pg in &poly_games {
@@ -239,26 +252,26 @@ async fn execute_single_scan(
         captured_utc_ms,
     )?;
 
-    let (projection_now_ms, _) = boundary_utc_now();
-    let built = build_monday_v3_batches(&ProjectionBuildInput {
-        frame: &frame,
-        ledger: &ledger,
-        frame_count,
-        code_digest: &code_digest,
-        now_utc_ms: projection_now_ms.max(captured_utc_ms),
-        max_stale_ms: DEFAULT_MAX_STALE_MS,
-    })?;
+    let game_count = frame.games.len();
+    let actionable_signals = count_actionable_signals(&frame.games);
+    let open_maker_quotes = ledger.open_maker_quotes.len();
+    let filled_positions = ledger.filled_positions.len();
 
     println!(
-        "Summary: {} aligned Polymarket games | {} cost-matched Shadow signals | frame_sha256={} | open_makers={} | filled={}",
-        built.game_count,
-        built.actionable_signals,
+        "Summary: {game_count} aligned Polymarket games | {actionable_signals} cost-matched Shadow signals | frame_sha256={} | open_makers={open_maker_quotes} | filled={filled_positions}",
         &frame.frame_sha256[0..16],
-        built.open_makers_count,
-        built.filled_count,
     );
 
-    let foundry_push = if args.push_foundry {
+    let foundry_push = if let Some(code_digest) = bound_code_digest {
+        let (projection_now_ms, _) = boundary_utc_now();
+        let built = build_monday_v3_batches(&ProjectionBuildInput {
+            frame: &frame,
+            ledger: &ledger,
+            frame_count,
+            code_digest: &code_digest,
+            now_utc_ms: projection_now_ms.max(captured_utc_ms),
+            max_stale_ms: DEFAULT_MAX_STALE_MS,
+        })?;
         let token_path = args.token_file.as_ref().ok_or_else(|| {
             anyhow::anyhow!("--push-foundry requires --token-file <path>")
         })?;
@@ -289,10 +302,10 @@ async fn execute_single_scan(
         captured_utc_ms,
         frame_sha256: frame.frame_sha256,
         frame_count,
-        game_count: built.game_count,
-        actionable_signals: built.actionable_signals,
-        open_maker_quotes: built.open_makers_count,
-        filled_positions: built.filled_count,
+        game_count,
+        actionable_signals,
+        open_maker_quotes,
+        filled_positions,
         foundry_push,
     };
 
@@ -415,7 +428,6 @@ mod tests {
     use super::{resolve_verified_code_digest, validate_date_iso, Cli, Command};
     use clap::Parser;
     use std::path::PathBuf;
-    use tempfile::NamedTempFile;
 
     #[test]
     fn parses_scan_and_daemon_subcommands_and_enforces_bound_code_digest() {
@@ -443,27 +455,14 @@ mod tests {
         assert!(validate_date_iso("2026-12-23").is_ok());
         assert!(validate_date_iso("2026/12/23").is_err());
 
-        let dummy_bin = NamedTempFile::new().expect("temp exe");
-        std::fs::write(dummy_bin.path(), b"compiled-binary-bytes").expect("write dummy exe");
         assert!(
-            resolve_verified_code_digest(None, true, dummy_bin.path()).is_err(),
+            resolve_verified_code_digest(None).is_err(),
             "unbound build must be rejected for --push-foundry"
         );
-        assert!(
-            resolve_verified_code_digest(Some("unbound-source-revision"), true, dummy_bin.path())
-                .is_err()
-        );
-        let bound = resolve_verified_code_digest(
-            Some("3e8184241887a86438264f7b0a10e07674364f2b"),
-            true,
-            dummy_bin.path(),
-        )
-        .expect("40-char git SHA allowed");
+        assert!(resolve_verified_code_digest(Some("unbound-source-revision")).is_err());
+        let bound =
+            resolve_verified_code_digest(Some("3e8184241887a86438264f7b0a10e07674364f2b"))
+                .expect("40-char git SHA allowed");
         assert_eq!(bound.len(), 64);
-
-        let artifact_digest = resolve_verified_code_digest(None, false, dummy_bin.path())
-            .expect("local non-publish scan hashes binary artifact");
-        assert_eq!(artifact_digest.len(), 64);
-        assert_ne!(artifact_digest, bound);
     }
 }

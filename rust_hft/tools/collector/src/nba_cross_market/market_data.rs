@@ -150,10 +150,18 @@ pub struct PolymarketNbaGame {
     pub description: String,
     pub volume_24h_usd: Option<f64>,
     pub start_time_utc_ms: Option<i64>,
+    #[serde(default)]
+    pub poly_venue_settled: bool,
+    #[serde(default = "default_accepting_orders")]
+    pub poly_accepting_orders: bool,
     pub away_token_id: String,
     pub home_token_id: String,
     pub away_book: OutcomeOrderBook,
     pub home_book: OutcomeOrderBook,
+}
+
+fn default_accepting_orders() -> bool {
+    true
 }
 
 /// Kalshi `KXNBAGAME` anchor midpoints and settlement rule text for one NBA matchup.
@@ -508,6 +516,14 @@ impl NbaMarketDataClient {
     }
 
     pub async fn fetch_polymarket_nba_games(&self, date_iso: &str) -> Result<Vec<PolymarketNbaGame>> {
+        struct DiscoveredPolyEvent {
+            away_team: String,
+            home_team: String,
+            slug: String,
+            title: String,
+            extracted: ExtractedPolymarketMoneyline,
+        }
+
         let suffix = format!("-{date_iso}");
         let mut discovered = Vec::new();
         let max_pages = 20usize;
@@ -545,17 +561,13 @@ impl NbaMarketDataClient {
                         .and_then(Value::as_str)
                         .unwrap_or(slug)
                         .to_owned();
-                    discovered.push((
+                    discovered.push(DiscoveredPolyEvent {
                         away_team,
                         home_team,
-                        slug.to_owned(),
+                        slug: slug.to_owned(),
                         title,
-                        extracted.description,
-                        extracted.volume_24h_usd,
-                        extracted.start_time_utc_ms,
-                        extracted.away_token_id,
-                        extracted.home_token_id,
-                    ));
+                        extracted,
+                    });
                 }
             }
             if arr.len() < 50 {
@@ -572,8 +584,8 @@ impl NbaMarketDataClient {
 
         let mut token_ids = Vec::with_capacity(discovered.len() * 2);
         for item in &discovered {
-            token_ids.push(json!({ "token_id": item.7 }));
-            token_ids.push(json!({ "token_id": item.8 }));
+            token_ids.push(json!({ "token_id": item.extracted.away_token_id }));
+            token_ids.push(json!({ "token_id": item.extracted.home_token_id }));
         }
 
         let mut books_by_token: HashMap<String, OutcomeOrderBook> = HashMap::new();
@@ -592,7 +604,9 @@ impl NbaMarketDataClient {
         }
 
         let mut out = Vec::with_capacity(discovered.len());
-        for (away_team, home_team, slug, title, description, volume_24h_usd, start_time_utc_ms, away_token_id, home_token_id) in discovered {
+        for item in discovered {
+            let away_token_id = item.extracted.away_token_id;
+            let home_token_id = item.extracted.home_token_id;
             let away_book = books_by_token
                 .remove(&away_token_id)
                 .unwrap_or_else(|| OutcomeOrderBook {
@@ -609,13 +623,15 @@ impl NbaMarketDataClient {
                 });
             out.push(PolymarketNbaGame {
                 date_iso: date_iso.to_owned(),
-                away_team,
-                home_team,
-                slug,
-                title,
-                description,
-                volume_24h_usd,
-                start_time_utc_ms,
+                away_team: item.away_team,
+                home_team: item.home_team,
+                slug: item.slug,
+                title: item.title,
+                description: item.extracted.description,
+                volume_24h_usd: item.extracted.volume_24h_usd,
+                start_time_utc_ms: item.extracted.start_time_utc_ms,
+                poly_venue_settled: item.extracted.poly_venue_settled,
+                poly_accepting_orders: item.extracted.poly_accepting_orders,
                 away_token_id,
                 home_token_id,
                 away_book,
@@ -872,6 +888,8 @@ pub struct ExtractedPolymarketMoneyline {
     pub description: String,
     pub volume_24h_usd: Option<f64>,
     pub start_time_utc_ms: Option<i64>,
+    pub poly_venue_settled: bool,
+    pub poly_accepting_orders: bool,
 }
 
 pub fn extract_polymarket_moneyline_tokens(
@@ -937,6 +955,18 @@ pub fn extract_polymarket_moneyline_tokens(
     let start_ms = parse_iso_timestamp_ms(target_mkt.get("gameStartTime"))
         .or_else(|| parse_iso_timestamp_ms(ev.get("startTime")))
         .or_else(|| parse_iso_timestamp_ms(ev.get("startDate")));
+    let mkt_closed = target_mkt.get("closed").and_then(Value::as_bool) == Some(true)
+        || ev.get("closed").and_then(Value::as_bool) == Some(true);
+    let uma_resolved = target_mkt
+        .get("umaResolutionStatus")
+        .and_then(Value::as_str)
+        .is_some_and(|s| s.eq_ignore_ascii_case("resolved"));
+    let poly_venue_settled = mkt_closed && uma_resolved;
+    let poly_accepting_orders = !mkt_closed
+        && target_mkt
+            .get("acceptingOrders")
+            .and_then(Value::as_bool)
+            .unwrap_or(true);
 
     Some(ExtractedPolymarketMoneyline {
         away_token_id: away_tok,
@@ -944,6 +974,8 @@ pub fn extract_polymarket_moneyline_tokens(
         description: desc,
         volume_24h_usd: vol_24h,
         start_time_utc_ms: start_ms,
+        poly_venue_settled,
+        poly_accepting_orders,
     })
 }
 
