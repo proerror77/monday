@@ -162,12 +162,16 @@ fn sha256_hex_bytes(bytes: &[u8]) -> String {
     hex::encode(hasher.finalize())
 }
 
-fn write_canonical_sorted_json(val: &serde_json::Value, out: &mut Vec<u8>) -> Result<(), SeamError> {
+fn write_canonical_sorted_json(
+    val: &serde_json::Value,
+    include_nulls: bool,
+    out: &mut Vec<u8>,
+) -> Result<(), SeamError> {
     match val {
         serde_json::Value::Object(map) => {
             let mut entries: Vec<(&str, &serde_json::Value)> = map
                 .iter()
-                .filter(|(_, v)| !v.is_null())
+                .filter(|(_, v)| include_nulls || !v.is_null())
                 .map(|(k, v)| (k.as_str(), v))
                 .collect();
             entries.sort_by_key(|(a, _)| *a);
@@ -178,7 +182,7 @@ fn write_canonical_sorted_json(val: &serde_json::Value, out: &mut Vec<u8>) -> Re
                 }
                 serde_json::to_writer(&mut *out, k)?;
                 out.push(b':');
-                write_canonical_sorted_json(v, out)?;
+                write_canonical_sorted_json(v, include_nulls, out)?;
             }
             out.push(b'}');
         }
@@ -188,7 +192,7 @@ fn write_canonical_sorted_json(val: &serde_json::Value, out: &mut Vec<u8>) -> Re
                 if idx > 0 {
                     out.push(b',');
                 }
-                write_canonical_sorted_json(item, out)?;
+                write_canonical_sorted_json(item, include_nulls, out)?;
             }
             out.push(b']');
         }
@@ -211,7 +215,23 @@ pub fn compute_canonical_xs_allocator_policy_sha256(
     })?;
     obj.remove("policy_sha256");
     let mut canonical = Vec::with_capacity(allocator_json_bytes.len());
-    write_canonical_sorted_json(&val, &mut canonical)?;
+    write_canonical_sorted_json(&val, false, &mut canonical)?;
+    Ok(sha256_hex_bytes(&canonical))
+}
+
+/// Recomputes the canonical `policy_bundle_sha256` of a `PolicyBundleV1` JSON document
+/// (matching Python `build_policy_bundle_v1`'s `json.dumps(payload_without_hash, sort_keys=True, separators=(",", ":"))`
+/// SHA-256 over all fields including explicit `null` values, excluding `policy_bundle_sha256`).
+pub fn compute_canonical_policy_bundle_sha256(
+    policy_bundle_json_bytes: &[u8],
+) -> Result<String, SeamError> {
+    let mut val: serde_json::Value = serde_json::from_slice(policy_bundle_json_bytes)?;
+    let obj = val.as_object_mut().ok_or_else(|| {
+        SeamError::Validation("PolicyBundleV1 must be a JSON object".to_string())
+    })?;
+    obj.remove("policy_bundle_sha256");
+    let mut canonical = Vec::with_capacity(policy_bundle_json_bytes.len());
+    write_canonical_sorted_json(&val, true, &mut canonical)?;
     Ok(sha256_hex_bytes(&canonical))
 }
 
@@ -425,11 +445,26 @@ pub fn compile_v3_xs_policy_bundle(
         ));
     }
 
-    // 2. Validate Research PolicyBundleV1 promotion & DSR multiple-testing gate
+    // 2. Validate Research PolicyBundleV1 content-addressed digest, promotion & DSR multiple-testing gate
     if research_pb.schema != POLICY_BUNDLE_V1_SCHEMA {
         return Err(SeamError::Schema(format!(
             "expected research policy bundle schema '{POLICY_BUNDLE_V1_SCHEMA}', got '{}'",
             research_pb.schema
+        )));
+    }
+    if !valid_sha256(&research_pb.dataset_snapshot_digest)
+        || !valid_sha256(&research_pb.policy_bundle_sha256)
+    {
+        return Err(SeamError::Validation(
+            "PolicyBundleV1 dataset_snapshot_digest and policy_bundle_sha256 must be 64-hex SHA-256"
+                .to_string(),
+        ));
+    }
+    let recomputed_pb_sha = compute_canonical_policy_bundle_sha256(&policy_bundle_bytes)?;
+    if recomputed_pb_sha != research_pb.policy_bundle_sha256 {
+        return Err(SeamError::Validation(format!(
+            "PolicyBundleV1 payload digest '{recomputed_pb_sha}' does not match self-declared policy_bundle_sha256 '{}'",
+            research_pb.policy_bundle_sha256
         )));
     }
     if !research_pb.promotable || research_pb.promotion_status != "PROMOTED_TO_SHADOW_CANDIDATE" {
@@ -446,14 +481,6 @@ pub fn compile_v3_xs_policy_bundle(
             SeamError::Validation("promoted PolicyBundleV1 missing winning_arm".to_string())
         })?
         .to_string();
-    if !valid_sha256(&research_pb.dataset_snapshot_digest)
-        || !valid_sha256(&research_pb.policy_bundle_sha256)
-    {
-        return Err(SeamError::Validation(
-            "PolicyBundleV1 dataset_snapshot_digest and policy_bundle_sha256 must be 64-hex SHA-256"
-                .to_string(),
-        ));
-    }
     let mt = research_pb.multiple_testing.as_ref().ok_or_else(|| {
         SeamError::Validation(
             "PolicyBundleV1 missing required multiple_testing Deflated Sharpe Ratio evidence"

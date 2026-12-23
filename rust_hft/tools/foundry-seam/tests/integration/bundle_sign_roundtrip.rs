@@ -975,14 +975,22 @@ fn xs_policy_bundle_sign_cli_roundtrip_and_fail_closed_envelope_binding() {
     .unwrap();
 
     let pb_path = root.join("policy_bundle_v1.json");
-    let pb_json = serde_json::json!({
+    let sign_pb_doc = |mut doc: serde_json::Value| -> serde_json::Value {
+        let sha = hft_foundry_seam::xs_policy_bundle::compute_canonical_policy_bundle_sha256(
+            &serde_json::to_vec(&doc).unwrap(),
+        )
+        .expect("canonical PolicyBundleV1 sha256");
+        doc["policy_bundle_sha256"] = serde_json::Value::String(sha);
+        doc
+    };
+    let pb_json = sign_pb_doc(serde_json::json!({
         "schema_version": "monday.policy_bundle.v1",
         "study_id": "foundry-r28-xs-dl-4h-v1",
         "dataset_snapshot_digest": "5".repeat(64),
         "promotion_status": "PROMOTED_TO_SHADOW_CANDIDATE",
         "promotable": true,
         "winning_arm": "arm0b_purged_cv_xs_ridge",
-        "policy_bundle_sha256": "6".repeat(64),
+        "policy_bundle_sha256": "0".repeat(64),
         "winning_allocator_policy_sha256": true_pol_sha,
         "multiple_testing": {
             "gate_passed": true,
@@ -990,7 +998,7 @@ fn xs_policy_bundle_sign_cli_roundtrip_and_fail_closed_envelope_binding() {
             "deflated_sharpe_ratio": 0.94,
             "min_dsr_gate": 0.65
         }
-    });
+    }));
     fs::write(&pb_path, serde_json::to_vec_pretty(&pb_json).unwrap()).unwrap();
 
     let mat_bundle_out = root.join("mat-xs-bundle.json");
@@ -1042,6 +1050,7 @@ fn xs_policy_bundle_sign_cli_roundtrip_and_fail_closed_envelope_binding() {
     let mut pb_fail_json = pb_json.clone();
     pb_fail_json["multiple_testing"]["gate_passed"] = serde_json::json!(false);
     pb_fail_json["multiple_testing"]["deflated_sharpe_ratio"] = serde_json::json!(0.41);
+    let pb_fail_json = sign_pb_doc(pb_fail_json);
     fs::write(
         &pb_dsr_fail_path,
         serde_json::to_vec_pretty(&pb_fail_json).unwrap(),
@@ -1075,6 +1084,7 @@ fn xs_policy_bundle_sign_cli_roundtrip_and_fail_closed_envelope_binding() {
     let pb_no_mt_path = root.join("policy_bundle_no_mt.json");
     let mut pb_no_mt_json = pb_json.clone();
     pb_no_mt_json.as_object_mut().unwrap().remove("multiple_testing");
+    let pb_no_mt_json = sign_pb_doc(pb_no_mt_json);
     fs::write(
         &pb_no_mt_path,
         serde_json::to_vec_pretty(&pb_no_mt_json).unwrap(),
@@ -1142,6 +1152,7 @@ fn xs_policy_bundle_sign_cli_roundtrip_and_fail_closed_envelope_binding() {
     let pb_no_win_sha_path = root.join("policy_bundle_no_win_sha.json");
     let mut pb_no_win_sha = pb_json.clone();
     pb_no_win_sha["winning_allocator_policy_sha256"] = serde_json::Value::Null;
+    let pb_no_win_sha = sign_pb_doc(pb_no_win_sha);
     fs::write(
         &pb_no_win_sha_path,
         serde_json::to_vec_pretty(&pb_no_win_sha).unwrap(),
@@ -1283,4 +1294,38 @@ fn xs_policy_bundle_sign_cli_roundtrip_and_fail_closed_envelope_binding() {
         .output()
         .expect("run tampered weights allocator cli");
     assert!(!tampered_pol_cli.status.success());
+
+    // Security fail-closed: tampering with `PolicyBundleV1` fields while preserving self-declared
+    // `policy_bundle_sha256` MUST ALSO be rejected before promotion/signing!
+    let tampered_pb_path = root.join("tampered-study-pb.json");
+    let mut tampered_pb = pb_json.clone();
+    tampered_pb["study_id"] = serde_json::json!("forged-study-id");
+    fs::write(
+        &tampered_pb_path,
+        serde_json::to_vec_pretty(&tampered_pb).unwrap(),
+    )
+    .unwrap();
+    let tampered_pb_cli = std::process::Command::new(env!("CARGO_BIN_EXE_monday-bundle-sign"))
+        .args([
+            "compile-v3-xs-policy-bundle",
+            "--mandate-bundle",
+            v3_mandate_path.to_str().unwrap(),
+            "--policy-bundle",
+            tampered_pb_path.to_str().unwrap(),
+            "--allocator-policy",
+            alloc_pol_path.to_str().unwrap(),
+            "--signing-key",
+            priv_key_path.to_str().unwrap(),
+            "--key-id",
+            "xs-key-1",
+            "--bundle-out",
+            root.join("fail-tamper-pb-bundle.json").to_str().unwrap(),
+            "--envelope-out",
+            root.join("fail-tamper-pb-env.json").to_str().unwrap(),
+            "--now",
+            "2026-12-23T06:00:00Z",
+        ])
+        .output()
+        .expect("run tampered PolicyBundleV1 cli");
+    assert!(!tampered_pb_cli.status.success());
 }
