@@ -167,6 +167,10 @@ def compute_stern_gabel_redner_prob(
     return round(min(max(_norm_cdf(expected_final_diff / sd_rem), 1e-4), 1.0 - 1e-4), 6)
 
 
+def _is_valid_model_prob(p: float | None) -> bool:
+    return p is not None and math.isfinite(p) and 0.0 < p < 1.0
+
+
 def compute_inplay_fair_prob_l2(
     poly_live_prob: float,
     *,
@@ -183,7 +187,7 @@ def compute_inplay_fair_prob_l2(
         assert kalshi_live_mid is not None
         res_sum += cfg.w_kalshi_live_logit * (logit(kalshi_live_mid) - base_logit)
         weight_sum += cfg.w_kalshi_live_logit
-    if is_valid_prob(stern_gr_prob):
+    if _is_valid_model_prob(stern_gr_prob):
         assert stern_gr_prob is not None
         res_sum += cfg.w_stern_logit * (logit(stern_gr_prob) - base_logit)
         weight_sum += cfg.w_stern_logit
@@ -550,6 +554,7 @@ def _process_single_inplay_game(
                 "settled_utc_ms": poly_closed_ms,
                 "winner_team": espn_winner,
                 "pregame_away_prob": pregame_away_prob,
+                "ex_post_stoppage_conditioned": (cp["regime"] == "timeout"),
                 **cp,
                 "poly_live_ts": poly_ts,
                 "poly_live_away_px": round(poly_px, 6),
@@ -760,9 +765,14 @@ def _simulate_inplay_arm(
     arm_name: str,
     spec: InPlayModelSpec,
     slippage_bps: int,
-    allowed_regimes: tuple[str, ...] = ("halftime", "quarter_break", "timeout"),
+    allowed_regimes: tuple[str, ...] = ("halftime", "quarter_break"),
 ) -> dict[str, Any]:
-    """Evaluate one strict-PIT in-play Taker arm with per-game budget cap and settlement drawdown."""
+    """Evaluate one strict-PIT in-play Taker arm over scheduled intermissions (`halftime`, `quarter_break`).
+
+    Unscheduled `timeout` checkpoints require ex-post knowledge of stoppage length to guarantee
+    a full 1-minute dead-ball bar, so they are excluded by default from strict-PIT trading arms
+    and reported separately in `forecast_by_regime` as ex-post conditioned diagnostics.
+    """
     slip_prob = slippage_bps / 10_000.0
     bt_spec = spec.to_backtest_spec()
     game_spent: dict[str, float] = {}
@@ -1055,6 +1065,12 @@ def run_inplay_backtest(
         "schema_version": "monday.nba_inplay_backtest_report.v1",
         "execution_mode": cfg.execution_mode,
         "data_fidelity": INPLAY_DATA_FIDELITY,
+        "trading_arm_regimes": ["halftime", "quarter_break"],
+        "timeout_conditioning_note": (
+            "Unscheduled `timeout` checkpoints are filtered ex-post on stoppage span (`>= 2 * dead_ball_buffer_secs`) "
+            "and are therefore excluded from strict-PIT trading arms (`arms_full`, `arms_late_oos_half`) "
+            "and reported only as ex-post conditioned forecast diagnostics in `forecast_by_regime`."
+        ),
         "maker_backtest_supported": False,
         "maker_unsupported_reason": (
             "1-minute historical bars do not establish L2 depth, queue position, or sub-second "

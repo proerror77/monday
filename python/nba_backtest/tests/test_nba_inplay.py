@@ -37,6 +37,18 @@ class TestSternAndDeadBallExtraction(unittest.TestCase):
         )
         self.assertLess(gr_stern, pure_stern)
 
+        # Extreme Stern probabilities (> 0.99 or < 0.01) must remain monotonic in L2 fusion
+        p_lead23 = compute_stern_gabel_redner_prob(
+            0.50, 23, 1440, spec=InPlayModelSpec(sigma_full_pts=12.0)
+        )
+        p_lead24 = compute_stern_gabel_redner_prob(
+            0.50, 24, 1440, spec=InPlayModelSpec(sigma_full_pts=12.0)
+        )
+        self.assertGreater(p_lead24, 0.99)
+        l2_23 = compute_inplay_fair_prob_l2(0.80, kalshi_live_mid=0.85, stern_gr_prob=p_lead23)
+        l2_24 = compute_inplay_fair_prob_l2(0.80, kalshi_live_mid=0.85, stern_gr_prob=p_lead24)
+        self.assertGreater(l2_24, l2_23)
+
     def test_extract_dead_ball_checkpoints_enforces_stoppage_span_and_run_calc(self) -> None:
         plays = [
             {
@@ -278,11 +290,11 @@ class TestInPlayBacktest(unittest.TestCase):
                 "settled_utc_ms": 1_797_650_000_000,
                 "winner_team": "LAL",
                 "pregame_away_prob": 0.50,
-                "regime": "timeout",
+                "regime": "quarter_break",
                 "period": 1,
-                "secs_remaining": 2400,
-                "away_score": 10,
-                "home_score": 10,
+                "secs_remaining": 2160,
+                "away_score": 25,
+                "home_score": 25,
                 "score_diff": 0,
                 "run_last_3m_net": 0,
                 "checkpoint_wallclock_s": 1_797_641_000,
@@ -295,11 +307,24 @@ class TestInPlayBacktest(unittest.TestCase):
                 "kalshi_live_away_mid": 0.54,
             }
             cp2 = dict(cp1)
+            cp2["regime"] = "halftime"
+            cp2["period"] = 2
+            cp2["secs_remaining"] = 1440
             cp2["checkpoint_wallclock_s"] = 1_797_642_000
             cp2["next_play_wallclock_s"] = 1_797_642_300
             cp2["poly_live_ts"] = 1_797_642_120
             cp2["kalshi_live_candle_end_ts"] = 1_797_642_120
-            ds.write_text(json.dumps(cp1) + "\n" + json.dumps(cp2) + "\n", encoding="utf-8")
+            # Add an ex-post timeout row that must be excluded from default strict-PIT trading arms!
+            cp_timeout = dict(cp1)
+            cp_timeout["regime"] = "timeout"
+            cp_timeout["checkpoint_wallclock_s"] = 1_797_643_000
+            cp_timeout["next_play_wallclock_s"] = 1_797_643_300
+            cp_timeout["poly_live_ts"] = 1_797_643_120
+            cp_timeout["kalshi_live_candle_end_ts"] = 1_797_643_120
+            ds.write_text(
+                "\n".join(json.dumps(x) for x in (cp1, cp2, cp_timeout)) + "\n",
+                encoding="utf-8",
+            )
             rep = run_inplay_backtest(ds, slippage_bps_list=(0,))
             ctrl = next(a for a in rep["arms_full"] if a["arm"] == "inplay_raw_kalshi_control")
             self.assertEqual(ctrl["trades"], 2)

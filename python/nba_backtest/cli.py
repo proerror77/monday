@@ -87,6 +87,7 @@ def main(argv: list[str] | None = None) -> int:
     p_bt_ip.add_argument("--dataset", required=True, type=Path)
     p_bt_ip.add_argument("--slippage-bps", default="0,50,100,150")
     p_bt_ip.add_argument("--sigma-full-pts", type=float, default=14.0)
+    p_bt_ip.add_argument("--dead-ball-buffer-secs", type=int, default=60)
     p_bt_ip.add_argument("--output-json", type=Path)
 
     args = parser.parse_args(argv)
@@ -143,7 +144,10 @@ def main(argv: list[str] | None = None) -> int:
         return 0
 
     if args.command == "backtest-inplay":
-        inplay_spec = InPlayModelSpec(sigma_full_pts=args.sigma_full_pts)
+        inplay_spec = InPlayModelSpec(
+            sigma_full_pts=args.sigma_full_pts,
+            dead_ball_buffer_secs=args.dead_ball_buffer_secs,
+        )
         report = run_inplay_backtest(
             args.dataset,
             spec=inplay_spec,
