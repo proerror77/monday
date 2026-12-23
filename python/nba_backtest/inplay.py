@@ -211,6 +211,16 @@ def parse_espn_clock_secs(display_value: str | None) -> int | None:
         return None
 
 
+def _parse_optional_score(val: Any) -> int | None:
+    if val is None or isinstance(val, bool):
+        return None
+    try:
+        parsed = int(val)
+    except (TypeError, ValueError):
+        return None
+    return parsed if parsed >= 0 else None
+
+
 def extract_dead_ball_checkpoints(
     plays: list[dict[str, Any]],
     *,
@@ -219,30 +229,36 @@ def extract_dead_ball_checkpoints(
 ) -> list[dict[str, Any]]:
     """Extract verified dead-ball checkpoints (`halftime`, `quarter_break`, `timeout`) from ESPN plays.
 
-    Each checkpoint guarantees `next_play_wallclock_s - checkpoint_wallclock_s >= 2 * dead_ball_buffer_secs`
-    so a full 1-minute market bar fits cleanly inside the stopped-clock window.
+    Preserves the full raw play sequence so timestamp or score gaps never get skipped across:
+    - Any checkpoint with missing `wallclock`, `period`, `clock`, `awayScore`, or `homeScore`
+      is rejected fail-closed (never fabricating `0` scores).
+    - If a subsequent play advances the clock/score/period (or has unparseable clock/period)
+      without a valid `wallclock`, the stoppage boundary is unverified and the checkpoint is rejected.
+    - Guarantees `next_play_wallclock_s - checkpoint_wallclock_s >= 2 * dead_ball_buffer_secs`.
     """
     parsed_plays: list[dict[str, Any]] = []
     for raw in plays:
         wc = _parse_iso_to_utc_s(raw.get("wallclock"))
         period = (raw.get("period") or {}).get("number")
+        valid_period = isinstance(period, int) and 1 <= period <= 4
         clock_secs = parse_espn_clock_secs((raw.get("clock") or {}).get("displayValue"))
-        if wc is None or not isinstance(period, int) or period < 1 or period > 4 or clock_secs is None:
-            continue
-        secs_rem = (4 - period) * QUARTER_SECONDS + clock_secs
-        elapsed_game_s = REGULATION_SECONDS - secs_rem
-        try:
-            away_sc = int(raw.get("awayScore", 0))
-            home_sc = int(raw.get("homeScore", 0))
-        except (TypeError, ValueError):
-            continue
+        secs_rem = (
+            (4 - period) * QUARTER_SECONDS + clock_secs
+            if (valid_period and clock_secs is not None)
+            else None
+        )
+        elapsed_game_s = (
+            REGULATION_SECONDS - secs_rem if secs_rem is not None else None
+        )
+        away_sc = _parse_optional_score(raw.get("awayScore"))
+        home_sc = _parse_optional_score(raw.get("homeScore"))
         type_text = str((raw.get("type") or {}).get("text", "")).strip()
         text = str(raw.get("text") or "").strip()
         is_scoring = bool(raw.get("scoringPlay", False))
         parsed_plays.append(
             {
                 "wallclock_s": wc,
-                "period": period,
+                "period": period if valid_period else None,
                 "clock_secs": clock_secs,
                 "secs_remaining": secs_rem,
                 "elapsed_game_s": elapsed_game_s,
@@ -258,6 +274,15 @@ def extract_dead_ball_checkpoints(
     min_stoppage_span = 2 * int(dead_ball_buffer_secs)
 
     for idx, pl in enumerate(parsed_plays):
+        if (
+            pl["wallclock_s"] is None
+            or pl["period"] is None
+            or pl["secs_remaining"] is None
+            or pl["elapsed_game_s"] is None
+            or pl["away_score"] is None
+            or pl["home_score"] is None
+        ):
+            continue
         if pl["secs_remaining"] < min_secs_remaining:
             continue
         t_low = pl["type_text"].lower()
@@ -272,34 +297,44 @@ def extract_dead_ball_checkpoints(
         if regime is None:
             continue
 
-        # Find the first subsequent play that advances the game clock or changes score.
+        # Scan raw subsequent plays without skipping timestamp/state gaps:
+        # fail closed whenever play resumption occurs on an event lacking a valid `wallclock_s`.
         next_live_wc: int | None = None
         for nxt in parsed_plays[idx + 1 :]:
-            if (
-                nxt["wallclock_s"] > pl["wallclock_s"]
-                and (
-                    nxt["secs_remaining"] != pl["secs_remaining"]
-                    or nxt["away_score"] != pl["away_score"]
-                    or nxt["home_score"] != pl["home_score"]
-                    or nxt["period"] != pl["period"]
-                )
-            ):
-                next_live_wc = nxt["wallclock_s"]
+            state_changed_or_unknown = (
+                nxt["secs_remaining"] is None
+                or nxt["period"] is None
+                or nxt["secs_remaining"] != pl["secs_remaining"]
+                or nxt["period"] != pl["period"]
+                or (nxt["away_score"] is not None and nxt["away_score"] != pl["away_score"])
+                or (nxt["home_score"] is not None and nxt["home_score"] != pl["home_score"])
+                or nxt["scoring_play"]
+            )
+            if not state_changed_or_unknown:
+                continue
+            if nxt["wallclock_s"] is None or nxt["wallclock_s"] <= pl["wallclock_s"]:
+                # Resumption boundary has a missing or non-monotonic wallclock -> reject checkpoint!
+                next_live_wc = None
                 break
+            next_live_wc = nxt["wallclock_s"]
+            break
         if next_live_wc is None:
             continue
         stoppage_secs = next_live_wc - pl["wallclock_s"]
         if stoppage_secs < min_stoppage_span:
             continue
 
-        # Compute net scoring run over the preceding 180 seconds of game clock.
+        # Compute net scoring run over the preceding 180 seconds of game clock using verified scores only.
         target_prev_elapsed = max(0, pl["elapsed_game_s"] - 180)
         base_away = 0
         base_home = 0
         for prev in parsed_plays[: idx + 1]:
+            if prev["elapsed_game_s"] is None:
+                continue
             if prev["elapsed_game_s"] <= target_prev_elapsed:
-                base_away = prev["away_score"]
-                base_home = prev["home_score"]
+                if prev["away_score"] is not None and prev["home_score"] is not None:
+                    base_away = prev["away_score"]
+                    base_home = prev["home_score"]
             else:
                 break
         run_away = pl["away_score"] - base_away

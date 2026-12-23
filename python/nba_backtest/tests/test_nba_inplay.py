@@ -91,6 +91,55 @@ class TestSternAndDeadBallExtraction(unittest.TestCase):
         self.assertEqual(cp["run_last_3m_net"], -10)
         self.assertEqual(cp["stoppage_secs"], 900)
 
+    def test_extract_dead_ball_rejects_missing_resume_wallclock_and_missing_scores(self) -> None:
+        # Case 1: play resuming after timeout lacks wallclock -> must NOT bridge to a later play!
+        plays_gap = [
+            {
+                "wallclock": "2026-12-20T20:00:00Z",
+                "period": {"number": 3},
+                "clock": {"displayValue": "9:00"},
+                "awayScore": 60,
+                "homeScore": 62,
+                "type": {"text": "Full Timeout"},
+            },
+            {
+                # Missing wallclock, but clock moved to 8:45 (live play resumed!)
+                "period": {"number": 3},
+                "clock": {"displayValue": "8:45"},
+                "awayScore": 62,
+                "homeScore": 62,
+                "type": {"text": "Jump Shot"},
+            },
+            {
+                "wallclock": "2026-12-20T20:05:00Z",
+                "period": {"number": 3},
+                "clock": {"displayValue": "8:20"},
+                "awayScore": 62,
+                "homeScore": 65,
+                "type": {"text": "Three Point Jump Shot"},
+            },
+        ]
+        self.assertEqual(extract_dead_ball_checkpoints(plays_gap), [])
+
+        # Case 2: halftime End Period missing scores -> must NOT fabricate 0-0!
+        plays_missing_score = [
+            {
+                "wallclock": "2026-12-20T20:15:00Z",
+                "period": {"number": 2},
+                "clock": {"displayValue": "0.0"},
+                "type": {"text": "End Period"},
+            },
+            {
+                "wallclock": "2026-12-20T20:30:00Z",
+                "period": {"number": 3},
+                "clock": {"displayValue": "11:45"},
+                "awayScore": 50,
+                "homeScore": 52,
+                "type": {"text": "Driving Layup"},
+            },
+        ]
+        self.assertEqual(extract_dead_ball_checkpoints(plays_missing_score), [])
+
 
 class TestInPlayBacktest(unittest.TestCase):
     def test_backtest_evaluates_arms_and_rejects_pit_violations(self) -> None:
