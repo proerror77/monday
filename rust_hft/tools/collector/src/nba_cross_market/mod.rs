@@ -141,6 +141,7 @@ mod tests {
                 team_out_count: Some(5),
                 opp_out_count: Some(2),
                 volume_24h_usd: Some(25_000.0),
+                existing_side_filled_usd: 0.0,
                 poly_accepting_orders: true,
                 clock_window: ClockSafetyWindow::PreGameSafe,
                 rule_verdict: &rules,
@@ -177,6 +178,7 @@ mod tests {
                 team_out_count: Some(0),
                 opp_out_count: Some(0),
                 volume_24h_usd: Some(30_000.0),
+                existing_side_filled_usd: 0.0,
                 poly_accepting_orders: true,
                 clock_window: ClockSafetyWindow::PreGameSafe,
                 rule_verdict: &rules,
@@ -206,6 +208,7 @@ mod tests {
                 team_out_count: Some(0),
                 opp_out_count: Some(1),
                 volume_24h_usd: Some(40_000.0),
+                existing_side_filled_usd: 0.0,
                 poly_accepting_orders: true,
                 clock_window: ClockSafetyWindow::PreGameSafe,
                 rule_verdict: &rules,
@@ -236,6 +239,7 @@ mod tests {
                 team_out_count: Some(0),
                 opp_out_count: Some(3),
                 volume_24h_usd: Some(40_000.0),
+                existing_side_filled_usd: 0.0,
                 poly_accepting_orders: true,
                 clock_window: ClockSafetyWindow::PreGameSafe,
                 rule_verdict: &rules,
@@ -284,6 +288,7 @@ mod tests {
                 team_out_count: Some(3),
                 opp_out_count: Some(0),
                 volume_24h_usd: Some(25_000.0),
+                existing_side_filled_usd: 0.0,
                 poly_accepting_orders: true,
                 clock_window: ClockSafetyWindow::PreGameSafe,
                 rule_verdict: &rules,
@@ -300,6 +305,7 @@ mod tests {
                 team_out_count: Some(0),
                 opp_out_count: Some(3),
                 volume_24h_usd: Some(25_000.0),
+                existing_side_filled_usd: 0.0,
                 poly_accepting_orders: true,
                 clock_window: ClockSafetyWindow::PreGameSafe,
                 rule_verdict: &rules,
@@ -538,6 +544,7 @@ mod tests {
                 team_out_count: None,
                 opp_out_count: None,
                 volume_24h_usd: Some(40_000.0),
+                existing_side_filled_usd: 0.0,
                 poly_accepting_orders: true,
                 clock_window: ClockSafetyWindow::PreGameSafe,
                 rule_verdict: &rules,
@@ -569,6 +576,7 @@ mod tests {
                 team_out_count: Some(0),
                 opp_out_count: Some(0),
                 volume_24h_usd: Some(50_000.0),
+                existing_side_filled_usd: 0.0,
                 poly_accepting_orders: true,
                 clock_window: ClockSafetyWindow::PreGameSafe,
                 rule_verdict: &rules,
@@ -623,6 +631,7 @@ mod tests {
                     team_out_count: Some(0),
                     opp_out_count: Some(1),
                     volume_24h_usd: Some(40_000.0),
+                    existing_side_filled_usd: 0.0,
                     poly_accepting_orders: true,
                     clock_window: ClockSafetyWindow::PreGameSafe,
                     rule_verdict: &rules,
@@ -639,6 +648,7 @@ mod tests {
                     team_out_count: Some(1),
                     opp_out_count: Some(0),
                     volume_24h_usd: Some(40_000.0),
+                    existing_side_filled_usd: 0.0,
                     poly_accepting_orders: true,
                     clock_window: ClockSafetyWindow::PreGameSafe,
                     rule_verdict: &rules,
@@ -1534,7 +1544,13 @@ mod tests {
             full_maker_then_taker.filled_positions[1].fill_mode,
             "taker_shock_snipe"
         );
-        assert!(full_maker_then_taker.filled_positions[1].notional_usd > 50.0);
+        // Residual book costs ~0.646 (with fee) and fair_prob_l2 is ~0.7304, so total Kelly target is ~$89;
+        // after deducting the $50 intra-cycle Maker fill, the verified residual Taker top-up is ~$39.
+        let residual_topup_usd = full_maker_then_taker.filled_positions[1].notional_usd;
+        assert!(
+            residual_topup_usd > 30.0 && residual_topup_usd < 50.0,
+            "expected residual Kelly top-up in (30, 50) after $50 Maker fill, got {residual_topup_usd}"
+        );
 
         // 12. Exclusive `StateDirWriterLock` rejects a second concurrent writer on the same `state_dir`
         let lock_dir = tempdir().expect("lock tempdir");
@@ -1691,6 +1707,7 @@ mod tests {
                 team_out_count: Some(0),
                 opp_out_count: Some(0),
                 volume_24h_usd: Some(25_000.0),
+                existing_side_filled_usd: 0.0,
                 poly_accepting_orders: true,
                 clock_window: ClockSafetyWindow::PreGameSafe,
                 rule_verdict: &passing_rules(),
@@ -1699,5 +1716,30 @@ mod tests {
         );
         assert_eq!(subprobe_rep.action, ExecutionAction::TakerShockSnipe);
         assert!((subprobe_rep.recommended_usd - 50.0).abs() < 1e-6);
+
+        // 15. Deducting $100 prior side fills from $150 unconstrained Kelly target BEFORE $50 ask-depth cap executes $50 top-up
+        let topup_subprobe_rep = evaluate_outcome_weak_signals(
+            &OutcomeSignalInput {
+                team: "BOS",
+                book: &fifty_usd_book,
+                kalshi_mid: Some(0.90),
+                sportsbook_prob: None,
+                bpi_prob: None,
+                team_out_count: Some(0),
+                opp_out_count: Some(0),
+                volume_24h_usd: Some(25_000.0),
+                existing_side_filled_usd: 100.0,
+                poly_accepting_orders: true,
+                clock_window: ClockSafetyWindow::PreGameSafe,
+                rule_verdict: &passing_rules(),
+            },
+            &spec,
+        );
+        assert_eq!(topup_subprobe_rep.action, ExecutionAction::TakerShockSnipe);
+        assert!(
+            (topup_subprobe_rep.recommended_usd - 50.0).abs() < 1e-6,
+            "expected $50 top-up on $50 ask depth with $100 prior fill and $150 Kelly target, got {}",
+            topup_subprobe_rep.recommended_usd
+        );
     }
 }

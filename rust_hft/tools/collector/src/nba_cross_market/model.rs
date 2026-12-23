@@ -174,6 +174,7 @@ pub struct OutcomeSignalInput<'a> {
     pub team_out_count: Option<u32>,
     pub opp_out_count: Option<u32>,
     pub volume_24h_usd: Option<f64>,
+    pub existing_side_filled_usd: f64,
     pub poly_accepting_orders: bool,
     pub clock_window: ClockSafetyWindow,
     pub rule_verdict: &'a RuleAlignmentVerdict,
@@ -423,13 +424,17 @@ pub fn evaluate_outcome_weak_signals(
         .chain(input.sportsbook_prob)
         .fold(0.0_f64, f64::max);
 
-    // Tier 1: Taker Shock Snipe (caps probe and final Kelly notional to visible ask depth and re-verifies VWAP/V2 fee/anchor)
-    if let Some(verified_taker) = resolve_verified_taker_execution(
+    let prior_side_filled = input.existing_side_filled_usd.max(0.0);
+
+    // Tier 1: Taker Shock Snipe (deducts prior side fills from unconstrained Kelly target BEFORE capping to visible ask depth)
+    if let Some(verified_taker) = resolve_verified_taker_with_budget(
         input.book,
-        fair_prob,
-        eff_taker_cost,
-        probe_notional,
-        max_live_anchor,
+        TakerBudgetTarget {
+            fair_prob,
+            prior_side_filled_usd: prior_side_filled,
+            budget_cap_usd: spec.max_per_game_usd,
+            max_live_anchor,
+        },
         spec,
     ) {
         return OutcomeDecisionReport {
@@ -461,7 +466,8 @@ pub fn evaluate_outcome_weak_signals(
 
     // Tier 2: Zero-Fee Passive Maker Bid (requires BOTH net maker edge AND true midpoint alpha)
     if net_maker_edge >= spec.min_net_maker_edge_prob && mid_alpha >= spec.min_maker_mid_alpha_prob {
-        let usd = compute_fractional_kelly_usd(fair_prob, maker_quote, spec);
+        let target_total_usd = compute_fractional_kelly_usd(fair_prob, maker_quote, spec);
+        let usd = round2_floor((target_total_usd - prior_side_filled).max(0.0));
         if usd >= 10.0 {
             return OutcomeDecisionReport {
                 team: input.team.to_owned(),
@@ -524,6 +530,9 @@ pub fn evaluate_aligned_game(
         .and_then(|k| k.home_mid);
     let home_sb = espn.and_then(|e| e.home_sportsbook_prob);
 
+    let away_prior_filled = input.existing_away_filled_usd.max(0.0);
+    let home_prior_filled = input.existing_home_filled_usd.max(0.0);
+
     let away_input = OutcomeSignalInput {
         team: &poly.away_team,
         book: &poly.away_book,
@@ -533,6 +542,7 @@ pub fn evaluate_aligned_game(
         team_out_count: input.away_out_count,
         opp_out_count: input.home_out_count,
         volume_24h_usd: poly.volume_24h_usd,
+        existing_side_filled_usd: away_prior_filled,
         poly_accepting_orders: !poly.poly_venue_settled && poly.poly_accepting_orders,
         clock_window,
         rule_verdict: &rule_verdict,
@@ -546,6 +556,7 @@ pub fn evaluate_aligned_game(
         team_out_count: input.home_out_count,
         opp_out_count: input.away_out_count,
         volume_24h_usd: poly.volume_24h_usd,
+        existing_side_filled_usd: home_prior_filled,
         poly_accepting_orders: !poly.poly_venue_settled && poly.poly_accepting_orders,
         clock_window,
         rule_verdict: &rule_verdict,
@@ -557,37 +568,9 @@ pub fn evaluate_aligned_game(
     let away_max_anchor = away_kalshi.into_iter().chain(away_sb).fold(0.0_f64, f64::max);
     let home_max_anchor = home_kalshi.into_iter().chain(home_sb).fold(0.0_f64, f64::max);
 
-    // Convert raw target Kelly notional into incremental new notional above each side's own prior fills.
-    if away_report.action != ExecutionAction::NoTrade && input.existing_away_filled_usd > 0.0 {
-        let away_inc = round2_floor(
-            (away_report.recommended_usd - input.existing_away_filled_usd.max(0.0)).max(0.0),
-        );
-        cap_outcome_report_to_budget(
-            &mut away_report,
-            &poly.away_book,
-            away_max_anchor,
-            away_inc,
-            spec,
-            "position_target_already_filled",
-        );
-    }
-    if home_report.action != ExecutionAction::NoTrade && input.existing_home_filled_usd > 0.0 {
-        let home_inc = round2_floor(
-            (home_report.recommended_usd - input.existing_home_filled_usd.max(0.0)).max(0.0),
-        );
-        cap_outcome_report_to_budget(
-            &mut home_report,
-            &poly.home_book,
-            home_max_anchor,
-            home_inc,
-            spec,
-            "position_target_already_filled",
-        );
-    }
-
     let total_existing_filled = input
         .existing_filled_game_usd
-        .max(input.existing_away_filled_usd.max(0.0) + input.existing_home_filled_usd.max(0.0));
+        .max(away_prior_filled + home_prior_filled);
     let available_after_fills =
         round2_floor((spec.max_per_game_usd - total_existing_filled).max(0.0));
 
@@ -600,6 +583,7 @@ pub fn evaluate_aligned_game(
                 cap_outcome_report_to_budget(
                     &mut away_report,
                     &poly.away_book,
+                    away_prior_filled,
                     away_max_anchor,
                     available_after_fills,
                     spec,
@@ -610,6 +594,7 @@ pub fn evaluate_aligned_game(
                 cap_outcome_report_to_budget(
                     &mut home_report,
                     &poly.home_book,
+                    home_prior_filled,
                     home_max_anchor,
                     rem,
                     spec,
@@ -619,6 +604,7 @@ pub fn evaluate_aligned_game(
                 cap_outcome_report_to_budget(
                     &mut home_report,
                     &poly.home_book,
+                    home_prior_filled,
                     home_max_anchor,
                     available_after_fills,
                     spec,
@@ -629,6 +615,7 @@ pub fn evaluate_aligned_game(
                 cap_outcome_report_to_budget(
                     &mut away_report,
                     &poly.away_book,
+                    away_prior_filled,
                     away_max_anchor,
                     rem,
                     spec,
@@ -643,6 +630,7 @@ pub fn evaluate_aligned_game(
             cap_outcome_report_to_budget(
                 &mut away_report,
                 &poly.away_book,
+                away_prior_filled,
                 away_max_anchor,
                 away_budget,
                 spec,
@@ -656,6 +644,7 @@ pub fn evaluate_aligned_game(
             cap_outcome_report_to_budget(
                 &mut home_report,
                 &poly.home_book,
+                home_prior_filled,
                 home_max_anchor,
                 home_budget,
                 spec,
@@ -688,7 +677,7 @@ pub fn evaluate_aligned_game(
     }
 }
 
-fn active_net_edge(rep: &OutcomeDecisionReport) -> f64 {
+pub(crate) fn active_net_edge(rep: &OutcomeDecisionReport) -> f64 {
     match rep.action {
         ExecutionAction::TakerShockSnipe => rep.net_taker_edge.unwrap_or(0.0),
         ExecutionAction::MakerZeroFeeBid => rep.net_maker_edge.unwrap_or(0.0),
@@ -699,6 +688,7 @@ fn active_net_edge(rep: &OutcomeDecisionReport) -> f64 {
 fn cap_outcome_report_to_budget(
     rep: &mut OutcomeDecisionReport,
     book: &OutcomeOrderBook,
+    prior_side_filled_usd: f64,
     max_live_anchor: f64,
     budget_usd: f64,
     spec: &NbaCrossMarketSpec,
@@ -719,9 +709,16 @@ fn cap_outcome_report_to_budget(
         }
         ExecutionAction::TakerShockSnipe => {
             let fair_prob = rep.fair_prob_l2.unwrap_or(0.0);
-            if let Some(verified) =
-                verify_taker_at_notional(book, fair_prob, budget_usd, max_live_anchor, spec)
-            {
+            if let Some(verified) = resolve_verified_taker_with_budget(
+                book,
+                TakerBudgetTarget {
+                    fair_prob,
+                    prior_side_filled_usd,
+                    budget_cap_usd: budget_usd,
+                    max_live_anchor,
+                },
+                spec,
+            ) {
                 rep.recommended_usd = verified.notional_usd;
                 rep.taker_vwap_ask = Some(verified.vwap_ask);
                 rep.taker_v2_fee = Some(verified.v2_fee);
@@ -744,9 +741,18 @@ pub struct VerifiedTakerExecution {
     pub net_edge: f64,
 }
 
+#[derive(Debug, Clone, Copy)]
+pub struct TakerBudgetTarget {
+    pub fair_prob: f64,
+    pub prior_side_filled_usd: f64,
+    pub budget_cap_usd: f64,
+    pub max_live_anchor: f64,
+}
+
 pub fn verify_taker_at_notional(
     book: &OutcomeOrderBook,
     fair_prob: f64,
+    prior_side_filled_usd: f64,
     candidate_usd: f64,
     max_live_anchor: f64,
     spec: &NbaCrossMarketSpec,
@@ -760,8 +766,10 @@ pub fn verify_taker_at_notional(
         spec.poly_taker_fee_rate,
         spec.poly_taker_fee_exponent,
     );
-    let sized_usd = compute_fractional_kelly_usd(fair_prob, raw_vwap + raw_fee, spec)
-        .min(round2_floor(candidate_usd));
+    let target_total_usd = compute_fractional_kelly_usd(fair_prob, raw_vwap + raw_fee, spec);
+    let incremental_kelly_usd =
+        round2_floor((target_total_usd - prior_side_filled_usd.max(0.0)).max(0.0));
+    let sized_usd = incremental_kelly_usd.min(round2_floor(candidate_usd));
     if sized_usd < 10.0 {
         return None;
     }
@@ -785,46 +793,69 @@ pub fn verify_taker_at_notional(
     }
 }
 
-fn resolve_verified_taker_execution(
+pub fn resolve_verified_taker_with_budget(
     book: &OutcomeOrderBook,
-    fair_prob: f64,
-    probe_eff_cost: f64,
-    probe_notional: f64,
-    max_live_anchor: f64,
+    target: TakerBudgetTarget,
     spec: &NbaCrossMarketSpec,
 ) -> Option<VerifiedTakerExecution> {
     let available_ask_usd = round2_floor(book.total_ask_usd());
-    if available_ask_usd < 10.0 {
+    let max_executable_usd = available_ask_usd.min(round2_floor(target.budget_cap_usd.max(0.0)));
+    if max_executable_usd < 10.0 {
         return None;
     }
-    let desired_usd = compute_fractional_kelly_usd(fair_prob, probe_eff_cost, spec)
-        .min(available_ask_usd);
-    if let Some(verified) =
-        verify_taker_at_notional(book, fair_prob, desired_usd, max_live_anchor, spec)
-    {
+    let default_probe_notional = (spec.max_per_game_usd * 0.5).max(25.0);
+    let probe_notional = default_probe_notional.min(max_executable_usd);
+    let probe_vwap = book.ask_vwap_for_usd(probe_notional)?;
+    let probe_fee = polymarket_v2_taker_fee_per_share(
+        probe_vwap,
+        spec.poly_taker_fee_rate,
+        spec.poly_taker_fee_exponent,
+    );
+    let target_total_usd =
+        compute_fractional_kelly_usd(target.fair_prob, probe_vwap + probe_fee, spec);
+    let incremental_desired_usd =
+        round2_floor((target_total_usd - target.prior_side_filled_usd.max(0.0)).max(0.0));
+    let desired_usd = incremental_desired_usd.min(max_executable_usd);
+    if let Some(verified) = verify_taker_at_notional(
+        book,
+        target.fair_prob,
+        target.prior_side_filled_usd,
+        desired_usd,
+        target.max_live_anchor,
+        spec,
+    ) {
         return Some(verified);
     }
     if desired_usd > probe_notional {
         if let Some(verified) = verify_taker_at_notional(
             book,
-            fair_prob,
-            probe_notional.min(available_ask_usd),
-            max_live_anchor,
+            target.fair_prob,
+            target.prior_side_filled_usd,
+            probe_notional,
+            target.max_live_anchor,
             spec,
         ) {
             return Some(verified);
         }
     }
     if let Some(top_ask) = book.asks.first() {
-        let top_rung_usd = round2_floor(top_ask.price * top_ask.size_shares).min(available_ask_usd);
+        let top_rung_usd =
+            round2_floor(top_ask.price * top_ask.size_shares).min(max_executable_usd);
         if top_rung_usd >= 10.0 {
-            return verify_taker_at_notional(book, fair_prob, top_rung_usd, max_live_anchor, spec);
+            return verify_taker_at_notional(
+                book,
+                target.fair_prob,
+                target.prior_side_filled_usd,
+                top_rung_usd,
+                target.max_live_anchor,
+                spec,
+            );
         }
     }
     None
 }
 
-fn compute_fractional_kelly_usd(
+pub(crate) fn compute_fractional_kelly_usd(
     fair_prob: f64,
     entry_cost: f64,
     spec: &NbaCrossMarketSpec,

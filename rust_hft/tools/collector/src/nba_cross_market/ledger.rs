@@ -12,7 +12,10 @@ use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 
 use super::market_data::{BookLevel, OutcomeOrderBook};
-use super::model::{verify_taker_at_notional, GameScanReport};
+use super::model::{
+    active_net_edge, compute_fractional_kelly_usd, resolve_verified_taker_with_budget,
+    GameScanReport, TakerBudgetTarget,
+};
 use super::spec::{
     canonical_jcs_string, sha256_jcs_value, ClockSafetyWindow, ExecutionAction, NbaCrossMarketSpec,
 };
@@ -145,10 +148,13 @@ pub fn reconcile_shadow_ledger(
     }
 
     for g in games {
-        for side in [&g.away_report, &g.home_report] {
+        let sides = [&g.away_report, &g.home_report];
+        let mut consumed_ask_shares = [0.0_f64; 2];
+        let mut skip_new_order = [false; 2];
+
+        // Phase A: Process resting Maker cancellations and trade-through fills across both sides first.
+        for (idx, side) in sides.iter().enumerate() {
             let quote_key = format!("{}:{}", g.poly_slug, side.team);
-            let mut intra_cycle_fill_usd = 0.0;
-            let mut consumed_ask_shares = 0.0;
 
             if let Some(existing) = ledger.open_maker_quotes.get(&quote_key).cloned() {
                 let has_valid_two_sided_book = matches!(
@@ -183,6 +189,7 @@ pub fn reconcile_shadow_ledger(
                         reason,
                         canceled_utc_ms: now_utc_ms,
                     });
+                    skip_new_order[idx] = true;
                     continue;
                 }
 
@@ -204,8 +211,7 @@ pub fn reconcile_shadow_ledger(
                         let fillable_usd = round2_floor(fillable_shares * existing.bid_price);
                         let fill_usd = round2_floor(existing.notional_usd.min(fillable_usd));
                         if fill_usd >= 0.01 {
-                            intra_cycle_fill_usd = fill_usd;
-                            consumed_ask_shares =
+                            consumed_ask_shares[idx] =
                                 (fill_usd / existing.bid_price).min(fillable_shares);
                             ledger.filled_positions.push(FilledShadowPosition {
                                 quote_key: quote_key.clone(),
@@ -248,24 +254,40 @@ pub fn reconcile_shadow_ledger(
                             ),
                             canceled_utc_ms: now_utc_ms,
                         });
-                        continue;
+                        skip_new_order[idx] = true;
                     }
                 }
             }
+        }
 
-            // 4. `side.recommended_usd` is incremental above prior fills; deduct only `intra_cycle_fill_usd`
-            // from step 2 and cap against remaining shared per-game budget.
+        // Phase B: Allocate new/updated quotes and residual Taker executions in descending net-edge priority.
+        let ordered_indices = if active_net_edge(&g.away_report) >= active_net_edge(&g.home_report)
+        {
+            [0usize, 1usize]
+        } else {
+            [1usize, 0usize]
+        };
+
+        for idx in ordered_indices {
+            if skip_new_order[idx] {
+                continue;
+            }
+            let side = sides[idx];
+            let quote_key = format!("{}:{}", g.poly_slug, side.team);
             let other_and_filled = ledger.game_committed_excluding_key(&g.poly_slug, &quote_key);
             let remaining_game_budget =
                 round2_floor((g.max_per_game_usd - other_and_filled).max(0.0));
+            let prior_side_filled = ledger.quote_filled_usd(&quote_key);
 
             match side.action {
                 ExecutionAction::MakerZeroFeeBid => {
                     if let (Some(bid_quote), Some(fair_p)) =
                         (side.maker_bid_quote, side.fair_prob_l2)
                     {
+                        let target_total_usd =
+                            compute_fractional_kelly_usd(fair_p, bid_quote, spec);
                         let desired_open_usd = round2_floor(
-                            (side.recommended_usd - intra_cycle_fill_usd)
+                            (target_total_usd - prior_side_filled)
                                 .max(0.0)
                                 .min(remaining_game_budget),
                         );
@@ -288,49 +310,51 @@ pub fn reconcile_shadow_ledger(
                                     updated_utc_ms: now_utc_ms,
                                 },
                             );
+                        } else if ledger.open_maker_quotes.remove(&quote_key).is_some() {
+                            ledger.canceled_quotes.push(CanceledQuoteEvent {
+                                quote_key,
+                                reason: "budget_or_kelly_exhausted_after_fill".to_owned(),
+                                canceled_utc_ms: now_utc_ms,
+                            });
                         }
                     }
                 }
                 ExecutionAction::TakerShockSnipe => {
                     if let Some(fair_p) = side.fair_prob_l2 {
-                        let candidate_usd = round2_floor(
-                            (side.recommended_usd - intra_cycle_fill_usd)
-                                .max(0.0)
-                                .min(remaining_game_budget),
+                        let residual_book = build_residual_ask_book(
+                            &side.token_id,
+                            &side.poly_ask_levels,
+                            consumed_ask_shares[idx],
                         );
-                        if candidate_usd >= 10.0 {
-                            let residual_book = build_residual_ask_book(
-                                &side.token_id,
-                                &side.poly_ask_levels,
-                                consumed_ask_shares,
-                            );
-                            let max_live_anchor = side
-                                .kalshi_mid
-                                .into_iter()
-                                .chain(side.sportsbook_prob)
-                                .fold(0.0_f64, f64::max);
-                            if let Some(verified) = verify_taker_at_notional(
-                                &residual_book,
-                                fair_p,
-                                candidate_usd,
+                        let max_live_anchor = side
+                            .kalshi_mid
+                            .into_iter()
+                            .chain(side.sportsbook_prob)
+                            .fold(0.0_f64, f64::max);
+                        if let Some(verified) = resolve_verified_taker_with_budget(
+                            &residual_book,
+                            TakerBudgetTarget {
+                                fair_prob: fair_p,
+                                prior_side_filled_usd: prior_side_filled,
+                                budget_cap_usd: remaining_game_budget,
                                 max_live_anchor,
-                                spec,
-                            ) {
-                                ledger.open_maker_quotes.remove(&quote_key);
-                                ledger.filled_positions.push(FilledShadowPosition {
-                                    quote_key,
-                                    poly_slug: g.poly_slug.clone(),
-                                    team: side.team.clone(),
-                                    token_id: side.token_id.clone(),
-                                    fill_mode: "taker_shock_snipe".to_owned(),
-                                    entry_price: verified.vwap_ask,
-                                    fee_per_share: verified.v2_fee,
-                                    notional_usd: verified.notional_usd,
-                                    fair_prob_l2: fair_p,
-                                    filled_utc_ms: now_utc_ms,
-                                    realized_pnl_usd: None,
-                                });
-                            }
+                            },
+                            spec,
+                        ) {
+                            ledger.open_maker_quotes.remove(&quote_key);
+                            ledger.filled_positions.push(FilledShadowPosition {
+                                quote_key,
+                                poly_slug: g.poly_slug.clone(),
+                                team: side.team.clone(),
+                                token_id: side.token_id.clone(),
+                                fill_mode: "taker_shock_snipe".to_owned(),
+                                entry_price: verified.vwap_ask,
+                                fee_per_share: verified.v2_fee,
+                                notional_usd: verified.notional_usd,
+                                fair_prob_l2: fair_p,
+                                filled_utc_ms: now_utc_ms,
+                                realized_pnl_usd: None,
+                            });
                         }
                     }
                 }
