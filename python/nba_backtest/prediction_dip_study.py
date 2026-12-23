@@ -285,14 +285,29 @@ def _enrich_game_with_kalshi_and_intermissions(
         dead_ball_buffer_secs=dead_ball_buffer_secs,
     )
     sched_cps = [cp for cp in all_cps if cp["regime"] in ("halftime", "quarter_break")]
-    q3_end_s = max(
-        (cp["window_end_s"] for cp in sched_cps if int(cp["period"]) <= 3),
-        default=tipoff_ts + 7800,
-    )
+    q3_cps = [cp for cp in sched_cps if int(cp["period"]) == 3]
+    q3_end_s: int | None = max((int(cp["window_end_s"]) for cp in q3_cps), default=None)
+    if q3_end_s is None:
+        # Derive verified Q3 end wallclock strictly from ESPN PBP only when Q3 and Q4 plays exist
+        plays = summ.get("plays") or []
+        q3_wcs = [
+            wc
+            for p in plays
+            if (p.get("period") or {}).get("number") == 3
+            and isinstance(p.get("wallclock"), str)
+            and (wc := _parse_iso_to_utc_s(p["wallclock"])) is not None
+        ]
+        has_q4 = any((p.get("period") or {}).get("number") == 4 for p in plays)
+        if q3_wcs and has_q4:
+            q3_end_s = max(q3_wcs)
 
-    # 3. Single Kalshi 1m candlestick fetch covering T-1h through end of Q3 + 15m
+    # 3. Single Kalshi 1m candlestick fetch covering T-1h through verified end of Q3 + 15m
     fetch_start = tipoff_ts - 3600
-    fetch_end = max(q3_end_s + 900, tipoff_ts + 9600)
+    latest_cp_end = max((int(cp["window_end_s"]) for cp in sched_cps), default=tipoff_ts + 7200)
+    fetch_end = max(
+        (q3_end_s + 900) if q3_end_s is not None else latest_cp_end + 900,
+        latest_cp_end + 900,
+    )
     url = (
         f"https://api.elections.kalshi.com/trade-api/v2/series/KXNBAGAME/"
         f"markets/{away_ticker}/candlesticks?"
@@ -343,19 +358,21 @@ def _enrich_game_with_kalshi_and_intermissions(
             }
         )
 
-    # In-play Q1-Q3 live extremes for conservative passive limit-bid trade-through check
+    # In-play Q1-Q3 live extremes for conservative passive limit-bid trade-through check:
+    # fail closed (None) whenever a verified Q3 boundary timestamp is unavailable.
     inplay_ask_lows: list[float] = []
     inplay_bid_highs: list[float] = []
-    for c in raw_candles:
-        ex = _parse_candle_extremes(c)
-        if ex is None:
-            continue
-        ts, ask_low, bid_high = ex
-        if (tipoff_ts + 180) <= ts <= q3_end_s:
-            if ask_low is not None:
-                inplay_ask_lows.append(ask_low)
-            if bid_high is not None:
-                inplay_bid_highs.append(bid_high)
+    if q3_end_s is not None and q3_end_s > tipoff_ts + 180:
+        for c in raw_candles:
+            ex = _parse_candle_extremes(c)
+            if ex is None:
+                continue
+            ts, ask_low, bid_high = ex
+            if (tipoff_ts + 180) <= ts <= q3_end_s:
+                if ask_low is not None:
+                    inplay_ask_lows.append(ask_low)
+                if bid_high is not None:
+                    inplay_bid_highs.append(bid_high)
 
     min_away_ask_low = min(inplay_ask_lows) if inplay_ask_lows else None
     # On Kalshi unified binary book, HOME ask = 1 - AWAY bid, so min HOME ask = 1 - max AWAY bid
@@ -540,17 +557,17 @@ def _evaluate_passive_limit_arm(
         buy_away = select_side_fn(r, pred_away)
         if buy_away is None:
             continue
-        eligible += 1
-        pre_mid = float(r["pregame_away_mid"]) if buy_away else (1.0 - float(r["pregame_away_mid"]))
-        limit_px = round(math.floor(round((pre_mid - drop_prob) * 100.0, 6)) / 100.0, 2)
-        if not (0.05 <= limit_px <= 0.90):
-            continue
         min_ask_low = (
             r.get("inplay_q1_q3_min_away_ask_low")
             if buy_away
             else r.get("inplay_q1_q3_min_home_ask_low")
         )
         if min_ask_low is None:
+            continue
+        eligible += 1
+        pre_mid = float(r["pregame_away_mid"]) if buy_away else (1.0 - float(r["pregame_away_mid"]))
+        limit_px = round(math.floor(round((pre_mid - drop_prob) * 100.0, 6)) / 100.0, 2)
+        if not (0.05 <= limit_px <= 0.90):
             continue
         # Strict 1-cent trade-through: ask_low <= limit_px - 0.01
         if float(min_ask_low) <= (limit_px - 0.01 + 1e-9):
@@ -793,12 +810,14 @@ def run_prediction_and_dip_study(
             ),
         }
 
-    # Objective pass gates
-    pred_beats_market = any(
+    # Objective pass gates (withhold falsification verdict when no OOS evaluation ran)
+    has_oos = len(oos_rows) > 0
+    evaluation_status = "evaluated" if has_oos else "insufficient_oos_evidence"
+    pred_beats_market = has_oos and any(
         (forecast_bench[m]["brier_skill_vs_market"] or -1.0) > 0.005
         for m in ("pure_elo_b2b_zero_fit", "fundamental_lr_walkforward", "market_plus_fundamental_walkforward")
     )
-    taker_dip_passed = any(
+    taker_dip_passed = has_oos and any(
         int(arm["trades"]) >= 20
         and float(arm["binomial_z_vs_eff_cost"] or 0.0) >= 1.96
         and float(arm["net_return_bps"] or 0.0) > 0.0
@@ -806,23 +825,31 @@ def run_prediction_and_dip_study(
         if not name.startswith("control_")
     )
     passive_dip_beats_control = False
-    for drop_key, arms in dip_passive_limit_zero_fee.items():
-        ctrl_z = float(arms["control_market_fav_ge60"]["binomial_z_vs_ask"] or 0.0)
-        for name, arm in arms.items():
-            if name.startswith("control_"):
-                continue
-            if (
-                int(arm["trades"]) >= 20
-                and float(arm["binomial_z_vs_ask"] or 0.0) >= 1.96
-                and float(arm["binomial_z_vs_ask"] or 0.0) > ctrl_z
-                and float(arm["net_return_bps"] or 0.0) > 0.0
-            ):
-                passive_dip_beats_control = True
+    if has_oos:
+        for drop_key, arms in dip_passive_limit_zero_fee.items():
+            ctrl_z = float(arms["control_market_fav_ge60"]["binomial_z_vs_ask"] or 0.0)
+            for name, arm in arms.items():
+                if name.startswith("control_"):
+                    continue
+                if (
+                    int(arm["trades"]) >= 20
+                    and float(arm["binomial_z_vs_ask"] or 0.0) >= 1.96
+                    and float(arm["binomial_z_vs_ask"] or 0.0) > ctrl_z
+                    and float(arm["net_return_bps"] or 0.0) > 0.0
+                ):
+                    passive_dip_beats_control = True
+
+    falsified_verdict: bool | None = (
+        ((not pred_beats_market) and (not taker_dip_passed) and (not passive_dip_beats_control))
+        if has_oos
+        else None
+    )
 
     body = {
         "schema_version": PREDICTION_DIP_REPORT_SCHEMA,
         "execution_mode": "SHADOW_ONLY_ZERO_REAL_MONEY",
         "data_fidelity": PREDICTION_DIP_FIDELITY,
+        "evaluation_status": evaluation_status,
         "dataset_path": str(dataset_path),
         "dataset_sha256": dataset_sha256,
         "date_range": [dates[0], dates[-1]],
@@ -835,7 +862,7 @@ def run_prediction_and_dip_study(
         "predictor_beats_market_oos": pred_beats_market,
         "taker_dip_passed_oos": taker_dip_passed,
         "passive_dip_proxy_beats_control_oos": passive_dip_beats_control,
-        "falsified": (not pred_beats_market) and (not taker_dip_passed) and (not passive_dip_beats_control),
+        "falsified": falsified_verdict,
     }
     report_sha256 = sha256_jcs_value(body)
     return {**body, "report_sha256": report_sha256}

@@ -10,6 +10,7 @@ from pathlib import Path
 from python.nba_backtest.prediction_dip_study import (
     PREDICTION_DIP_REPORT_SCHEMA,
     PREDICTION_DIP_ROW_SCHEMA,
+    _enrich_game_with_kalshi_and_intermissions,
     compute_strict_pit_season_features,
     run_prediction_and_dip_study,
 )
@@ -142,12 +143,112 @@ class TestPredictionDipStudy(unittest.TestCase):
             self.assertEqual(rep["total_games"], 60)
             self.assertEqual(rep["oos_games"], 40)
             self.assertEqual(len(rep["report_sha256"]), 64)
+            self.assertEqual(rep["evaluation_status"], "evaluated")
             self.assertGreater(
                 rep["trailing_dip_passive_limit_zero_fee_proxy"]["drop_1000bps"]["elo_fav_ge60"][
                     "trades"
                 ],
                 0,
             )
+
+    def test_missing_q3_boundary_fails_closed_for_passive_minima(self) -> None:
+        tip = 1_793_570_000
+
+        def fake_fetch(url: str) -> dict:
+            if "/events/" in url:
+                return {
+                    "markets": [
+                        {
+                            "ticker": "KXNBAGAME-26NOV01BOSORL-BOS",
+                            "status": "finalized",
+                            "result": "yes",
+                            "settlement_ts": "2026-11-02T03:00:00Z",
+                        },
+                        {
+                            "ticker": "KXNBAGAME-26NOV01BOSORL-ORL",
+                            "status": "finalized",
+                            "result": "no",
+                            "settlement_ts": "2026-11-02T03:00:00Z",
+                        },
+                    ]
+                }
+            if "summary?event=" in url:
+                # Empty plays => no verified Q3 boundary!
+                return {"plays": []}
+            return {
+                "candlesticks": [
+                    {
+                        "end_period_ts": tip - 240,
+                        "yes_bid": {"close_dollars": "0.6000", "high_dollars": "0.6000"},
+                        "yes_ask": {"close_dollars": "0.6200", "low_dollars": "0.6200"},
+                    },
+                    {
+                        "end_period_ts": tip + 7500,
+                        "yes_bid": {"close_dollars": "0.4000", "high_dollars": "0.4500"},
+                        "yes_ask": {"close_dollars": "0.4200", "low_dollars": "0.4000"},
+                    },
+                ]
+            }
+
+        row, err = _enrich_game_with_kalshi_and_intermissions(
+            {
+                "date_iso": "2026-11-01",
+                "ev_id": "999",
+                "away_team": "BOS",
+                "home_team": "ORL",
+                "winner_team": "BOS",
+                "final_away_score": 110,
+                "final_home_score": 100,
+                "tipoff_utc_s": tip,
+                "features": {},
+            },
+            dead_ball_buffer_secs=60,
+            fetch_fn=fake_fetch,
+        )
+        self.assertIsNone(err)
+        self.assertIsNotNone(row)
+        assert row is not None
+        self.assertIsNone(row["inplay_q1_q3_min_away_ask_low"])
+        self.assertIsNone(row["inplay_q1_q3_min_home_ask_low"])
+
+    def test_zero_oos_games_withholds_falsification_verdict(self) -> None:
+        tip = 1_793_570_000
+        single_row = {
+            "schema_version": PREDICTION_DIP_ROW_SCHEMA,
+            "data_fidelity": "KALSHI_1M_TOP_OF_BOOK_TRADE_THROUGH_PROXY_NO_L2_QUEUE",
+            "date_iso": "2026-11-01",
+            "poly_slug": "nba-bos-orl-2026-11-01",
+            "kalshi_event_ticker": "KXNBAGAME-26NOV01BOSORL",
+            "away_team": "BOS",
+            "home_team": "ORL",
+            "winner_team": "BOS",
+            "final_away_score": 110,
+            "final_home_score": 100,
+            "tipoff_utc_s": tip,
+            "settled_utc_ms": (tip + 10_800) * 1000,
+            "pregame_candle_end_ts": tip - 240,
+            "pregame_away_bid": 0.60,
+            "pregame_away_ask": 0.62,
+            "pregame_away_mid": 0.61,
+            "inplay_q1_q3_min_away_ask_low": None,
+            "inplay_q1_q3_min_home_ask_low": None,
+            "intermissions": [],
+            "features": {
+                "elo_diff": 50.0,
+                "zero_fit_away_prob": 0.55,
+                "season_margin_diff": 2.0,
+                "last10_margin_diff": 2.0,
+                "rest_days_diff": 0,
+                "b2b_diff": 0,
+            },
+        }
+        with tempfile.TemporaryDirectory() as td:
+            p = Path(td) / "single.jsonl"
+            p.write_text(json.dumps(single_row) + "\n", encoding="utf-8")
+            rep = run_prediction_and_dip_study(p, min_train_games=80)
+            self.assertEqual(rep["oos_games"], 0)
+            self.assertEqual(rep["evaluation_status"], "insufficient_oos_evidence")
+            self.assertIsNone(rep["falsified"])
 
 
 if __name__ == "__main__":
