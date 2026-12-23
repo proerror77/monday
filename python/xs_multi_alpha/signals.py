@@ -174,23 +174,104 @@ def _cs_rank_zscore(mapping: Mapping[str, Optional[float]], min_valid: int = 10)
     return out
 
 
+def _allocate_bounded_leg(
+    raw_positive: Mapping[str, float],
+    target_sum: float,
+    single_coin_cap: float,
+    min_weight_by_symbol: Optional[Mapping[str, float]] = None,
+) -> Dict[str, float]:
+    """Allocate target_sum across symbols proportional to raw_positive within [min_weight, single_coin_cap]."""
+    syms = list(raw_positive.keys())
+    if not syms or target_sum <= 1e-12 or single_coin_cap <= 1e-12:
+        return {s: 0.0 for s in syms}
+
+    floors = {
+        s: min(
+            single_coin_cap,
+            max(0.0, float(min_weight_by_symbol.get(s, 0.0)) if min_weight_by_symbol is not None else 0.0),
+        )
+        for s in syms
+    }
+    sum_floor = sum(floors.values())
+    sum_cap = len(syms) * single_coin_cap
+    if target_sum >= sum_cap - 1e-12:
+        return {s: single_coin_cap for s in syms}
+    if sum_floor >= target_sum - 1e-12:
+        if sum_floor <= target_sum + 1e-9:
+            return dict(floors)
+        scale = target_sum / max(sum_floor, 1e-12)
+        return {s: min(single_coin_cap, f * scale) for s, f in floors.items()}
+
+    bases = {s: max(float(raw_positive[s]), 1e-12) for s in syms}
+    lo = 0.0
+    hi = max(single_coin_cap / b for b in bases.values())
+    for _ in range(60):
+        mid = 0.5 * (lo + hi)
+        cur = sum(min(single_coin_cap, max(floors[s], mid * bases[s])) for s in syms)
+        if cur < target_sum:
+            lo = mid
+        else:
+            hi = mid
+    alpha = 0.5 * (lo + hi)
+    return {s: min(single_coin_cap, max(floors[s], alpha * bases[s])) for s in syms}
+
+
 def _rebalance_dollar_neutral_legs(
     weights: Mapping[str, float],
     single_coin_cap: float,
     target_leg_cap: float = 0.5,
+    min_weight_by_symbol: Optional[Mapping[str, float]] = None,
 ) -> Dict[str, float]:
-    """Re-equalize long and short leg totals while enforcing single_coin_cap (no-op if already balanced)."""
+    """Re-equalize long and short leg totals while enforcing [min_weight, single_coin_cap]."""
     loc = {s: float(w) for s, w in weights.items()}
-    l_sum = sum(w for w in loc.values() if w > 0.0)
-    s_sum = sum(-w for w in loc.values() if w < 0.0)
+    long_raw = {s: w for s, w in loc.items() if w > 0.0}
+    short_raw = {s: -w for s, w in loc.items() if w < 0.0}
+    l_sum = sum(long_raw.values())
+    s_sum = sum(short_raw.values())
+    floors_ok = True
+    if min_weight_by_symbol is not None:
+        for s, w in long_raw.items():
+            if w + 1e-9 < min(single_coin_cap, float(min_weight_by_symbol.get(s, 0.0))):
+                floors_ok = False
+                break
+        if floors_ok:
+            for s, w in short_raw.items():
+                if w + 1e-9 < min(single_coin_cap, float(min_weight_by_symbol.get(s, 0.0))):
+                    floors_ok = False
+                    break
     if (
-        abs(l_sum - s_sum) <= 1e-9
+        floors_ok
+        and abs(l_sum - s_sum) <= 1e-9
         and l_sum <= target_leg_cap + 1e-9
         and s_sum <= target_leg_cap + 1e-9
     ):
         return loc
-    n_l = sum(1 for w in loc.values() if w > 0.0)
-    n_s = sum(1 for w in loc.values() if w < 0.0)
+    if not long_raw or not short_raw or l_sum <= 1e-12 or s_sum <= 1e-12:
+        return {s: 0.0 for s in loc}
+
+    target_leg = min(target_leg_cap, len(long_raw) * single_coin_cap, len(short_raw) * single_coin_cap)
+    if target_leg <= 1e-9:
+        return {s: 0.0 for s in loc}
+
+    if min_weight_by_symbol is not None:
+        l_alloc = _allocate_bounded_leg(long_raw, target_leg, single_coin_cap, min_weight_by_symbol)
+        s_alloc = _allocate_bounded_leg(short_raw, target_leg, single_coin_cap, min_weight_by_symbol)
+        common_leg = min(sum(l_alloc.values()), sum(s_alloc.values()))
+        if common_leg <= 1e-9:
+            return {s: 0.0 for s in loc}
+        if sum(l_alloc.values()) > common_leg + 1e-12:
+            l_alloc = _allocate_bounded_leg(l_alloc, common_leg, single_coin_cap, min_weight_by_symbol)
+        if sum(s_alloc.values()) > common_leg + 1e-12:
+            s_alloc = _allocate_bounded_leg(s_alloc, common_leg, single_coin_cap, min_weight_by_symbol)
+        out = {s: 0.0 for s in loc}
+        for s, w in l_alloc.items():
+            out[s] = w
+        for s, w in s_alloc.items():
+            out[s] = -w
+        return out
+
+    n_l = len(long_raw)
+    n_s = len(short_raw)
     target_leg = min(target_leg_cap, n_l * single_coin_cap, n_s * single_coin_cap)
     if target_leg <= 1e-9 or l_sum <= 1e-12 or s_sum <= 1e-12:
         return {s: 0.0 for s in loc}
@@ -441,6 +522,7 @@ def _compute_full_market_oi_mom_result(
     apply_deadband: bool,
     eff_limits: RiskLimits,
     tradable_symbols: Optional[Collection[str]],
+    min_weight_by_symbol: Optional[Mapping[str, float]] = None,
 ) -> SignalComputationResult:
     """Engine 3C XS16: Full-market dynamic XS OI + 30d Momentum + Premium + Funding L/S.
 
@@ -594,14 +676,12 @@ def _compute_full_market_oi_mom_result(
             s: 1.0 / max(0.015, min(0.25, float(vol14_map[s])))  # type: ignore[arg-type]
             for s in leg_syms
         }
-        tot = sum(inv_v.values())
-        w_leg = {s: min(cap, target_leg * inv_v[s] / tot) for s in leg_syms}
-        for _ in range(12):
-            cur = sum(w_leg.values())
-            if abs(cur - target_leg) < 1e-9 or cur <= 0.0:
-                break
-            sc = target_leg / cur
-            w_leg = {s: min(cap, w * sc) for s, w in w_leg.items()}
+        w_leg = _allocate_bounded_leg(
+            raw_positive=inv_v,
+            target_sum=target_leg,
+            single_coin_cap=cap,
+            min_weight_by_symbol=min_weight_by_symbol,
+        )
         return {s: sign * w for s, w in w_leg.items()}
 
     w_long = _inv_vol_leg(chosen_l, 1.0)
@@ -610,11 +690,13 @@ def _compute_full_market_oi_mom_result(
     s_sum = sum(-w for w in w_short.values())
     common_leg = min(l_sum, s_sum)
     if l_sum > common_leg + 1e-12:
-        ratio = common_leg / l_sum
-        w_long = {s: w * ratio for s, w in w_long.items()}
+        l_pos = _allocate_bounded_leg(w_long, common_leg, cap, min_weight_by_symbol)
+        w_long = dict(l_pos)
     if s_sum > common_leg + 1e-12:
-        ratio = common_leg / s_sum
-        w_short = {s: w * ratio for s, w in w_short.items()}
+        s_pos = _allocate_bounded_leg(
+            {s: -w for s, w in w_short.items()}, common_leg, cap, min_weight_by_symbol
+        )
+        w_short = {s: -w for s, w in s_pos.items()}
 
     raw_w_a = {s: 0.0 for s in symbols}
     for s, w in w_long.items():
@@ -638,6 +720,7 @@ def _compute_full_market_oi_mom_result(
             target,
             single_coin_cap=cap,
             target_leg_cap=target_leg,
+            min_weight_by_symbol=min_weight_by_symbol,
         )
 
     for s in symbols:
@@ -683,6 +766,7 @@ def compute_target_weights(
     apply_deadband: bool = True,
     limits: Optional[RiskLimits] = None,
     tradable_symbols: Optional[Collection[str]] = None,
+    min_weight_by_symbol: Optional[Mapping[str, float]] = None,
 ) -> SignalComputationResult:
     """Compute strictly causal target portfolio weights from closed daily series.
 
@@ -714,6 +798,7 @@ def compute_target_weights(
             apply_deadband=apply_deadband,
             eff_limits=eff_limits,
             tradable_symbols=tradable_symbols,
+            min_weight_by_symbol=min_weight_by_symbol,
         )
 
     vol14_map: Dict[str, Optional[float]] = {}

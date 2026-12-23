@@ -28,6 +28,7 @@ from .bybit_exec import (
     atomic_write_json,
     build_rebalance_intents,
     compute_post_rebalance_weights,
+    min_tradable_weight_for_instrument,
     round_qty_down,
     split_intents_to_max_order_usd,
 )
@@ -623,6 +624,7 @@ def _execute_rebalance_under_lock(
     # For micro-10c and full-market profiles, verify live instrument lotSize/minNotional tradability
     # at current equity BEFORE selecting Top-K so untradable step-size coins are filtered out cleanly!
     micro_tradable: Optional[set[str]] = None
+    min_weight_by_sym: Optional[Dict[str, float]] = None
     if is_micro_10c_profile(profile) or is_full_market_oi_mom_profile(profile):
         eff_max_gross, eff_max_coin_w, _, _ = guard.effective_order_limits(state.equity_usd)
         if is_micro_10c_profile(profile):
@@ -638,6 +640,7 @@ def _execute_rebalance_under_lock(
             )
         leg_usd = state.equity_usd * leg_w
         micro_tradable = set()
+        min_weight_map: Dict[str, float] = {}
         for sym in snap.series_by_symbol:
             inst = snap.instruments.get(sym)
             bbo = snap.live_bbo.get(sym)
@@ -648,8 +651,17 @@ def _execute_rebalance_under_lock(
                 continue
             mid = 0.5 * (bid + ask)
             q_down = round_qty_down(leg_usd / mid, inst.qty_step)
-            if q_down >= inst.min_order_qty and (q_down * mid) >= inst.min_notional_usd:
+            w_min = min_tradable_weight_for_instrument(inst, mid, state.equity_usd)
+            if (
+                q_down >= inst.min_order_qty
+                and (q_down * mid) >= inst.min_notional_usd
+                and w_min is not None
+                and w_min <= leg_w
+            ):
                 micro_tradable.add(sym)
+                min_weight_map[sym] = w_min
+        if is_full_market_oi_mom_profile(profile):
+            min_weight_by_sym = min_weight_map
 
     try:
         sig_res = compute_target_weights(
@@ -661,6 +673,7 @@ def _execute_rebalance_under_lock(
             apply_deadband=(prev_live_w is not None),
             limits=guard.limits,
             tradable_symbols=micro_tradable,
+            min_weight_by_symbol=min_weight_by_sym,
         )
     except ValueError as exc:
         raise RiskRejectionError(str(exc)) from exc
@@ -804,6 +817,27 @@ def _execute_rebalance_under_lock(
             sleep_fn=sleep_fn,
             pre_wave_risk_check=pre_wave_risk_cb,
         )
+        for f in fills:
+            if f.qty > 0.0 and f.fee_usd is not None and math.isfinite(float(f.fee_usd)):
+                state.cumulative_fees_usd += float(f.fee_usd)
+        prev_pos_post = state.positions
+        post_eq, post_pos = live_broker.fetch_account_equity_and_positions(
+            canon_by_bb, reject_unmanaged=False
+        )
+        for s_p, p_p in post_pos.items():
+            if s_p in prev_pos_post:
+                p_p.day_ref_price = prev_pos_post[s_p].day_ref_price
+                p_p.stopped_today = prev_pos_post[s_p].stopped_today
+            elif s_p in state.daily_ref_prices and state.daily_ref_prices[s_p] > 0.0:
+                p_p.day_ref_price = state.daily_ref_prices[s_p]
+            elif p_p.entry_price > 0.0:
+                p_p.day_ref_price = p_p.entry_price
+        state.equity_usd = post_eq
+        state.positions = post_pos
+        if post_eq > state.peak_equity_usd:
+            state.peak_equity_usd = post_eq
+        if post_eq > state.day_peak_equity_usd:
+            state.day_peak_equity_usd = post_eq
     else:
         was_flat_before = not any(abs(p.qty) > 1e-12 for p in state.positions.values())
         fills = ShadowBroker().execute_intents(state, intents, check_now, reset_day_refs=True)
@@ -1163,7 +1197,11 @@ def _execute_monitor_under_lock(
                     now_utc,
                     decision.equity_usd,
                     audit_ledger_path=ledger_path,
+                    isolate_emergency_per_symbol=True,
                 )
+                for f in fills:
+                    if f.qty > 0.0 and f.fee_usd is not None and math.isfinite(float(f.fee_usd)):
+                        state.cumulative_fees_usd += float(f.fee_usd)
                 # Read back actual live positions to confirm terminal fills before setting risk flags.
                 _sync_live_positions(live_broker)
 

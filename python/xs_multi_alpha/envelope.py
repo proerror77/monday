@@ -106,6 +106,7 @@ def sign_live_small_envelope(
     max_gross_leverage: Optional[float] = None,
     max_single_coin_weight: Optional[float] = None,
     max_slippage_bps: Optional[float] = None,
+    max_emergency_slippage_bps: Optional[float] = None,
     envelope_id: Optional[str] = None,
     hmac_secret: Optional[str] = None,
     hmac_key_file: Optional[str] = None,
@@ -122,6 +123,13 @@ def sign_live_small_envelope(
     eff_max_gross = limits.max_gross_leverage if max_gross_leverage is None else float(max_gross_leverage)
     eff_max_coin = limits.max_single_coin_weight if max_single_coin_weight is None else float(max_single_coin_weight)
     eff_max_slip = limits.max_slippage_bps if max_slippage_bps is None else float(max_slippage_bps)
+    eff_emerg_slip: Optional[float]
+    if max_emergency_slippage_bps is not None:
+        eff_emerg_slip = float(max_emergency_slippage_bps)
+    elif limits.emergency_max_slippage_bps is not None:
+        eff_emerg_slip = float(limits.emergency_max_slippage_bps)
+    else:
+        eff_emerg_slip = None
     acct = account_id.strip()
     if not acct or acct != account_id or any(ord(ch) < 33 for ch in acct):
         raise RiskRejectionError("account_id must be non-empty without whitespace or control characters")
@@ -151,6 +159,16 @@ def sign_live_small_envelope(
         raise RiskRejectionError(
             f"max_slippage_bps out of bounds [1, {limits.max_slippage_bps}]: {eff_max_slip}"
         )
+    if eff_emerg_slip is not None:
+        emerg_cap = (
+            float(limits.emergency_max_slippage_bps)
+            if limits.emergency_max_slippage_bps is not None
+            else float(limits.max_slippage_bps)
+        )
+        if not (math.isfinite(eff_emerg_slip) and eff_max_slip <= eff_emerg_slip <= emerg_cap):
+            raise RiskRejectionError(
+                f"max_emergency_slippage_bps out of bounds [{eff_max_slip}, {emerg_cap}]: {eff_emerg_slip}"
+            )
 
     key = hmac_secret.strip() if hmac_secret is not None else load_hmac_key(hmac_key_file)
     if len(key) < MIN_HMAC_KEY_LEN or any(ch.isspace() for ch in key):
@@ -179,6 +197,7 @@ def sign_live_small_envelope(
         max_single_coin_weight=float(eff_max_coin),
         max_order_usd=round(float(max_order_usd), 2),
         max_slippage_bps=float(eff_max_slip),
+        max_emergency_slippage_bps=eff_emerg_slip,
         hmac_sha256=None,
     )
     sig = hmac.new(key.encode("utf-8"), unsigned.canonical_payload_bytes(), hashlib.sha256).hexdigest()
@@ -201,11 +220,14 @@ def write_envelope_atomic(path: str, envelope: LiveSmallEnvelope) -> None:
     """Persist signed envelope JSON atomically with 0600 permissions."""
     parent = os.path.dirname(os.path.abspath(path))
     os.makedirs(parent, exist_ok=True)
+    payload = asdict(envelope)
+    if payload.get("max_emergency_slippage_bps") is None:
+        payload.pop("max_emergency_slippage_bps", None)
     fd, tmp_path = tempfile.mkstemp(prefix=".tmp_env_", suffix=".json", dir=parent)
     try:
         os.fchmod(fd, 0o600)
         with os.fdopen(fd, "w", encoding="utf-8") as f:
-            json.dump(asdict(envelope), f, indent=2, sort_keys=True)
+            json.dump(payload, f, indent=2, sort_keys=True)
             f.write("\n")
             f.flush()
             os.fsync(f.fileno())
@@ -271,6 +293,11 @@ def verify_envelope_file(
         "max_gross_leverage": env.max_gross_leverage,
         "max_single_coin_weight": env.max_single_coin_weight,
         "max_slippage_bps": env.max_slippage_bps,
+        **(
+            {"max_emergency_slippage_bps": env.max_emergency_slippage_bps}
+            if env.max_emergency_slippage_bps is not None
+            else {}
+        ),
         "verified_at_utc": now.isoformat(),
     }
 
@@ -410,6 +437,7 @@ def _build_parser() -> argparse.ArgumentParser:
     p_sign.add_argument("--max-gross-leverage", type=float, default=None)
     p_sign.add_argument("--max-single-coin-weight", type=float, default=None)
     p_sign.add_argument("--max-slippage-bps", type=float, default=None)
+    p_sign.add_argument("--max-emergency-slippage-bps", type=float, default=None)
     p_sign.add_argument("--envelope-id", default=None)
     p_sign.add_argument("--hmac-key-file", default=None)
     p_sign.add_argument("--output", required=True)
@@ -444,6 +472,7 @@ def main(argv: Optional[list[str]] = None) -> int:
                 max_gross_leverage=args.max_gross_leverage,
                 max_single_coin_weight=args.max_single_coin_weight,
                 max_slippage_bps=args.max_slippage_bps,
+                max_emergency_slippage_bps=args.max_emergency_slippage_bps,
                 envelope_id=args.envelope_id,
                 hmac_key_file=args.hmac_key_file,
             )

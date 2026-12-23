@@ -14,7 +14,7 @@ import time
 import urllib.parse
 import urllib.request
 from dataclasses import asdict, dataclass
-from decimal import Decimal, ROUND_DOWN
+from decimal import Decimal, ROUND_CEILING, ROUND_DOWN
 from typing import Callable, Dict, List, Mapping, Optional, Sequence, Tuple
 
 ALLOWED_BYBIT_HOSTS = frozenset({"api.bybit.com", "api-testnet.bybit.com"})
@@ -71,6 +71,42 @@ def format_decimal_clean(val: float, step_str: str) -> str:
     step = Decimal(step_str).normalize()
     q = Decimal(str(val)).quantize(step, rounding=ROUND_DOWN)
     return format(q, "f")
+
+
+def min_tradable_weight_for_instrument(
+    inst: InstrumentMeta,
+    mid_price: float,
+    nav_usd: float,
+    safety_buffer: float = 1.01,
+) -> Optional[float]:
+    """Return minimum portfolio weight whose rounded-down lot clears min_order_qty & min_notional_usd."""
+    if not (
+        math.isfinite(mid_price)
+        and mid_price > 0.0
+        and math.isfinite(nav_usd)
+        and nav_usd > 0.0
+    ):
+        return None
+    step = Decimal(inst.qty_step)
+    if step <= 0:
+        return None
+    mid_dec = Decimal(str(mid_price))
+    step_notional = step * mid_dec
+    if step_notional <= 0:
+        return None
+    units_qty = (
+        int((Decimal(str(inst.min_order_qty)) / step).to_integral_value(rounding=ROUND_CEILING))
+        if inst.min_order_qty > 0.0
+        else 1
+    )
+    units_notional = (
+        int((Decimal(str(inst.min_notional_usd)) / step_notional).to_integral_value(rounding=ROUND_CEILING))
+        if inst.min_notional_usd > 0.0
+        else 1
+    )
+    min_units = max(1, units_qty, units_notional)
+    min_notional_exact = float(Decimal(min_units) * step_notional)
+    return (min_notional_exact * max(1.0001, safety_buffer)) / nav_usd
 
 
 def build_rebalance_intents(
@@ -775,6 +811,7 @@ class BybitV5LiveSmallBroker:
         bbo_fetcher: Optional[Callable[[Sequence[str]], Mapping[str, Tuple[float, float]]]] = None,
         sleep_fn: Optional[Callable[[float], None]] = None,
         pre_wave_risk_check: Optional[Callable[[Mapping[str, Tuple[float, float]]], None]] = None,
+        isolate_emergency_per_symbol: bool = False,
     ) -> List[FillReceipt]:
         """Submit Post-Only Maker limit orders (rebalance, optionally with chase-to-IOC) or IOC limits (stops)."""
         def _current_utc() -> datetime.datetime:
@@ -793,15 +830,64 @@ class BybitV5LiveSmallBroker:
             batch_now, nav_usd, allow_nav_above_cap_for_reduce_only=all_reduce_only
         )
         _, _, max_order_usd, max_slip_bps = self.risk_guard.effective_order_limits(nav_usd)
-        sized_intents = split_intents_to_max_order_usd(
-            intents, instruments, max_order_usd, max_slippage_bps=max_slip_bps
+        emerg_slip_bps = self.risk_guard.effective_emergency_slippage_bps(nav_usd)
+        all_emergency_reduce_only = bool(intents) and all(
+            o.reduce_only and o.reason != "daily_rebalance" for o in intents
         )
-        self.risk_guard.validate_orders_for_submission(
-            intents=sized_intents,
-            nav_usd=nav_usd,
-            now_utc=batch_now,
-            authenticated_account_id=acct_id,
-        )
+        slice_slip_bps = emerg_slip_bps if all_emergency_reduce_only else max_slip_bps
+        if isolate_emergency_per_symbol and all_emergency_reduce_only:
+            self.risk_guard.validate_activation(
+                batch_now,
+                nav_usd,
+                allow_nav_above_cap_for_reduce_only=True,
+                authenticated_account_id=acct_id,
+            )
+            by_sym: Dict[str, List[OrderIntent]] = {}
+            for o in intents:
+                by_sym.setdefault(o.symbol, []).append(o)
+            sized_intents = []
+            for sym_key, sym_orders in by_sym.items():
+                try:
+                    sym_sized = split_intents_to_max_order_usd(
+                        sym_orders, instruments, max_order_usd, max_slippage_bps=slice_slip_bps
+                    )
+                    self.risk_guard.validate_orders_for_submission(
+                        intents=sym_sized,
+                        nav_usd=nav_usd,
+                        now_utc=batch_now,
+                        authenticated_account_id=acct_id,
+                    )
+                    sized_intents.extend(sym_sized)
+                except RiskRejectionError as exc:
+                    # Re-verify activation so expired envelope or auth errors NEVER get swallowed.
+                    self.risk_guard.validate_activation(
+                        _current_utc(),
+                        nav_usd,
+                        allow_nav_above_cap_for_reduce_only=True,
+                        authenticated_account_id=acct_id,
+                    )
+                    if audit_ledger_path is not None:
+                        append_jsonl(
+                            audit_ledger_path,
+                            {
+                                "event": "live_emergency_exit_deferred_gate",
+                                "timestamp_utc": _current_utc().isoformat(),
+                                "account_id": acct_id,
+                                "symbol": sym_key,
+                                "reason": sym_orders[0].reason,
+                                "error": str(exc),
+                            },
+                        )
+        else:
+            sized_intents = split_intents_to_max_order_usd(
+                intents, instruments, max_order_usd, max_slippage_bps=slice_slip_bps
+            )
+            self.risk_guard.validate_orders_for_submission(
+                intents=sized_intents,
+                nav_usd=nav_usd,
+                now_utc=batch_now,
+                authenticated_account_id=acct_id,
+            )
 
         accepted_order_ids: List[str] = []
 
@@ -965,8 +1051,14 @@ class BybitV5LiveSmallBroker:
                 )
             return rec
 
-        def _ioc_price(side: str, ref_mid: float, inst: InstrumentMeta) -> float:
-            slip_mult = max_slip_bps / 1e4
+        def _ioc_price(
+            side: str,
+            ref_mid: float,
+            inst: InstrumentMeta,
+            slip_bps: Optional[float] = None,
+        ) -> float:
+            eff_bps = max_slip_bps if slip_bps is None else slip_bps
+            slip_mult = eff_bps / 1e4
             if side == "Buy":
                 return round_price_to_tick(ref_mid * (1.0 + slip_mult), inst.tick_size, "Buy")
             return round_price_to_tick(ref_mid * (1.0 - slip_mult), inst.tick_size, "Sell")
@@ -994,7 +1086,7 @@ class BybitV5LiveSmallBroker:
                     continue
                 is_emergency = order.reduce_only and order.reason != "daily_rebalance"
                 if is_emergency:
-                    px_used = _ioc_price(order.side, order.ref_price, inst)
+                    px_used = _ioc_price(order.side, order.ref_price, inst, slip_bps=emerg_slip_bps)
                     tif = "IOC"
                 else:
                     raw_px = order.bid_price if order.side == "Buy" else order.ask_price
@@ -1079,7 +1171,7 @@ class BybitV5LiveSmallBroker:
             target_qty = float(qty_str)
             is_emergency = order.reduce_only and order.reason != "daily_rebalance"
             if is_emergency:
-                px_used = _ioc_price(order.side, order.ref_price, inst)
+                px_used = _ioc_price(order.side, order.ref_price, inst, slip_bps=emerg_slip_bps)
                 rec = _place_and_readback(order, inst, target_qty, px_used, "IOC")
             else:
                 raw_px = order.bid_price if order.side == "Buy" else order.ask_price
