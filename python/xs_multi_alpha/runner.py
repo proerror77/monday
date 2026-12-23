@@ -339,6 +339,7 @@ def _reconcile_breakout_positions_with_holdings(
                     opened_at_ms=pend.opened_at_ms,
                     deadline_ms=pend.deadline_ms,
                     last_peak_check_ms=pend.last_peak_check_ms,
+                    last_evaluated_1h_bar_ms=pend.last_evaluated_1h_bar_ms,
                     entry_oi_chg_7d=pend.entry_oi_chg_7d,
                     entry_prem_24h_bps=pend.entry_prem_24h_bps,
                 )

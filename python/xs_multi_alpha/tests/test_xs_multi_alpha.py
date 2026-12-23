@@ -5149,6 +5149,59 @@ class TestXsMultiAlpha(unittest.TestCase):
                 st_closed_nb = RuntimeState.from_dict(json.load(f))
             self.assertNotIn("RUNNERUSDT", st_closed_nb.breakout_positions)
 
+        # (i) Repeated evaluate_intraday_risk with the same 1h bars (as during LiveSmall post-cancel re-check
+        #     when sibling B triggers a hard stop) is idempotent and does NOT retroactively stop coin A!
+        st_idem = RuntimeState(
+            mode=ExecutionMode.LIVE_SMALL.value,
+            profile=prof.value,
+            equity_usd=200.0,
+            peak_equity_usd=200.0,
+            day_peak_equity_usd=200.0,
+            positions={
+                "AUSDT": PositionState("AUSDT", "AUSDT", 0.20, 100.0, 100.0, 149.0),
+                "BUSDT": PositionState("BUSDT", "BUSDT", 0.20, 100.0, 100.0, 88.0),
+            },
+            breakout_positions={
+                "AUSDT": BreakoutPositionState(
+                    symbol="AUSDT",
+                    bybit_symbol="AUSDT",
+                    qty=0.20,
+                    entry_price=100.0,
+                    peak_price=100.0,
+                    sl_price=90.0,
+                    opened_at_ms=1000,
+                    deadline_ms=999_999_999_999,
+                    last_peak_check_ms=2000,
+                ),
+                "BUSDT": BreakoutPositionState(
+                    symbol="BUSDT",
+                    bybit_symbol="BUSDT",
+                    qty=0.20,
+                    entry_price=100.0,
+                    peak_price=100.0,
+                    sl_price=90.0,
+                    opened_at_ms=1000,
+                    deadline_ms=999_999_999_999,
+                    last_peak_check_ms=2000,
+                ),
+            },
+        )
+        same_bars = {
+            "AUSDT": ((3000, 150.0, 100.0),),
+            "BUSDT": ((3000, 101.0, 88.0),),
+        }
+        same_bbo = {"AUSDT": (148.95, 149.05), "BUSDT": (87.95, 88.05)}
+        d_pass1 = g_ds.evaluate_intraday_risk(st_idem, same_bbo, now_ms=5000, closed_1h_bars_by_sym=same_bars)
+        self.assertEqual(d_pass1.action, "single_coin_stop")
+        self.assertEqual(d_pass1.triggered_symbols, ("BUSDT",))
+        self.assertAlmostEqual(st_idem.breakout_positions["AUSDT"].peak_price, 150.0)
+        self.assertIsNone(st_idem.breakout_positions["AUSDT"].pending_exit_reason)
+        # Pass 2 (identical eff_1h_bars after cancel_all_open_orders + position sync): AUSDT MUST remain unstopped!
+        d_pass2 = g_ds.evaluate_intraday_risk(st_idem, same_bbo, now_ms=5000, closed_1h_bars_by_sym=same_bars)
+        self.assertEqual(d_pass2.action, "single_coin_stop")
+        self.assertEqual(d_pass2.triggered_symbols, ("BUSDT",))
+        self.assertIsNone(st_idem.breakout_positions["AUSDT"].pending_exit_reason)
+
 
 if __name__ == "__main__":
     unittest.main()

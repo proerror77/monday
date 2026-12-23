@@ -91,6 +91,7 @@ class BreakoutPositionState:
     opened_at_ms: int
     deadline_ms: int
     last_peak_check_ms: int = 0
+    last_evaluated_1h_bar_ms: int = -1
     entry_oi_chg_7d: float = 0.0
     entry_prem_24h_bps: float = 0.0
     pending_exit_reason: Optional[str] = None
@@ -281,6 +282,8 @@ def evaluate_breakout_position_exit(
         return (max(peak, float(live_mid)) if has_live else peak), bp.pending_exit_reason
 
     for _ts, h, l in sorted(bars_1h, key=lambda x: x[0]):
+        if _ts <= bp.last_evaluated_1h_bar_ms:
+            continue
         if not (math.isfinite(h) and math.isfinite(l) and h > 0.0 and l > 0.0):
             continue
         if l <= bp.sl_price:
@@ -765,6 +768,17 @@ class RiskGuard:
                     bp, bars_1h, mid_opt, eff_now_ms, bo_params
                 )
                 bp.peak_price = new_peak
+                if bars_1h:
+                    max_bar_ts = max(
+                        (
+                            ts
+                            for ts, h, l in bars_1h
+                            if math.isfinite(h) and math.isfinite(l) and h > 0.0 and l > 0.0
+                        ),
+                        default=bp.last_evaluated_1h_bar_ms,
+                    )
+                    if max_bar_ts > bp.last_evaluated_1h_bar_ms:
+                        bp.last_evaluated_1h_bar_ms = max_bar_ts
                 if exit_reason is not None:
                     bp.pending_exit_reason = exit_reason
                     if valid is None:
