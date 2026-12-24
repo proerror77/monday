@@ -809,21 +809,17 @@ pub fn persist_l2_tape_acquisition_failure_cancel(
     )
 }
 
-fn persist_l2_tape_frame_inner(
+fn load_caught_up_shadow_state(
     tape_dir: &Path,
-    date_iso: &str,
-    captured_utc_ms: i64,
-    games: Vec<NbaL2GameTapeRecord>,
-    acquisition_error: Option<String>,
-) -> Result<(NbaL2TapeFrame, InPlayShadowStateMachine)> {
-    let _lock = acquire_tape_lock(tape_dir)?;
+) -> Result<(String, InPlayShadowStateMachine, bool)> {
     let tape_path = tape_dir.join("l2_tape.jsonl");
     let state_path = tape_dir.join("inplay_shadow_state.json");
 
     recover_tail_commit_boundary(&tape_path, &state_path)?;
 
-    let (prev_hash, mut state) = if tape_path.exists() && fs::metadata(&tape_path)?.len() > 0 {
+    if tape_path.exists() && fs::metadata(&tape_path)?.len() > 0 {
         let (summary, frames) = verify_l2_tape_chain(tape_dir)?;
+        let mut caught_up = false;
         let mut sm = if state_path.exists() {
             let mut loaded: InPlayShadowStateMachine =
                 serde_json::from_str(&fs::read_to_string(&state_path)?)?;
@@ -833,6 +829,7 @@ fn persist_l2_tape_frame_inner(
                 for f in &frames {
                     loaded.reconcile_frame(f);
                 }
+                caught_up = true;
                 loaded
             } else if let Some(checkpoint_idx) = frames
                 .iter()
@@ -843,6 +840,7 @@ fn persist_l2_tape_frame_inner(
                 for f in &frames[(checkpoint_idx + 1)..] {
                     loaded.reconcile_frame(f);
                 }
+                caught_up = true;
                 loaded
             } else {
                 bail!(
@@ -855,12 +853,14 @@ fn persist_l2_tape_frame_inner(
             for f in &frames {
                 replayed.reconcile_frame(f);
             }
+            caught_up = true;
             replayed
         };
         if sm.last_frame_sha256.is_empty() {
             sm.last_frame_sha256 = summary.tail_frame_sha256.clone();
+            caught_up = true;
         }
-        (summary.tail_frame_sha256, sm)
+        Ok((summary.tail_frame_sha256, sm, caught_up))
     } else {
         let genesis = "0".repeat(64);
         if state_path.exists() {
@@ -878,11 +878,25 @@ fn persist_l2_tape_frame_inner(
                     loaded.last_frame_sha256
                 );
             }
-            (genesis, loaded)
+            Ok((genesis, loaded, false))
         } else {
-            (genesis, InPlayShadowStateMachine::default())
+            Ok((genesis, InPlayShadowStateMachine::default(), false))
         }
-    };
+    }
+}
+
+fn persist_l2_tape_frame_inner(
+    tape_dir: &Path,
+    date_iso: &str,
+    captured_utc_ms: i64,
+    games: Vec<NbaL2GameTapeRecord>,
+    acquisition_error: Option<String>,
+) -> Result<(NbaL2TapeFrame, InPlayShadowStateMachine)> {
+    let _lock = acquire_tape_lock(tape_dir)?;
+    let tape_path = tape_dir.join("l2_tape.jsonl");
+    let state_path = tape_dir.join("inplay_shadow_state.json");
+
+    let (prev_hash, mut state, _) = load_caught_up_shadow_state(tape_dir)?;
 
     let mut frame = NbaL2TapeFrame {
         schema_version: L2_TAPE_SCHEMA_VERSION.to_owned(),
@@ -953,8 +967,9 @@ fn revoke_unapproved_ontology_quotes_in_state(
 }
 
 /// Immediately revokes any previously armed `ontology-deadball:*` quotes that are no longer
-/// approved by the latest `MondayV3 3.8.0` Ontology evaluation (called BEFORE L2 tape fill
-/// reconciliation so revoked forecasts cannot fill on the current frame).
+/// approved by the latest `MondayV3 3.8.0` Ontology evaluation (replaying any committed,
+/// uncheckpointed L2 tape frames first so historical fills are never lost, then revoking stale
+/// quotes BEFORE the current frame's L2 fill reconciliation).
 pub fn revoke_unapproved_ontology_dead_ball_quotes(
     tape_dir: &Path,
     decisions: &[super::inplay_ontology::OntologyAdjudicatedInPlayDecision],
@@ -962,13 +977,13 @@ pub fn revoke_unapproved_ontology_dead_ball_quotes(
 ) -> Result<usize> {
     let _lock = acquire_tape_lock(tape_dir)?;
     let state_path = tape_dir.join("inplay_shadow_state.json");
-    if !state_path.exists() {
+    let tape_path = tape_dir.join("l2_tape.jsonl");
+    if !state_path.exists() && (!tape_path.exists() || fs::metadata(&tape_path)?.len() == 0) {
         return Ok(0);
     }
-    let mut state: InPlayShadowStateMachine =
-        serde_json::from_str(&fs::read_to_string(&state_path)?)?;
+    let (_, mut state, caught_up) = load_caught_up_shadow_state(tape_dir)?;
     let revoked = revoke_unapproved_ontology_quotes_in_state(&mut state, decisions, now_utc_ms);
-    if revoked > 0 {
+    if caught_up || revoked > 0 {
         write_json_atomic(&state_path, &json!(state), WritePolicy::default())
             .with_context(|| format!("failed writing {}", state_path.display()))?;
     }
@@ -976,8 +991,9 @@ pub fn revoke_unapproved_ontology_dead_ball_quotes(
 }
 
 /// Reconciles `MondayV3 3.8.0` Ontology-adjudicated dead-ball intermission Maker quotes into
-/// `inplay_shadow_state.json` under exclusive `TapeDirLock` (revoking any unapproved existing
-/// `ontology-deadball:*` quotes and arming/updating approved ones; strictly Shadow, zero real orders).
+/// `inplay_shadow_state.json` under exclusive `TapeDirLock` (replaying any committed,
+/// uncheckpointed L2 tape frames first, revoking unapproved existing `ontology-deadball:*` quotes,
+/// and arming/updating approved ones; strictly Shadow, zero real orders).
 pub fn arm_ontology_adjudicated_dead_ball_quotes(
     tape_dir: &Path,
     decisions: &[super::inplay_ontology::OntologyAdjudicatedInPlayDecision],
@@ -985,11 +1001,11 @@ pub fn arm_ontology_adjudicated_dead_ball_quotes(
 ) -> Result<usize> {
     let _lock = acquire_tape_lock(tape_dir)?;
     let state_path = tape_dir.join("inplay_shadow_state.json");
-    if !state_path.exists() {
+    let tape_path = tape_dir.join("l2_tape.jsonl");
+    if !state_path.exists() && (!tape_path.exists() || fs::metadata(&tape_path)?.len() == 0) {
         return Ok(0);
     }
-    let mut state: InPlayShadowStateMachine =
-        serde_json::from_str(&fs::read_to_string(&state_path)?)?;
+    let (_, mut state, caught_up) = load_caught_up_shadow_state(tape_dir)?;
     let revoked = revoke_unapproved_ontology_quotes_in_state(&mut state, decisions, now_utc_ms);
     let mut armed = 0usize;
     for dec in decisions {
@@ -1021,7 +1037,7 @@ pub fn arm_ontology_adjudicated_dead_ball_quotes(
         )?;
         armed += 1;
     }
-    if armed > 0 || revoked > 0 {
+    if caught_up || armed > 0 || revoked > 0 {
         write_json_atomic(&state_path, &json!(state), WritePolicy::default())
             .with_context(|| format!("failed writing {}", state_path.display()))?;
     }

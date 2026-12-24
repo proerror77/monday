@@ -3510,5 +3510,68 @@ mod tests {
                 .and_then(|l| l.period),
             Some(4)
         );
+
+        // 6. Crash after fsyncing an L2 tape frame (before state checkpoint write):
+        // revoke_unapproved_ontology_dead_ball_quotes MUST replay committed unapplied frames FIRST
+        // so historical fills are preserved before applying the current scan's revocation decision.
+        use super::l2_inplay_tape::revoke_unapproved_ontology_dead_ball_quotes;
+        let td3 = tempdir().expect("tempdir3");
+        let deadball_rec3 = NbaL2GameTapeRecord {
+            date_iso: "2026-12-23".to_owned(),
+            poly_slug: "nba-bos-nyk-2026-12-23".to_owned(),
+            kalshi_event_ticker: Some("KXNBAGAME-26DEC23BOSNYK".to_owned()),
+            away_team: "BOS".to_owned(),
+            home_team: "NYK".to_owned(),
+            phase: InPlayShadowPhase::InPlayDeadBallIntermission,
+            espn_state: Some("in".to_owned()),
+            live_status: espn_q3_end.live_status.clone(),
+            kalshi_away_mid: Some(0.41),
+            kalshi_home_mid: Some(0.59),
+            away_l2: make_l2("tok-bos", 0.37, 0.38),
+            home_l2: make_l2("tok-nyk", 0.62, 0.63),
+        };
+        persist_l2_tape_frame(
+            td3.path(),
+            "2026-12-23",
+            1_798_065_000_000,
+            vec![deadball_rec3.clone()],
+        )
+        .expect("persist crash-test frame 1");
+        assert_eq!(
+            arm_ontology_adjudicated_dead_ball_quotes(
+                td3.path(),
+                std::slice::from_ref(&approved_dec),
+                1_798_065_001_000,
+            )
+            .expect("arm crash-test quote"),
+            1
+        );
+        let state_path3 = td3.path().join("inplay_shadow_state.json");
+        let stale_checkpoint_bytes = std::fs::read(&state_path3).expect("read armed checkpoint");
+
+        // Frame 2 commits a strict trade-through fill (`0.33 / 0.34 < 0.37`) to l2_tape.jsonl
+        let mut fill_rec3 = deadball_rec3;
+        fill_rec3.away_l2 = make_l2("tok-bos", 0.33, 0.34);
+        persist_l2_tape_frame(
+            td3.path(),
+            "2026-12-23",
+            1_798_065_030_000,
+            vec![fill_rec3],
+        )
+        .expect("persist crash-test frame 2");
+        // Simulate crash before state checkpoint updated (restore pre-frame-2 state file)
+        std::fs::write(&state_path3, &stale_checkpoint_bytes).expect("restore stale checkpoint");
+
+        let revoked_after_replay =
+            revoke_unapproved_ontology_dead_ball_quotes(td3.path(), &[], 1_798_065_060_000)
+                .expect("replay then revoke");
+        assert_eq!(revoked_after_replay, 0);
+        let recovered_sm: InPlayShadowStateMachine = serde_json::from_str(
+            &std::fs::read_to_string(&state_path3).expect("read recovered state"),
+        )
+        .expect("parse recovered state");
+        assert_eq!(recovered_sm.shadow_fills.len(), 1);
+        assert!(recovered_sm.resting_dip_quotes.is_empty());
+        assert!(recovered_sm.cancel_events.is_empty());
     }
 }
