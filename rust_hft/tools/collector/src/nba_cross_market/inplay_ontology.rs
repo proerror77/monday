@@ -50,6 +50,7 @@ pub struct InPlayPlayerSubgraph {
     pub q1_q3_play_count: usize,
     pub max_period_seen: u32,
     pub q3_end_confirmed: bool,
+    pub q4_play_resumed: bool,
     pub away_score: i32,
     pub home_score: i32,
     pub score_diff: i32,
@@ -76,6 +77,8 @@ pub struct EventCheckpointPayload {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub domain_context_json: Option<String>,
     pub observed_at: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub known_at: Option<String>,
 }
 
 /// Ontology-adjudicated dead-ball decision returned after `EvaluateSportsInPlayReversal` ->
@@ -257,6 +260,83 @@ pub fn compute_pit_q4_priors_from_scoreboards(
     out
 }
 
+/// Verifies that every non-postponed/non-canceled regular-season or play-in game on all prior
+/// scoreboards (`day_date < target_date`) has finalized (`completed == true`) with complete Q4
+/// linescores. Prevents UTC-midnight rollover from caching incomplete B2B / Q4 priors while
+/// yesterday's late-night games are still in progress.
+pub fn all_prior_regular_season_games_finalized(
+    target_date_iso: &str,
+    prior_scoreboards: &[(String, Value)],
+) -> bool {
+    let Ok(target_date) = NaiveDate::parse_from_str(target_date_iso, "%Y-%m-%d") else {
+        return false;
+    };
+    for (day_iso, sb_val) in prior_scoreboards {
+        let Ok(day_date) = NaiveDate::parse_from_str(day_iso, "%Y-%m-%d") else {
+            return false;
+        };
+        if day_date >= target_date {
+            continue;
+        }
+        let Some(events) = sb_val.get("events").and_then(Value::as_array) else {
+            return false;
+        };
+        for ev in events {
+            let season_type = ev.pointer("/season/type").and_then(Value::as_i64);
+            if !matches!(season_type, Some(2 | 3)) {
+                continue;
+            }
+            let Some(comp) = ev
+                .get("competitions")
+                .and_then(Value::as_array)
+                .and_then(|a| a.first())
+            else {
+                return false;
+            };
+            let status_name = comp
+                .pointer("/status/type/name")
+                .or_else(|| ev.pointer("/status/type/name"))
+                .and_then(Value::as_str)
+                .unwrap_or_default()
+                .to_ascii_uppercase();
+            if status_name.contains("POSTPONED")
+                || status_name.contains("CANCELED")
+                || status_name.contains("CANCELLED")
+            {
+                continue;
+            }
+            let completed = comp
+                .pointer("/status/type/completed")
+                .or_else(|| ev.pointer("/status/type/completed"))
+                .and_then(Value::as_bool)
+                .unwrap_or(false);
+            if !completed {
+                return false;
+            }
+            let Some(competitors) = comp.get("competitors").and_then(Value::as_array) else {
+                return false;
+            };
+            let mut away_has_q4 = false;
+            let mut home_has_q4 = false;
+            for c in competitors {
+                let Some(side) = c.get("homeAway").and_then(Value::as_str) else {
+                    continue;
+                };
+                let qs = parse_competitor_quarter_scores(c.get("linescores"));
+                if side == "away" && qs.contains_key(&4) {
+                    away_has_q4 = true;
+                } else if side == "home" && qs.contains_key(&4) {
+                    home_has_q4 = true;
+                }
+            }
+            if !away_has_q4 || !home_has_q4 {
+                return false;
+            }
+        }
+    }
+    true
+}
+
 #[derive(Default)]
 struct SidePlayTracker {
     next_seq: usize,
@@ -397,6 +477,7 @@ pub fn extract_inplay_player_subgraph(
     let mut q1_q3_play_count = 0usize;
     let mut max_period_seen = 0u32;
     let mut q3_end_confirmed = false;
+    let mut q4_play_resumed = false;
     let mut last_away_score = None;
     let mut last_home_score = None;
 
@@ -410,6 +491,7 @@ pub fn extract_inplay_player_subgraph(
         };
         if period_num >= 4 {
             q3_end_confirmed = true;
+            q4_play_resumed = true;
             continue;
         }
         if !(1..=3).contains(&period_num) {
@@ -555,7 +637,15 @@ pub fn extract_inplay_player_subgraph(
                 Some(2 | 3) => {
                     add_usage(primary_ath.as_ref(), 100);
                     if scoring {
-                        add_usage(ath_ids.get(1), 35);
+                        if let Some(assister) = ath_ids.get(1) {
+                            if period_num == 3 {
+                                *tr.q3_appearances.entry(assister.clone()).or_insert(0) += 1;
+                                if tr.on_court_q3.get(assister) != Some(&false) {
+                                    tr.on_court_q3.insert(assister.clone(), true);
+                                }
+                            }
+                            add_usage(Some(assister), 35);
+                        }
                     }
                 }
                 Some(1) => {
@@ -597,6 +687,7 @@ pub fn extract_inplay_player_subgraph(
         q1_q3_play_count,
         max_period_seen,
         q3_end_confirmed,
+        q4_play_resumed,
         away_score,
         home_score,
         score_diff,
@@ -649,6 +740,7 @@ pub fn build_event_checkpoint_for_game(
             shock_summary: None,
             domain_context_json: None,
             observed_at: observed_iso.to_owned(),
+            known_at: Some(observed_iso.to_owned()),
         };
     }
 
@@ -662,6 +754,7 @@ pub fn build_event_checkpoint_for_game(
             shock_summary: None,
             domain_context_json: None,
             observed_at: observed_iso.to_owned(),
+            known_at: Some(observed_iso.to_owned()),
         };
     }
 
@@ -675,6 +768,7 @@ pub fn build_event_checkpoint_for_game(
             shock_summary: None,
             domain_context_json: None,
             observed_at: observed_iso.to_owned(),
+            known_at: Some(observed_iso.to_owned()),
         };
     }
 
@@ -688,6 +782,7 @@ pub fn build_event_checkpoint_for_game(
             shock_summary: Some("missing_espn_anchor".to_owned()),
             domain_context_json: None,
             observed_at: observed_iso.to_owned(),
+            known_at: Some(observed_iso.to_owned()),
         };
     };
 
@@ -706,6 +801,7 @@ pub fn build_event_checkpoint_for_game(
             shock_summary: None,
             domain_context_json: None,
             observed_at: observed_iso.to_owned(),
+            known_at: Some(observed_iso.to_owned()),
         };
     }
 
@@ -730,10 +826,24 @@ pub fn build_event_checkpoint_for_game(
             shock_summary: Some("missing_verified_pbp_subgraph".to_owned()),
             domain_context_json: None,
             observed_at: observed_iso.to_owned(),
+            known_at: Some(observed_iso.to_owned()),
         };
     };
 
     if period == 3 {
+        if sub.q4_play_resumed {
+            return EventCheckpointPayload {
+                domain_archetype: "sports_inplay".to_owned(),
+                lifecycle_stage: "in_progress_active".to_owned(),
+                window_regime: "live_latency_exposed".to_owned(),
+                checkpoint_code: "LIVE_RUNNING_CLOCK".to_owned(),
+                invalidation_shock: true,
+                shock_summary: Some("q4_already_resumed_in_summary_pbp".to_owned()),
+                domain_context_json: None,
+                observed_at: observed_iso.to_owned(),
+                known_at: Some(observed_iso.to_owned()),
+            };
+        }
         if !pit_priors_verified {
             return EventCheckpointPayload {
                 domain_archetype: "sports_inplay".to_owned(),
@@ -744,6 +854,7 @@ pub fn build_event_checkpoint_for_game(
                 shock_summary: Some("unverified_historical_team_pit_priors".to_owned()),
                 domain_context_json: None,
                 observed_at: observed_iso.to_owned(),
+                known_at: Some(observed_iso.to_owned()),
             };
         }
         let scores_match = live.and_then(|l| l.away_score) == Some(sub.away_score)
@@ -758,6 +869,7 @@ pub fn build_event_checkpoint_for_game(
                 shock_summary: Some("incomplete_or_mismatched_q3_pbp".to_owned()),
                 domain_context_json: None,
                 observed_at: observed_iso.to_owned(),
+                known_at: Some(observed_iso.to_owned()),
             };
         }
     }
@@ -796,5 +908,6 @@ pub fn build_event_checkpoint_for_game(
         shock_summary: None,
         domain_context_json: Some(ctx_json.to_string()),
         observed_at: observed_iso.to_owned(),
+        known_at: Some(observed_iso.to_owned()),
     }
 }

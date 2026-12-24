@@ -385,20 +385,23 @@ def extract_q3_end_player_and_game_subgraph(
                 usage_q1_q2[side][ath] += pts
 
         if shooting and isinstance(pts_att, int):
-            if pts_att == 3:
-                stats[side]["fg3a"] += 1
-                if scoring:
-                    stats[side]["fg3m"] += 1
+            if pts_att in (2, 3):
+                if pts_att == 3:
+                    stats[side]["fg3a"] += 1
+                    if scoring:
+                        stats[side]["fg3m"] += 1
+                else:
+                    stats[side]["fg2a"] += 1
+                    if scoring:
+                        stats[side]["fg2m"] += 1
                 _add_usage(primary_ath, 100)
                 if scoring and len(ath_ids) >= 2:
-                    _add_usage(ath_ids[1], 35)
-            elif pts_att == 2:
-                stats[side]["fg2a"] += 1
-                if scoring:
-                    stats[side]["fg2m"] += 1
-                _add_usage(primary_ath, 100)
-                if scoring and len(ath_ids) >= 2:
-                    _add_usage(ath_ids[1], 35)
+                    assister = ath_ids[1]
+                    if period_num == 3:
+                        q3_appearances[side][assister] += 1
+                        if on_court_q3[side].get(assister) is not False:
+                            on_court_q3[side][assister] = True
+                    _add_usage(assister, 35)
             elif pts_att == 1:
                 stats[side]["fta"] += 1
                 if scoring:

@@ -303,6 +303,39 @@ class TestQ4OntologyStudy(unittest.TestCase):
         assert tie_sub is not None
         self.assertEqual(tie_sub["away_star_shock"], 1)
 
+        # Adding a Q3 made shot where "C" is the assister (`participants[1]`) counts "C" as on-court in Q3 (`away_star_shock == 0`)
+        assist_plays = list(tie_plays) + [
+            {
+                "period": {"number": 3},
+                "clock": {"displayValue": "3:00"},
+                "team": {"id": "1"},
+                "participants": [{"athlete": {"id": "B"}}, {"athlete": {"id": "C"}}],
+                "type": {"text": "Jump Shot"},
+                "text": "B makes 2pt (C assists)",
+                "shootingPlay": True,
+                "scoringPlay": True,
+                "pointsAttempted": 2,
+                "awayScore": 72,
+                "homeScore": 74,
+            }
+        ]
+        assist_sub = extract_q3_end_player_and_game_subgraph(
+            {
+                "boxscore": {
+                    "teams": [
+                        {"team": {"id": "1", "abbreviation": "BOS"}},
+                        {"team": {"id": "2", "abbreviation": "NYK"}},
+                    ]
+                },
+                "plays": assist_plays,
+            },
+            away_team="BOS",
+            home_team="NYK",
+            q3_window_start_s=1_798_005_000,
+        )
+        assert assist_sub is not None
+        self.assertEqual(assist_sub["away_star_shock"], 0)
+
         # 2. Pre-placement intra-minute low ask on the `q3_ts` bar MUST NOT be included in dead_ball_ask_lows
         win_start = 1_798_005_000
         q3_ts = 1_798_005_020  # bar spans [win_start - 40, q3_ts] -> intra-minute low happened prior to close `q3_ts`

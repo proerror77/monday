@@ -585,11 +585,17 @@ impl NbaMarketDataClient {
                         .await;
                     if results.len() == 21 && results.iter().all(Option::is_some) {
                         let fetched: Vec<(String, Value)> = results.into_iter().flatten().collect();
-                        Some(
-                            super::inplay_ontology::compute_pit_q4_priors_from_scoreboards(
-                                date_iso, &fetched,
-                            ),
-                        )
+                        if super::inplay_ontology::all_prior_regular_season_games_finalized(
+                            date_iso, &fetched,
+                        ) {
+                            Some(
+                                super::inplay_ontology::compute_pit_q4_priors_from_scoreboards(
+                                    date_iso, &fetched,
+                                ),
+                            )
+                        } else {
+                            None
+                        }
                     } else {
                         None
                     }
@@ -1378,6 +1384,31 @@ pub fn parse_espn_scoreboard_event(ev: &Value) -> Option<EspnGameAnchor> {
 }
 
 pub fn enrich_espn_anchor_from_summary(anchor: &mut EspnGameAnchor, summary_json: &Value) {
+    // If summary PBP already contains period >= 4 plays while the slightly earlier scoreboard read
+    // still showed END_Q3 intermission, advance `live_status` to Q4 active play fail-closed so both
+    // `EventCheckpoint` and L2 tape phase immediately freeze/cancel dead-ball quotes.
+    let summary_has_q4_plays = summary_json
+        .get("plays")
+        .and_then(Value::as_array)
+        .is_some_and(|plays| {
+            plays.iter().any(|p| {
+                p.pointer("/period/number")
+                    .and_then(Value::as_u64)
+                    .is_some_and(|n| n >= 4)
+            })
+        });
+    if summary_has_q4_plays {
+        if let Some(ref mut ls) = anchor.live_status {
+            if ls.period.unwrap_or(0) <= 3 {
+                ls.period = Some(4);
+                ls.clock_secs = Some(720.0);
+                ls.display_clock = Some("12:00".to_owned());
+                ls.status_name = "STATUS_IN_PROGRESS".to_owned();
+                ls.status_detail = "In Progress (Q4 PBP)".to_owned();
+            }
+        }
+    }
+
     if anchor.away_sportsbook_prob.is_none() || anchor.home_sportsbook_prob.is_none() {
         if let Some(picks) = summary_json.get("pickcenter").and_then(Value::as_array) {
             for pick in picks {

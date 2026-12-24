@@ -566,12 +566,17 @@ pub fn build_monday_v3_batches(
                 });
             }
 
+            let is_quiescent_inplay = has_two_sided
+                && g.event_checkpoint.as_ref().is_some_and(|cp| {
+                    cp.domain_archetype == "sports_inplay" && cp.window_regime == "quiescent_safe"
+                });
             let poly_regime_state = match g.clock_window {
                 ClockSafetyWindow::PreGameSafe if has_two_sided => "normal",
                 ClockSafetyWindow::PreGameSafe
                 | ClockSafetyWindow::PostGame
                 | ClockSafetyWindow::UnknownClock => "illiquid",
                 ClockSafetyWindow::TipoffFreeze => "pre_resolution_jump",
+                ClockSafetyWindow::InPlayLive if is_quiescent_inplay => "normal",
                 ClockSafetyWindow::InPlayLive => "toxic_flow_spike",
             };
             let poly_regime_id = format!("src:regime:polymarket:{}:{team}", g.poly_slug);
@@ -1809,6 +1814,24 @@ async fn run_ontology_inplay_reasoning_pipeline(
                 .unwrap_or("EvaluateSportsInPlayReversal")
                 .to_owned();
 
+            let net_maker_edge_bps = item
+                .get("netMakerEdgeBps")
+                .and_then(Value::as_f64)
+                .unwrap_or(0.0);
+            let net_taker_edge_bps = item
+                .get("netTakerEdgeBps")
+                .and_then(Value::as_f64)
+                .unwrap_or(0.0);
+            let tier_for_edge = forecast_assessment
+                .get("recommendedExecutionTier")
+                .and_then(Value::as_str)
+                .unwrap_or("no_trade");
+            let effective_edge_bps = if tier_for_edge == "taker_shock_snipe" {
+                net_taker_edge_bps
+            } else {
+                net_maker_edge_bps
+            };
+
             // Persist the Ontology forecast assessment & triage onto the Opportunity
             let triage_req = json!({
                 "action": "RecordOpportunityTriage",
@@ -1817,6 +1840,8 @@ async fn run_ontology_inplay_reasoning_pipeline(
                     "riskState": risk_state,
                     "rejectionReason": rejection_reason,
                     "triageNotes": causal_summary,
+                    "estimatedEdgeBps": effective_edge_bps,
+                    "totalCostBps": 0.0,
                     "forecastAssessment": forecast_assessment,
                 },
                 "requestId": format!("nba-inplay-triage-{run_tag}-{}", &Uuid::new_v4().to_string()[0..8]),

@@ -3414,5 +3414,101 @@ mod tests {
         )
         .expect("tie subgraph");
         assert_eq!(tie_sub.away_star_shock, 1);
+
+        // 5. Q3 assister (`participants[1]`) counts as Q3 appearance (`away_star_shock == 0`),
+        // unfinalized yesterday games reject PIT prior caching, and `period >= 4` PBP freezes END_Q3 + advances anchor!
+        use super::inplay_ontology::all_prior_regular_season_games_finalized;
+        use super::market_data::enrich_espn_anchor_from_summary;
+
+        let sb_in_progress = json!({
+            "events": [{
+                "season": { "type": 2 },
+                "competitions": [{
+                    "status": { "type": { "completed": false, "name": "STATUS_IN_PROGRESS" } },
+                    "competitors": [
+                        { "homeAway": "away", "team": { "abbreviation": "BOS" }, "linescores": [{ "period": 1, "value": 25.0 }] },
+                        { "homeAway": "home", "team": { "abbreviation": "MIA" }, "linescores": [{ "period": 1, "value": 26.0 }] }
+                    ]
+                }]
+            }]
+        });
+        assert!(!all_prior_regular_season_games_finalized(
+            "2026-12-23",
+            &[("2026-12-22".to_owned(), sb_in_progress)]
+        ));
+
+        let mut assist_plays = tie_plays.clone();
+        // Now "C" appears in Q3 purely as assister (`participants[1]`) on a made 2pt shot -> away_star_shock becomes 0
+        assist_plays.push(json!({
+            "period": { "number": 3 },
+            "clock": { "displayValue": "3:00" },
+            "team": { "id": "1" },
+            "participants": [
+                { "athlete": { "id": "B" } },
+                { "athlete": { "id": "C" } }
+            ],
+            "type": { "text": "Jump Shot" },
+            "text": "B makes 2pt (C assists)",
+            "shootingPlay": true,
+            "scoringPlay": true,
+            "pointsAttempted": 2,
+            "awayScore": 72,
+            "homeScore": 74
+        }));
+        assist_plays.push(json!({
+            "period": { "number": 4 },
+            "clock": { "displayValue": "11:45" },
+            "team": { "id": "1" },
+            "participants": [{ "athlete": { "id": "B" } }],
+            "type": { "text": "Jump Shot" },
+            "text": "Q4 resumed",
+            "shootingPlay": true,
+            "scoringPlay": true,
+            "pointsAttempted": 2,
+            "awayScore": 74,
+            "homeScore": 74
+        }));
+        let q4_resumed_json = json!({
+            "boxscore": {
+                "teams": [
+                    { "team": { "id": "1", "abbreviation": "BOS" } },
+                    { "team": { "id": "2", "abbreviation": "NYK" } }
+                ]
+            },
+            "plays": assist_plays
+        });
+        let q4_resumed_sub = extract_inplay_player_subgraph(&q4_resumed_json, "BOS", "NYK")
+            .expect("q4_resumed subgraph");
+        assert_eq!(q4_resumed_sub.away_star_shock, 0);
+        assert!(q4_resumed_sub.q4_play_resumed);
+
+        // Even before anchor enrichment, build_event_checkpoint_for_game blocks END_Q3 when q4_play_resumed is true
+        let mut anchor_end_q3_72_74 = espn_q3_end.clone();
+        anchor_end_q3_72_74.live_status.as_mut().unwrap().away_score = Some(72);
+        anchor_end_q3_72_74.live_status.as_mut().unwrap().home_score = Some(74);
+        let cp_q4_race = build_event_checkpoint_for_game(&BuildEventCheckpointInput {
+            away_team: "BOS",
+            home_team: "NYK",
+            clock_window: ClockSafetyWindow::InPlayLive,
+            poly_venue_settled: false,
+            espn: Some(&anchor_end_q3_72_74),
+            inplay_subgraph: Some(&q4_resumed_sub),
+            pit_priors_verified: true,
+            away_prior: Some(bos_prior),
+            home_prior: None,
+            observed_iso: "2026-12-23T23:55:00.000Z",
+        });
+        assert_eq!(cp_q4_race.window_regime, "live_latency_exposed");
+        assert!(cp_q4_race.invalidation_shock);
+
+        // And enrich_espn_anchor_from_summary advances live_status to period 4 active play so L2 tape cancels dead-ball quotes too
+        enrich_espn_anchor_from_summary(&mut anchor_end_q3_72_74, &q4_resumed_json);
+        assert_eq!(
+            anchor_end_q3_72_74
+                .live_status
+                .as_ref()
+                .and_then(|l| l.period),
+            Some(4)
+        );
     }
 }
