@@ -513,10 +513,19 @@ pub fn nba_team_code_from_label(label: &str) -> Option<&'static str> {
     None
 }
 
-/// Read-only HTTPS client with host allowlist and disabled redirects.
+/// Read-only HTTPS client with host allowlist, disabled redirects, and per-cycle/per-date
+/// strict-PIT NBA Q4 & Play-by-Play subgraph cache.
 #[derive(Clone)]
 pub struct NbaMarketDataClient {
     http: Client,
+    latest_subgraphs: std::sync::Arc<
+        tokio::sync::Mutex<HashMap<(String, String), super::inplay_ontology::InPlayPlayerSubgraph>>,
+    >,
+    pit_priors_by_date: std::sync::Arc<
+        tokio::sync::Mutex<
+            HashMap<String, HashMap<String, super::inplay_ontology::TeamPitQ4Prior>>,
+        >,
+    >,
 }
 
 impl NbaMarketDataClient {
@@ -527,7 +536,81 @@ impl NbaMarketDataClient {
             .user_agent("monday-hft-collector/0.2.0 (readonly-nba-shadow)")
             .build()
             .context("failed to build rustls HTTP client")?;
-        Ok(Self { http })
+        Ok(Self {
+            http,
+            latest_subgraphs: std::sync::Arc::new(tokio::sync::Mutex::new(HashMap::new())),
+            pit_priors_by_date: std::sync::Arc::new(tokio::sync::Mutex::new(HashMap::new())),
+        })
+    }
+
+    /// Returns the Q1-Q3 Play-by-Play player subgraphs captured during the most recent
+    /// `fetch_espn_nba_context` call plus strictly prior-day (`< date_iso`) Team PIT Q4 priors
+    /// (cached per calendar date ONLY when all 21 prior-day scoreboards succeed and validate;
+    /// returns `None` without caching on any partial historical fetch failure so `END_Q3` stays frozen).
+    pub async fn resolve_inplay_ontology_context(
+        &self,
+        date_iso: &str,
+    ) -> (
+        HashMap<(String, String), super::inplay_ontology::InPlayPlayerSubgraph>,
+        Option<HashMap<String, super::inplay_ontology::TeamPitQ4Prior>>,
+    ) {
+        let subgraphs = self.latest_subgraphs.lock().await.clone();
+        if let Some(cached) = self.pit_priors_by_date.lock().await.get(date_iso).cloned() {
+            return (subgraphs, Some(cached));
+        }
+        let verified_priors = match chrono::NaiveDate::parse_from_str(date_iso, "%Y-%m-%d") {
+            Ok(target) => {
+                let prior_days: Vec<String> = (1..=21)
+                    .filter_map(|d| target.checked_sub_days(chrono::Days::new(d)))
+                    .map(|dt| dt.format("%Y-%m-%d").to_string())
+                    .collect();
+                if prior_days.len() != 21 {
+                    None
+                } else {
+                    let results: Vec<Option<(String, Value)>> = stream::iter(prior_days)
+                        .map(|d_iso| async move {
+                            let compact = d_iso.replace('-', "");
+                            let url = format!(
+                                "https://site.api.espn.com/apis/site/v2/sports/basketball/nba/scoreboard?dates={compact}"
+                            );
+                            match self.get_json(&url).await {
+                                Ok(v) if v.get("events").and_then(Value::as_array).is_some() => {
+                                    Some((d_iso, v))
+                                }
+                                _ => None,
+                            }
+                        })
+                        .buffer_unordered(6)
+                        .collect()
+                        .await;
+                    if results.len() == 21 && results.iter().all(Option::is_some) {
+                        let fetched: Vec<(String, Value)> = results.into_iter().flatten().collect();
+                        if super::inplay_ontology::all_prior_regular_season_games_finalized(
+                            date_iso, &fetched,
+                        ) {
+                            Some(
+                                super::inplay_ontology::compute_pit_q4_priors_from_scoreboards(
+                                    date_iso, &fetched,
+                                ),
+                            )
+                        } else {
+                            None
+                        }
+                    } else {
+                        None
+                    }
+                }
+            }
+            Err(_) => None,
+        };
+        if let Some(ref priors) = verified_priors {
+            let mut guard = self.pit_priors_by_date.lock().await;
+            if guard.len() > 8 {
+                guard.clear();
+            }
+            guard.insert(date_iso.to_owned(), priors.clone());
+        }
+        (subgraphs, verified_priors)
     }
 
     async fn get_json(&self, raw_url: &str) -> Result<Value> {
@@ -590,7 +673,10 @@ impl NbaMarketDataClient {
         Ok((poly_games, kalshi_games, espn_ctx))
     }
 
-    pub async fn fetch_polymarket_nba_games(&self, date_iso: &str) -> Result<Vec<PolymarketNbaGame>> {
+    pub async fn fetch_polymarket_nba_games(
+        &self,
+        date_iso: &str,
+    ) -> Result<Vec<PolymarketNbaGame>> {
         struct DiscoveredPolyEvent {
             away_team: String,
             home_team: String,
@@ -649,7 +735,9 @@ impl NbaMarketDataClient {
                 break;
             }
             if page + 1 == max_pages {
-                bail!("Polymarket NBA open event pagination exceeded {max_pages} pages (1000 events)");
+                bail!(
+                    "Polymarket NBA open event pagination exceeded {max_pages} pages (1000 events)"
+                );
             }
         }
 
@@ -682,20 +770,22 @@ impl NbaMarketDataClient {
         for item in discovered {
             let away_token_id = item.extracted.away_token_id;
             let home_token_id = item.extracted.home_token_id;
-            let away_book = books_by_token
-                .remove(&away_token_id)
-                .unwrap_or_else(|| OutcomeOrderBook {
-                    token_id: away_token_id.clone(),
-                    bids: Vec::new(),
-                    asks: Vec::new(),
-                });
-            let home_book = books_by_token
-                .remove(&home_token_id)
-                .unwrap_or_else(|| OutcomeOrderBook {
-                    token_id: home_token_id.clone(),
-                    bids: Vec::new(),
-                    asks: Vec::new(),
-                });
+            let away_book =
+                books_by_token
+                    .remove(&away_token_id)
+                    .unwrap_or_else(|| OutcomeOrderBook {
+                        token_id: away_token_id.clone(),
+                        bids: Vec::new(),
+                        asks: Vec::new(),
+                    });
+            let home_book =
+                books_by_token
+                    .remove(&home_token_id)
+                    .unwrap_or_else(|| OutcomeOrderBook {
+                        token_id: home_token_id.clone(),
+                        bids: Vec::new(),
+                        asks: Vec::new(),
+                    });
             out.push(PolymarketNbaGame {
                 date_iso: date_iso.to_owned(),
                 away_team: item.away_team,
@@ -797,15 +887,17 @@ impl NbaMarketDataClient {
 
         let mut map: HashMap<(String, String), KalshiNbaGame> = HashMap::new();
         for (item, mid) in fetched {
-            let entry = map.entry(item.pair.clone()).or_insert_with(|| KalshiNbaGame {
-                event_ticker: item.event_ticker.clone(),
-                away_team: item.pair.0.clone(),
-                home_team: item.pair.1.clone(),
-                away_mid: None,
-                home_mid: None,
-                away_rules_text: None,
-                home_rules_text: None,
-            });
+            let entry = map
+                .entry(item.pair.clone())
+                .or_insert_with(|| KalshiNbaGame {
+                    event_ticker: item.event_ticker.clone(),
+                    away_team: item.pair.0.clone(),
+                    home_team: item.pair.1.clone(),
+                    away_mid: None,
+                    home_mid: None,
+                    away_rules_text: None,
+                    home_rules_text: None,
+                });
             if item.team == entry.away_team {
                 entry.away_mid = mid;
                 entry.away_rules_text = item.rules_text;
@@ -836,24 +928,38 @@ impl NbaMarketDataClient {
             }
         }
 
-        let enriched: Vec<(EspnGameAnchor, Option<HashMap<String, u32>>)> =
-            stream::iter(raw_events)
-                .map(|(ev_id_opt, mut anchor)| async move {
-                    let mut summary_injuries = None;
-                    if let Some(ev_id) = ev_id_opt.as_deref().filter(|id| !id.is_empty()) {
-                        let sum_url = format!(
-                            "https://site.api.espn.com/apis/site/v2/sports/basketball/nba/summary?event={ev_id}"
-                        );
-                        if let Ok(sum_val) = self.get_json(&sum_url).await {
-                            enrich_espn_anchor_from_summary(&mut anchor, &sum_val);
-                            summary_injuries = parse_espn_injuries_payload(&sum_val);
+        type EnrichedEspnEvent = (
+            EspnGameAnchor,
+            Option<HashMap<String, u32>>,
+            Option<super::inplay_ontology::InPlayPlayerSubgraph>,
+        );
+
+        let enriched: Vec<EnrichedEspnEvent> = stream::iter(raw_events)
+            .map(|(ev_id_opt, mut anchor)| async move {
+                let mut summary_injuries = None;
+                let mut player_subgraph = None;
+                if let Some(ev_id) = ev_id_opt.as_deref().filter(|id| !id.is_empty()) {
+                    let sum_url = format!(
+                        "https://site.api.espn.com/apis/site/v2/sports/basketball/nba/summary?event={ev_id}"
+                    );
+                    if let Ok(sum_val) = self.get_json(&sum_url).await {
+                        enrich_espn_anchor_from_summary(&mut anchor, &sum_val);
+                        summary_injuries = parse_espn_injuries_payload(&sum_val);
+                        if anchor.state.eq_ignore_ascii_case("in") {
+                            player_subgraph =
+                                super::inplay_ontology::extract_inplay_player_subgraph(
+                                    &sum_val,
+                                    &anchor.away_team,
+                                    &anchor.home_team,
+                                );
                         }
                     }
-                    (anchor, summary_injuries)
-                })
-                .buffer_unordered(8)
-                .collect()
-                .await;
+                }
+                (anchor, summary_injuries, player_subgraph)
+            })
+            .buffer_unordered(8)
+            .collect()
+            .await;
 
         let (mut out_counts_by_team, injuries_feed_healthy) = match inj_res {
             Ok(ref inj_val) => match parse_espn_injuries_payload(inj_val) {
@@ -864,7 +970,8 @@ impl NbaMarketDataClient {
         };
 
         let mut games_by_pair = HashMap::with_capacity(enriched.len());
-        for (anchor, summary_injuries) in enriched {
+        let mut subgraphs_by_pair = HashMap::new();
+        for (anchor, summary_injuries, player_subgraph) in enriched {
             if injuries_feed_healthy {
                 if let Some(per_game_counts) = summary_injuries {
                     for (team_code, out_cnt) in per_game_counts {
@@ -872,8 +979,13 @@ impl NbaMarketDataClient {
                     }
                 }
             }
-            games_by_pair.insert((anchor.away_team.clone(), anchor.home_team.clone()), anchor);
+            let pair = (anchor.away_team.clone(), anchor.home_team.clone());
+            if let Some(sub) = player_subgraph {
+                subgraphs_by_pair.insert(pair.clone(), sub);
+            }
+            games_by_pair.insert(pair, anchor);
         }
+        *self.latest_subgraphs.lock().await = subgraphs_by_pair;
 
         Ok(EspnNbaContext {
             games_by_pair,
@@ -977,9 +1089,9 @@ pub fn extract_polymarket_moneyline_tokens(
         .iter()
         .find(|m| m.get("slug").and_then(Value::as_str) == Some(event_slug))
         .or_else(|| {
-            markets.iter().find(|m| {
-                m.get("sportsMarketType").and_then(Value::as_str) == Some("moneyline")
-            })
+            markets
+                .iter()
+                .find(|m| m.get("sportsMarketType").and_then(Value::as_str) == Some("moneyline"))
         })
         .or_else(|| {
             markets.iter().find(|m| {
@@ -1128,8 +1240,8 @@ pub fn parse_kalshi_orderbook_mid(ob_json: &Value) -> Option<f64> {
 
     let yes_bid = max_level_price(fp.get("yes_dollars"), 1.0)
         .or_else(|| max_level_price(fp.get("yes"), 0.01));
-    let no_bid = max_level_price(fp.get("no_dollars"), 1.0)
-        .or_else(|| max_level_price(fp.get("no"), 0.01));
+    let no_bid =
+        max_level_price(fp.get("no_dollars"), 1.0).or_else(|| max_level_price(fp.get("no"), 0.01));
     let yes_ask = no_bid.map(|nb| 1.0 - nb);
 
     match (yes_bid, yes_ask) {
@@ -1272,6 +1384,31 @@ pub fn parse_espn_scoreboard_event(ev: &Value) -> Option<EspnGameAnchor> {
 }
 
 pub fn enrich_espn_anchor_from_summary(anchor: &mut EspnGameAnchor, summary_json: &Value) {
+    // If summary PBP already contains period >= 4 plays while the slightly earlier scoreboard read
+    // still showed END_Q3 intermission, advance `live_status` to Q4 active play fail-closed so both
+    // `EventCheckpoint` and L2 tape phase immediately freeze/cancel dead-ball quotes.
+    let summary_has_q4_plays = summary_json
+        .get("plays")
+        .and_then(Value::as_array)
+        .is_some_and(|plays| {
+            plays.iter().any(|p| {
+                p.pointer("/period/number")
+                    .and_then(Value::as_u64)
+                    .is_some_and(|n| n >= 4)
+            })
+        });
+    if summary_has_q4_plays {
+        if let Some(ref mut ls) = anchor.live_status {
+            if ls.period.unwrap_or(0) <= 3 {
+                ls.period = Some(4);
+                ls.clock_secs = Some(720.0);
+                ls.display_clock = Some("12:00".to_owned());
+                ls.status_name = "STATUS_IN_PROGRESS".to_owned();
+                ls.status_detail = "In Progress (Q4 PBP)".to_owned();
+            }
+        }
+    }
+
     if anchor.away_sportsbook_prob.is_none() || anchor.home_sportsbook_prob.is_none() {
         if let Some(picks) = summary_json.get("pickcenter").and_then(Value::as_array) {
             for pick in picks {

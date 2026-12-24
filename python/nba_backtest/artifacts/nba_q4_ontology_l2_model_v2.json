@@ -1,0 +1,67 @@
+{
+  "artifact_sha256": "a9c50522057d1efc25ef4d3b423e8f679582767017e5e3b0e59145879a5ed4e9",
+  "coefficients": {
+    "features": {
+      "b2b_fatigue_diff": {
+        "mean": 0.0,
+        "std": 0.468061,
+        "weight": 0.047392
+      },
+      "opp_3pt_luck_pts_diff": {
+        "mean": -0.422862,
+        "std": 9.008849,
+        "weight": 0.0
+      },
+      "opp_key_foul_4plus_diff": {
+        "mean": -0.007067,
+        "std": 0.723131,
+        "weight": 0.007343
+      },
+      "pit_elo_diff": {
+        "mean": 0.003323,
+        "std": 1.474931,
+        "weight": 0.0
+      },
+      "pit_q3_trail_comeback_diff": {
+        "mean": 0.007502,
+        "std": 0.133977,
+        "weight": 0.0
+      },
+      "pit_q4_margin_diff": {
+        "mean": 0.069105,
+        "std": 2.342249,
+        "weight": 0.194997
+      },
+      "tactical_late_q3_rest_diff": {
+        "mean": -0.04947,
+        "std": 0.731201,
+        "weight": 0.024606
+      }
+    },
+    "intercept": 0.0,
+    "selected_l2_lambda": 25.0
+  },
+  "dataset_sha256": "9b9f2c497e10dfe824694d508e9ccd0807e70082affd959f5d9759d5cf5e0bdc",
+  "date_range": [
+    "2026-11-01",
+    "2026-12-22"
+  ],
+  "domain": "sports.nba.inplay_q3_q4_reversal",
+  "execution_mode": "SHADOW_ONLY_ZERO_REAL_MONEY",
+  "feature_keys": [
+    "pit_q4_margin_diff",
+    "pit_q3_trail_comeback_diff",
+    "pit_elo_diff",
+    "b2b_fatigue_diff",
+    "tactical_late_q3_rest_diff",
+    "opp_key_foul_4plus_diff",
+    "opp_3pt_luck_pts_diff"
+  ],
+  "oos_beats_market_brier": true,
+  "oos_beats_score_only_control": true,
+  "oos_brier_skill_vs_market": 0.002776,
+  "oos_evaluated_games": 202,
+  "schema_version": "monday.nba_q4_ontology_l2_model.v2",
+  "selected_l2_lambda": 25.0,
+  "trained_games": 283
+}

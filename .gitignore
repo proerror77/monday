@@ -57,6 +57,7 @@ models/
 *.json
 *.csv
 !rust_hft/data/backtest/*.manifest.json
+!python/nba_backtest/artifacts/*.json
 !rust_hft/prediction-markets/**/*.json
 !rust_hft/prediction-markets/**/*.jsonl
 !rust_hft/prediction-markets/**/*.csv

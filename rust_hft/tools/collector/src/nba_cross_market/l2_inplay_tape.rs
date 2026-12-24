@@ -6,7 +6,7 @@
 //! and drives a deterministic read-only Shadow state machine (`inplay_shadow_state.json`)
 //! for pre-game passive zero-fee dip-buy limit quotes and dead-ball intermission monitoring.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::fs::{self, File, OpenOptions};
 use std::io::{BufRead, BufReader, Seek, SeekFrom, Write};
 use std::path::{Path, PathBuf};
@@ -303,13 +303,44 @@ pub struct ShadowCancelEvent {
     pub canceled_utc_ms: i64,
 }
 
+pub const ONTOLOGY_QUOTE_JOURNAL_SCHEMA_VERSION: &str =
+    "monday.nba_l2_ontology_quote_journal_entry.v1";
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum OntologyQuoteJournalOp {
+    RevokeUnapproved,
+    ReconcileAndArm,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct OntologyQuoteJournalEntry {
+    pub schema_version: String,
+    pub execution_mode: String,
+    pub entry_seq: usize,
+    pub after_frame_sha256: String,
+    pub recorded_utc_ms: i64,
+    pub op: OntologyQuoteJournalOp,
+    pub decisions: Vec<super::inplay_ontology::OntologyAdjudicatedInPlayDecision>,
+    pub prev_entry_sha256: String,
+    pub entry_sha256: String,
+}
+
 /// Deterministic read-only In-Play Shadow State Machine (`SHADOW_ONLY_ZERO_REAL_MONEY`).
 #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
 pub struct InPlayShadowStateMachine {
     pub last_frame_sha256: String,
     pub frame_count: usize,
+    #[serde(default)]
+    pub applied_ontology_journal_seq: usize,
+    #[serde(default)]
+    pub last_ontology_journal_sha256: String,
     pub game_phases: BTreeMap<String, InPlayShadowPhase>,
     pub resting_dip_quotes: BTreeMap<String, ShadowDipLimitQuote>,
+    /// Quote keys armed strictly for a quiescent dead-ball intermission that MUST auto-cancel
+    /// the instant `InPlayLiveActive` resumes (`ForecastAssessmentSpec.cancelBeforeLiveResume`).
+    #[serde(default)]
+    pub deadball_only_quote_keys: BTreeSet<String>,
     pub shadow_fills: Vec<ShadowInPlayFill>,
     pub cancel_events: Vec<ShadowCancelEvent>,
     pub recent_transitions: Vec<PhaseTransitionEvent>,
@@ -331,6 +362,23 @@ impl InPlayShadowStateMachine {
         }
         self.resting_dip_quotes
             .insert(quote.quote_key.clone(), quote);
+        Ok(())
+    }
+
+    /// Arms an Ontology-adjudicated dead-ball intermission quote, recording whether it must be
+    /// automatically canceled before live running-clock play resumes.
+    pub fn arm_deadball_intermission_quote(
+        &mut self,
+        quote: ShadowDipLimitQuote,
+        cancel_before_live_resume: bool,
+    ) -> Result<()> {
+        let qk = quote.quote_key.clone();
+        self.arm_dip_quote(quote)?;
+        if cancel_before_live_resume {
+            self.deadball_only_quote_keys.insert(qk);
+        } else {
+            self.deadball_only_quote_keys.remove(&qk);
+        }
         Ok(())
     }
 
@@ -389,6 +437,7 @@ impl InPlayShadowStateMachine {
                 match g.phase {
                     InPlayShadowPhase::PostGameSettled | InPlayShadowPhase::FailClosedBlocked => {
                         self.resting_dip_quotes.remove(&qk);
+                        self.deadball_only_quote_keys.remove(&qk);
                         self.cancel_events.push(ShadowCancelEvent {
                             quote_key: qk,
                             reason: format!("phase_{}", g.phase.as_str()),
@@ -397,9 +446,21 @@ impl InPlayShadowStateMachine {
                     }
                     InPlayShadowPhase::TipoffFreezeCancel if !q.allow_inplay_dip_fill => {
                         self.resting_dip_quotes.remove(&qk);
+                        self.deadball_only_quote_keys.remove(&qk);
                         self.cancel_events.push(ShadowCancelEvent {
                             quote_key: qk,
                             reason: "tipoff_freeze_cancel".to_owned(),
+                            canceled_utc_ms: frame.captured_utc_ms,
+                        });
+                    }
+                    InPlayShadowPhase::InPlayLiveActive
+                        if self.deadball_only_quote_keys.contains(&qk) =>
+                    {
+                        self.resting_dip_quotes.remove(&qk);
+                        self.deadball_only_quote_keys.remove(&qk);
+                        self.cancel_events.push(ShadowCancelEvent {
+                            quote_key: qk,
+                            reason: "cancel_before_live_resume".to_owned(),
                             canceled_utc_ms: frame.captured_utc_ms,
                         });
                     }
@@ -408,6 +469,7 @@ impl InPlayShadowStateMachine {
                         if !q.allow_inplay_dip_fill =>
                     {
                         self.resting_dip_quotes.remove(&qk);
+                        self.deadball_only_quote_keys.remove(&qk);
                         self.cancel_events.push(ShadowCancelEvent {
                             quote_key: qk,
                             reason: format!("inplay_not_authorized:{}", g.phase.as_str()),
@@ -449,15 +511,15 @@ impl InPlayShadowStateMachine {
                                 .get(&outcome_key)
                                 .copied()
                                 .unwrap_or(0.0);
-                            let remaining_shares =
-                                (book.ask_shares_at_or_below(trade_through_px)
-                                    - already_used_shares)
-                                    .max(0.0);
+                            let remaining_shares = (book.ask_shares_at_or_below(trade_through_px)
+                                - already_used_shares)
+                                .max(0.0);
                             if remaining_shares + 1e-6 >= required_shares {
                                 consumed_ask_shares_by_outcome
                                     .insert(outcome_key, already_used_shares + required_shares);
                                 let avail_usd = book.ask_usd_at_or_below(trade_through_px);
                                 self.resting_dip_quotes.remove(&qk);
+                                self.deadball_only_quote_keys.remove(&qk);
                                 self.shadow_fills.push(ShadowInPlayFill {
                                     quote_key: q.quote_key,
                                     poly_slug: q.poly_slug,
@@ -501,6 +563,7 @@ impl InPlayShadowStateMachine {
         let keys: Vec<String> = self.resting_dip_quotes.keys().cloned().collect();
         for qk in keys {
             self.resting_dip_quotes.remove(&qk);
+            self.deadball_only_quote_keys.remove(&qk);
             self.cancel_events.push(ShadowCancelEvent {
                 quote_key: qk,
                 reason: reason.to_owned(),
@@ -534,6 +597,161 @@ fn compute_tape_frame_hash(frame: &NbaL2TapeFrame) -> Result<String> {
     Ok(sha256_jcs_value(&val))
 }
 
+fn compute_ontology_journal_entry_hash(entry: &OntologyQuoteJournalEntry) -> Result<String> {
+    let mut val = serde_json::to_value(entry)?;
+    if let Value::Object(ref mut m) = val {
+        m.remove("entry_sha256");
+    }
+    Ok(sha256_jcs_value(&val))
+}
+
+fn recover_ontology_journal_tail_commit_boundary(
+    journal_path: &Path,
+    state_path: &Path,
+) -> Result<()> {
+    if !journal_path.exists() {
+        return Ok(());
+    }
+    let bytes = fs::read(journal_path)
+        .with_context(|| format!("failed reading {}", journal_path.display()))?;
+    if bytes.is_empty() || bytes.ends_with(b"\n") {
+        return Ok(());
+    }
+    let split_pos = bytes
+        .iter()
+        .rposition(|&b| b == b'\n')
+        .map(|idx| idx + 1)
+        .unwrap_or(0);
+    let tail_slice = &bytes[split_pos..];
+    let tail_is_complete_entry = std::str::from_utf8(tail_slice)
+        .ok()
+        .and_then(|s| serde_json::from_str::<OntologyQuoteJournalEntry>(s.trim()).ok())
+        .is_some_and(|entry| {
+            !entry.entry_sha256.is_empty()
+                && compute_ontology_journal_entry_hash(&entry)
+                    .is_ok_and(|h| h == entry.entry_sha256)
+        });
+
+    if !tail_is_complete_entry && state_path.exists() {
+        let loaded: InPlayShadowStateMachine =
+            serde_json::from_str(&fs::read_to_string(state_path)?)?;
+        if loaded.applied_ontology_journal_seq > 0 {
+            let prefix_str = std::str::from_utf8(&bytes[..split_pos]).with_context(|| {
+                format!(
+                    "non-UTF8 prefix in {} before corrupted tail; refusing to truncate",
+                    journal_path.display()
+                )
+            })?;
+            let mut checkpoint_in_prefix = false;
+            for line in prefix_str.lines() {
+                let trimmed = line.trim();
+                if trimmed.is_empty() {
+                    continue;
+                }
+                if let Ok(entry) = serde_json::from_str::<OntologyQuoteJournalEntry>(trimmed) {
+                    if entry.entry_seq == loaded.applied_ontology_journal_seq
+                        && entry.entry_sha256 == loaded.last_ontology_journal_sha256
+                        && compute_ontology_journal_entry_hash(&entry)
+                            .is_ok_and(|h| h == entry.entry_sha256)
+                    {
+                        checkpoint_in_prefix = true;
+                        break;
+                    }
+                }
+            }
+            if !checkpoint_in_prefix {
+                bail!(
+                    "refusing to truncate corrupted tail of {}: state journal checkpoint seq={} ('{}') is not present in preserved prefix",
+                    journal_path.display(),
+                    loaded.applied_ontology_journal_seq,
+                    loaded.last_ontology_journal_sha256
+                );
+            }
+        }
+    }
+
+    let mut fh = OpenOptions::new()
+        .read(true)
+        .write(true)
+        .open(journal_path)
+        .with_context(|| format!("failed opening {} for tail recovery", journal_path.display()))?;
+    if tail_is_complete_entry {
+        fh.seek(SeekFrom::End(0))?;
+        fh.write_all(b"\n")?;
+    } else {
+        fh.set_len(split_pos as u64)?;
+    }
+    fh.sync_all()?;
+    Ok(())
+}
+
+fn read_and_verify_ontology_quote_journal(tape_dir: &Path) -> Result<Vec<OntologyQuoteJournalEntry>> {
+    let journal_path = tape_dir.join("ontology_quote_events.jsonl");
+    if !journal_path.exists() {
+        return Ok(Vec::new());
+    }
+    let file = File::open(&journal_path)
+        .with_context(|| format!("failed opening {}", journal_path.display()))?;
+    let reader = BufReader::new(file);
+    let mut expected_prev = "0".repeat(64);
+    let mut entries = Vec::new();
+    for (idx, line_res) in reader.lines().enumerate() {
+        let line = line_res.with_context(|| {
+            format!("failed reading line {} of ontology_quote_events.jsonl", idx + 1)
+        })?;
+        let trimmed = line.trim();
+        if trimmed.is_empty() {
+            continue;
+        }
+        let entry: OntologyQuoteJournalEntry = serde_json::from_str(trimmed).with_context(|| {
+            format!("invalid JSON at line {} of ontology_quote_events.jsonl", idx + 1)
+        })?;
+        if entry.schema_version != ONTOLOGY_QUOTE_JOURNAL_SCHEMA_VERSION {
+            bail!(
+                "Unsupported ontology quote journal schema_version '{}' at line {}",
+                entry.schema_version,
+                idx + 1
+            );
+        }
+        if entry.execution_mode != EXECUTION_MODE {
+            bail!(
+                "Invalid execution_mode '{}' at line {} of ontology_quote_events.jsonl",
+                entry.execution_mode,
+                idx + 1
+            );
+        }
+        let expected_seq = entries.len() + 1;
+        if entry.entry_seq != expected_seq {
+            bail!(
+                "Ontology quote journal sequence gap at line {}: expected {}, got {}",
+                idx + 1,
+                expected_seq,
+                entry.entry_seq
+            );
+        }
+        if entry.prev_entry_sha256 != expected_prev {
+            bail!(
+                "Ontology quote journal hash-chain break at line {}: expected prev {}, got {}",
+                idx + 1,
+                expected_prev,
+                entry.prev_entry_sha256
+            );
+        }
+        let actual_hash = compute_ontology_journal_entry_hash(&entry)?;
+        if actual_hash != entry.entry_sha256 {
+            bail!(
+                "Ontology quote journal SHA-256 tamper detected at line {}: expected {}, got {}",
+                idx + 1,
+                actual_hash,
+                entry.entry_sha256
+            );
+        }
+        expected_prev = entry.entry_sha256.clone();
+        entries.push(entry);
+    }
+    Ok(entries)
+}
+
 struct TapeDirLock {
     file: File,
 }
@@ -561,7 +779,9 @@ fn acquire_tape_lock(tape_dir: &Path) -> Result<TapeDirLock> {
 }
 
 /// Verifies the full RFC-8785 JCS SHA-256 hash chain of `l2_tape.jsonl` fail-closed.
-pub fn verify_l2_tape_chain(tape_dir: &Path) -> Result<(TapeVerificationSummary, Vec<NbaL2TapeFrame>)> {
+pub fn verify_l2_tape_chain(
+    tape_dir: &Path,
+) -> Result<(TapeVerificationSummary, Vec<NbaL2TapeFrame>)> {
     let tape_path = tape_dir.join("l2_tape.jsonl");
     if !tape_path.exists() {
         bail!("Missing l2_tape.jsonl in {}", tape_dir.display());
@@ -578,7 +798,8 @@ pub fn verify_l2_tape_chain(tape_dir: &Path) -> Result<(TapeVerificationSummary,
     let mut pregame_obs = 0usize;
 
     for (idx, line_res) in reader.lines().enumerate() {
-        let line = line_res.with_context(|| format!("failed reading line {} of l2_tape.jsonl", idx + 1))?;
+        let line = line_res
+            .with_context(|| format!("failed reading line {} of l2_tape.jsonl", idx + 1))?;
         let trimmed = line.trim();
         if trimmed.is_empty() {
             continue;
@@ -632,12 +853,15 @@ pub fn verify_l2_tape_chain(tape_dir: &Path) -> Result<(TapeVerificationSummary,
     if frames.is_empty() {
         bail!("Empty l2_tape.jsonl in {}", tape_dir.display());
     }
+    let journal = read_and_verify_ontology_quote_journal(tape_dir)?;
 
     let state_path = tape_dir.join("inplay_shadow_state.json");
     let (state_synced, fills_cnt, resting_cnt) = if state_path.exists() {
-        let state: InPlayShadowStateMachine = serde_json::from_str(&fs::read_to_string(&state_path)?)?;
+        let state: InPlayShadowStateMachine =
+            serde_json::from_str(&fs::read_to_string(&state_path)?)?;
         (
-            state.last_frame_sha256 == expected_prev,
+            state.last_frame_sha256 == expected_prev
+                && state.applied_ontology_journal_seq == journal.len(),
             state.shadow_fills.len(),
             state.resting_dip_quotes.len(),
         )
@@ -769,6 +993,222 @@ pub fn persist_l2_tape_acquisition_failure_cancel(
     )
 }
 
+fn apply_ontology_journal_entry_to_state(
+    state: &mut InPlayShadowStateMachine,
+    entry: &OntologyQuoteJournalEntry,
+) -> Result<(usize, usize)> {
+    if entry.entry_seq != state.applied_ontology_journal_seq + 1 {
+        bail!(
+            "Ontology quote journal seq mismatch during replay: expected {}, got {}",
+            state.applied_ontology_journal_seq + 1,
+            entry.entry_seq
+        );
+    }
+    if entry.after_frame_sha256 != state.last_frame_sha256 {
+        bail!(
+            "Ontology quote journal frame anchor mismatch at seq {}: expected '{}', got '{}'",
+            entry.entry_seq,
+            state.last_frame_sha256,
+            entry.after_frame_sha256
+        );
+    }
+    let revoked =
+        revoke_unapproved_ontology_quotes_in_state(state, &entry.decisions, entry.recorded_utc_ms);
+    let mut armed = 0usize;
+    if entry.op == OntologyQuoteJournalOp::ReconcileAndArm {
+        for dec in &entry.decisions {
+            if !is_approved_ontology_deadball_decision(dec) {
+                continue;
+            }
+            if state.game_phases.get(&dec.poly_slug)
+                != Some(&InPlayShadowPhase::InPlayDeadBallIntermission)
+            {
+                continue;
+            }
+            let quote_key = format!("ontology-deadball:{}:{}", dec.poly_slug, dec.outcome_team);
+            let already_filled = state.shadow_fills.iter().any(|f| f.quote_key == quote_key);
+            if already_filled {
+                continue;
+            }
+            state.arm_deadball_intermission_quote(
+                ShadowDipLimitQuote {
+                    quote_key,
+                    poly_slug: dec.poly_slug.clone(),
+                    team: dec.outcome_team.clone(),
+                    token_id: dec.token_id.clone(),
+                    limit_bid_price: dec.maker_bid_quote,
+                    notional_usd: dec.recommended_usd,
+                    allow_inplay_dip_fill: true,
+                    armed_utc_ms: entry.recorded_utc_ms,
+                },
+                dec.cancel_before_live_resume,
+            )?;
+            armed += 1;
+        }
+    }
+    state.applied_ontology_journal_seq = entry.entry_seq;
+    state.last_ontology_journal_sha256 = entry.entry_sha256.clone();
+    Ok((armed, revoked))
+}
+
+fn drain_matching_ontology_journal_entries(
+    state: &mut InPlayShadowStateMachine,
+    journal: &[OntologyQuoteJournalEntry],
+) -> Result<bool> {
+    let mut applied_any = false;
+    while state.applied_ontology_journal_seq < journal.len() {
+        let next_entry = &journal[state.applied_ontology_journal_seq];
+        if next_entry.after_frame_sha256 != state.last_frame_sha256 {
+            break;
+        }
+        apply_ontology_journal_entry_to_state(state, next_entry)?;
+        applied_any = true;
+    }
+    Ok(applied_any)
+}
+
+fn state_has_ontology_quote_history(state: &InPlayShadowStateMachine) -> bool {
+    state.applied_ontology_journal_seq > 0
+        || !state.last_ontology_journal_sha256.is_empty()
+        || state
+            .resting_dip_quotes
+            .keys()
+            .any(|k| k.starts_with("ontology-deadball:"))
+        || state
+            .shadow_fills
+            .iter()
+            .any(|f| f.quote_key.starts_with("ontology-deadball:"))
+        || state
+            .cancel_events
+            .iter()
+            .any(|c| c.quote_key.starts_with("ontology-deadball:"))
+}
+
+fn load_caught_up_shadow_state(
+    tape_dir: &Path,
+) -> Result<(String, InPlayShadowStateMachine, Vec<OntologyQuoteJournalEntry>, bool)> {
+    let tape_path = tape_dir.join("l2_tape.jsonl");
+    let journal_path = tape_dir.join("ontology_quote_events.jsonl");
+    let state_path = tape_dir.join("inplay_shadow_state.json");
+
+    recover_tail_commit_boundary(&tape_path, &state_path)?;
+    recover_ontology_journal_tail_commit_boundary(&journal_path, &state_path)?;
+    let journal = read_and_verify_ontology_quote_journal(tape_dir)?;
+
+    if tape_path.exists() && fs::metadata(&tape_path)?.len() > 0 {
+        let (summary, frames) = verify_l2_tape_chain(tape_dir)?;
+        let mut caught_up = false;
+        let mut sm = if state_path.exists() {
+            let mut loaded: InPlayShadowStateMachine =
+                serde_json::from_str(&fs::read_to_string(&state_path)?)?;
+            if journal.is_empty() && state_has_ontology_quote_history(&loaded) {
+                bail!(
+                    "ontology_quote_events.jsonl is missing or empty while inplay_shadow_state.json records ontology-deadball quote history; refusing to lose ontology quote audit trail"
+                );
+            }
+            if loaded.applied_ontology_journal_seq > journal.len() {
+                bail!(
+                    "inplay_shadow_state.json applied_ontology_journal_seq={} exceeds ontology_quote_events.jsonl len={}; refusing to truncate shadow history",
+                    loaded.applied_ontology_journal_seq,
+                    journal.len()
+                );
+            }
+            if loaded.applied_ontology_journal_seq > 0
+                && journal[loaded.applied_ontology_journal_seq - 1].entry_sha256
+                    != loaded.last_ontology_journal_sha256
+            {
+                bail!(
+                    "inplay_shadow_state.json ontology journal checkpoint '{}' mismatch at seq {}; refusing to overwrite shadow history",
+                    loaded.last_ontology_journal_sha256,
+                    loaded.applied_ontology_journal_seq
+                );
+            }
+            if loaded.last_frame_sha256 == summary.tail_frame_sha256 {
+                if drain_matching_ontology_journal_entries(&mut loaded, &journal)? {
+                    caught_up = true;
+                }
+                loaded
+            } else if loaded.last_frame_sha256.is_empty() {
+                let _ = drain_matching_ontology_journal_entries(&mut loaded, &journal)?;
+                for f in &frames {
+                    loaded.reconcile_frame(f);
+                    let _ = drain_matching_ontology_journal_entries(&mut loaded, &journal)?;
+                }
+                caught_up = true;
+                loaded
+            } else if let Some(checkpoint_idx) = frames
+                .iter()
+                .position(|f| f.frame_sha256 == loaded.last_frame_sha256)
+            {
+                let _ = drain_matching_ontology_journal_entries(&mut loaded, &journal)?;
+                // Preserve verified checkpoint history (resting quotes, fills, cancels) and
+                // replay ONLY the frames and ontology quote events appended after the checkpoint.
+                for f in &frames[(checkpoint_idx + 1)..] {
+                    loaded.reconcile_frame(f);
+                    let _ = drain_matching_ontology_journal_entries(&mut loaded, &journal)?;
+                }
+                caught_up = true;
+                loaded
+            } else {
+                bail!(
+                    "inplay_shadow_state.json checkpoint '{}' not found in verified l2_tape.jsonl; refusing to overwrite shadow history",
+                    loaded.last_frame_sha256
+                );
+            }
+        } else {
+            let mut replayed = InPlayShadowStateMachine::default();
+            let _ = drain_matching_ontology_journal_entries(&mut replayed, &journal)?;
+            for f in &frames {
+                replayed.reconcile_frame(f);
+                let _ = drain_matching_ontology_journal_entries(&mut replayed, &journal)?;
+            }
+            caught_up = true;
+            replayed
+        };
+        if sm.applied_ontology_journal_seq != journal.len() {
+            let next_unapplied = &journal[sm.applied_ontology_journal_seq];
+            bail!(
+                "ontology_quote_events.jsonl entry seq={} references unknown or out-of-order after_frame_sha256 '{}'",
+                next_unapplied.entry_seq,
+                next_unapplied.after_frame_sha256
+            );
+        }
+        if sm.last_frame_sha256.is_empty() {
+            sm.last_frame_sha256 = summary.tail_frame_sha256.clone();
+            caught_up = true;
+        }
+        Ok((summary.tail_frame_sha256, sm, journal, caught_up))
+    } else {
+        let genesis = "0".repeat(64);
+        if !journal.is_empty() {
+            bail!(
+                "l2_tape.jsonl is missing or empty while ontology_quote_events.jsonl holds {} committed quote events; refusing to reset shadow history",
+                journal.len()
+            );
+        }
+        if state_path.exists() {
+            let loaded: InPlayShadowStateMachine =
+                serde_json::from_str(&fs::read_to_string(&state_path)?)?;
+            let has_prior_history = (!loaded.last_frame_sha256.is_empty()
+                && loaded.last_frame_sha256 != genesis)
+                || loaded.frame_count > 0
+                || state_has_ontology_quote_history(&loaded)
+                || !loaded.shadow_fills.is_empty()
+                || !loaded.cancel_events.is_empty()
+                || !loaded.resting_dip_quotes.is_empty();
+            if has_prior_history {
+                bail!(
+                    "l2_tape.jsonl is missing or empty while inplay_shadow_state.json holds existing checkpoint '{}'; refusing to reset shadow history",
+                    loaded.last_frame_sha256
+                );
+            }
+            Ok((genesis, loaded, journal, false))
+        } else {
+            Ok((genesis, InPlayShadowStateMachine::default(), journal, false))
+        }
+    }
+}
+
 fn persist_l2_tape_frame_inner(
     tape_dir: &Path,
     date_iso: &str,
@@ -780,69 +1220,7 @@ fn persist_l2_tape_frame_inner(
     let tape_path = tape_dir.join("l2_tape.jsonl");
     let state_path = tape_dir.join("inplay_shadow_state.json");
 
-    recover_tail_commit_boundary(&tape_path, &state_path)?;
-
-    let (prev_hash, mut state) = if tape_path.exists() && fs::metadata(&tape_path)?.len() > 0 {
-        let (summary, frames) = verify_l2_tape_chain(tape_dir)?;
-        let mut sm = if state_path.exists() {
-            let mut loaded: InPlayShadowStateMachine =
-                serde_json::from_str(&fs::read_to_string(&state_path)?)?;
-            if loaded.last_frame_sha256 == summary.tail_frame_sha256 {
-                loaded
-            } else if loaded.last_frame_sha256.is_empty() {
-                for f in &frames {
-                    loaded.reconcile_frame(f);
-                }
-                loaded
-            } else if let Some(checkpoint_idx) = frames
-                .iter()
-                .position(|f| f.frame_sha256 == loaded.last_frame_sha256)
-            {
-                // Preserve verified checkpoint history (resting quotes, fills, cancels) and
-                // replay ONLY the frames appended after the crash-interrupted checkpoint.
-                for f in &frames[(checkpoint_idx + 1)..] {
-                    loaded.reconcile_frame(f);
-                }
-                loaded
-            } else {
-                bail!(
-                    "inplay_shadow_state.json checkpoint '{}' not found in verified l2_tape.jsonl; refusing to overwrite shadow history",
-                    loaded.last_frame_sha256
-                );
-            }
-        } else {
-            let mut replayed = InPlayShadowStateMachine::default();
-            for f in &frames {
-                replayed.reconcile_frame(f);
-            }
-            replayed
-        };
-        if sm.last_frame_sha256.is_empty() {
-            sm.last_frame_sha256 = summary.tail_frame_sha256.clone();
-        }
-        (summary.tail_frame_sha256, sm)
-    } else {
-        let genesis = "0".repeat(64);
-        if state_path.exists() {
-            let loaded: InPlayShadowStateMachine =
-                serde_json::from_str(&fs::read_to_string(&state_path)?)?;
-            let has_prior_history = (!loaded.last_frame_sha256.is_empty()
-                && loaded.last_frame_sha256 != genesis)
-                || loaded.frame_count > 0
-                || !loaded.shadow_fills.is_empty()
-                || !loaded.cancel_events.is_empty()
-                || !loaded.resting_dip_quotes.is_empty();
-            if has_prior_history {
-                bail!(
-                    "l2_tape.jsonl is missing or empty while inplay_shadow_state.json holds existing checkpoint '{}'; refusing to reset shadow history",
-                    loaded.last_frame_sha256
-                );
-            }
-            (genesis, loaded)
-        } else {
-            (genesis, InPlayShadowStateMachine::default())
-        }
-    };
+    let (prev_hash, mut state, _, _) = load_caught_up_shadow_state(tape_dir)?;
 
     let mut frame = NbaL2TapeFrame {
         schema_version: L2_TAPE_SCHEMA_VERSION.to_owned(),
@@ -871,6 +1249,162 @@ fn persist_l2_tape_frame_inner(
         .with_context(|| format!("failed writing {}", state_path.display()))?;
 
     Ok((frame, state))
+}
+
+fn is_approved_ontology_deadball_decision(
+    dec: &super::inplay_ontology::OntologyAdjudicatedInPlayDecision,
+) -> bool {
+    dec.validation_passed
+        && dec.recommended_disposition == "shadow_candidate"
+        && dec.recommended_execution_tier == "maker_zero_fee_bid"
+        && dec.recommended_usd > 0.0
+}
+
+fn revoke_unapproved_ontology_quotes_in_state(
+    state: &mut InPlayShadowStateMachine,
+    decisions: &[super::inplay_ontology::OntologyAdjudicatedInPlayDecision],
+    now_utc_ms: i64,
+) -> usize {
+    let approved_keys: std::collections::BTreeSet<String> = decisions
+        .iter()
+        .filter(|dec| is_approved_ontology_deadball_decision(dec))
+        .map(|dec| format!("ontology-deadball:{}:{}", dec.poly_slug, dec.outcome_team))
+        .collect();
+    let stale_keys: Vec<String> = state
+        .resting_dip_quotes
+        .keys()
+        .filter(|qk| qk.starts_with("ontology-deadball:") && !approved_keys.contains(*qk))
+        .cloned()
+        .collect();
+    let mut revoked = 0usize;
+    for qk in stale_keys {
+        state.resting_dip_quotes.remove(&qk);
+        state.deadball_only_quote_keys.remove(&qk);
+        state.cancel_events.push(ShadowCancelEvent {
+            quote_key: qk,
+            reason: "ontology_reassessment_revoked".to_owned(),
+            canceled_utc_ms: now_utc_ms,
+        });
+        revoked += 1;
+    }
+    revoked
+}
+
+fn append_and_apply_ontology_journal_op(
+    tape_dir: &Path,
+    op: OntologyQuoteJournalOp,
+    decisions: &[super::inplay_ontology::OntologyAdjudicatedInPlayDecision],
+    now_utc_ms: i64,
+) -> Result<(usize, usize)> {
+    let _lock = acquire_tape_lock(tape_dir)?;
+    let state_path = tape_dir.join("inplay_shadow_state.json");
+    let tape_path = tape_dir.join("l2_tape.jsonl");
+    let journal_path = tape_dir.join("ontology_quote_events.jsonl");
+    if !state_path.exists()
+        && !journal_path.exists()
+        && (!tape_path.exists() || fs::metadata(&tape_path)?.len() == 0)
+    {
+        return Ok((0, 0));
+    }
+    let (_, mut state, journal, caught_up) = load_caught_up_shadow_state(tape_dir)?;
+
+    let approved_keys: std::collections::BTreeSet<String> = decisions
+        .iter()
+        .filter(|dec| is_approved_ontology_deadball_decision(dec))
+        .map(|dec| format!("ontology-deadball:{}:{}", dec.poly_slug, dec.outcome_team))
+        .collect();
+    let would_revoke = state
+        .resting_dip_quotes
+        .keys()
+        .any(|qk| qk.starts_with("ontology-deadball:") && !approved_keys.contains(qk));
+    let would_arm = op == OntologyQuoteJournalOp::ReconcileAndArm
+        && decisions.iter().any(|dec| {
+            is_approved_ontology_deadball_decision(dec)
+                && state.game_phases.get(&dec.poly_slug)
+                    == Some(&InPlayShadowPhase::InPlayDeadBallIntermission)
+                && !state
+                    .shadow_fills
+                    .iter()
+                    .any(|f| f.quote_key == format!("ontology-deadball:{}:{}", dec.poly_slug, dec.outcome_team))
+        });
+
+    if !would_revoke && !would_arm {
+        if caught_up {
+            write_json_atomic(&state_path, &json!(state), WritePolicy::default())
+                .with_context(|| format!("failed writing {}", state_path.display()))?;
+        }
+        return Ok((0, 0));
+    }
+    if state.last_frame_sha256.is_empty() {
+        bail!("Refusing to journal ontology quote decision before first L2 tape frame exists");
+    }
+
+    let prev_entry_sha256 = journal
+        .last()
+        .map(|e| e.entry_sha256.clone())
+        .unwrap_or_else(|| "0".repeat(64));
+    let mut entry = OntologyQuoteJournalEntry {
+        schema_version: ONTOLOGY_QUOTE_JOURNAL_SCHEMA_VERSION.to_owned(),
+        execution_mode: EXECUTION_MODE.to_owned(),
+        entry_seq: journal.len() + 1,
+        after_frame_sha256: state.last_frame_sha256.clone(),
+        recorded_utc_ms: now_utc_ms,
+        op,
+        decisions: decisions.to_vec(),
+        prev_entry_sha256,
+        entry_sha256: String::new(),
+    };
+    entry.entry_sha256 = compute_ontology_journal_entry_hash(&entry)?;
+
+    let mut fh = OpenOptions::new()
+        .create(true)
+        .append(true)
+        .open(&journal_path)
+        .with_context(|| format!("failed opening {} for append", journal_path.display()))?;
+    writeln!(fh, "{}", serde_json::to_string(&entry)?)
+        .with_context(|| format!("failed writing {}", journal_path.display()))?;
+    fh.sync_all()
+        .with_context(|| format!("failed fsyncing {}", journal_path.display()))?;
+
+    let (armed, revoked) = apply_ontology_journal_entry_to_state(&mut state, &entry)?;
+    write_json_atomic(&state_path, &json!(state), WritePolicy::default())
+        .with_context(|| format!("failed writing {}", state_path.display()))?;
+    Ok((armed, revoked))
+}
+
+/// Immediately revokes any previously armed `ontology-deadball:*` quotes that are no longer
+/// approved by the latest `MondayV3 3.8.0` Ontology evaluation (replaying any committed,
+/// uncheckpointed L2 tape frames & journal entries first, durably journaling the revocation in
+/// `ontology_quote_events.jsonl`, and applying it BEFORE the current frame's L2 fill check).
+pub fn revoke_unapproved_ontology_dead_ball_quotes(
+    tape_dir: &Path,
+    decisions: &[super::inplay_ontology::OntologyAdjudicatedInPlayDecision],
+    now_utc_ms: i64,
+) -> Result<usize> {
+    let (_armed, revoked) = append_and_apply_ontology_journal_op(
+        tape_dir,
+        OntologyQuoteJournalOp::RevokeUnapproved,
+        decisions,
+        now_utc_ms,
+    )?;
+    Ok(revoked)
+}
+
+/// Reconciles `MondayV3 3.8.0` Ontology-adjudicated dead-ball intermission Maker quotes into
+/// `ontology_quote_events.jsonl` and `inplay_shadow_state.json` under exclusive `TapeDirLock`
+/// (replaying any uncheckpointed L2 tape frames & journal entries first; strictly Shadow, zero real orders).
+pub fn arm_ontology_adjudicated_dead_ball_quotes(
+    tape_dir: &Path,
+    decisions: &[super::inplay_ontology::OntologyAdjudicatedInPlayDecision],
+    now_utc_ms: i64,
+) -> Result<usize> {
+    let (armed, _revoked) = append_and_apply_ontology_journal_op(
+        tape_dir,
+        OntologyQuoteJournalOp::ReconcileAndArm,
+        decisions,
+        now_utc_ms,
+    )?;
+    Ok(armed)
 }
 
 fn round2(v: f64) -> f64 {
