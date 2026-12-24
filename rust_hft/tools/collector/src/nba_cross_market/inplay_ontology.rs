@@ -49,6 +49,7 @@ pub struct TeamPitQ4Prior {
 pub struct InPlayPlayerSubgraph {
     pub q1_q3_play_count: usize,
     pub max_period_seen: u32,
+    pub q3_end_confirmed: bool,
     pub away_score: i32,
     pub home_score: i32,
     pub score_diff: i32,
@@ -258,6 +259,9 @@ pub fn compute_pit_q4_priors_from_scoreboards(
 
 #[derive(Default)]
 struct SidePlayTracker {
+    next_seq: usize,
+    first_seen_q1_q3: HashMap<String, usize>,
+    first_seen_q1_q2: HashMap<String, usize>,
     fouls: HashMap<String, u32>,
     usage_q1_q3: HashMap<String, u32>,
     usage_q1_q2: HashMap<String, u32>,
@@ -268,16 +272,33 @@ struct SidePlayTracker {
 }
 
 impl SidePlayTracker {
-    fn top_n_usage(map: &HashMap<String, u32>, n: usize, min_usage: u32) -> Vec<String> {
-        let mut pairs: Vec<(&String, &u32)> = map.iter().filter(|(_, &u)| u >= min_usage).collect();
-        pairs.sort_by(|a, b| b.1.cmp(a.1).then_with(|| a.0.cmp(b.0)));
-        pairs.into_iter().take(n).map(|(k, _)| k.clone()).collect()
+    fn top_n_usage(
+        map: &HashMap<String, u32>,
+        first_seen: &HashMap<String, usize>,
+        n: usize,
+        min_usage: u32,
+    ) -> Vec<String> {
+        let mut pairs: Vec<(&String, &u32, usize)> = map
+            .iter()
+            .filter(|(_, &u)| u >= min_usage)
+            .map(|(k, u)| (k, u, first_seen.get(k).copied().unwrap_or(usize::MAX)))
+            .collect();
+        pairs.sort_by(|a, b| {
+            b.1.cmp(a.1)
+                .then_with(|| a.2.cmp(&b.2))
+                .then_with(|| a.0.cmp(b.0))
+        });
+        pairs
+            .into_iter()
+            .take(n)
+            .map(|(k, _, _)| k.clone())
+            .collect()
     }
 
     fn summarize(&self, q3_abs_margin: i32, has_q3_plays: bool) -> (i32, i32, i32) {
-        let top2 = Self::top_n_usage(&self.usage_q1_q3, 2, 1);
-        let top2_h1 = Self::top_n_usage(&self.usage_q1_q2, 2, 300);
-        let top3 = Self::top_n_usage(&self.usage_q1_q3, 3, 1);
+        let top2 = Self::top_n_usage(&self.usage_q1_q3, &self.first_seen_q1_q3, 2, 1);
+        let top2_h1 = Self::top_n_usage(&self.usage_q1_q2, &self.first_seen_q1_q2, 2, 300);
+        let top3 = Self::top_n_usage(&self.usage_q1_q3, &self.first_seen_q1_q3, 3, 1);
 
         let mut union_stars: Vec<String> = top2.clone();
         for h in &top2_h1 {
@@ -375,6 +396,7 @@ pub fn extract_inplay_player_subgraph(
     let mut home_tr = SidePlayTracker::default();
     let mut q1_q3_play_count = 0usize;
     let mut max_period_seen = 0u32;
+    let mut q3_end_confirmed = false;
     let mut last_away_score = None;
     let mut last_home_score = None;
 
@@ -386,6 +408,10 @@ pub fn extract_inplay_player_subgraph(
         else {
             continue;
         };
+        if period_num >= 4 {
+            q3_end_confirmed = true;
+            continue;
+        }
         if !(1..=3).contains(&period_num) {
             continue;
         }
@@ -408,6 +434,28 @@ pub fn extract_inplay_player_subgraph(
             _ => 0,
         };
 
+        let clock_secs =
+            parse_espn_play_clock_secs(play.pointer("/clock/displayValue").and_then(Value::as_str));
+        let type_low = play
+            .pointer("/type/text")
+            .and_then(Value::as_str)
+            .unwrap_or_default()
+            .to_ascii_lowercase();
+        let text_low = play
+            .get("text")
+            .and_then(Value::as_str)
+            .unwrap_or_default()
+            .to_ascii_lowercase();
+        if period_num == 3
+            && (clock_secs == Some(0.0)
+                || type_low.contains("end period")
+                || type_low.contains("end of period")
+                || text_low.contains("end of the 3rd quarter")
+                || text_low.contains("end of 3rd quarter"))
+        {
+            q3_end_confirmed = true;
+        }
+
         let Some(tid) = play
             .pointer("/team/id")
             .and_then(Value::as_str)
@@ -423,8 +471,6 @@ pub fn extract_inplay_player_subgraph(
             continue;
         };
 
-        let clock_secs =
-            parse_espn_play_clock_secs(play.pointer("/clock/displayValue").and_then(Value::as_str));
         let mut ath_ids = Vec::new();
         if let Some(parts) = play.get("participants").and_then(Value::as_array) {
             for p in parts {
@@ -441,16 +487,6 @@ pub fn extract_inplay_player_subgraph(
             }
         }
         let primary_ath = ath_ids.first().cloned();
-        let type_low = play
-            .pointer("/type/text")
-            .and_then(Value::as_str)
-            .unwrap_or_default()
-            .to_ascii_lowercase();
-        let text_low = play
-            .get("text")
-            .and_then(Value::as_str)
-            .unwrap_or_default()
-            .to_ascii_lowercase();
         let scoring = play
             .get("scoringPlay")
             .and_then(Value::as_bool)
@@ -497,8 +533,18 @@ pub fn extract_inplay_player_subgraph(
 
         let mut add_usage = |ath_opt: Option<&String>, pts: u32| {
             if let Some(ath) = ath_opt {
+                if !tr.first_seen_q1_q3.contains_key(ath) {
+                    let seq = tr.next_seq;
+                    tr.next_seq += 1;
+                    tr.first_seen_q1_q3.insert(ath.clone(), seq);
+                }
                 *tr.usage_q1_q3.entry(ath.clone()).or_insert(0) += pts;
                 if period_num <= 2 {
+                    if !tr.first_seen_q1_q2.contains_key(ath) {
+                        let seq = tr.next_seq;
+                        tr.next_seq += 1;
+                        tr.first_seen_q1_q2.insert(ath.clone(), seq);
+                    }
                     *tr.usage_q1_q2.entry(ath.clone()).or_insert(0) += pts;
                 }
             }
@@ -550,6 +596,7 @@ pub fn extract_inplay_player_subgraph(
     Some(InPlayPlayerSubgraph {
         q1_q3_play_count,
         max_period_seen,
+        q3_end_confirmed,
         away_score,
         home_score,
         score_diff,
@@ -670,7 +717,7 @@ pub fn build_event_checkpoint_for_game(
     };
 
     // Only END_Q3 with a verified Q1-Q3 PBP subgraph unlocks quiescent_safe sports_inplay reasoning;
-    // if PBP subgraph is missing at END_Q3, fail closed (`window_regime = "frozen"`).
+    // if PBP subgraph is missing or lags behind END_Q3 scoreboard scores, fail closed (`window_regime = "frozen"`).
     let Some(sub) = inplay_subgraph else {
         return EventCheckpointPayload {
             domain_archetype: "sports_inplay".to_owned(),
@@ -683,6 +730,23 @@ pub fn build_event_checkpoint_for_game(
             observed_at: observed_iso.to_owned(),
         };
     };
+
+    if period == 3 {
+        let scores_match = live.and_then(|l| l.away_score) == Some(sub.away_score)
+            && live.and_then(|l| l.home_score) == Some(sub.home_score);
+        if !sub.q3_end_confirmed || sub.max_period_seen < 3 || !scores_match {
+            return EventCheckpointPayload {
+                domain_archetype: "sports_inplay".to_owned(),
+                lifecycle_stage: "quiescent_intermission".to_owned(),
+                window_regime: "frozen".to_owned(),
+                checkpoint_code: cp_code.to_owned(),
+                invalidation_shock: true,
+                shock_summary: Some("incomplete_or_mismatched_q3_pbp".to_owned()),
+                domain_context_json: None,
+                observed_at: observed_iso.to_owned(),
+            };
+        }
+    }
 
     let a_q4 = away_prior.map_or(0.0, |p| p.q4_margin_shrunk);
     let h_q4 = home_prior.map_or(0.0, |p| p.q4_margin_shrunk);

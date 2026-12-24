@@ -1892,25 +1892,27 @@ async fn run_ontology_inplay_reasoning_pipeline(
                 .and_then(Value::as_f64)
                 .unwrap_or(0.0);
 
-            if valid && disposition == "shadow_candidate" && recommended_usd > 0.0 {
-                adjudicated.push(OntologyAdjudicatedInPlayDecision {
-                    opportunity_id: opp_id.clone(),
-                    underlying_id: u_id.clone(),
-                    poly_slug: poly_slug.clone(),
-                    outcome_team: outcome_team.to_owned(),
-                    token_id: token_id.clone(),
-                    maker_bid_quote,
-                    recommended_usd,
-                    posterior_prob,
-                    market_anchor_prob,
-                    net_maker_edge_bps,
-                    recommended_execution_tier: tier,
-                    cancel_before_live_resume: cancel_before_live,
-                    validation_passed: valid,
-                    recommended_disposition: disposition,
-                    causal_summary,
-                });
-            }
+            let is_approved = valid
+                && disposition == "shadow_candidate"
+                && tier == "maker_zero_fee_bid"
+                && recommended_usd > 0.0;
+            adjudicated.push(OntologyAdjudicatedInPlayDecision {
+                opportunity_id: opp_id.clone(),
+                underlying_id: u_id.clone(),
+                poly_slug: poly_slug.clone(),
+                outcome_team: outcome_team.to_owned(),
+                token_id: token_id.clone(),
+                maker_bid_quote,
+                recommended_usd,
+                posterior_prob,
+                market_anchor_prob,
+                net_maker_edge_bps,
+                recommended_execution_tier: tier,
+                cancel_before_live_resume: cancel_before_live,
+                validation_passed: is_approved,
+                recommended_disposition: disposition,
+                causal_summary,
+            });
         }
     }
 

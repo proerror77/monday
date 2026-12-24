@@ -913,16 +913,53 @@ fn persist_l2_tape_frame_inner(
     Ok((frame, state))
 }
 
-/// Arms verified `MondayV3 3.8.0` Ontology-adjudicated dead-ball intermission Maker quotes into
-/// `inplay_shadow_state.json` under exclusive `TapeDirLock` (strictly Shadow; zero real orders).
-pub fn arm_ontology_adjudicated_dead_ball_quotes(
+fn is_approved_ontology_deadball_decision(
+    dec: &super::inplay_ontology::OntologyAdjudicatedInPlayDecision,
+) -> bool {
+    dec.validation_passed
+        && dec.recommended_disposition == "shadow_candidate"
+        && dec.recommended_execution_tier == "maker_zero_fee_bid"
+        && dec.recommended_usd > 0.0
+}
+
+fn revoke_unapproved_ontology_quotes_in_state(
+    state: &mut InPlayShadowStateMachine,
+    decisions: &[super::inplay_ontology::OntologyAdjudicatedInPlayDecision],
+    now_utc_ms: i64,
+) -> usize {
+    let approved_keys: std::collections::BTreeSet<String> = decisions
+        .iter()
+        .filter(|dec| is_approved_ontology_deadball_decision(dec))
+        .map(|dec| format!("ontology-deadball:{}:{}", dec.poly_slug, dec.outcome_team))
+        .collect();
+    let stale_keys: Vec<String> = state
+        .resting_dip_quotes
+        .keys()
+        .filter(|qk| qk.starts_with("ontology-deadball:") && !approved_keys.contains(*qk))
+        .cloned()
+        .collect();
+    let mut revoked = 0usize;
+    for qk in stale_keys {
+        state.resting_dip_quotes.remove(&qk);
+        state.deadball_only_quote_keys.remove(&qk);
+        state.cancel_events.push(ShadowCancelEvent {
+            quote_key: qk,
+            reason: "ontology_reassessment_revoked".to_owned(),
+            canceled_utc_ms: now_utc_ms,
+        });
+        revoked += 1;
+    }
+    revoked
+}
+
+/// Immediately revokes any previously armed `ontology-deadball:*` quotes that are no longer
+/// approved by the latest `MondayV3 3.8.0` Ontology evaluation (called BEFORE L2 tape fill
+/// reconciliation so revoked forecasts cannot fill on the current frame).
+pub fn revoke_unapproved_ontology_dead_ball_quotes(
     tape_dir: &Path,
     decisions: &[super::inplay_ontology::OntologyAdjudicatedInPlayDecision],
     now_utc_ms: i64,
 ) -> Result<usize> {
-    if decisions.is_empty() {
-        return Ok(0);
-    }
     let _lock = acquire_tape_lock(tape_dir)?;
     let state_path = tape_dir.join("inplay_shadow_state.json");
     if !state_path.exists() {
@@ -930,12 +967,33 @@ pub fn arm_ontology_adjudicated_dead_ball_quotes(
     }
     let mut state: InPlayShadowStateMachine =
         serde_json::from_str(&fs::read_to_string(&state_path)?)?;
+    let revoked = revoke_unapproved_ontology_quotes_in_state(&mut state, decisions, now_utc_ms);
+    if revoked > 0 {
+        write_json_atomic(&state_path, &json!(state), WritePolicy::default())
+            .with_context(|| format!("failed writing {}", state_path.display()))?;
+    }
+    Ok(revoked)
+}
+
+/// Reconciles `MondayV3 3.8.0` Ontology-adjudicated dead-ball intermission Maker quotes into
+/// `inplay_shadow_state.json` under exclusive `TapeDirLock` (revoking any unapproved existing
+/// `ontology-deadball:*` quotes and arming/updating approved ones; strictly Shadow, zero real orders).
+pub fn arm_ontology_adjudicated_dead_ball_quotes(
+    tape_dir: &Path,
+    decisions: &[super::inplay_ontology::OntologyAdjudicatedInPlayDecision],
+    now_utc_ms: i64,
+) -> Result<usize> {
+    let _lock = acquire_tape_lock(tape_dir)?;
+    let state_path = tape_dir.join("inplay_shadow_state.json");
+    if !state_path.exists() {
+        return Ok(0);
+    }
+    let mut state: InPlayShadowStateMachine =
+        serde_json::from_str(&fs::read_to_string(&state_path)?)?;
+    let revoked = revoke_unapproved_ontology_quotes_in_state(&mut state, decisions, now_utc_ms);
     let mut armed = 0usize;
     for dec in decisions {
-        if !dec.validation_passed
-            || dec.recommended_disposition != "shadow_candidate"
-            || dec.recommended_execution_tier != "maker_zero_fee_bid"
-        {
+        if !is_approved_ontology_deadball_decision(dec) {
             continue;
         }
         if state.game_phases.get(&dec.poly_slug)
@@ -963,7 +1021,7 @@ pub fn arm_ontology_adjudicated_dead_ball_quotes(
         )?;
         armed += 1;
     }
-    if armed > 0 {
+    if armed > 0 || revoked > 0 {
         write_json_atomic(&state_path, &json!(state), WritePolicy::default())
             .with_context(|| format!("failed writing {}", state_path.display()))?;
     }

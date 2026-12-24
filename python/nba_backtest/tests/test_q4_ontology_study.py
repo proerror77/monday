@@ -231,6 +231,176 @@ class TestQ4OntologyStudy(unittest.TestCase):
             self.assertTrue(a_veto)
             self.assertFalse(h_veto)
 
+    def test_post_placement_complete_candles_and_first_seen_usage_tiebreak_match_rust(self) -> None:
+        from python.nba_backtest.q4_ontology_study import _enrich_game_q3_dead_ball
+
+        # 1. Equal-usage B, C, A tie-break selects B & C by first-seen order -> C absent in Q3 yields away_star_shock == 1
+        tie_plays = []
+        for ath in ("B", "C", "A"):
+            for _ in range(3):
+                tie_plays.append(
+                    {
+                        "period": {"number": 1},
+                        "clock": {"displayValue": "8:00"},
+                        "team": {"id": "1"},
+                        "participants": [{"athlete": {"id": ath}}],
+                        "type": {"text": "Jump Shot"},
+                        "text": "shot",
+                        "shootingPlay": True,
+                        "scoringPlay": False,
+                        "pointsAttempted": 2,
+                        "awayScore": 50,
+                        "homeScore": 50,
+                    }
+                )
+        for _ in range(90):
+            tie_plays.append(
+                {
+                    "period": {"number": 2},
+                    "clock": {"displayValue": "4:00"},
+                    "team": {"id": "2"},
+                    "participants": [{"athlete": {"id": "H1"}}],
+                    "type": {"text": "Jump Shot"},
+                    "text": "shot",
+                    "shootingPlay": True,
+                    "scoringPlay": False,
+                    "pointsAttempted": 2,
+                    "awayScore": 50,
+                    "homeScore": 52,
+                }
+            )
+        for ath in ("A", "B"):
+            tie_plays.append(
+                {
+                    "period": {"number": 3},
+                    "clock": {"displayValue": "5:00"},
+                    "team": {"id": "1"},
+                    "participants": [{"athlete": {"id": ath}}],
+                    "type": {"text": "Jump Shot"},
+                    "text": "shot",
+                    "shootingPlay": True,
+                    "scoringPlay": False,
+                    "pointsAttempted": 2,
+                    "awayScore": 70,
+                    "homeScore": 74,
+                }
+            )
+        tie_sub = extract_q3_end_player_and_game_subgraph(
+            {
+                "boxscore": {
+                    "teams": [
+                        {"team": {"id": "1", "abbreviation": "BOS"}},
+                        {"team": {"id": "2", "abbreviation": "NYK"}},
+                    ]
+                },
+                "plays": tie_plays,
+            },
+            away_team="BOS",
+            home_team="NYK",
+            q3_window_start_s=1_798_005_000,
+        )
+        self.assertIsNotNone(tie_sub)
+        assert tie_sub is not None
+        self.assertEqual(tie_sub["away_star_shock"], 1)
+
+        # 2. Pre-placement intra-minute low ask on the `q3_ts` bar MUST NOT be included in dead_ball_ask_lows
+        win_start = 1_798_005_000
+        q3_ts = 1_798_005_020  # bar spans [win_start - 40, q3_ts] -> intra-minute low happened prior to close `q3_ts`
+        next_complete_bar_ts = q3_ts + 60
+        stub_plays = list(tie_plays) + [
+            {
+                "period": {"number": 3},
+                "clock": {"displayValue": "0.0"},
+                "wallclock": "2026-12-21T05:49:45Z",  # 1797832185 -> we align game timestamps below
+                "type": {"text": "End Period"},
+                "text": "End of the 3rd Quarter",
+                "awayScore": 70,
+                "homeScore": 74,
+            },
+            {
+                "period": {"number": 4},
+                "clock": {"displayValue": "12:00"},
+                "wallclock": "2026-12-21T05:53:05Z",  # +200s quarter break
+                "type": {"text": "Jump Ball"},
+                "text": "Start of the 4th Quarter",
+                "awayScore": 70,
+                "homeScore": 74,
+            },
+        ]
+        # 2026-12-21T05:49:45Z == 1797832185; dead_ball_buffer_secs=15 => win_start_s=1797832200, win_end_s=1797832370
+        ws = 1_797_832_200
+        first_q3_bar = ws + 20  # 1797832220: close bid=0.42, close ask=0.44, pre-close low ask=0.30
+        post_bar = first_q3_bar + 60  # 1797832280: entirely post-placement (1797832220..1797832280), low ask=0.50
+
+        def fake_fetch(url: str) -> dict:
+            if "/events/" in url:
+                return {
+                    "markets": [
+                        {
+                            "ticker": "KXNBAGAME-26DEC21BOSNYK-BOS",
+                            "status": "finalized",
+                            "result": "yes",
+                            "settlement_ts": "2026-12-21T07:00:00Z",
+                        },
+                        {
+                            "ticker": "KXNBAGAME-26DEC21BOSNYK-NYK",
+                            "status": "finalized",
+                            "result": "no",
+                            "settlement_ts": "2026-12-21T07:00:00Z",
+                        },
+                    ]
+                }
+            if "summary?event=" in url:
+                return {
+                    "boxscore": {
+                        "teams": [
+                            {"team": {"id": "1", "abbreviation": "BOS"}},
+                            {"team": {"id": "2", "abbreviation": "NYK"}},
+                        ]
+                    },
+                    "plays": stub_plays,
+                }
+            return {
+                "candlesticks": [
+                    {
+                        "end_period_ts": 1_797_824_000,
+                        "yes_bid": {"close_dollars": "0.48", "high_dollars": "0.49"},
+                        "yes_ask": {"close_dollars": "0.50", "low_dollars": "0.49"},
+                    },
+                    {
+                        "end_period_ts": first_q3_bar,
+                        "yes_bid": {"close_dollars": "0.42", "high_dollars": "0.60"},
+                        "yes_ask": {"close_dollars": "0.44", "low_dollars": "0.30"},
+                    },
+                    {
+                        "end_period_ts": post_bar,
+                        "yes_bid": {"close_dollars": "0.48", "high_dollars": "0.49"},
+                        "yes_ask": {"close_dollars": "0.52", "low_dollars": "0.50"},
+                    },
+                ]
+            }
+
+        rec, err = _enrich_game_q3_dead_ball(
+            {
+                "date_iso": "2026-12-21",
+                "away_team": "BOS",
+                "home_team": "NYK",
+                "winner_team": "BOS",
+                "final_away_score": 108,
+                "final_home_score": 104,
+                "tipoff_utc_s": 1_797_825_000,
+                "ev_id": "401000001",
+                "team_pit": {k: 0.0 for k in Q4_ONTOLOGY_FEATURE_KEYS},
+            },
+            dead_ball_buffer_secs=15,
+            fetch_fn=fake_fetch,
+        )
+        self.assertIsNone(err)
+        assert rec is not None
+        # Only `post_bar` (low ask 0.50) is eligible; pre-close low 0.30 on `first_q3_bar` is excluded!
+        self.assertEqual(rec["q3_deadball_min_away_ask_low"], 0.50)
+        _ = (win_start, q3_ts, next_complete_bar_ts)
+
 
 if __name__ == "__main__":
     unittest.main()

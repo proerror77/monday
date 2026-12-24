@@ -3071,6 +3071,31 @@ mod tests {
             "awayScore": 76,
             "homeScore": 82
         }));
+        let unconfirmed_sum_json = json!({
+            "boxscore": {
+                "teams": [
+                    { "team": { "id": "1", "abbreviation": "BOS" } },
+                    { "team": { "id": "2", "abbreviation": "NYK" } }
+                ]
+            },
+            "plays": plays.clone()
+        });
+        let unconfirmed_sub = extract_inplay_player_subgraph(&unconfirmed_sum_json, "BOS", "NYK")
+            .expect("unconfirmed subgraph");
+        assert!(!unconfirmed_sub.q3_end_confirmed);
+
+        // ESPN teamless End Period play at 0.0 confirms Q3 end
+        plays.push(json!({
+            "period": { "number": 3 },
+            "clock": { "displayValue": "0.0" },
+            "type": { "text": "End Period" },
+            "text": "End of the 3rd Quarter",
+            "shootingPlay": false,
+            "scoringPlay": false,
+            "pointsAttempted": 0,
+            "awayScore": 76,
+            "homeScore": 82
+        }));
         let sum_json = json!({
             "boxscore": {
                 "teams": [
@@ -3081,6 +3106,7 @@ mod tests {
             "plays": plays
         });
         let sub = extract_inplay_player_subgraph(&sum_json, "BOS", "NYK").expect("valid subgraph");
+        assert!(sub.q3_end_confirmed);
         assert_eq!(sub.away_tactical_late_q3_rest, 1);
         assert_eq!(sub.away_star_shock, 0);
         assert_eq!(sub.home_star_shock, 1);
@@ -3119,6 +3145,41 @@ mod tests {
         assert_eq!(cp.window_regime, "quiescent_safe");
         assert_eq!(cp.checkpoint_code, "END_Q3");
         assert!(cp.domain_context_json.is_some());
+
+        // Lagging/unconfirmed Q3 PBP or scoreboard score mismatch MUST keep END_Q3 frozen fail-closed
+        let cp_lagging = build_event_checkpoint_for_game(&BuildEventCheckpointInput {
+            away_team: "BOS",
+            home_team: "NYK",
+            clock_window: ClockSafetyWindow::InPlayLive,
+            poly_venue_settled: false,
+            espn: Some(&espn_q3_end),
+            inplay_subgraph: Some(&unconfirmed_sub),
+            away_prior: Some(bos_prior),
+            home_prior: None,
+            observed_iso: "2026-12-23T23:55:00.000Z",
+        });
+        assert_eq!(cp_lagging.window_regime, "frozen");
+        assert!(cp_lagging.invalidation_shock);
+
+        let mut espn_score_mismatch = espn_q3_end.clone();
+        espn_score_mismatch
+            .live_status
+            .as_mut()
+            .expect("live_status")
+            .away_score = Some(79);
+        let cp_mismatch = build_event_checkpoint_for_game(&BuildEventCheckpointInput {
+            away_team: "BOS",
+            home_team: "NYK",
+            clock_window: ClockSafetyWindow::InPlayLive,
+            poly_venue_settled: false,
+            espn: Some(&espn_score_mismatch),
+            inplay_subgraph: Some(&sub),
+            away_prior: Some(bos_prior),
+            home_prior: None,
+            observed_iso: "2026-12-23T23:55:00.000Z",
+        });
+        assert_eq!(cp_mismatch.window_regime, "frozen");
+        assert!(cp_mismatch.invalidation_shock);
 
         // 3. Ontology-adjudicated dead-ball quote arms during InPlayDeadBallIntermission and auto-cancels on Q4 live resume
         let td = tempdir().expect("tempdir");
@@ -3198,5 +3259,141 @@ mod tests {
             sm_after_live.cancel_events[0].reason,
             "cancel_before_live_resume"
         );
+
+        // 4. Subsequent Ontology rejection revokes an already-armed dead-ball quote BEFORE any intra-deadball fill,
+        // and first-seen usage tie-breaking (B, C, A with equal usage=300 where only A & B appear in Q3) matches Python (`away_star_shock == 1`)
+        let td2 = tempdir().expect("tempdir2");
+        let deadball_rec2 = NbaL2GameTapeRecord {
+            date_iso: "2026-12-23".to_owned(),
+            poly_slug: "nba-bos-nyk-2026-12-23".to_owned(),
+            kalshi_event_ticker: Some("KXNBAGAME-26DEC23BOSNYK".to_owned()),
+            away_team: "BOS".to_owned(),
+            home_team: "NYK".to_owned(),
+            phase: InPlayShadowPhase::InPlayDeadBallIntermission,
+            espn_state: Some("in".to_owned()),
+            live_status: espn_q3_end.live_status.clone(),
+            kalshi_away_mid: Some(0.41),
+            kalshi_home_mid: Some(0.59),
+            away_l2: make_l2("tok-bos", 0.37, 0.38),
+            home_l2: make_l2("tok-nyk", 0.62, 0.63),
+        };
+        persist_l2_tape_frame(
+            td2.path(),
+            "2026-12-23",
+            1_798_065_000_000,
+            vec![deadball_rec2.clone()],
+        )
+        .expect("persist frame 1");
+        let approved_dec = OntologyAdjudicatedInPlayDecision {
+            opportunity_id: "src:opp:nba:2026-12-23:BOS-NYK:BOS".to_owned(),
+            underlying_id: "src:underlying:nba:2026-12-23:BOS-NYK".to_owned(),
+            poly_slug: "nba-bos-nyk-2026-12-23".to_owned(),
+            outcome_team: "BOS".to_owned(),
+            token_id: "tok-bos".to_owned(),
+            maker_bid_quote: 0.37,
+            recommended_usd: 45.0,
+            posterior_prob: 0.405,
+            market_anchor_prob: 0.385,
+            net_maker_edge_bps: 350.0,
+            recommended_execution_tier: "maker_zero_fee_bid".to_owned(),
+            cancel_before_live_resume: true,
+            validation_passed: true,
+            recommended_disposition: "shadow_candidate".to_owned(),
+            causal_summary: "[END_Q3|BOS] dead_ball_zero_fee_maker".to_owned(),
+        };
+        assert_eq!(
+            arm_ontology_adjudicated_dead_ball_quotes(
+                td2.path(),
+                std::slice::from_ref(&approved_dec),
+                1_798_065_001_000,
+            )
+            .expect("arm"),
+            1
+        );
+        // Ontology reassessment revokes approval (empty or rejected) -> resting quote canceled immediately
+        assert_eq!(
+            arm_ontology_adjudicated_dead_ball_quotes(td2.path(), &[], 1_798_065_030_000)
+                .expect("revoke"),
+            0
+        );
+        let mut trade_through_rec2 = deadball_rec2;
+        trade_through_rec2.away_l2 = make_l2("tok-bos", 0.33, 0.34);
+        let (_f_rev, sm_rev) = persist_l2_tape_frame(
+            td2.path(),
+            "2026-12-23",
+            1_798_065_060_000,
+            vec![trade_through_rec2],
+        )
+        .expect("persist after revocation");
+        assert!(sm_rev.shadow_fills.is_empty());
+        assert_eq!(
+            sm_rev.cancel_events.last().map(|e| e.reason.as_str()),
+            Some("ontology_reassessment_revoked")
+        );
+
+        // Equal-usage B, C, A tie-break parity test
+        let mut tie_plays = Vec::new();
+        for ath in ["B", "C", "A"] {
+            for _ in 0..3 {
+                tie_plays.push(json!({
+                    "period": { "number": 1 },
+                    "clock": { "displayValue": "8:00" },
+                    "team": { "id": "1" },
+                    "participants": [{ "athlete": { "id": ath } }],
+                    "type": { "text": "Jump Shot" },
+                    "text": "shot",
+                    "shootingPlay": true,
+                    "scoringPlay": false,
+                    "pointsAttempted": 2,
+                    "awayScore": 50,
+                    "homeScore": 50
+                }));
+            }
+        }
+        for _ in 0..25 {
+            tie_plays.push(json!({
+                "period": { "number": 2 },
+                "clock": { "displayValue": "4:00" },
+                "team": { "id": "2" },
+                "participants": [{ "athlete": { "id": "H1" } }],
+                "type": { "text": "Jump Shot" },
+                "text": "shot",
+                "shootingPlay": true,
+                "scoringPlay": false,
+                "pointsAttempted": 2,
+                "awayScore": 50,
+                "homeScore": 52
+            }));
+        }
+        for ath in ["A", "B"] {
+            tie_plays.push(json!({
+                "period": { "number": 3 },
+                "clock": { "displayValue": "5:00" },
+                "team": { "id": "1" },
+                "participants": [{ "athlete": { "id": ath } }],
+                "type": { "text": "Jump Shot" },
+                "text": "shot",
+                "shootingPlay": true,
+                "scoringPlay": false,
+                "pointsAttempted": 2,
+                "awayScore": 70,
+                "homeScore": 74
+            }));
+        }
+        let tie_sub = extract_inplay_player_subgraph(
+            &json!({
+                "boxscore": {
+                    "teams": [
+                        { "team": { "id": "1", "abbreviation": "BOS" } },
+                        { "team": { "id": "2", "abbreviation": "NYK" } }
+                    ]
+                },
+                "plays": tie_plays
+            }),
+            "BOS",
+            "NYK",
+        )
+        .expect("tie subgraph");
+        assert_eq!(tie_sub.away_star_shock, 1);
     }
 }

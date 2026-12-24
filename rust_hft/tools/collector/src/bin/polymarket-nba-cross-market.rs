@@ -14,7 +14,8 @@ use hft_collector::nba_cross_market::{
     inplay_ontology::{build_event_checkpoint_for_game, BuildEventCheckpointInput},
     l2_inplay_tape::{
         arm_ontology_adjudicated_dead_ball_quotes, persist_l2_tape_acquisition_failure_cancel,
-        persist_l2_tape_frame, verify_l2_tape_chain, NbaL2GameTapeRecord, DEFAULT_L2_TAPE_DEPTH,
+        persist_l2_tape_frame, revoke_unapproved_ontology_dead_ball_quotes, verify_l2_tape_chain,
+        NbaL2GameTapeRecord, DEFAULT_L2_TAPE_DEPTH,
     },
     ledger::{
         load_replayed_shadow_ledger_locked, persist_acquisition_failure_cancel_locked,
@@ -312,37 +313,6 @@ async fn execute_single_scan(
         captured_utc_ms,
     )?;
 
-    let l2_tape_frame_sha256 = if let Some(tape_dir) = &args.record_l2_tape {
-        let tape_records: Vec<NbaL2GameTapeRecord> = poly_games
-            .iter()
-            .map(|pg| {
-                let pair = (pg.away_team.clone(), pg.home_team.clone());
-                let kg = kalshi_by_pair.get(&pair);
-                let eg = espn_ctx.games_by_pair.get(&pair);
-                NbaL2GameTapeRecord::build(
-                    pg,
-                    kg,
-                    eg,
-                    captured_utc_ms,
-                    spec.tipoff_freeze_seconds,
-                    DEFAULT_L2_TAPE_DEPTH,
-                )
-            })
-            .collect();
-        let (tape_frame, tape_state) =
-            persist_l2_tape_frame(tape_dir, &date_iso, captured_utc_ms, tape_records)?;
-        println!(
-            "L2 tape recorded: games={} frame={} fills={} resting_dip_quotes={}",
-            tape_frame.games.len(),
-            &tape_frame.frame_sha256[0..16],
-            tape_state.shadow_fills.len(),
-            tape_state.resting_dip_quotes.len(),
-        );
-        Some(tape_frame.frame_sha256)
-    } else {
-        None
-    };
-
     let game_count = frame.games.len();
     let actionable_signals = count_actionable_signals(&frame.games);
     let open_maker_quotes = ledger.open_maker_quotes.len();
@@ -380,7 +350,72 @@ async fn execute_single_scan(
             organization: args.org.clone(),
             ontology: args.ontology.clone(),
         };
-        let receipt = push_projection_to_foundry(&target, &built).await?;
+        let receipt = match push_projection_to_foundry(&target, &built).await {
+            Ok(rec) => rec,
+            Err(push_err) => {
+                if let Some(tape_dir) = &args.record_l2_tape {
+                    let _ =
+                        revoke_unapproved_ontology_dead_ball_quotes(tape_dir, &[], captured_utc_ms);
+                }
+                return Err(push_err);
+            }
+        };
+        if let Some(tape_dir) = &args.record_l2_tape {
+            revoke_unapproved_ontology_dead_ball_quotes(
+                tape_dir,
+                &receipt.ontology_inplay_decisions,
+                captured_utc_ms,
+            )?;
+        }
+        (Some(etl_receipt), Some(receipt))
+    } else if let Some(etl_target_dir) = &args.etl_dir {
+        let (projection_now_ms, _) = boundary_utc_now();
+        let built = build_monday_v3_batches(&ProjectionBuildInput {
+            frame: &frame,
+            ledger: &ledger,
+            frame_count,
+            code_digest: &frame.spec_sha256,
+            now_utc_ms: projection_now_ms.max(captured_utc_ms),
+            max_stale_ms: DEFAULT_MAX_STALE_MS,
+        })?;
+        let etl_receipt = write_shadow_etl_snapshot(&built, etl_target_dir)?;
+        (Some(etl_receipt), None)
+    } else {
+        (None, None)
+    };
+
+    let l2_tape_frame_sha256 = if let Some(tape_dir) = &args.record_l2_tape {
+        let tape_records: Vec<NbaL2GameTapeRecord> = poly_games
+            .iter()
+            .map(|pg| {
+                let pair = (pg.away_team.clone(), pg.home_team.clone());
+                let kg = kalshi_by_pair.get(&pair);
+                let eg = espn_ctx.games_by_pair.get(&pair);
+                NbaL2GameTapeRecord::build(
+                    pg,
+                    kg,
+                    eg,
+                    captured_utc_ms,
+                    spec.tipoff_freeze_seconds,
+                    DEFAULT_L2_TAPE_DEPTH,
+                )
+            })
+            .collect();
+        let (tape_frame, tape_state) =
+            persist_l2_tape_frame(tape_dir, &date_iso, captured_utc_ms, tape_records)?;
+        println!(
+            "L2 tape recorded: games={} frame={} fills={} resting_dip_quotes={}",
+            tape_frame.games.len(),
+            &tape_frame.frame_sha256[0..16],
+            tape_state.shadow_fills.len(),
+            tape_state.resting_dip_quotes.len(),
+        );
+        Some(tape_frame.frame_sha256)
+    } else {
+        None
+    };
+
+    if let (Some(receipt), Some(etl_receipt)) = (&foundry_push, &shadow_etl_receipt) {
         let armed_inplay_quotes = if let Some(tape_dir) = &args.record_l2_tape {
             arm_ontology_adjudicated_dead_ball_quotes(
                 tape_dir,
@@ -400,22 +435,7 @@ async fn execute_single_scan(
             etl_receipt.redirected_source_count,
             &etl_receipt.snapshot_digest[0..16],
         );
-        (Some(etl_receipt), Some(receipt))
-    } else if let Some(etl_target_dir) = &args.etl_dir {
-        let (projection_now_ms, _) = boundary_utc_now();
-        let built = build_monday_v3_batches(&ProjectionBuildInput {
-            frame: &frame,
-            ledger: &ledger,
-            frame_count,
-            code_digest: &frame.spec_sha256,
-            now_utc_ms: projection_now_ms.max(captured_utc_ms),
-            max_stale_ms: DEFAULT_MAX_STALE_MS,
-        })?;
-        let etl_receipt = write_shadow_etl_snapshot(&built, etl_target_dir)?;
-        (Some(etl_receipt), None)
-    } else {
-        (None, None)
-    };
+    }
 
     let summary = CliRunSummary {
         producer: "polymarket-nba-cross-market",

@@ -298,6 +298,9 @@ def extract_q3_end_player_and_game_subgraph(
     fouls_by_player: dict[str, Counter[str]] = {"away": Counter(), "home": Counter()}
     usage_q1_q3: dict[str, Counter[str]] = {"away": Counter(), "home": Counter()}
     usage_q1_q2: dict[str, Counter[str]] = {"away": Counter(), "home": Counter()}
+    first_seen_q1_q3: dict[str, dict[str, int]] = {"away": {}, "home": {}}
+    first_seen_q1_q2: dict[str, dict[str, int]] = {"away": {}, "home": {}}
+    next_seen_seq: dict[str, int] = {"away": 0, "home": 0}
     q3_appearances: dict[str, Counter[str]] = {"away": Counter(), "home": Counter()}
     on_court_q3: dict[str, dict[str, bool]] = {"away": {}, "home": {}}
     last_sub_out_q3: dict[str, dict[str, tuple[float, int]]] = {"away": {}, "home": {}}
@@ -371,8 +374,14 @@ def extract_q3_end_player_and_game_subgraph(
         def _add_usage(ath: str | None, pts: int) -> None:
             if not ath:
                 return
+            if ath not in first_seen_q1_q3[side]:
+                first_seen_q1_q3[side][ath] = next_seen_seq[side]
+                next_seen_seq[side] += 1
             usage_q1_q3[side][ath] += pts
             if period_num <= 2:
+                if ath not in first_seen_q1_q2[side]:
+                    first_seen_q1_q2[side][ath] = next_seen_seq[side]
+                    next_seen_seq[side] += 1
                 usage_q1_q2[side][ath] += pts
 
         if shooting and isinstance(pts_att, int):
@@ -420,10 +429,22 @@ def extract_q3_end_player_and_game_subgraph(
     away_3pt_luck = 3.0 * (stats["away"]["fg3m"] - LEAGUE_AVG_3PT_PCT * stats["away"]["fg3a"])
     home_3pt_luck = 3.0 * (stats["home"]["fg3m"] - LEAGUE_AVG_3PT_PCT * stats["home"]["fg3a"])
 
+    def _top_n_by_usage(
+        usage_map: Counter[str],
+        seen_map: dict[str, int],
+        n: int,
+        min_usage: int = 1,
+    ) -> list[str]:
+        ordered = sorted(
+            ((ath, u) for ath, u in usage_map.items() if u >= min_usage),
+            key=lambda kv: (-kv[1], seen_map.get(kv[0], 10**9), kv[0]),
+        )
+        return [ath for ath, _ in ordered[:n]]
+
     def _side_player_semantics(side: str) -> dict[str, Any]:
-        top2 = [ath for ath, _ in usage_q1_q3[side].most_common(2)]
-        top2_h1 = [ath for ath, u in usage_q1_q2[side].most_common(2) if u >= 300]
-        top3 = [ath for ath, _ in usage_q1_q3[side].most_common(3)]
+        top2 = _top_n_by_usage(usage_q1_q3[side], first_seen_q1_q3[side], 2, 1)
+        top2_h1 = _top_n_by_usage(usage_q1_q2[side], first_seen_q1_q2[side], 2, 300)
+        top3 = _top_n_by_usage(usage_q1_q3[side], first_seen_q1_q3[side], 3, 1)
         fc = fouls_by_player[side]
 
         tactical_rest = 0
@@ -597,8 +618,9 @@ def _enrich_game_q3_dead_ball(
         return None, {"event_ticker": event_ticker, "reason": "missing_q3_dead_ball_quote"}
     q3_ts, q3_bid, q3_ask, q3_mid = q3_quotes[0]
 
-    # STRICT dead-ball-only Maker trade-through window (`win_start_s <= ts <= win_end_s`):
-    # Resting Maker quotes MUST be canceled before Q4 live tipoff (`win_end_s`) to avoid live court-side sniping!
+    # STRICT post-placement complete 1-minute candle window (`(ts - 60) >= q3_ts` and `ts <= win_end_s`):
+    # `q3_bid` is the close bid at `q3_ts`, so intra-minute prices on `q3_ts` (or partial bars straddling `q3_ts`)
+    # occurred prior to resting quote placement and MUST NOT count as Maker fills.
     dead_ball_ask_lows: list[float] = []
     dead_ball_bid_highs: list[float] = []
     for c in raw_candles:
@@ -606,7 +628,7 @@ def _enrich_game_q3_dead_ball(
         if ex is None:
             continue
         ts, a_low, b_high = ex
-        if win_start_s <= ts <= win_end_s:
+        if (ts - 60) >= q3_ts and ts <= win_end_s:
             if a_low is not None:
                 dead_ball_ask_lows.append(a_low)
             if b_high is not None:
