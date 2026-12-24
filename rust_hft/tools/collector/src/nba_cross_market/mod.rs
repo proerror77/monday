@@ -3573,5 +3573,45 @@ mod tests {
         assert_eq!(recovered_sm.shadow_fills.len(), 1);
         assert!(recovered_sm.resting_dip_quotes.is_empty());
         assert!(recovered_sm.cancel_events.is_empty());
+
+        // 7. Full state reconstruction when `inplay_shadow_state.json` is missing:
+        // `ontology_quote_events.jsonl` deterministically replays the Ontology quote arming
+        // between frame 1 and frame 2 so historical Shadow fills are never lost, AND missing
+        // `ontology_quote_events.jsonl` with non-empty state history fails closed.
+        std::fs::remove_file(&state_path3).expect("remove state_path3 to force full replay");
+        let hold_rec3 = NbaL2GameTapeRecord {
+            date_iso: "2026-12-23".to_owned(),
+            poly_slug: "nba-bos-nyk-2026-12-23".to_owned(),
+            kalshi_event_ticker: Some("KXNBAGAME-26DEC23BOSNYK".to_owned()),
+            away_team: "BOS".to_owned(),
+            home_team: "NYK".to_owned(),
+            phase: InPlayShadowPhase::InPlayLiveActive,
+            espn_state: Some("in".to_owned()),
+            live_status: espn_q3_end.live_status.clone(),
+            kalshi_away_mid: Some(0.41),
+            kalshi_home_mid: Some(0.59),
+            away_l2: make_l2("tok-bos", 0.40, 0.41),
+            home_l2: make_l2("tok-nyk", 0.59, 0.60),
+        };
+        let (_f3, rebuilt_sm) = persist_l2_tape_frame(
+            td3.path(),
+            "2026-12-23",
+            1_798_065_090_000,
+            vec![hold_rec3.clone()],
+        )
+        .expect("rebuild full state from l2_tape.jsonl + ontology_quote_events.jsonl");
+        assert_eq!(rebuilt_sm.shadow_fills.len(), 1);
+        assert_eq!(rebuilt_sm.applied_ontology_journal_seq, 1);
+
+        // Removing `ontology_quote_events.jsonl` while `inplay_shadow_state.json` records ontology quote history MUST fail closed
+        std::fs::remove_file(td3.path().join("ontology_quote_events.jsonl"))
+            .expect("remove ontology journal");
+        assert!(persist_l2_tape_frame(
+            td3.path(),
+            "2026-12-23",
+            1_798_065_120_000,
+            vec![hold_rec3],
+        )
+        .is_err());
     }
 }

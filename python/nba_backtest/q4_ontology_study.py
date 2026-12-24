@@ -795,6 +795,8 @@ def _fit_zero_intercept_l2_residual(
     (avoiding small-sample home/away drift), while optional `non_negative=True` projects onto
     sign-aligned domain priors (`w_j >= 0`) via projected gradient / L-BFGS-B style backtracking.
     """
+    if not math.isfinite(l2_lambda) or l2_lambda < 0.0:
+        raise ValueError(f"l2_lambda must be a finite number >= 0.0, got {l2_lambda}")
     if not x_rows:
         return [], False
     d = len(x_rows[0])
@@ -832,7 +834,10 @@ def _fit_zero_intercept_l2_residual(
         alpha = 1.0
         moved = False
         for _ in range(25):
-            cand = [w[j] - alpha * (grad[j] / diag_h[j]) for j in range(d)]
+            cand = [
+                w[j] if diag_h[j] <= 1e-12 else (w[j] - alpha * (grad[j] / diag_h[j]))
+                for j in range(d)
+            ]
             if non_negative:
                 cand = [max(0.0, c) for c in cand]
             c_loss = _loss(cand)
@@ -855,31 +860,59 @@ def _standardize_and_fit_residual(
     l2_lambda: float | None,
     non_negative: bool,
 ) -> tuple[dict[str, float], dict[str, float], list[float], float, bool]:
-    """Standardize features on `train_pool` and select `l2_lambda` strictly via inner train-only split."""
+    """Standardize features on `train_pool` and select `l2_lambda` strictly via PIT-isolated inner split."""
+    if l2_lambda is not None and (not math.isfinite(l2_lambda) or l2_lambda < 0.0):
+        raise ValueError(f"l2_lambda must be a finite number >= 0.0, got {l2_lambda}")
     chosen_lambda = l2_lambda
     if chosen_lambda is None:
         if len(train_pool) >= 40:
-            split_idx = int(len(train_pool) * 0.7)
-            inner_tr = train_pool[:split_idx]
-            inner_val = train_pool[split_idx:]
-            best_lam = INNER_CV_LAMBDA_GRID[1]
-            best_brier = float("inf")
-            for lam in INNER_CV_LAMBDA_GRID:
-                m_i, s_i, w_i, _, _ = _standardize_and_fit_residual(
-                    inner_tr, feat_keys, l2_lambda=lam, non_negative=non_negative
+            target_idx = int(len(train_pool) * 0.7)
+            val_start_date = str(train_pool[min(target_idx, len(train_pool) - 1)].get("date_iso") or "")
+            inner_val = [r for r in train_pool if str(r.get("date_iso") or "") >= val_start_date]
+            if len(inner_val) == len(train_pool):
+                distinct_dates = sorted({str(r.get("date_iso") or "") for r in train_pool})
+                if len(distinct_dates) >= 2:
+                    val_start_date = distinct_dates[max(1, int(len(distinct_dates) * 0.7))]
+                    inner_val = [r for r in train_pool if str(r.get("date_iso") or "") >= val_start_date]
+                else:
+                    inner_val = []
+            if inner_val:
+                first_val_decision_ms = min(
+                    min(
+                        int(r.get("tipoff_utc_s", 0)) * 1000,
+                        int(r.get("q3_candle_end_ts", r.get("tipoff_utc_s", 0))) * 1000,
+                    )
+                    for r in inner_val
                 )
-                preds = []
-                ys = []
-                for r in inner_val:
-                    xv = [(float(r["features"][k]) - m_i[k]) / s_i[k] for k in feat_keys]
-                    p = _sigmoid(_logit(float(r["q3_away_mid"])) + sum(wj * xj for wj, xj in zip(w_i, xv)))
-                    preds.append(p)
-                    ys.append(1.0 if r["winner_team"] == r["away_team"] else 0.0)
-                brier = sum((p - y) ** 2 for p, y in zip(preds, ys)) / max(1, len(ys))
-                if brier < best_brier:
-                    best_brier = brier
-                    best_lam = lam
-            chosen_lambda = best_lam
+                inner_tr = [
+                    r
+                    for r in train_pool
+                    if str(r.get("date_iso") or "") < val_start_date
+                    and int(r.get("settled_utc_ms", 0)) <= first_val_decision_ms
+                ]
+            else:
+                inner_tr = []
+            if len(inner_tr) >= 15 and len(inner_val) >= 5:
+                best_lam = INNER_CV_LAMBDA_GRID[1]
+                best_brier = float("inf")
+                for lam in INNER_CV_LAMBDA_GRID:
+                    m_i, s_i, w_i, _, _ = _standardize_and_fit_residual(
+                        inner_tr, feat_keys, l2_lambda=lam, non_negative=non_negative
+                    )
+                    preds = []
+                    ys = []
+                    for r in inner_val:
+                        xv = [(float(r["features"][k]) - m_i[k]) / s_i[k] for k in feat_keys]
+                        p = _sigmoid(_logit(float(r["q3_away_mid"])) + sum(wj * xj for wj, xj in zip(w_i, xv)))
+                        preds.append(p)
+                        ys.append(1.0 if r["winner_team"] == r["away_team"] else 0.0)
+                    brier = sum((p - y) ** 2 for p, y in zip(preds, ys)) / max(1, len(ys))
+                    if brier < best_brier:
+                        best_brier = brier
+                        best_lam = lam
+                chosen_lambda = best_lam
+            else:
+                chosen_lambda = 50.0
         else:
             chosen_lambda = 50.0
 

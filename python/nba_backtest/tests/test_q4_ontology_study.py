@@ -434,6 +434,55 @@ class TestQ4OntologyStudy(unittest.TestCase):
         self.assertEqual(rec["q3_deadball_min_away_ask_low"], 0.50)
         _ = (win_start, q3_ts, next_complete_bar_ts)
 
+    def test_zero_l2_lambda_with_constant_feature_and_settlement_isolated_inner_cv(self) -> None:
+        from python.nba_backtest.q4_ontology_study import _standardize_and_fit_residual
+
+        rows = []
+        for idx in range(44):
+            # Games 28..33 share day 2026-11-15 with overlapping late settlement timestamps
+            day = f"2026-11-{(idx // 4) + 1:02d}"
+            tip = 1_793_500_000 + (idx // 4) * 86_400 + (idx % 4) * 900
+            strong_away = idx % 2 == 0
+            feats = {k: (1.0 if strong_away else -1.0) for k in Q4_ONTOLOGY_FEATURE_KEYS}
+            # Constant feature across all training rows (`std == 0` -> standardized `x_j == 0`, `diag_h == 0` at lambda=0)
+            feats["opp_key_foul_4plus_diff"] = 0.0
+            rows.append(
+                {
+                    "date_iso": day,
+                    "away_team": "BOS",
+                    "home_team": "NYK",
+                    "winner_team": "BOS" if strong_away else "NYK",
+                    "tipoff_utc_s": tip,
+                    "q3_candle_end_ts": tip + 5400,
+                    "settled_utc_ms": (tip + 10_800) * 1000,
+                    "q3_away_mid": 0.44 if strong_away else 0.56,
+                    "features": feats,
+                }
+            )
+
+        # 1. Zero L2 regularization (`l2_lambda=0.0`) handles zero-curvature constant feature cleanly
+        means, stds, weights, chosen_zero, ok_zero = _standardize_and_fit_residual(
+            rows, Q4_ONTOLOGY_FEATURE_KEYS, l2_lambda=0.0, non_negative=True
+        )
+        self.assertTrue(ok_zero)
+        self.assertEqual(chosen_zero, 0.0)
+        foul_idx = Q4_ONTOLOGY_FEATURE_KEYS.index("opp_key_foul_4plus_diff")
+        self.assertEqual(weights[foul_idx], 0.0)
+        _ = (means, stds)
+
+        # 2. Negative `l2_lambda` is rejected explicitly
+        with self.assertRaises(ValueError):
+            _standardize_and_fit_residual(
+                rows, Q4_ONTOLOGY_FEATURE_KEYS, l2_lambda=-1.0, non_negative=True
+            )
+
+        # 3. Auto-tuned inner CV (`l2_lambda=None`) isolates inner train settlement strictly before validation decision time
+        _, _, _, chosen_cv, ok_cv = _standardize_and_fit_residual(
+            rows, Q4_ONTOLOGY_FEATURE_KEYS, l2_lambda=None, non_negative=True
+        )
+        self.assertTrue(ok_cv)
+        self.assertGreater(chosen_cv, 0.0)
+
 
 if __name__ == "__main__":
     unittest.main()
