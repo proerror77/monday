@@ -545,50 +545,66 @@ impl NbaMarketDataClient {
 
     /// Returns the Q1-Q3 Play-by-Play player subgraphs captured during the most recent
     /// `fetch_espn_nba_context` call plus strictly prior-day (`< date_iso`) Team PIT Q4 priors
-    /// (fetched once per calendar date over a 21-day lookback window).
+    /// (cached per calendar date ONLY when all 21 prior-day scoreboards succeed and validate;
+    /// returns `None` without caching on any partial historical fetch failure so `END_Q3` stays frozen).
     pub async fn resolve_inplay_ontology_context(
         &self,
         date_iso: &str,
     ) -> (
         HashMap<(String, String), super::inplay_ontology::InPlayPlayerSubgraph>,
-        HashMap<String, super::inplay_ontology::TeamPitQ4Prior>,
+        Option<HashMap<String, super::inplay_ontology::TeamPitQ4Prior>>,
     ) {
         let subgraphs = self.latest_subgraphs.lock().await.clone();
         if let Some(cached) = self.pit_priors_by_date.lock().await.get(date_iso).cloned() {
-            return (subgraphs, cached);
+            return (subgraphs, Some(cached));
         }
-        let priors = match chrono::NaiveDate::parse_from_str(date_iso, "%Y-%m-%d") {
+        let verified_priors = match chrono::NaiveDate::parse_from_str(date_iso, "%Y-%m-%d") {
             Ok(target) => {
                 let prior_days: Vec<String> = (1..=21)
                     .filter_map(|d| target.checked_sub_days(chrono::Days::new(d)))
                     .map(|dt| dt.format("%Y-%m-%d").to_string())
                     .collect();
-                let fetched: Vec<(String, Value)> = stream::iter(prior_days)
-                    .map(|d_iso| async move {
-                        let compact = d_iso.replace('-', "");
-                        let url = format!(
-                            "https://site.api.espn.com/apis/site/v2/sports/basketball/nba/scoreboard?dates={compact}"
-                        );
-                        self.get_json(&url).await.ok().map(|v| (d_iso, v))
-                    })
-                    .buffer_unordered(6)
-                    .collect::<Vec<_>>()
-                    .await
-                    .into_iter()
-                    .flatten()
-                    .collect();
-                super::inplay_ontology::compute_pit_q4_priors_from_scoreboards(date_iso, &fetched)
+                if prior_days.len() != 21 {
+                    None
+                } else {
+                    let results: Vec<Option<(String, Value)>> = stream::iter(prior_days)
+                        .map(|d_iso| async move {
+                            let compact = d_iso.replace('-', "");
+                            let url = format!(
+                                "https://site.api.espn.com/apis/site/v2/sports/basketball/nba/scoreboard?dates={compact}"
+                            );
+                            match self.get_json(&url).await {
+                                Ok(v) if v.get("events").and_then(Value::as_array).is_some() => {
+                                    Some((d_iso, v))
+                                }
+                                _ => None,
+                            }
+                        })
+                        .buffer_unordered(6)
+                        .collect()
+                        .await;
+                    if results.len() == 21 && results.iter().all(Option::is_some) {
+                        let fetched: Vec<(String, Value)> = results.into_iter().flatten().collect();
+                        Some(
+                            super::inplay_ontology::compute_pit_q4_priors_from_scoreboards(
+                                date_iso, &fetched,
+                            ),
+                        )
+                    } else {
+                        None
+                    }
+                }
             }
-            Err(_) => HashMap::new(),
+            Err(_) => None,
         };
-        if !priors.is_empty() {
+        if let Some(ref priors) = verified_priors {
             let mut guard = self.pit_priors_by_date.lock().await;
             if guard.len() > 8 {
                 guard.clear();
             }
             guard.insert(date_iso.to_owned(), priors.clone());
         }
-        (subgraphs, priors)
+        (subgraphs, verified_priors)
     }
 
     async fn get_json(&self, raw_url: &str) -> Result<Value> {

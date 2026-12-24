@@ -295,8 +295,9 @@ async fn execute_single_scan(
                 poly_venue_settled: rep.poly_venue_settled,
                 espn: eg,
                 inplay_subgraph: inplay_subgraphs.get(&pair),
-                away_prior: team_q4_priors.get(&pg.away_team),
-                home_prior: team_q4_priors.get(&pg.home_team),
+                pit_priors_verified: team_q4_priors.is_some(),
+                away_prior: team_q4_priors.as_ref().and_then(|m| m.get(&pg.away_team)),
+                home_prior: team_q4_priors.as_ref().and_then(|m| m.get(&pg.home_team)),
                 observed_iso: &observed_iso,
             },
         ));
@@ -323,51 +324,64 @@ async fn execute_single_scan(
         &frame.frame_sha256[0..16],
     );
 
+    let mut deferred_foundry_err: Option<anyhow::Error> = None;
     let (shadow_etl_receipt, foundry_push) = if let Some(code_digest) = bound_code_digest {
-        let (projection_now_ms, _) = boundary_utc_now();
-        let built = build_monday_v3_batches(&ProjectionBuildInput {
-            frame: &frame,
-            ledger: &ledger,
-            frame_count,
-            code_digest: &code_digest,
-            now_utc_ms: projection_now_ms.max(captured_utc_ms),
-            max_stale_ms: DEFAULT_MAX_STALE_MS,
-        })?;
-        let etl_target_dir = args
-            .etl_dir
-            .clone()
-            .unwrap_or_else(|| args.state_dir.join("shadow-etl"));
-        let etl_receipt = write_shadow_etl_snapshot(&built, &etl_target_dir)?;
-        let token_path = args
-            .token_file
-            .as_ref()
-            .ok_or_else(|| anyhow::anyhow!("--push-foundry requires --token-file <path>"))?;
-        let token = fs::read_to_string(token_path)
-            .with_context(|| format!("failed reading --token-file {}", token_path.display()))?;
-        let target = FoundryTargetConfig {
-            foundry_url: args.foundry_url.clone(),
-            bearer_token: token.trim().to_owned(),
-            organization: args.org.clone(),
-            ontology: args.ontology.clone(),
-        };
-        let receipt = match push_projection_to_foundry(&target, &built).await {
-            Ok(rec) => rec,
+        let foundry_attempt: Result<(ShadowEtlReceipt, FoundryPushReceipt)> = async {
+            let (projection_now_ms, _) = boundary_utc_now();
+            let built = build_monday_v3_batches(&ProjectionBuildInput {
+                frame: &frame,
+                ledger: &ledger,
+                frame_count,
+                code_digest: &code_digest,
+                now_utc_ms: projection_now_ms.max(captured_utc_ms),
+                max_stale_ms: DEFAULT_MAX_STALE_MS,
+            })?;
+            let etl_target_dir = args
+                .etl_dir
+                .clone()
+                .unwrap_or_else(|| args.state_dir.join("shadow-etl"));
+            let etl_receipt = write_shadow_etl_snapshot(&built, &etl_target_dir)?;
+            let token_path = args
+                .token_file
+                .as_ref()
+                .ok_or_else(|| anyhow::anyhow!("--push-foundry requires --token-file <path>"))?;
+            let token = fs::read_to_string(token_path)
+                .with_context(|| format!("failed reading --token-file {}", token_path.display()))?;
+            let target = FoundryTargetConfig {
+                foundry_url: args.foundry_url.clone(),
+                bearer_token: token.trim().to_owned(),
+                organization: args.org.clone(),
+                ontology: args.ontology.clone(),
+            };
+            let receipt = push_projection_to_foundry(&target, &built).await?;
+            Ok((etl_receipt, receipt))
+        }
+        .await;
+
+        match foundry_attempt {
+            Ok((etl_receipt, receipt)) => {
+                if let Some(tape_dir) = &args.record_l2_tape {
+                    revoke_unapproved_ontology_dead_ball_quotes(
+                        tape_dir,
+                        &receipt.ontology_inplay_decisions,
+                        captured_utc_ms,
+                    )?;
+                }
+                (Some(etl_receipt), Some(receipt))
+            }
             Err(push_err) => {
                 if let Some(tape_dir) = &args.record_l2_tape {
-                    let _ =
-                        revoke_unapproved_ontology_dead_ball_quotes(tape_dir, &[], captured_utc_ms);
+                    revoke_unapproved_ontology_dead_ball_quotes(tape_dir, &[], captured_utc_ms)
+                        .with_context(|| {
+                            format!(
+                                "Foundry push failed ({push_err:#}) and revoking resting Ontology dead-ball quotes also failed"
+                            )
+                        })?;
                 }
-                return Err(push_err);
+                deferred_foundry_err = Some(push_err);
+                (None, None)
             }
-        };
-        if let Some(tape_dir) = &args.record_l2_tape {
-            revoke_unapproved_ontology_dead_ball_quotes(
-                tape_dir,
-                &receipt.ontology_inplay_decisions,
-                captured_utc_ms,
-            )?;
         }
-        (Some(etl_receipt), Some(receipt))
     } else if let Some(etl_target_dir) = &args.etl_dir {
         let (projection_now_ms, _) = boundary_utc_now();
         let built = build_monday_v3_batches(&ProjectionBuildInput {
@@ -414,6 +428,10 @@ async fn execute_single_scan(
     } else {
         None
     };
+
+    if let Some(push_err) = deferred_foundry_err {
+        return Err(push_err);
+    }
 
     if let (Some(receipt), Some(etl_receipt)) = (&foundry_push, &shadow_etl_receipt) {
         let armed_inplay_quotes = if let Some(tape_dir) = &args.record_l2_tape {

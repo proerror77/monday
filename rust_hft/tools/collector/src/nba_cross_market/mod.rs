@@ -3137,6 +3137,7 @@ mod tests {
             poly_venue_settled: false,
             espn: Some(&espn_q3_end),
             inplay_subgraph: Some(&sub),
+            pit_priors_verified: true,
             away_prior: Some(bos_prior),
             home_prior: None,
             observed_iso: "2026-12-23T23:55:00.000Z",
@@ -3146,6 +3147,22 @@ mod tests {
         assert_eq!(cp.checkpoint_code, "END_Q3");
         assert!(cp.domain_context_json.is_some());
 
+        // Unverified historical Team PIT priors (partial scoreboard fetch failure) MUST keep END_Q3 frozen fail-closed
+        let cp_unverified_priors = build_event_checkpoint_for_game(&BuildEventCheckpointInput {
+            away_team: "BOS",
+            home_team: "NYK",
+            clock_window: ClockSafetyWindow::InPlayLive,
+            poly_venue_settled: false,
+            espn: Some(&espn_q3_end),
+            inplay_subgraph: Some(&sub),
+            pit_priors_verified: false,
+            away_prior: Some(bos_prior),
+            home_prior: None,
+            observed_iso: "2026-12-23T23:55:00.000Z",
+        });
+        assert_eq!(cp_unverified_priors.window_regime, "frozen");
+        assert!(cp_unverified_priors.invalidation_shock);
+
         // Lagging/unconfirmed Q3 PBP or scoreboard score mismatch MUST keep END_Q3 frozen fail-closed
         let cp_lagging = build_event_checkpoint_for_game(&BuildEventCheckpointInput {
             away_team: "BOS",
@@ -3154,6 +3171,7 @@ mod tests {
             poly_venue_settled: false,
             espn: Some(&espn_q3_end),
             inplay_subgraph: Some(&unconfirmed_sub),
+            pit_priors_verified: true,
             away_prior: Some(bos_prior),
             home_prior: None,
             observed_iso: "2026-12-23T23:55:00.000Z",
@@ -3174,6 +3192,7 @@ mod tests {
             poly_venue_settled: false,
             espn: Some(&espn_score_mismatch),
             inplay_subgraph: Some(&sub),
+            pit_priors_verified: true,
             away_prior: Some(bos_prior),
             home_prior: None,
             observed_iso: "2026-12-23T23:55:00.000Z",

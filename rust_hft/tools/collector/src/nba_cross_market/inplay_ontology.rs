@@ -617,6 +617,7 @@ pub struct BuildEventCheckpointInput<'a> {
     pub poly_venue_settled: bool,
     pub espn: Option<&'a EspnGameAnchor>,
     pub inplay_subgraph: Option<&'a InPlayPlayerSubgraph>,
+    pub pit_priors_verified: bool,
     pub away_prior: Option<&'a TeamPitQ4Prior>,
     pub home_prior: Option<&'a TeamPitQ4Prior>,
     pub observed_iso: &'a str,
@@ -633,6 +634,7 @@ pub fn build_event_checkpoint_for_game(
         poly_venue_settled,
         espn,
         inplay_subgraph,
+        pit_priors_verified,
         away_prior,
         home_prior,
         observed_iso,
@@ -732,6 +734,18 @@ pub fn build_event_checkpoint_for_game(
     };
 
     if period == 3 {
+        if !pit_priors_verified {
+            return EventCheckpointPayload {
+                domain_archetype: "sports_inplay".to_owned(),
+                lifecycle_stage: "quiescent_intermission".to_owned(),
+                window_regime: "frozen".to_owned(),
+                checkpoint_code: cp_code.to_owned(),
+                invalidation_shock: true,
+                shock_summary: Some("unverified_historical_team_pit_priors".to_owned()),
+                domain_context_json: None,
+                observed_at: observed_iso.to_owned(),
+            };
+        }
         let scores_match = live.and_then(|l| l.away_score) == Some(sub.away_score)
             && live.and_then(|l| l.home_score) == Some(sub.home_score);
         if !sub.q3_end_confirmed || sub.max_period_seen < 3 || !scores_match {
