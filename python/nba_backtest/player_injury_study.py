@@ -504,19 +504,24 @@ class NbaInjuryReportCache:
                         for r in parsed["rows"]
                         if r["away_team"] == away_team and r["home_team"] == home_team
                     ]
+                    nys_away = any(
+                        r["not_yet_submitted"] and r["team_abbr"] == away_team
+                        for r in game_rows
+                    )
+                    nys_home = any(
+                        r["not_yet_submitted"] and r["team_abbr"] == home_team
+                        for r in game_rows
+                    )
+                    # Fail closed: require target matchup to be present and BOTH teams submitted
+                    if not game_rows or nys_away or nys_home:
+                        return None
                     return {
                         "pdf_date_iso": date_iso,
                         "pdf_slot": slot,
                         "published_utc_s": pub_ts,
                         "lead_secs_before_tipoff": tipoff_utc_s - pub_ts,
-                        "not_yet_submitted_away": any(
-                            r["not_yet_submitted"] and r["team_abbr"] == away_team
-                            for r in game_rows
-                        ),
-                        "not_yet_submitted_home": any(
-                            r["not_yet_submitted"] and r["team_abbr"] == home_team
-                            for r in game_rows
-                        ),
+                        "not_yet_submitted_away": False,
+                        "not_yet_submitted_home": False,
                         "rows": game_rows,
                     }
             cursor -= dt.timedelta(minutes=30)
@@ -836,12 +841,14 @@ def _enrich_eval_game_kalshi_and_injury(
     quote_pts = [q for c in raw_candles if (q := _parse_kalshi_candle_quotes(c)) is not None]
     quote_pts.sort(key=lambda q: q[0])
 
-    t3m_quotes = [q for q in quote_pts if q[0] <= tipoff_ts - 180]
+    # Require fresh T-3m closing quote within [tipoff - 1800, tipoff - 180]
+    t3m_quotes = [q for q in quote_pts if (tipoff_ts - 1800) <= q[0] <= (tipoff_ts - 180)]
     if not t3m_quotes:
-        return None, {"event_ticker": event_ticker, "reason": "missing_t3m_quote"}
+        return None, {"event_ticker": event_ticker, "reason": "missing_or_stale_t3m_quote"}
     t3m_ts, t3m_bid, t3m_ask, t3m_mid = t3m_quotes[-1]
 
-    t1h_quotes = [q for q in quote_pts if q[0] <= tipoff_ts - 3600]
+    # Require fresh T-1h quote within [tipoff - 5400, tipoff - 3600]
+    t1h_quotes = [q for q in quote_pts if (tipoff_ts - 5400) <= q[0] <= (tipoff_ts - 3600)]
     t1h_obj = (
         {
             "candle_end_ts": t1h_quotes[-1][0],
@@ -852,7 +859,7 @@ def _enrich_eval_game_kalshi_and_injury(
         if t1h_quotes
         else None
     )
-    t4h_quotes = [q for q in quote_pts if q[0] <= tipoff_ts - 14400]
+    t4h_quotes = [q for q in quote_pts if (tipoff_ts - 16200) <= q[0] <= (tipoff_ts - 14400)]
     t4h_obj = (
         {
             "candle_end_ts": t4h_quotes[-1][0],
@@ -865,24 +872,30 @@ def _enrich_eval_game_kalshi_and_injury(
     )
 
     # 3. Fetch strictly PIT official NBA Injury Report PDFs:
-    #    - pretip_pdf <= tipoff - 900s (evaluated strictly at T-3m)
-    #    - t1h_pdf <= tipoff - 3900s (evaluated strictly at T-1h; zero lookahead into T-15m!)
+    #    - pretip_pdf <= tipoff - 900s AND <= kalshi_t3m.candle_end_ts (zero lookahead!)
+    #    - t1h_pdf <= tipoff - 3900s AND <= kalshi_t1h.candle_end_ts
     #    - early_pdf <= tipoff - 14400s (for late-injury shock delta)
     pretip_pdf = injury_cache.find_latest_strict_pit_report(
         tipoff_utc_s=tipoff_ts,
         away_team=away_team,
         home_team=home_team,
-        min_lead_secs=900,
+        min_lead_secs=max(900, tipoff_ts - t3m_ts),
     )
-    if pretip_pdf is None:
-        return None, {"event_ticker": event_ticker, "reason": "missing_pit_injury_pdf"}
+    if pretip_pdf is None or int(pretip_pdf["published_utc_s"]) > t3m_ts:
+        return None, {"event_ticker": event_ticker, "reason": "missing_or_noncausal_pit_injury_pdf"}
 
-    t1h_pdf = injury_cache.find_latest_strict_pit_report(
-        tipoff_utc_s=tipoff_ts,
-        away_team=away_team,
-        home_team=home_team,
-        min_lead_secs=3900,
+    t1h_pdf = (
+        injury_cache.find_latest_strict_pit_report(
+            tipoff_utc_s=tipoff_ts,
+            away_team=away_team,
+            home_team=home_team,
+            min_lead_secs=max(3900, tipoff_ts - int(t1h_obj["candle_end_ts"])),
+        )
+        if t1h_obj is not None
+        else None
     )
+    if t1h_pdf is not None and t1h_obj is not None and int(t1h_pdf["published_utc_s"]) > int(t1h_obj["candle_end_ts"]):
+        t1h_pdf = None
     early_pdf = injury_cache.find_latest_strict_pit_report(
         tipoff_utc_s=tipoff_ts,
         away_team=away_team,
@@ -1294,6 +1307,7 @@ def run_player_injury_brier_study(
     dataset_sha256 = sha256_jcs_value({"raw_len": len(raw_bytes), "content": raw_bytes.decode("utf-8")})
     rows: list[dict[str, Any]] = []
     pit_violations = 0
+    incomplete_injury_rows_skipped = 0
 
     for line in raw_bytes.decode("utf-8").splitlines():
         s = line.strip()
@@ -1305,16 +1319,29 @@ def run_player_injury_brier_study(
         tip = int(r["tipoff_utc_s"])
         t3m = r.get("kalshi_t3m") or {}
         pdf_pre = r.get("injury_pdf_pretip") or {}
-        if int(t3m.get("candle_end_ts", tip)) > tip - 180:
+        t3m_ts = int(t3m.get("candle_end_ts", tip))
+        pdf_pre_ts = int(pdf_pre.get("published_utc_s", tip))
+        # Enforce freshness [tip - 1800, tip - 180] and strict causality (pdf_pre_ts <= t3m_ts <= tip - 180)
+        if t3m_ts > tip - 180 or t3m_ts < tip - 1800:
             pit_violations += 1
             continue
-        if int(pdf_pre.get("published_utc_s", tip)) > tip - 180:
+        if pdf_pre_ts > tip - 180 or pdf_pre_ts > t3m_ts:
             pit_violations += 1
+            continue
+        # Fail closed on missing matchup or unsubmitted injury reports
+        if (
+            bool(pdf_pre.get("not_yet_submitted_away"))
+            or bool(pdf_pre.get("not_yet_submitted_home"))
+            or int(pdf_pre.get("listed_rows", 0)) <= 0
+        ):
+            incomplete_injury_rows_skipped += 1
             continue
         t1h = r.get("kalshi_t1h")
-        if isinstance(t1h, dict) and int(t1h.get("candle_end_ts", tip)) > tip - 3600:
-            pit_violations += 1
-            continue
+        if isinstance(t1h, dict):
+            t1h_ts = int(t1h.get("candle_end_ts", tip))
+            if t1h_ts > tip - 3600 or t1h_ts < tip - 5400:
+                pit_violations += 1
+                continue
         pdf_1h = r.get("injury_pdf_t1h")
         if isinstance(pdf_1h, dict) and int(pdf_1h.get("published_utc_s", tip)) > tip - 3600:
             pit_violations += 1
@@ -1372,8 +1399,10 @@ def run_player_injury_brier_study(
 
     for d in dates:
         day_rows = by_date[d]
-        first_day_tip_ms = min(int(r["tipoff_utc_s"]) * 1000 for r in day_rows)
-        train_pool = [r for r in prior_settled if int(r["settled_utc_ms"]) <= first_day_tip_ms]
+        # Strict per-horizon decision cutoffs so training labels settled AFTER decision time never leak
+        first_day_t3m_decision_ms = min(int(r["tipoff_utc_s"]) - 180 for r in day_rows) * 1000
+        first_day_t1h_decision_ms = min(int(r["tipoff_utc_s"]) - 3600 for r in day_rows) * 1000
+        train_pool = [r for r in prior_settled if int(r["settled_utc_ms"]) <= first_day_t3m_decision_ms]
 
         if len(train_pool) >= min_train_games:
             y_tr = [1.0 if r["winner_team"] == r["away_team"] else 0.0 for r in train_pool]
@@ -1392,11 +1421,12 @@ def run_player_injury_brier_study(
             x_rs = [_vectorize(r, residual_keys, m_rs, s_rs) for r in train_pool]
             w_rs, ok_rs = _fit_l2_logistic_residual(x_rs, mkt_t3m_off, y_tr, l2_lambda=l2_lambda)
 
-            # T-1h models trained strictly on prior games with T-1h quotes AND T-1h PIT PDFs
+            # T-1h models trained strictly on games settled BEFORE the earliest T-1h decision time
             t1h_pool = [
                 r
-                for r in train_pool
-                if isinstance(r.get("kalshi_t1h"), dict)
+                for r in prior_settled
+                if int(r["settled_utc_ms"]) <= first_day_t1h_decision_ms
+                and isinstance(r.get("kalshi_t1h"), dict)
                 and isinstance(r.get("features_t1h"), dict)
                 and isinstance(r.get("injury_pdf_t1h"), dict)
                 and int(r["injury_pdf_t1h"]["published_utc_s"])
@@ -1620,6 +1650,7 @@ def run_player_injury_brier_study(
         "dataset_sha256": dataset_sha256,
         "date_range": [dates[0], dates[-1]],
         "total_games": len(rows),
+        "incomplete_injury_rows_skipped": incomplete_injury_rows_skipped,
         "oos_games": len(oos_rows),
         "oos_t1h_games": len(oos_t1h_rows),
         "pit_violations": pit_violations,

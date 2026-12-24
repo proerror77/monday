@@ -78,32 +78,47 @@ class PlayerInjuryStudyTests(unittest.TestCase):
         self.assertEqual(parsed["rows"][0]["status"], "Out")
         self.assertTrue(parsed["rows"][2]["not_yet_submitted"])
 
-        # Strict PIT cache lookup must reject a report published AFTER tipoff - min_lead_secs
+        # Strict PIT cache lookup must reject a report with NOT YET SUBMITTED or missing matchup
         tipoff_ts = int(dt.datetime(2026, 12, 20, 19, 0, tzinfo=ZoneInfo("America/New_York")).timestamp())
+        complete_pdf = _make_synthetic_nba_injury_pdf(
+            "Injury Report: 12/20/26 06:30 PM",
+            [
+                ("12/20/2026", "WAS@BKN", "Washington Wizards", "Davis, Anthony", "Out", "Injury/Illness - Calf"),
+                ("", "", "Brooklyn Nets", "Thomas, Cam", "Probable", "Injury/Illness - Rest"),
+            ],
+        )
         late_pdf = _make_synthetic_nba_injury_pdf("Injury Report: 12/20/26 07:00 PM", [])
-        calls: list[str] = []
 
-        def fake_fetch(url: str) -> bytes | None:
-            calls.append(url)
+        def fake_fetch_nys(url: str) -> bytes | None:
             if "06_30PM" in url:
-                return pdf_bytes
+                return pdf_bytes  # BKN is NOT YET SUBMITTED
             if "07_00PM" in url:
                 return late_pdf
             return None
 
-        cache = NbaInjuryReportCache(fetch_pdf_fn=fake_fetch)
-        res = cache.find_latest_strict_pit_report(
-            tipoff_utc_s=tipoff_ts,
-            away_team="WAS",
-            home_team="BKN",
-            min_lead_secs=900,
+        cache_nys = NbaInjuryReportCache(fetch_pdf_fn=fake_fetch_nys)
+        self.assertIsNone(
+            cache_nys.find_latest_strict_pit_report(
+                tipoff_utc_s=tipoff_ts, away_team="WAS", home_team="BKN", min_lead_secs=900
+            )
+        )
+        # Complete PDF passes and enforces published_utc_s <= tipoff - 900
+        cache_ok = NbaInjuryReportCache(fetch_pdf_fn=lambda u: complete_pdf if "06_30PM" in u else None)
+        res = cache_ok.find_latest_strict_pit_report(
+            tipoff_utc_s=tipoff_ts, away_team="WAS", home_team="BKN", min_lead_secs=900
         )
         self.assertIsNotNone(res)
         assert res is not None
         self.assertEqual(res["published_utc_s"], expected_ts)
         self.assertLessEqual(res["published_utc_s"], tipoff_ts - 900)
-        self.assertTrue(res["not_yet_submitted_home"])
+        self.assertFalse(res["not_yet_submitted_home"])
         self.assertFalse(res["not_yet_submitted_away"])
+        # Missing matchup in PDF must fail closed (None)
+        self.assertIsNone(
+            cache_ok.find_latest_strict_pit_report(
+                tipoff_utc_s=tipoff_ts, away_team="BOS", home_team="NYK", min_lead_secs=900
+            )
+        )
 
     def test_extract_boxscore_player_stats_skips_dnp_and_computes_gmsc(self) -> None:
         summary = {
@@ -205,21 +220,36 @@ class PlayerInjuryStudyTests(unittest.TestCase):
             bad["poly_slug"] = "nba-bad-pit"
             bad["injury_pdf_pretip"] = {**rows[0]["injury_pdf_pretip"], "published_utc_s": base_tip + 60}
             rows.append(bad)
+            # Add 1 stale/non-causal T-3m quote (T-2h quote with T-30m injury PDF)
+            stale = dict(rows[0])
+            stale["poly_slug"] = "nba-stale-t3m"
+            stale["kalshi_t3m"] = {**rows[0]["kalshi_t3m"], "candle_end_ts": base_tip - 7200}
+            rows.append(stale)
+            # Add 1 incomplete/NOT YET SUBMITTED row -> must be skipped fail-closed
+            nys_row = dict(rows[0])
+            nys_row["poly_slug"] = "nba-nys"
+            nys_row["injury_pdf_pretip"] = {**rows[0]["injury_pdf_pretip"], "not_yet_submitted_home": True}
+            rows.append(nys_row)
+            # Set row[2]'s settlement time to 30m BEFORE row[3]'s tipoff so it is known at T-3m
+            # for row[3] but NOT YET known at T-1h for row[3] (strict per-horizon cutoff)
+            rows[2]["settled_utc_ms"] = (rows[3]["tipoff_utc_s"] - 1800) * 1000
             ds.write_text("\n".join(json.dumps(r) for r in rows) + "\n", encoding="utf-8")
 
             # With min_train_games=80 > 6 rows, oos_games == 0 -> falsified MUST be None
             rep_small = run_player_injury_brier_study(ds, min_train_games=80)
             self.assertEqual(rep_small["schema_version"], PLAYER_INJURY_REPORT_SCHEMA)
-            self.assertEqual(rep_small["pit_violations"], 1)
+            self.assertEqual(rep_small["pit_violations"], 2)
+            self.assertEqual(rep_small["incomplete_injury_rows_skipped"], 1)
             self.assertEqual(rep_small["oos_games"], 0)
             self.assertEqual(rep_small["evaluation_status"], "insufficient_oos_evidence")
             self.assertIsNone(rep_small["falsified"])
 
-            # With min_train_games=3, OOS evaluates cleanly
+            # With min_train_games=3: row[3] has 3 prior games settled <= T-3m (so oos_games=3),
+            # but only 2 settled <= T-1h (so row[3] MUST be excluded from T-1h -> oos_t1h_games=2!)
             rep_eval = run_player_injury_brier_study(ds, min_train_games=3)
             self.assertEqual(rep_eval["evaluation_status"], "evaluated")
             self.assertEqual(rep_eval["oos_games"], 3)
-            self.assertEqual(rep_eval["oos_t1h_games"], 3)
+            self.assertEqual(rep_eval["oos_t1h_games"], 2)
             self.assertIsInstance(rep_eval["falsified"], bool)
 
     def test_pdf_fetcher_rejects_non_https_and_non_allowlisted_hosts(self) -> None:
