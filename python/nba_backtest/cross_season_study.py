@@ -1531,6 +1531,7 @@ def run_cross_season_rapm_study(
         "prior_train_games": len(prior_rows),
         "eval_date_range": [eval_dates[0], eval_dates[-1]],
         "eval_games": len(eval_rows),
+        "total_games": len(eval_rows),
         "pit_violations": pit_violations,
         "incomplete_injury_rows_skipped": incomplete_injury_skipped,
         "full_oos_benchmark": full_bench,
