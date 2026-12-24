@@ -20,6 +20,7 @@ import datetime as dt
 import json
 import math
 import re
+import ssl
 import threading
 import time
 import unicodedata
@@ -48,7 +49,7 @@ from .prediction_dip_study import (
     _score_forecast_series,
     compute_strict_pit_season_features,
 )
-from .settlement import _HTTPS_OPENER, _parse_iso_to_utc_ms, fetch_json_https
+from .settlement import _parse_iso_to_utc_ms, fetch_json_https
 from .spec import (
     build_kalshi_nba_event_ticker,
     is_valid_prob,
@@ -409,12 +410,31 @@ def parse_nba_injury_pdf_bytes(pdf_bytes: bytes) -> dict[str, Any]:
     }
 
 
+_PDF_RATE_LOCK = threading.Lock()
+_PDF_LAST_REQ_MONO = 0.0
+_PDF_MIN_INTERVAL_S = 0.22  # Polite ~4.5 req/s cap to respect Akamai CDN limits
+_PDF_TLS_LOCAL = threading.local()
+
+
+def _get_thread_pdf_opener() -> urllib.request.OpenerDirector:
+    opener = getattr(_PDF_TLS_LOCAL, "opener", None)
+    if opener is None:
+        ctx = ssl.create_default_context()
+        opener = urllib.request.OpenerDirector()
+        opener.add_handler(urllib.request.HTTPSHandler(context=ctx))
+        opener.add_handler(urllib.request.HTTPDefaultErrorHandler())
+        opener.add_handler(urllib.request.HTTPErrorProcessor())
+        _PDF_TLS_LOCAL.opener = opener
+    return opener
+
+
 def _fetch_pdf_bytes_https(url: str, timeout: int = 15) -> bytes | None:
     parsed = urllib.parse.urlparse(url)
     if parsed.scheme != "https" or parsed.hostname != "ak-static.cms.nba.com":
         raise ValueError(f"Refusing non-allowlisted or non-HTTPS PDF URL: {url}")
     if parsed.username or parsed.password:
         raise ValueError("Refusing PDF URL with embedded credentials")
+    global _PDF_LAST_REQ_MONO
     req = urllib.request.Request(
         url,
         headers={
@@ -422,13 +442,29 @@ def _fetch_pdf_bytes_https(url: str, timeout: int = 15) -> bytes | None:
             "Accept": "application/pdf,*/*",
         },
     )
-    try:
-        with _HTTPS_OPENER.open(req, timeout=timeout) as resp:
-            if resp.status != 200:
+    for attempt in range(3):
+        with _PDF_RATE_LOCK:
+            now = time.monotonic()
+            wait_s = _PDF_MIN_INTERVAL_S - (now - _PDF_LAST_REQ_MONO)
+            if wait_s > 0.0:
+                time.sleep(wait_s)
+            _PDF_LAST_REQ_MONO = time.monotonic()
+        try:
+            with _get_thread_pdf_opener().open(req, timeout=timeout) as resp:
+                if getattr(resp, "status", 200) == 200:
+                    return resp.read()
                 return None
-            return resp.read()
-    except Exception:
-        return None
+        except urllib.error.HTTPError as exc:
+            if exc.code in (429, 500, 502, 503, 504) and attempt < 2:
+                time.sleep(0.5 * (2**attempt))
+                continue
+            return None
+        except Exception:
+            if attempt < 2:
+                time.sleep(0.5 * (2**attempt))
+                continue
+            return None
+    return None
 
 
 def _format_nba_pdf_slot(et_dt: dt.datetime) -> tuple[str, str]:
