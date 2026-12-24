@@ -21,6 +21,10 @@ from .prediction_dip_study import (
     fetch_season_prediction_dip_dataset,
     run_prediction_and_dip_study,
 )
+from .player_injury_study import (
+    fetch_player_injury_study_dataset,
+    run_player_injury_brier_study,
+)
 from .settlement import (
     extract_games_meta_from_state_dir,
     load_outcomes_json,
@@ -158,6 +162,25 @@ def main(argv: list[str] | None = None) -> int:
     p_bt_pd.add_argument("--l2-lambda", type=float, default=10.0)
     p_bt_pd.add_argument("--output-json", type=Path)
 
+    p_fetch_pi = sub.add_parser(
+        "fetch-player-injury",
+        help="Fetch full-season ESPN boxscores + official 30m NBA Injury PDFs + multi-horizon Kalshi quotes.",
+    )
+    p_fetch_pi.add_argument("--season-start-date", required=True, help="YYYY-MM-DD season start")
+    p_fetch_pi.add_argument("--eval-start-date", required=True, help="YYYY-MM-DD eval window start")
+    p_fetch_pi.add_argument("--end-date", required=True, help="YYYY-MM-DD inclusive")
+    p_fetch_pi.add_argument("--out", required=True, type=Path)
+    p_fetch_pi.add_argument("--max-workers", type=int, default=8)
+
+    p_bt_pi = sub.add_parser(
+        "backtest-player-injury",
+        help="Run strict-PIT Player Rolling Impact + Official NBA Injury PDF Brier challenge vs Kalshi.",
+    )
+    p_bt_pi.add_argument("--dataset", required=True, type=Path)
+    p_bt_pi.add_argument("--min-train-games", type=int, default=80)
+    p_bt_pi.add_argument("--l2-lambda", type=float, default=15.0)
+    p_bt_pi.add_argument("--output-json", type=Path)
+
     args = parser.parse_args(argv)
     spec = NbaBacktestSpec()
     spec.validate()
@@ -285,6 +308,28 @@ def main(argv: list[str] | None = None) -> int:
 
     if args.command == "backtest-prediction-dip":
         report = run_prediction_and_dip_study(
+            args.dataset,
+            min_train_games=args.min_train_games,
+            l2_lambda=args.l2_lambda,
+        )
+        if args.output_json is not None:
+            write_json_canonical(args.output_json, report)
+        print(json.dumps(report, indent=2, sort_keys=True))
+        return 0
+
+    if args.command == "fetch-player-injury":
+        manifest = fetch_player_injury_study_dataset(
+            args.season_start_date,
+            args.eval_start_date,
+            args.end_date,
+            args.out,
+            max_workers=args.max_workers,
+        )
+        print(json.dumps(manifest, indent=2, sort_keys=True))
+        return 0
+
+    if args.command == "backtest-player-injury":
+        report = run_player_injury_brier_study(
             args.dataset,
             min_train_games=args.min_train_games,
             l2_lambda=args.l2_lambda,

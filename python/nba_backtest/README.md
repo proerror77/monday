@@ -59,4 +59,8 @@ python3 -m python.nba_backtest.cli backtest-alpha-study --dataset /tmp/nba-alpha
 # 7. Independent NBA prediction model (PIT MOV Elo + rest/B2B) & trailing dip-buying study
 python3 -m python.nba_backtest.cli fetch-prediction-dip --season-start-date 2026-10-18 --eval-start-date 2026-11-01 --end-date 2026-12-22 --out /tmp/nba-pred-dip.jsonl
 python3 -m python.nba_backtest.cli backtest-prediction-dip --dataset /tmp/nba-pred-dip.jsonl --output-json /tmp/nba-pred-dip-report.json
+
+# 8. Strict-PIT Player Rolling Impact + Official NBA 30m Injury Report PDF Brier Challenge
+python3 -m python.nba_backtest.cli fetch-player-injury --season-start-date 2026-10-18 --eval-start-date 2026-11-01 --end-date 2026-12-22 --out /tmp/nba-player-injury.jsonl
+python3 -m python.nba_backtest.cli backtest-player-injury --dataset /tmp/nba-player-injury.jsonl --output-json /tmp/nba-player-injury-report.json
 ```
