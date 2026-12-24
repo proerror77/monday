@@ -6,7 +6,7 @@
 //! and drives a deterministic read-only Shadow state machine (`inplay_shadow_state.json`)
 //! for pre-game passive zero-fee dip-buy limit quotes and dead-ball intermission monitoring.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::fs::{self, File, OpenOptions};
 use std::io::{BufRead, BufReader, Seek, SeekFrom, Write};
 use std::path::{Path, PathBuf};
@@ -310,6 +310,10 @@ pub struct InPlayShadowStateMachine {
     pub frame_count: usize,
     pub game_phases: BTreeMap<String, InPlayShadowPhase>,
     pub resting_dip_quotes: BTreeMap<String, ShadowDipLimitQuote>,
+    /// Quote keys armed strictly for a quiescent dead-ball intermission that MUST auto-cancel
+    /// the instant `InPlayLiveActive` resumes (`ForecastAssessmentSpec.cancelBeforeLiveResume`).
+    #[serde(default)]
+    pub deadball_only_quote_keys: BTreeSet<String>,
     pub shadow_fills: Vec<ShadowInPlayFill>,
     pub cancel_events: Vec<ShadowCancelEvent>,
     pub recent_transitions: Vec<PhaseTransitionEvent>,
@@ -331,6 +335,23 @@ impl InPlayShadowStateMachine {
         }
         self.resting_dip_quotes
             .insert(quote.quote_key.clone(), quote);
+        Ok(())
+    }
+
+    /// Arms an Ontology-adjudicated dead-ball intermission quote, recording whether it must be
+    /// automatically canceled before live running-clock play resumes.
+    pub fn arm_deadball_intermission_quote(
+        &mut self,
+        quote: ShadowDipLimitQuote,
+        cancel_before_live_resume: bool,
+    ) -> Result<()> {
+        let qk = quote.quote_key.clone();
+        self.arm_dip_quote(quote)?;
+        if cancel_before_live_resume {
+            self.deadball_only_quote_keys.insert(qk);
+        } else {
+            self.deadball_only_quote_keys.remove(&qk);
+        }
         Ok(())
     }
 
@@ -389,6 +410,7 @@ impl InPlayShadowStateMachine {
                 match g.phase {
                     InPlayShadowPhase::PostGameSettled | InPlayShadowPhase::FailClosedBlocked => {
                         self.resting_dip_quotes.remove(&qk);
+                        self.deadball_only_quote_keys.remove(&qk);
                         self.cancel_events.push(ShadowCancelEvent {
                             quote_key: qk,
                             reason: format!("phase_{}", g.phase.as_str()),
@@ -397,9 +419,21 @@ impl InPlayShadowStateMachine {
                     }
                     InPlayShadowPhase::TipoffFreezeCancel if !q.allow_inplay_dip_fill => {
                         self.resting_dip_quotes.remove(&qk);
+                        self.deadball_only_quote_keys.remove(&qk);
                         self.cancel_events.push(ShadowCancelEvent {
                             quote_key: qk,
                             reason: "tipoff_freeze_cancel".to_owned(),
+                            canceled_utc_ms: frame.captured_utc_ms,
+                        });
+                    }
+                    InPlayShadowPhase::InPlayLiveActive
+                        if self.deadball_only_quote_keys.contains(&qk) =>
+                    {
+                        self.resting_dip_quotes.remove(&qk);
+                        self.deadball_only_quote_keys.remove(&qk);
+                        self.cancel_events.push(ShadowCancelEvent {
+                            quote_key: qk,
+                            reason: "cancel_before_live_resume".to_owned(),
                             canceled_utc_ms: frame.captured_utc_ms,
                         });
                     }
@@ -408,6 +442,7 @@ impl InPlayShadowStateMachine {
                         if !q.allow_inplay_dip_fill =>
                     {
                         self.resting_dip_quotes.remove(&qk);
+                        self.deadball_only_quote_keys.remove(&qk);
                         self.cancel_events.push(ShadowCancelEvent {
                             quote_key: qk,
                             reason: format!("inplay_not_authorized:{}", g.phase.as_str()),
@@ -449,15 +484,15 @@ impl InPlayShadowStateMachine {
                                 .get(&outcome_key)
                                 .copied()
                                 .unwrap_or(0.0);
-                            let remaining_shares =
-                                (book.ask_shares_at_or_below(trade_through_px)
-                                    - already_used_shares)
-                                    .max(0.0);
+                            let remaining_shares = (book.ask_shares_at_or_below(trade_through_px)
+                                - already_used_shares)
+                                .max(0.0);
                             if remaining_shares + 1e-6 >= required_shares {
                                 consumed_ask_shares_by_outcome
                                     .insert(outcome_key, already_used_shares + required_shares);
                                 let avail_usd = book.ask_usd_at_or_below(trade_through_px);
                                 self.resting_dip_quotes.remove(&qk);
+                                self.deadball_only_quote_keys.remove(&qk);
                                 self.shadow_fills.push(ShadowInPlayFill {
                                     quote_key: q.quote_key,
                                     poly_slug: q.poly_slug,
@@ -501,6 +536,7 @@ impl InPlayShadowStateMachine {
         let keys: Vec<String> = self.resting_dip_quotes.keys().cloned().collect();
         for qk in keys {
             self.resting_dip_quotes.remove(&qk);
+            self.deadball_only_quote_keys.remove(&qk);
             self.cancel_events.push(ShadowCancelEvent {
                 quote_key: qk,
                 reason: reason.to_owned(),
@@ -561,7 +597,9 @@ fn acquire_tape_lock(tape_dir: &Path) -> Result<TapeDirLock> {
 }
 
 /// Verifies the full RFC-8785 JCS SHA-256 hash chain of `l2_tape.jsonl` fail-closed.
-pub fn verify_l2_tape_chain(tape_dir: &Path) -> Result<(TapeVerificationSummary, Vec<NbaL2TapeFrame>)> {
+pub fn verify_l2_tape_chain(
+    tape_dir: &Path,
+) -> Result<(TapeVerificationSummary, Vec<NbaL2TapeFrame>)> {
     let tape_path = tape_dir.join("l2_tape.jsonl");
     if !tape_path.exists() {
         bail!("Missing l2_tape.jsonl in {}", tape_dir.display());
@@ -578,7 +616,8 @@ pub fn verify_l2_tape_chain(tape_dir: &Path) -> Result<(TapeVerificationSummary,
     let mut pregame_obs = 0usize;
 
     for (idx, line_res) in reader.lines().enumerate() {
-        let line = line_res.with_context(|| format!("failed reading line {} of l2_tape.jsonl", idx + 1))?;
+        let line = line_res
+            .with_context(|| format!("failed reading line {} of l2_tape.jsonl", idx + 1))?;
         let trimmed = line.trim();
         if trimmed.is_empty() {
             continue;
@@ -635,7 +674,8 @@ pub fn verify_l2_tape_chain(tape_dir: &Path) -> Result<(TapeVerificationSummary,
 
     let state_path = tape_dir.join("inplay_shadow_state.json");
     let (state_synced, fills_cnt, resting_cnt) = if state_path.exists() {
-        let state: InPlayShadowStateMachine = serde_json::from_str(&fs::read_to_string(&state_path)?)?;
+        let state: InPlayShadowStateMachine =
+            serde_json::from_str(&fs::read_to_string(&state_path)?)?;
         (
             state.last_frame_sha256 == expected_prev,
             state.shadow_fills.len(),
@@ -871,6 +911,63 @@ fn persist_l2_tape_frame_inner(
         .with_context(|| format!("failed writing {}", state_path.display()))?;
 
     Ok((frame, state))
+}
+
+/// Arms verified `MondayV3 3.8.0` Ontology-adjudicated dead-ball intermission Maker quotes into
+/// `inplay_shadow_state.json` under exclusive `TapeDirLock` (strictly Shadow; zero real orders).
+pub fn arm_ontology_adjudicated_dead_ball_quotes(
+    tape_dir: &Path,
+    decisions: &[super::inplay_ontology::OntologyAdjudicatedInPlayDecision],
+    now_utc_ms: i64,
+) -> Result<usize> {
+    if decisions.is_empty() {
+        return Ok(0);
+    }
+    let _lock = acquire_tape_lock(tape_dir)?;
+    let state_path = tape_dir.join("inplay_shadow_state.json");
+    if !state_path.exists() {
+        return Ok(0);
+    }
+    let mut state: InPlayShadowStateMachine =
+        serde_json::from_str(&fs::read_to_string(&state_path)?)?;
+    let mut armed = 0usize;
+    for dec in decisions {
+        if !dec.validation_passed
+            || dec.recommended_disposition != "shadow_candidate"
+            || dec.recommended_execution_tier != "maker_zero_fee_bid"
+        {
+            continue;
+        }
+        if state.game_phases.get(&dec.poly_slug)
+            != Some(&InPlayShadowPhase::InPlayDeadBallIntermission)
+        {
+            continue;
+        }
+        let quote_key = format!("ontology-deadball:{}:{}", dec.poly_slug, dec.outcome_team);
+        let already_filled = state.shadow_fills.iter().any(|f| f.quote_key == quote_key);
+        if already_filled {
+            continue;
+        }
+        state.arm_deadball_intermission_quote(
+            ShadowDipLimitQuote {
+                quote_key,
+                poly_slug: dec.poly_slug.clone(),
+                team: dec.outcome_team.clone(),
+                token_id: dec.token_id.clone(),
+                limit_bid_price: dec.maker_bid_quote,
+                notional_usd: dec.recommended_usd,
+                allow_inplay_dip_fill: true,
+                armed_utc_ms: now_utc_ms,
+            },
+            dec.cancel_before_live_resume,
+        )?;
+        armed += 1;
+    }
+    if armed > 0 {
+        write_json_atomic(&state_path, &json!(state), WritePolicy::default())
+            .with_context(|| format!("failed writing {}", state_path.display()))?;
+    }
+    Ok(armed)
 }
 
 fn round2(v: f64) -> f64 {

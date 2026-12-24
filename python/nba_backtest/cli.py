@@ -21,6 +21,10 @@ from .prediction_dip_study import (
     fetch_season_prediction_dip_dataset,
     run_prediction_and_dip_study,
 )
+from .q4_ontology_study import (
+    fetch_q4_ontology_dataset,
+    run_q4_ontology_study,
+)
 from .settlement import (
     extract_games_meta_from_state_dir,
     load_outcomes_json,
@@ -158,6 +162,26 @@ def main(argv: list[str] | None = None) -> int:
     p_bt_pd.add_argument("--l2-lambda", type=float, default=10.0)
     p_bt_pd.add_argument("--output-json", type=Path)
 
+    p_fetch_q4 = sub.add_parser(
+        "fetch-q4-ontology",
+        help="Fetch full-season ESPN linescores (PIT Q4 margins) + Q3 dead-ball PBP & Kalshi 1m quotes.",
+    )
+    p_fetch_q4.add_argument("--season-start-date", required=True, help="YYYY-MM-DD season start")
+    p_fetch_q4.add_argument("--eval-start-date", required=True, help="YYYY-MM-DD eval window start")
+    p_fetch_q4.add_argument("--end-date", required=True, help="YYYY-MM-DD inclusive")
+    p_fetch_q4.add_argument("--out", required=True, type=Path)
+    p_fetch_q4.add_argument("--dead-ball-buffer-secs", type=int, default=30)
+
+    p_bt_q4 = sub.add_parser(
+        "backtest-q4-ontology",
+        help="Run walk-forward OOS evaluation of the NBA Q3->Q4 Ontology subgraph L2 model & export artifact.",
+    )
+    p_bt_q4.add_argument("--dataset", required=True, type=Path)
+    p_bt_q4.add_argument("--min-train-games", type=int, default=80)
+    p_bt_q4.add_argument("--l2-lambda", type=float, default=None)
+    p_bt_q4.add_argument("--artifact-out", type=Path)
+    p_bt_q4.add_argument("--output-json", type=Path)
+
     args = parser.parse_args(argv)
     spec = NbaBacktestSpec()
     spec.validate()
@@ -288,6 +312,29 @@ def main(argv: list[str] | None = None) -> int:
             args.dataset,
             min_train_games=args.min_train_games,
             l2_lambda=args.l2_lambda,
+        )
+        if args.output_json is not None:
+            write_json_canonical(args.output_json, report)
+        print(json.dumps(report, indent=2, sort_keys=True))
+        return 0
+
+    if args.command == "fetch-q4-ontology":
+        manifest = fetch_q4_ontology_dataset(
+            args.season_start_date,
+            args.eval_start_date,
+            args.end_date,
+            args.out,
+            dead_ball_buffer_secs=args.dead_ball_buffer_secs,
+        )
+        print(json.dumps(manifest, indent=2, sort_keys=True))
+        return 0
+
+    if args.command == "backtest-q4-ontology":
+        report = run_q4_ontology_study(
+            args.dataset,
+            min_train_games=args.min_train_games,
+            l2_lambda=args.l2_lambda,
+            artifact_out_path=args.artifact_out,
         )
         if args.output_json is not None:
             write_json_canonical(args.output_json, report)

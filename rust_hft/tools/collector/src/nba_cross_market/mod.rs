@@ -6,6 +6,7 @@
 //! plus native TimeSeries points into MDN Foundry `MondayV3 3.5.9` (`executable = false`).
 
 pub mod foundry_v3;
+pub mod inplay_ontology;
 pub mod l2_inplay_tape;
 pub mod ledger;
 pub mod market_data;
@@ -31,10 +32,9 @@ mod tests {
     };
     use super::market_data::{
         devig_two_way_moneylines, enrich_espn_anchor_from_summary,
-        extract_polymarket_moneyline_tokens, nba_team_code_from_label,
-        parse_espn_injuries_payload, parse_espn_scoreboard_event, parse_kalshi_orderbook_mid,
-        parse_polymarket_book, BookLevel, EspnGameAnchor, EspnNbaContext, KalshiNbaGame,
-        OutcomeOrderBook, PolymarketNbaGame,
+        extract_polymarket_moneyline_tokens, nba_team_code_from_label, parse_espn_injuries_payload,
+        parse_espn_scoreboard_event, parse_kalshi_orderbook_mid, parse_polymarket_book, BookLevel,
+        EspnGameAnchor, EspnNbaContext, KalshiNbaGame, OutcomeOrderBook, PolymarketNbaGame,
     };
     use super::model::{
         classify_clock_window, evaluate_aligned_game, evaluate_outcome_weak_signals,
@@ -47,7 +47,10 @@ mod tests {
     };
 
     fn passing_rules() -> RuleAlignmentVerdict {
-        verify_rule_alignment("Market resolves on official NBA final score including overtime.", None)
+        verify_rule_alignment(
+            "Market resolves on official NBA final score including overtime.",
+            None,
+        )
     }
 
     #[test]
@@ -262,7 +265,10 @@ mod tests {
             classify_clock_window(Some("pre"), Some(now_ms + 120_000), now_ms, 180),
             ClockSafetyWindow::TipoffFreeze
         );
-        let bad_rule = verify_rule_alignment("Market settles on regulation only (excludes overtime).", None);
+        let bad_rule = verify_rule_alignment(
+            "Market settles on regulation only (excludes overtime).",
+            None,
+        );
         assert!(!bad_rule.passed);
 
         let spec = NbaCrossMarketSpec::default();
@@ -336,6 +342,7 @@ mod tests {
             injuries_verified: true,
             away_out_count: Some(3),
             home_out_count: Some(0),
+            event_checkpoint: None,
             away_report: away_rep,
             home_report: home_rep,
         };
@@ -365,7 +372,10 @@ mod tests {
         assert_eq!(frame2.prev_frame_sha256, frame1.frame_sha256);
 
         // Verify JCS canonicalization normalizes 0.0 -> "0" for cross-language digest parity
-        assert_eq!(canonical_jcs_string(&json!({"b": 0.0, "a": 1})), "{\"a\":1,\"b\":0}");
+        assert_eq!(
+            canonical_jcs_string(&json!({"b": 0.0, "a": 1})),
+            "{\"a\":1,\"b\":0}"
+        );
 
         // Project into MondayV3 3.5.9 batches and verify strict airgap + missing-book preservation + datasource binding
         let built = build_monday_v3_batches(&ProjectionBuildInput {
@@ -379,8 +389,14 @@ mod tests {
         .expect("valid MondayV3 projection");
 
         assert_eq!(built.ontology_version, ONTOLOGY_VERSION);
-        assert_eq!(built.program_id, "src:program:nba-cross-market-l2-v1:2026-12");
-        assert_eq!(built.mandate_id, "src:mandate:nba-cross-market-shadow:2026-12");
+        assert_eq!(
+            built.program_id,
+            "src:program:nba-cross-market-l2-v1:2026-12"
+        );
+        assert_eq!(
+            built.mandate_id,
+            "src:mandate:nba-cross-market-shadow:2026-12"
+        );
         assert_eq!(built.ordered_batches.len(), 9);
         assert_eq!(built.shadow_etl_batches.len(), 6);
         assert!(built
@@ -407,7 +423,8 @@ mod tests {
 
         // Verify Shadow ETL snapshot writer produces valid `monday.shadow_etl_snapshot.v1`
         let etl_dir = tempdir().expect("etl tempdir");
-        let etl_receipt = write_shadow_etl_snapshot(&built, etl_dir.path()).expect("write shadow etl");
+        let etl_receipt =
+            write_shadow_etl_snapshot(&built, etl_dir.path()).expect("write shadow etl");
         assert_eq!(etl_receipt.schema_version, SHADOW_ETL_SCHEMA_VERSION);
         assert_eq!(etl_receipt.redirected_source_count, 6);
         assert_eq!(etl_receipt.time_series_point_count, 2);
@@ -416,7 +433,9 @@ mod tests {
 
         // Verify fail-closed boundary guard rejects simulated shadow batches injected into live Ontology
         let mut polluted = built.clone();
-        polluted.ordered_batches.push(built.shadow_etl_batches[0].clone());
+        polluted
+            .ordered_batches
+            .push(built.shadow_etl_batches[0].clone());
         assert!(assert_live_ontology_storage_boundary(&polluted).is_err());
 
         let opp_batch = built
@@ -427,8 +446,10 @@ mod tests {
         assert!(opp_batch
             .rows
             .iter()
-            .all(|r| r.pointer("/properties/executable") == Some(&json!(false))
-                && r.pointer("/properties/mandateRef").is_none()));
+            .all(
+                |r| r.pointer("/properties/executable") == Some(&json!(false))
+                    && r.pointer("/properties/mandateRef").is_none()
+            ));
 
         let reg_batch = built
             .ordered_batches
@@ -438,7 +459,9 @@ mod tests {
         let empty_det_reg = reg_batch
             .rows
             .iter()
-            .find(|r| r.get("key") == Some(&json!("src:regime:polymarket:nba-det-atl-2026-12-23:DET")))
+            .find(|r| {
+                r.get("key") == Some(&json!("src:regime:polymarket:nba-det-atl-2026-12-23:DET"))
+            })
             .expect("DET regime");
         assert!(empty_det_reg.pointer("/properties/bidPrice").is_none());
         assert!(empty_det_reg.pointer("/properties/askPrice").is_none());
@@ -535,8 +558,16 @@ mod tests {
             ("Washington Wizards", "WSH", "WAS"),
         ];
         for (full, alias, expected) in all_thirty {
-            assert_eq!(nba_team_code_from_label(full), Some(expected), "failed full={full}");
-            assert_eq!(nba_team_code_from_label(alias), Some(expected), "failed alias={alias}");
+            assert_eq!(
+                nba_team_code_from_label(full),
+                Some(expected),
+                "failed full={full}"
+            );
+            assert_eq!(
+                nba_team_code_from_label(alias),
+                Some(expected),
+                "failed alias={alias}"
+            );
         }
     }
 
@@ -668,7 +699,9 @@ mod tests {
             "expected $75 cap, got {}",
             capped_rep.recommended_usd
         );
-        assert!(capped_book.ask_vwap_for_usd(capped_rep.recommended_usd).is_some());
+        assert!(capped_book
+            .ask_vwap_for_usd(capped_rep.recommended_usd)
+            .is_some());
     }
 
     #[test]
@@ -752,6 +785,7 @@ mod tests {
                 injuries_verified: true,
                 away_out_count: Some(0),
                 home_out_count: Some(1),
+                event_checkpoint: None,
                 away_report: lal_rep,
                 home_report: sac_rep,
             }
@@ -829,7 +863,8 @@ mod tests {
     }
 
     #[test]
-    fn unverified_injury_cancels_resting_maker_partial_fills_respect_size_and_game_budget_is_shared() {
+    fn unverified_injury_cancels_resting_maker_partial_fills_respect_size_and_game_budget_is_shared(
+    ) {
         let now_ms = 1_798_006_800_000_i64;
         let spec = NbaCrossMarketSpec::default();
 
@@ -944,8 +979,14 @@ mod tests {
             },
             &spec,
         );
-        assert_eq!(exhausted_report.away_report.action, ExecutionAction::NoTrade);
-        assert_eq!(exhausted_report.home_report.action, ExecutionAction::NoTrade);
+        assert_eq!(
+            exhausted_report.away_report.action,
+            ExecutionAction::NoTrade
+        );
+        assert_eq!(
+            exhausted_report.home_report.action,
+            ExecutionAction::NoTrade
+        );
 
         // 2. Partial Maker fill on a 1-share ask @ 0.62 records only $0.62 filled and retains $149.38 resting
         let mut maker_ledger = ShadowLedger::default();
@@ -1052,7 +1093,12 @@ mod tests {
             },
             &spec,
         );
-        reconcile_shadow_ledger(&mut maker_ledger, &[unverified_scan], &spec, now_ms + 60_000);
+        reconcile_shadow_ledger(
+            &mut maker_ledger,
+            &[unverified_scan],
+            &spec,
+            now_ms + 60_000,
+        );
         assert!(maker_ledger.open_maker_quotes.is_empty());
         assert!(maker_ledger
             .canceled_quotes
@@ -1075,9 +1121,7 @@ mod tests {
                 "If Los Angeles wins the Pro Basketball game, then the market resolves to Yes."
                     .to_owned(),
             ),
-            home_rules_text: Some(
-                "Settles on regulation only (excluding overtime).".to_owned(),
-            ),
+            home_rules_text: Some("Settles on regulation only (excluding overtime).".to_owned()),
         };
         let kalshi_verdict = verify_rule_alignment("Includes overtime.", Some(&bad_kalshi));
         assert!(!kalshi_verdict.passed);
@@ -1203,7 +1247,10 @@ mod tests {
             },
             &spec,
         );
-        assert_eq!(topup_scan.away_report.action, ExecutionAction::TakerShockSnipe);
+        assert_eq!(
+            topup_scan.away_report.action,
+            ExecutionAction::TakerShockSnipe
+        );
         assert!(
             (topup_scan.away_report.recommended_usd - 50.0).abs() < 1e-6,
             "expected $50 incremental top-up, got {}",
@@ -1446,8 +1493,10 @@ mod tests {
                 .append(true)
                 .open(torn_dir.path().join("snapshots.jsonl"))
                 .expect("open snapshots for simulated ENOSPC torn tail");
-            f.write_all(b"{\"captured_utc_ms\":1798099999999,\"date_iso\":\"2026-12-23\",\"partial\":")
-                .expect("write unterminated torn tail");
+            f.write_all(
+                b"{\"captured_utc_ms\":1798099999999,\"date_iso\":\"2026-12-23\",\"partial\":",
+            )
+            .expect("write unterminated torn tail");
         }
         let canceled_after_torn = persist_acquisition_failure_cancel(
             torn_dir.path(),
@@ -1668,9 +1717,7 @@ mod tests {
             "expected residual Taker VWAP 0.65 after 0.60 rung consumed, got {}",
             residual_ledger.filled_positions[1].entry_price
         );
-        assert!(
-            residual_ledger.game_filled_usd("nba-lal-sac-2026-12-23") <= 150.0 + 1e-6
-        );
+        assert!(residual_ledger.game_filled_usd("nba-lal-sac-2026-12-23") <= 150.0 + 1e-6);
 
         // PostGame clock with poly_venue_settled == false keeps Instrument status "trading" and resolutionState "open"
         let mut post_unsettled_game = residual_scan;
@@ -1700,7 +1747,10 @@ mod tests {
             .find(|b| b.source == "InstrumentSource")
             .expect("InstrumentSource");
         for inst_row in &inst_batch.rows {
-            assert_eq!(inst_row.pointer("/properties/status"), Some(&json!("trading")));
+            assert_eq!(
+                inst_row.pointer("/properties/status"),
+                Some(&json!("trading"))
+            );
             assert_eq!(
                 inst_row.pointer("/properties/predictionSpec/resolutionState"),
                 Some(&json!("open"))
@@ -1821,32 +1871,21 @@ mod tests {
 
         // 12. Exclusive `StateDirWriterLock` rejects a second concurrent writer on the same `state_dir`
         let lock_dir = tempdir().expect("lock tempdir");
-        let held_lock = StateDirWriterLock::try_acquire(lock_dir.path()).expect("first writer lock");
+        let held_lock =
+            StateDirWriterLock::try_acquire(lock_dir.path()).expect("first writer lock");
         assert!(
             StateDirWriterLock::try_acquire(lock_dir.path()).is_err(),
             "second concurrent writer lock must fail closed"
         );
         assert!(
-            persist_scan_frame_and_ledger(
-                lock_dir.path(),
-                "2026-12-23",
-                &spec,
-                Vec::new(),
-                now_ms
-            )
-            .is_err(),
+            persist_scan_frame_and_ledger(lock_dir.path(), "2026-12-23", &spec, Vec::new(), now_ms)
+                .is_err(),
             "concurrent persist_scan_frame_and_ledger must fail while lock is held"
         );
         drop(held_lock);
         assert!(
-            persist_scan_frame_and_ledger(
-                lock_dir.path(),
-                "2026-12-23",
-                &spec,
-                Vec::new(),
-                now_ms
-            )
-            .is_ok(),
+            persist_scan_frame_and_ledger(lock_dir.path(), "2026-12-23", &spec, Vec::new(), now_ms)
+                .is_ok(),
             "writer succeeds cleanly after previous lock drops"
         );
 
@@ -1928,9 +1967,7 @@ mod tests {
         assert!(tel_row
             .pointer("/properties/feedHealth/onchainReorgCount")
             .is_none());
-        assert!(tel_row
-            .pointer("/properties/performance/winRate")
-            .is_none());
+        assert!(tel_row.pointer("/properties/performance/winRate").is_none());
 
         // Crash replay under updated runtime `spec` replays the unapplied frame with its embedded `spec_params`,
         // and rejects any legacy frame lacking `spec_params` whose `spec_sha256` mismatches!
@@ -2578,7 +2615,11 @@ mod tests {
             away_book: OutcomeOrderBook::from_unsorted_levels(
                 "bos-tok",
                 vec![BookLevel {
-                    price: if crossed { away_ask + 0.02 } else { away_ask - 0.01 },
+                    price: if crossed {
+                        away_ask + 0.02
+                    } else {
+                        away_ask - 0.01
+                    },
                     size_shares: 500.0,
                 }],
                 vec![BookLevel {
@@ -2705,8 +2746,9 @@ mod tests {
             180,
             DEFAULT_L2_TAPE_DEPTH,
         );
-        let (f_250, _) = persist_l2_tape_frame(td2.path(), "2026-12-23", now_ms + 30_000, vec![rec_250])
-            .expect("persist 250sh frame");
+        let (f_250, _) =
+            persist_l2_tape_frame(td2.path(), "2026-12-23", now_ms + 30_000, vec![rec_250])
+                .expect("persist 250sh frame");
         let mut sm_dup = InPlayShadowStateMachine::default();
         for idx in 1..=2 {
             sm_dup
@@ -2723,7 +2765,11 @@ mod tests {
                 .expect("arm dup quote");
         }
         sm_dup.reconcile_frame(&f_250);
-        assert_eq!(sm_dup.shadow_fills.len(), 1, "only 250 visible shares exist; second 200-share quote must not fill");
+        assert_eq!(
+            sm_dup.shadow_fills.len(),
+            1,
+            "only 250 visible shares exist; second 200-share quote must not fill"
+        );
         assert_eq!(sm_dup.resting_dip_quotes.len(), 1);
 
         // Regression 3: Crash recovery preserves verified checkpoint history and replays ONLY suffix frames
@@ -2807,9 +2853,13 @@ mod tests {
             DEFAULT_L2_TAPE_DEPTH,
         );
         let td4 = tempdir().expect("one-sided & acquisition failure tempdir");
-        let (f_os, _) =
-            persist_l2_tape_frame(td4.path(), "2026-12-23", now_ms + 40_000, vec![one_sided_rec])
-                .expect("persist one-sided");
+        let (f_os, _) = persist_l2_tape_frame(
+            td4.path(),
+            "2026-12-23",
+            now_ms + 40_000,
+            vec![one_sided_rec],
+        )
+        .expect("persist one-sided");
         let mut sm_os = InPlayShadowStateMachine::default();
         sm_os
             .arm_dip_quote(ShadowDipLimitQuote {
@@ -2865,7 +2915,8 @@ mod tests {
         .expect("persist acquisition failure cancel after missing newline");
         assert!(canceled_sm.resting_dip_quotes.is_empty());
         assert_eq!(canceled_sm.cancel_events.len(), 1);
-        let (ver4, _) = verify_l2_tape_chain(td4.path()).expect("verify chain after newline repair");
+        let (ver4, _) =
+            verify_l2_tape_chain(td4.path()).expect("verify chain after newline repair");
         assert_eq!(ver4.frame_count, 2);
 
         // Regression 6: Uncommitted partial JSON tail is truncated cleanly on next append without wedging
@@ -2879,7 +2930,8 @@ mod tests {
             "post_crash_cancel",
         )
         .expect("recover partial tail and append");
-        let (ver5, _) = verify_l2_tape_chain(td4.path()).expect("verify chain after partial tail recovery");
+        let (ver5, _) =
+            verify_l2_tape_chain(td4.path()).expect("verify chain after partial tail recovery");
         assert_eq!(ver5.frame_count, 3);
 
         // Regression 7: Corrupted committed checkpoint tail is NOT truncated on disk (fails closed!)
@@ -2901,6 +2953,250 @@ mod tests {
         assert!(
             persist_l2_tape_frame(td4.path(), "2026-12-23", now_ms + 70_000, Vec::new()).is_err(),
             "missing/empty tape must fail closed when inplay_shadow_state.json holds existing checkpoint"
+        );
+    }
+
+    #[test]
+    fn inplay_ontology_checkpoint_and_deadball_cancel_before_live_resume() {
+        use super::inplay_ontology::{
+            build_event_checkpoint_for_game, compute_pit_q4_priors_from_scoreboards,
+            extract_inplay_player_subgraph, BuildEventCheckpointInput,
+            OntologyAdjudicatedInPlayDecision,
+        };
+        use super::l2_inplay_tape::{
+            arm_ontology_adjudicated_dead_ball_quotes, persist_l2_tape_frame, InPlayShadowPhase,
+            InPlayShadowStateMachine, NbaL2GameTapeRecord, OutcomeL2DepthSnapshot,
+        };
+        use super::market_data::EspnLiveGameStatus;
+
+        // 1. Strict PIT Q4 priors ignore same-day games and compute B2B + shrunk Q4 margin from prior day
+        let sb_prior = json!({
+            "events": [{
+                "season": { "type": 2 },
+                "competitions": [{
+                    "status": { "type": { "completed": true } },
+                    "competitors": [
+                        {
+                            "homeAway": "away",
+                            "team": { "abbreviation": "BOS" },
+                            "linescores": [
+                                { "period": 1, "value": 25.0 },
+                                { "period": 2, "value": 25.0 },
+                                { "period": 3, "value": 25.0 },
+                                { "period": 4, "value": 38.0 }
+                            ]
+                        },
+                        {
+                            "homeAway": "home",
+                            "team": { "abbreviation": "MIA" },
+                            "linescores": [
+                                { "period": 1, "value": 26.0 },
+                                { "period": 2, "value": 26.0 },
+                                { "period": 3, "value": 26.0 },
+                                { "period": 4, "value": 22.0 }
+                            ]
+                        }
+                    ]
+                }]
+            }]
+        });
+        let priors = compute_pit_q4_priors_from_scoreboards(
+            "2026-12-23",
+            &[
+                ("2026-12-22".to_owned(), sb_prior.clone()),
+                ("2026-12-23".to_owned(), sb_prior),
+            ],
+        );
+        let bos_prior = priors.get("BOS").expect("BOS prior");
+        assert_eq!(bos_prior.prior_games, 1);
+        assert!(bos_prior.is_b2b);
+        assert!(bos_prior.q4_margin_shrunk > 1.5);
+
+        // 2. Q1-Q3 PBP subgraph separates tactical late-Q3 star rest from missing-star shock
+        let mut plays = Vec::new();
+        for idx in 0..20 {
+            plays.push(json!({
+                "period": { "number": if idx < 10 { 1 } else { 2 } },
+                "clock": { "displayValue": "6:00" },
+                "team": { "id": "1" },
+                "participants": [{ "athlete": { "id": "BOS_STAR" } }],
+                "type": { "text": "Jump Shot" },
+                "text": "BOS_STAR misses 3pt",
+                "shootingPlay": true,
+                "scoringPlay": false,
+                "pointsAttempted": 3,
+                "awayScore": 48,
+                "homeScore": 52
+            }));
+            plays.push(json!({
+                "period": { "number": if idx < 10 { 1 } else { 2 } },
+                "clock": { "displayValue": "5:30" },
+                "team": { "id": "2" },
+                "participants": [{ "athlete": { "id": "NYK_STAR" } }],
+                "type": { "text": "Jump Shot" },
+                "text": "NYK_STAR makes 2pt",
+                "shootingPlay": true,
+                "scoringPlay": true,
+                "pointsAttempted": 2,
+                "awayScore": 48,
+                "homeScore": 54
+            }));
+        }
+        plays.push(json!({
+            "period": { "number": 3 },
+            "clock": { "displayValue": "7:00" },
+            "team": { "id": "1" },
+            "participants": [{ "athlete": { "id": "BOS_STAR" } }],
+            "type": { "text": "Jump Shot" },
+            "text": "BOS_STAR makes 2pt",
+            "shootingPlay": true,
+            "scoringPlay": true,
+            "pointsAttempted": 2,
+            "awayScore": 74,
+            "homeScore": 80
+        }));
+        plays.push(json!({
+            "period": { "number": 3 },
+            "clock": { "displayValue": "2:15" },
+            "team": { "id": "1" },
+            "participants": [
+                { "athlete": { "id": "BOS_BENCH" } },
+                { "athlete": { "id": "BOS_STAR" } }
+            ],
+            "type": { "text": "Substitution" },
+            "text": "BOS_BENCH enters for BOS_STAR",
+            "shootingPlay": false,
+            "scoringPlay": false,
+            "pointsAttempted": 0,
+            "awayScore": 76,
+            "homeScore": 82
+        }));
+        let sum_json = json!({
+            "boxscore": {
+                "teams": [
+                    { "team": { "id": "1", "abbreviation": "BOS" } },
+                    { "team": { "id": "2", "abbreviation": "NYK" } }
+                ]
+            },
+            "plays": plays
+        });
+        let sub = extract_inplay_player_subgraph(&sum_json, "BOS", "NYK").expect("valid subgraph");
+        assert_eq!(sub.away_tactical_late_q3_rest, 1);
+        assert_eq!(sub.away_star_shock, 0);
+        assert_eq!(sub.home_star_shock, 1);
+
+        let espn_q3_end = EspnGameAnchor {
+            away_team: "BOS".to_owned(),
+            home_team: "NYK".to_owned(),
+            state: "in".to_owned(),
+            tipoff_utc_ms: Some(1_798_060_000_000),
+            away_sportsbook_prob: Some(0.45),
+            home_sportsbook_prob: Some(0.55),
+            away_bpi_prob: None,
+            home_bpi_prob: None,
+            live_status: Some(EspnLiveGameStatus {
+                period: Some(3),
+                clock_secs: Some(0.0),
+                display_clock: Some("0.0".to_owned()),
+                status_name: "STATUS_END_PERIOD".to_owned(),
+                status_detail: "End of 3rd".to_owned(),
+                away_score: Some(76),
+                home_score: Some(82),
+            }),
+        };
+        let cp = build_event_checkpoint_for_game(&BuildEventCheckpointInput {
+            away_team: "BOS",
+            home_team: "NYK",
+            clock_window: ClockSafetyWindow::InPlayLive,
+            poly_venue_settled: false,
+            espn: Some(&espn_q3_end),
+            inplay_subgraph: Some(&sub),
+            away_prior: Some(bos_prior),
+            home_prior: None,
+            observed_iso: "2026-12-23T23:55:00.000Z",
+        });
+        assert_eq!(cp.domain_archetype, "sports_inplay");
+        assert_eq!(cp.window_regime, "quiescent_safe");
+        assert_eq!(cp.checkpoint_code, "END_Q3");
+        assert!(cp.domain_context_json.is_some());
+
+        // 3. Ontology-adjudicated dead-ball quote arms during InPlayDeadBallIntermission and auto-cancels on Q4 live resume
+        let td = tempdir().expect("tempdir");
+        let make_l2 = |tok: &str, bid: f64, ask: f64| -> OutcomeL2DepthSnapshot {
+            let book = OutcomeOrderBook::from_unsorted_levels(
+                tok,
+                vec![BookLevel {
+                    price: bid,
+                    size_shares: 500.0,
+                }],
+                vec![BookLevel {
+                    price: ask,
+                    size_shares: 500.0,
+                }],
+            );
+            OutcomeL2DepthSnapshot::from_book(&book, 5)
+        };
+        let deadball_rec = NbaL2GameTapeRecord {
+            date_iso: "2026-12-23".to_owned(),
+            poly_slug: "nba-bos-nyk-2026-12-23".to_owned(),
+            kalshi_event_ticker: Some("KXNBAGAME-26DEC23BOSNYK".to_owned()),
+            away_team: "BOS".to_owned(),
+            home_team: "NYK".to_owned(),
+            phase: InPlayShadowPhase::InPlayDeadBallIntermission,
+            espn_state: Some("in".to_owned()),
+            live_status: espn_q3_end.live_status.clone(),
+            kalshi_away_mid: Some(0.41),
+            kalshi_home_mid: Some(0.59),
+            away_l2: make_l2("tok-bos", 0.37, 0.38),
+            home_l2: make_l2("tok-nyk", 0.62, 0.63),
+        };
+        persist_l2_tape_frame(
+            td.path(),
+            "2026-12-23",
+            1_798_065_000_000,
+            vec![deadball_rec.clone()],
+        )
+        .expect("persist deadball frame");
+
+        let armed = arm_ontology_adjudicated_dead_ball_quotes(
+            td.path(),
+            &[OntologyAdjudicatedInPlayDecision {
+                opportunity_id: "src:opp:nba:2026-12-23:BOS-NYK:BOS".to_owned(),
+                underlying_id: "src:underlying:nba:2026-12-23:BOS-NYK".to_owned(),
+                poly_slug: "nba-bos-nyk-2026-12-23".to_owned(),
+                outcome_team: "BOS".to_owned(),
+                token_id: "tok-bos".to_owned(),
+                maker_bid_quote: 0.37,
+                recommended_usd: 45.0,
+                posterior_prob: 0.405,
+                market_anchor_prob: 0.385,
+                net_maker_edge_bps: 350.0,
+                recommended_execution_tier: "maker_zero_fee_bid".to_owned(),
+                cancel_before_live_resume: true,
+                validation_passed: true,
+                recommended_disposition: "shadow_candidate".to_owned(),
+                causal_summary: "[END_Q3|BOS] dead_ball_zero_fee_maker".to_owned(),
+            }],
+            1_798_065_001_000,
+        )
+        .expect("arm ontology deadball quote");
+        assert_eq!(armed, 1);
+
+        // Next frame: Q4 live play resumes without filling -> quote MUST auto-cancel before live latency exposure!
+        let mut live_q4_rec = deadball_rec;
+        live_q4_rec.phase = InPlayShadowPhase::InPlayLiveActive;
+        let (_f2, sm_after_live): (_, InPlayShadowStateMachine) = persist_l2_tape_frame(
+            td.path(),
+            "2026-12-23",
+            1_798_065_120_000,
+            vec![live_q4_rec],
+        )
+        .expect("persist Q4 live resume frame");
+        assert!(sm_after_live.resting_dip_quotes.is_empty());
+        assert_eq!(sm_after_live.cancel_events.len(), 1);
+        assert_eq!(
+            sm_after_live.cancel_events[0].reason,
+            "cancel_before_live_resume"
         );
     }
 }

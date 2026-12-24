@@ -4,6 +4,7 @@
 use serde::{Deserialize, Serialize};
 use serde_json::json;
 
+use super::inplay_ontology::EventCheckpointPayload;
 use super::market_data::{
     BookLevel, EspnGameAnchor, KalshiNbaGame, OutcomeOrderBook, PolymarketNbaGame,
 };
@@ -279,6 +280,8 @@ pub struct GameScanReport {
     pub injuries_verified: bool,
     pub away_out_count: Option<u32>,
     pub home_out_count: Option<u32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub event_checkpoint: Option<EventCheckpointPayload>,
     pub away_report: OutcomeDecisionReport,
     pub home_report: OutcomeDecisionReport,
 }
@@ -400,7 +403,10 @@ pub fn evaluate_outcome_weak_signals(
         spec.poly_taker_fee_rate,
         spec.poly_taker_fee_exponent,
     ) {
-        (round6(probe_exec.vwap_ask), round6(probe_exec.fee_per_share))
+        (
+            round6(probe_exec.vwap_ask),
+            round6(probe_exec.fee_per_share),
+        )
     } else {
         (
             round6(ask),
@@ -464,11 +470,7 @@ pub fn evaluate_outcome_weak_signals(
     let Some(max_live_anchor) = max_valid_live_anchor(input.kalshi_mid, input.sportsbook_prob)
     else {
         debug_assert_eq!(live_anchor_count, 0);
-        return build_rejected_from_metrics(
-            input,
-            rejected_metrics,
-            "no_live_real_money_anchor",
-        );
+        return build_rejected_from_metrics(input, rejected_metrics, "no_live_real_money_anchor");
     };
 
     let prior_side_filled = input.existing_side_filled_usd.max(0.0);
@@ -512,7 +514,8 @@ pub fn evaluate_outcome_weak_signals(
     }
 
     // Tier 2: Zero-Fee Passive Maker Bid (requires BOTH net maker edge AND true midpoint alpha)
-    if net_maker_edge >= spec.min_net_maker_edge_prob && mid_alpha >= spec.min_maker_mid_alpha_prob {
+    if net_maker_edge >= spec.min_net_maker_edge_prob && mid_alpha >= spec.min_maker_mid_alpha_prob
+    {
         let target_total_usd = compute_fractional_kelly_usd(fair_prob, maker_quote, spec);
         let usd = round2_floor((target_total_usd - prior_side_filled).max(0.0));
         if usd >= 10.0 {
@@ -713,6 +716,7 @@ pub fn evaluate_aligned_game(
         injuries_verified,
         away_out_count: input.away_out_count,
         home_out_count: input.home_out_count,
+        event_checkpoint: None,
         away_report,
         home_report,
     }

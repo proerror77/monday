@@ -1,6 +1,6 @@
-//! Pure-Rust `MondayV3 3.7.0` stream projector, Research ETL Shadow boundary isolator,
+//! Pure-Rust `MondayV3 3.8.0` stream projector, Research ETL Shadow boundary isolator,
 //! TimeSeries sync, key-scoped chunked `RelateV3DomainRecords` linker, and live
-//! `ScanCrossVenuePredictionOpportunities` readback.
+//! `ScanCrossVenuePredictionOpportunities` + `EvaluateSportsInPlayReversal` Ontology reasoning.
 
 use std::fs::{self, OpenOptions};
 use std::io::Write;
@@ -15,11 +15,12 @@ use serde::{Deserialize, Serialize};
 use serde_json::{json, Map, Value};
 use uuid::Uuid;
 
+use super::inplay_ontology::OntologyAdjudicatedInPlayDecision;
 use super::ledger::{FilledShadowPosition, ScanFrame, ShadowLedger};
 use super::spec::{sha256_jcs_value, ClockSafetyWindow, ExecutionAction, SPEC_VERSION};
 
 pub const DEFAULT_MAX_STALE_MS: i64 = 15 * 60 * 1_000;
-pub const ONTOLOGY_VERSION: &str = "3.7.0";
+pub const ONTOLOGY_VERSION: &str = "3.8.0";
 pub const SHADOW_ETL_SCHEMA_VERSION: &str = "monday.shadow_etl_snapshot.v1";
 pub const STREAM_NAME: &str = "nba-cross-market-rust-v370";
 const RELATE_KEY_CHUNK_SIZE: usize = 16;
@@ -141,6 +142,8 @@ pub struct FoundryPushReceipt {
     pub time_series_ingested: usize,
     pub relate_chunks_applied: usize,
     pub live_engine_scan: Value,
+    #[serde(default)]
+    pub ontology_inplay_decisions: Vec<OntologyAdjudicatedInPlayDecision>,
 }
 
 pub struct ProjectionBuildInput<'a> {
@@ -187,7 +190,9 @@ fn is_hex64(s: &str) -> bool {
 
 /// Projects a verified `ScanFrame` + `ShadowLedger` into `MondayV3 3.5.9` stream batches,
 /// native TimeSeries points, and key-scoped `RelateV3DomainRecords` plans.
-pub fn build_monday_v3_batches(input: &ProjectionBuildInput<'_>) -> Result<BuiltMondayV3Projection> {
+pub fn build_monday_v3_batches(
+    input: &ProjectionBuildInput<'_>,
+) -> Result<BuiltMondayV3Projection> {
     let frame = input.frame;
     if frame.spec_version != SPEC_VERSION {
         bail!(
@@ -368,15 +373,30 @@ pub fn build_monday_v3_batches(input: &ProjectionBuildInput<'_>) -> Result<Built
         let underlying_id = format!("src:underlying:nba:{date_iso}:{pair_key}");
         target_underlying_refs.push(underlying_id.clone());
 
+        let mut underlying_props = Map::new();
+        underlying_props.insert(
+            "title".to_owned(),
+            json!(format!(
+                "NBA {date_iso} {} @ {} Official Game Winner",
+                g.away_team, g.home_team
+            )),
+        );
+        underlying_props.insert(
+            "symbol".to_owned(),
+            json!(format!("NBA-{date_compact}-{pair_key}")),
+        );
+        underlying_props.insert("kind".to_owned(), json!("world_event"));
+        underlying_props.insert("assetClass".to_owned(), json!("prediction_market"));
+        underlying_props.insert(
+            "eventOutcomeSpace".to_owned(),
+            json!([g.away_team, g.home_team]),
+        );
+        if let Some(ref cp) = g.event_checkpoint {
+            underlying_props.insert("eventCheckpoint".to_owned(), serde_json::to_value(cp)?);
+        }
         underlyings.push(json!({
             "key": underlying_id,
-            "properties": {
-                "title": format!("NBA {date_iso} {} @ {} Official Game Winner", g.away_team, g.home_team),
-                "symbol": format!("NBA-{date_compact}-{pair_key}"),
-                "kind": "world_event",
-                "assetClass": "prediction_market",
-                "eventOutcomeSpace": [g.away_team, g.home_team]
-            }
+            "properties": Value::Object(underlying_props),
         }));
 
         let away_inst_id = format!("src:instrument:nba:{date_iso}:{pair_key}:{}", g.away_team);
@@ -462,14 +482,19 @@ pub fn build_monday_v3_batches(input: &ProjectionBuildInput<'_>) -> Result<Built
             target_market_refs.push(poly_mkt_id.clone());
             let has_two_sided = valid_poly_mid.is_some();
             let poly_spread_bps = match (side.poly_best_bid, side.poly_best_ask) {
-                (Some(b), Some(a)) if a > b && b > 0.0 && a < 1.0 => Some(round2((a - b) * 10_000.0)),
+                (Some(b), Some(a)) if a > b && b > 0.0 && a < 1.0 => {
+                    Some(round2((a - b) * 10_000.0))
+                }
                 _ => None,
             };
 
             let mut poly_mkt_props = Map::new();
             poly_mkt_props.insert(
                 "title".to_owned(),
-                json!(format!("Polymarket {}@{} ({date_iso}) {team}", g.away_team, g.home_team)),
+                json!(format!(
+                    "Polymarket {}@{} ({date_iso}) {team}",
+                    g.away_team, g.home_team
+                )),
             );
             poly_mkt_props.insert("venueRef".to_owned(), json!("src:market:polymarket"));
             poly_mkt_props.insert("instrumentRef".to_owned(), json!(inst_id));
@@ -596,8 +621,7 @@ pub fn build_monday_v3_batches(input: &ProjectionBuildInput<'_>) -> Result<Built
             regimes.push(json!({ "key": poly_regime_id, "properties": poly_reg_props }));
 
             let mut kalshi_mkt_id = None;
-            if let (Some(k_mid), Some(k_ev)) = (side.kalshi_mid, g.kalshi_event_ticker.as_deref())
-            {
+            if let (Some(k_mid), Some(k_ev)) = (side.kalshi_mid, g.kalshi_event_ticker.as_deref()) {
                 let k_id = format!("src:market:kalshi:{k_ev}-{team}");
                 market_ids.push(k_id.clone());
                 markets.push(json!({
@@ -817,9 +841,13 @@ pub fn build_monday_v3_batches(input: &ProjectionBuildInput<'_>) -> Result<Built
             }));
 
             let entry_px_opt = if is_maker {
-                side.maker_bid_quote.or(side.poly_best_bid).or(valid_poly_mid)
+                side.maker_bid_quote
+                    .or(side.poly_best_bid)
+                    .or(valid_poly_mid)
             } else {
-                side.taker_vwap_ask.or(side.poly_best_ask).or(valid_poly_mid)
+                side.taker_vwap_ask
+                    .or(side.poly_best_ask)
+                    .or(valid_poly_mid)
             }
             .filter(|px| *px > 0.0 && *px < 1.0);
 
@@ -852,7 +880,8 @@ pub fn build_monday_v3_batches(input: &ProjectionBuildInput<'_>) -> Result<Built
                 side.kalshi_mid.or(side.sportsbook_prob),
             ) {
                 let anchor_leg_idx = usize::from(entry_px_opt.is_some());
-                let leg1_id = format!("src:oppleg:nba:{date_iso}:{pair_key}:{team}:{anchor_leg_idx}");
+                let leg1_id =
+                    format!("src:oppleg:nba:{date_iso}:{pair_key}:{team}:{anchor_leg_idx}");
                 opportunity_leg_ids.push(leg1_id.clone());
                 opportunity_legs.push(json!({
                     "key": leg1_id,
@@ -918,9 +947,8 @@ pub fn build_monday_v3_batches(input: &ProjectionBuildInput<'_>) -> Result<Built
     let nav_usd = round2(raw_nav_usd.max(0.0));
     let ret_bps = round4((net_pnl_after_open_fees_usd / ref_cap_usd.max(1.0)) * 10_000.0);
     let wallet_usdc_usd = round2((raw_nav_usd - unsettled_filled_notional_usd).max(0.0));
-    let available_usd = round2(
-        (raw_nav_usd - open_maker_notional_usd - unsettled_filled_notional_usd).max(0.0),
-    );
+    let available_usd =
+        round2((raw_nav_usd - open_maker_notional_usd - unsettled_filled_notional_usd).max(0.0));
 
     let programs = vec![json!({
         "key": program_id,
@@ -1387,8 +1415,17 @@ pub fn write_shadow_etl_snapshot(
 
     let snapshot_path = stream_dir.join(format!("snapshot-{}.json", &snapshot_digest[0..16]));
     let ledger_path = stream_dir.join("snapshots.jsonl");
-    write_json_atomic(&snapshot_path, &Value::Object(record), WritePolicy::default())
-        .with_context(|| format!("failed writing shadow ETL snapshot {}", snapshot_path.display()))?;
+    write_json_atomic(
+        &snapshot_path,
+        &Value::Object(record),
+        WritePolicy::default(),
+    )
+    .with_context(|| {
+        format!(
+            "failed writing shadow ETL snapshot {}",
+            snapshot_path.display()
+        )
+    })?;
 
     let ledger_line = json!({
         "recordedAt": built.now_iso,
@@ -1400,11 +1437,18 @@ pub fn write_shadow_etl_snapshot(
         .append(true)
         .open(&ledger_path)
         .with_context(|| format!("failed opening shadow ETL ledger {}", ledger_path.display()))?;
-    writeln!(ledger_file, "{}", serde_json::to_string(&ledger_line)?)
-        .with_context(|| format!("failed appending shadow ETL ledger {}", ledger_path.display()))?;
-    ledger_file
-        .sync_all()
-        .with_context(|| format!("failed fsyncing shadow ETL ledger {}", ledger_path.display()))?;
+    writeln!(ledger_file, "{}", serde_json::to_string(&ledger_line)?).with_context(|| {
+        format!(
+            "failed appending shadow ETL ledger {}",
+            ledger_path.display()
+        )
+    })?;
+    ledger_file.sync_all().with_context(|| {
+        format!(
+            "failed fsyncing shadow ETL ledger {}",
+            ledger_path.display()
+        )
+    })?;
 
     Ok(ShadowEtlReceipt {
         schema_version: SHADOW_ETL_SCHEMA_VERSION,
@@ -1624,6 +1668,9 @@ pub async fn push_projection_to_foundry(
     )
     .await?;
 
+    let ontology_inplay_decisions =
+        run_ontology_inplay_reasoning_pipeline(&http, &base_url, cfg, built, run_tag).await?;
+
     Ok(FoundryPushReceipt {
         ontology: cfg.ontology.clone(),
         organization: cfg.organization.clone(),
@@ -1633,7 +1680,241 @@ pub async fn push_projection_to_foundry(
         time_series_ingested,
         relate_chunks_applied,
         live_engine_scan,
+        ontology_inplay_decisions,
     })
+}
+
+/// Runs `EvaluateSportsInPlayReversal` -> `RecordOpportunityTriage` ->
+/// `ValidatePredictionOpportunityTriage` inside `MondayV3 3.8.0` whenever any NBA `Underlying`
+/// enters a quiescent dead-ball intermission (`domainArchetype == "sports_inplay"`,
+/// `windowRegime == "quiescent_safe"`), returning ONLY Ontology-validated dead-ball decisions.
+async fn run_ontology_inplay_reasoning_pipeline(
+    http: &Client,
+    base_url: &str,
+    cfg: &FoundryTargetConfig,
+    built: &BuiltMondayV3Projection,
+    run_tag: &str,
+) -> Result<Vec<OntologyAdjudicatedInPlayDecision>> {
+    let mut quiescent_underlyings = Vec::new();
+    let mut opp_lookup: std::collections::HashMap<(String, String), (String, String, String)> =
+        std::collections::HashMap::new();
+
+    for batch in &built.ordered_batches {
+        if batch.source == "UnderlyingSource" {
+            for row in &batch.rows {
+                let Some(u_id) = row.get("key").and_then(Value::as_str) else {
+                    continue;
+                };
+                let is_quiescent_sports = row
+                    .pointer("/properties/eventCheckpoint/domainArchetype")
+                    .and_then(Value::as_str)
+                    == Some("sports_inplay")
+                    && row
+                        .pointer("/properties/eventCheckpoint/windowRegime")
+                        .and_then(Value::as_str)
+                        == Some("quiescent_safe");
+                if is_quiescent_sports {
+                    quiescent_underlyings.push(u_id.to_owned());
+                }
+            }
+        } else if batch.source == "InstrumentSource" {
+            for row in &batch.rows {
+                let Some(u_id) = row
+                    .pointer("/properties/underlyingRef")
+                    .and_then(Value::as_str)
+                else {
+                    continue;
+                };
+                let Some(outcome_team) = row
+                    .pointer("/properties/predictionSpec/outcomeId")
+                    .and_then(Value::as_str)
+                else {
+                    continue;
+                };
+                let Some(poly_slug) = row
+                    .pointer("/properties/predictionSpec/eventId")
+                    .and_then(Value::as_str)
+                else {
+                    continue;
+                };
+                let token_id = row
+                    .pointer("/properties/predictionSpec/tokenId")
+                    .and_then(Value::as_str)
+                    .unwrap_or_default()
+                    .to_owned();
+                // Opportunity ID pattern matches `src:opp:nba:{date_iso}:{away}-{home}:{team}`
+                if let Some(rest) = u_id.strip_prefix("src:underlying:nba:") {
+                    let opp_id = format!("src:opp:nba:{rest}:{outcome_team}");
+                    opp_lookup.insert(
+                        (u_id.to_owned(), outcome_team.to_owned()),
+                        (opp_id, poly_slug.to_owned(), token_id),
+                    );
+                }
+            }
+        }
+    }
+
+    if quiescent_underlyings.is_empty() {
+        return Ok(Vec::new());
+    }
+
+    let mut adjudicated = Vec::new();
+    for u_id in quiescent_underlyings {
+        let eval_body = json!({
+            "function": "EvaluateSportsInPlayReversal",
+            "input": {
+                "underlying": { "type": "Underlying", "id": u_id },
+                "asOf": built.observed_iso,
+            },
+            "organization": cfg.organization,
+            "ontology": cfg.ontology,
+        });
+        let eval_resp = foundry_post(
+            http,
+            base_url,
+            &cfg.bearer_token,
+            "/ontology/functions",
+            &eval_body,
+        )
+        .await
+        .with_context(|| format!("EvaluateSportsInPlayReversal failed for {u_id}"))?;
+
+        let Some(assessments) = eval_resp.get("assessments").and_then(Value::as_array) else {
+            continue;
+        };
+
+        for item in assessments {
+            let Some(outcome_team) = item.get("outcomeCode").and_then(Value::as_str) else {
+                continue;
+            };
+            let Some((opp_id, poly_slug, token_id)) =
+                opp_lookup.get(&(u_id.clone(), outcome_team.to_owned()))
+            else {
+                continue;
+            };
+            let risk_state = item
+                .get("riskState")
+                .and_then(Value::as_str)
+                .unwrap_or("rejected");
+            let rejection_reason = item
+                .get("rejectionReason")
+                .and_then(Value::as_str)
+                .unwrap_or("cost_exceeds_edge");
+            let Some(forecast_assessment) = item.get("forecastAssessment") else {
+                continue;
+            };
+            let causal_summary = forecast_assessment
+                .get("causalSummary")
+                .and_then(Value::as_str)
+                .unwrap_or("EvaluateSportsInPlayReversal")
+                .to_owned();
+
+            // Persist the Ontology forecast assessment & triage onto the Opportunity
+            let triage_req = json!({
+                "action": "RecordOpportunityTriage",
+                "input": {
+                    "opportunity": { "type": "Opportunity", "id": opp_id },
+                    "riskState": risk_state,
+                    "rejectionReason": rejection_reason,
+                    "triageNotes": causal_summary,
+                    "forecastAssessment": forecast_assessment,
+                },
+                "requestId": format!("nba-inplay-triage-{run_tag}-{}", &Uuid::new_v4().to_string()[0..8]),
+                "organization": cfg.organization,
+                "ontology": cfg.ontology,
+            });
+            foundry_post(
+                http,
+                base_url,
+                &cfg.bearer_token,
+                "/ontology/actions",
+                &triage_req,
+            )
+            .await
+            .with_context(|| format!("RecordOpportunityTriage failed for {opp_id}"))?;
+
+            // Validate through the domain-agnostic Ontology triage gate
+            let val_req = json!({
+                "function": "ValidatePredictionOpportunityTriage",
+                "input": {
+                    "opportunity": { "type": "Opportunity", "id": opp_id },
+                    "asOf": built.observed_iso,
+                },
+                "organization": cfg.organization,
+                "ontology": cfg.ontology,
+            });
+            let val_resp = foundry_post(
+                http,
+                base_url,
+                &cfg.bearer_token,
+                "/ontology/functions",
+                &val_req,
+            )
+            .await
+            .with_context(|| format!("ValidatePredictionOpportunityTriage failed for {opp_id}"))?;
+
+            let valid = val_resp
+                .get("valid")
+                .and_then(Value::as_bool)
+                .unwrap_or(false);
+            let disposition = val_resp
+                .get("recommendedDisposition")
+                .and_then(Value::as_str)
+                .unwrap_or("reject_validation_gate")
+                .to_owned();
+            let tier = forecast_assessment
+                .get("recommendedExecutionTier")
+                .and_then(Value::as_str)
+                .unwrap_or("no_trade")
+                .to_owned();
+            let cancel_before_live = forecast_assessment
+                .get("cancelBeforeLiveResume")
+                .and_then(Value::as_bool)
+                .unwrap_or(true);
+            let posterior_prob = forecast_assessment
+                .get("posteriorProb")
+                .and_then(Value::as_f64)
+                .unwrap_or(0.0);
+            let market_anchor_prob = forecast_assessment
+                .get("marketAnchorProb")
+                .and_then(Value::as_f64)
+                .unwrap_or(0.0);
+            let maker_bid_quote = item
+                .get("makerBidQuote")
+                .and_then(Value::as_f64)
+                .unwrap_or(0.0);
+            let net_maker_edge_bps = item
+                .get("netMakerEdgeBps")
+                .and_then(Value::as_f64)
+                .unwrap_or(0.0);
+            let recommended_usd = item
+                .get("recommendedUsd")
+                .and_then(Value::as_f64)
+                .unwrap_or(0.0);
+
+            if valid && disposition == "shadow_candidate" && recommended_usd > 0.0 {
+                adjudicated.push(OntologyAdjudicatedInPlayDecision {
+                    opportunity_id: opp_id.clone(),
+                    underlying_id: u_id.clone(),
+                    poly_slug: poly_slug.clone(),
+                    outcome_team: outcome_team.to_owned(),
+                    token_id: token_id.clone(),
+                    maker_bid_quote,
+                    recommended_usd,
+                    posterior_prob,
+                    market_anchor_prob,
+                    net_maker_edge_bps,
+                    recommended_execution_tier: tier,
+                    cancel_before_live_resume: cancel_before_live,
+                    validation_passed: valid,
+                    recommended_disposition: disposition,
+                    causal_summary,
+                });
+            }
+        }
+    }
+
+    Ok(adjudicated)
 }
 
 async fn foundry_post(

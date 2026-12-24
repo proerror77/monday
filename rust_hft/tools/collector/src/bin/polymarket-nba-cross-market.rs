@@ -11,9 +11,10 @@ use hft_collector::nba_cross_market::{
         FoundryPushReceipt, FoundryTargetConfig, ProjectionBuildInput, ShadowEtlReceipt,
         DEFAULT_MAX_STALE_MS,
     },
+    inplay_ontology::{build_event_checkpoint_for_game, BuildEventCheckpointInput},
     l2_inplay_tape::{
-        persist_l2_tape_acquisition_failure_cancel, persist_l2_tape_frame, verify_l2_tape_chain,
-        NbaL2GameTapeRecord, DEFAULT_L2_TAPE_DEPTH,
+        arm_ontology_adjudicated_dead_ball_quotes, persist_l2_tape_acquisition_failure_cancel,
+        persist_l2_tape_frame, verify_l2_tape_chain, NbaL2GameTapeRecord, DEFAULT_L2_TAPE_DEPTH,
     },
     ledger::{
         load_replayed_shadow_ledger_locked, persist_acquisition_failure_cancel_locked,
@@ -162,8 +163,7 @@ fn validate_date_iso(raw: &str) -> Result<String> {
 
 fn is_verified_hex_revision(rev: &str) -> bool {
     let trimmed = rev.trim();
-    (trimmed.len() == 40 || trimmed.len() == 64)
-        && trimmed.bytes().all(|b| b.is_ascii_hexdigit())
+    (trimmed.len() == 40 || trimmed.len() == 64) && trimmed.bytes().all(|b| b.is_ascii_hexdigit())
 }
 
 fn resolve_verified_code_digest(source_revision: Option<&str>) -> Result<String> {
@@ -254,6 +254,11 @@ async fn execute_single_scan(
         }
     };
     let (captured_utc_ms, _) = boundary_utc_now();
+    let observed_iso = chrono::DateTime::<Utc>::from_timestamp_millis(captured_utc_ms)
+        .context("invalid captured_utc_ms timestamp")?
+        .to_rfc3339_opts(chrono::SecondsFormat::Millis, true);
+    let (inplay_subgraphs, team_q4_priors) =
+        client.resolve_inplay_ontology_context(&date_iso).await;
     let current_ledger = load_replayed_shadow_ledger_locked(state_lock, spec)?;
 
     let mut reports = Vec::with_capacity(poly_games.len());
@@ -265,7 +270,7 @@ async fn execute_single_scan(
         let home_out = espn_ctx.verified_out_count(&pg.home_team);
         let away_key = format!("{}:{}", pg.slug, pg.away_team);
         let home_key = format!("{}:{}", pg.slug, pg.home_team);
-        reports.push(evaluate_aligned_game(
+        let mut rep = evaluate_aligned_game(
             &AlignedGameInput {
                 poly: pg,
                 kalshi: kg,
@@ -280,7 +285,21 @@ async fn execute_single_scan(
                 now_utc_ms: captured_utc_ms,
             },
             spec,
+        );
+        rep.event_checkpoint = Some(build_event_checkpoint_for_game(
+            &BuildEventCheckpointInput {
+                away_team: &pg.away_team,
+                home_team: &pg.home_team,
+                clock_window: rep.clock_window,
+                poly_venue_settled: rep.poly_venue_settled,
+                espn: eg,
+                inplay_subgraph: inplay_subgraphs.get(&pair),
+                away_prior: team_q4_priors.get(&pg.away_team),
+                home_prior: team_q4_priors.get(&pg.home_team),
+                observed_iso: &observed_iso,
+            },
         ));
+        reports.push(rep);
     }
 
     print_scan_table(&date_iso, &reports);
@@ -349,9 +368,10 @@ async fn execute_single_scan(
             .clone()
             .unwrap_or_else(|| args.state_dir.join("shadow-etl"));
         let etl_receipt = write_shadow_etl_snapshot(&built, &etl_target_dir)?;
-        let token_path = args.token_file.as_ref().ok_or_else(|| {
-            anyhow::anyhow!("--push-foundry requires --token-file <path>")
-        })?;
+        let token_path = args
+            .token_file
+            .as_ref()
+            .ok_or_else(|| anyhow::anyhow!("--push-foundry requires --token-file <path>"))?;
         let token = fs::read_to_string(token_path)
             .with_context(|| format!("failed reading --token-file {}", token_path.display()))?;
         let target = FoundryTargetConfig {
@@ -361,11 +381,22 @@ async fn execute_single_scan(
             ontology: args.ontology.clone(),
         };
         let receipt = push_projection_to_foundry(&target, &built).await?;
+        let armed_inplay_quotes = if let Some(tape_dir) = &args.record_l2_tape {
+            arm_ontology_adjudicated_dead_ball_quotes(
+                tape_dir,
+                &receipt.ontology_inplay_decisions,
+                captured_utc_ms,
+            )?
+        } else {
+            0
+        };
         println!(
-            "Foundry MondayV3 3.7.0 push ok: live_batches={} timeseries={} relate_chunks={} | shadow_etl_sources={} digest={}",
+            "Foundry MondayV3 3.8.0 push ok: live_batches={} timeseries={} relate_chunks={} inplay_ontology_decisions={} armed_deadball_quotes={} | shadow_etl_sources={} digest={}",
             receipt.submitted_batches.len(),
             receipt.time_series_ingested,
             receipt.relate_chunks_applied,
+            receipt.ontology_inplay_decisions.len(),
+            armed_inplay_quotes,
             etl_receipt.redirected_source_count,
             &etl_receipt.snapshot_digest[0..16],
         );
@@ -432,7 +463,11 @@ fn print_scan_table(date_iso: &str, games: &[GameScanReport]) {
     for g in games {
         let matchup = format!("{}@{}", g.away_team, g.home_team);
         let fmt_cnt = |c: Option<u32>| c.map_or_else(|| "?".to_owned(), |n| n.to_string());
-        let out_pair = format!("{}/{}", fmt_cnt(g.away_out_count), fmt_cnt(g.home_out_count));
+        let out_pair = format!(
+            "{}/{}",
+            fmt_cnt(g.away_out_count),
+            fmt_cnt(g.home_out_count)
+        );
         for side in [&g.away_report, &g.home_report] {
             let ba = match (side.poly_best_bid, side.poly_best_ask) {
                 (Some(b), Some(a)) => format!("{b:.2}/{a:.2}"),
@@ -442,12 +477,10 @@ fn print_scan_table(date_iso: &str, games: &[GameScanReport]) {
                 "{:>6.0}/{:<7.0}",
                 side.poly_top3_bid_usd, side.poly_top3_ask_usd
             );
-            let fmt_opt = |v: Option<f64>| {
-                v.map_or_else(|| "  -   ".to_owned(), |x| format!("{x:.4}"))
-            };
-            let fmt_edge = |v: Option<f64>| {
-                v.map_or_else(|| "   -   ".to_owned(), |x| format!("{x:+.4}"))
-            };
+            let fmt_opt =
+                |v: Option<f64>| v.map_or_else(|| "  -   ".to_owned(), |x| format!("{x:.4}"));
+            let fmt_edge =
+                |v: Option<f64>| v.map_or_else(|| "   -   ".to_owned(), |x| format!("{x:+.4}"));
             let action_str = if side.recommended_usd > 0.0 {
                 format!("{} (${:.0})", side.action.as_str(), side.recommended_usd)
             } else {
@@ -599,9 +632,8 @@ mod tests {
             "unbound build must be rejected for --push-foundry"
         );
         assert!(resolve_verified_code_digest(Some("unbound-source-revision")).is_err());
-        let bound =
-            resolve_verified_code_digest(Some("3e8184241887a86438264f7b0a10e07674364f2b"))
-                .expect("40-char git SHA allowed");
+        let bound = resolve_verified_code_digest(Some("3e8184241887a86438264f7b0a10e07674364f2b"))
+            .expect("40-char git SHA allowed");
         assert_eq!(bound.len(), 64);
     }
 }
