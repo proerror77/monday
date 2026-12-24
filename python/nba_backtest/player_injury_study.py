@@ -17,15 +17,16 @@ from __future__ import annotations
 
 import concurrent.futures
 import datetime as dt
+import http.client
 import json
 import math
 import re
+import ssl
 import threading
 import time
 import unicodedata
 import urllib.error
 import urllib.parse
-import urllib.request
 import zlib
 from collections import Counter, defaultdict, deque
 from pathlib import Path
@@ -48,7 +49,7 @@ from .prediction_dip_study import (
     _score_forecast_series,
     compute_strict_pit_season_features,
 )
-from .settlement import _HTTPS_OPENER, _parse_iso_to_utc_ms, fetch_json_https
+from .settlement import _parse_iso_to_utc_ms, fetch_json_https
 from .spec import (
     build_kalshi_nba_event_ticker,
     is_valid_prob,
@@ -409,26 +410,70 @@ def parse_nba_injury_pdf_bytes(pdf_bytes: bytes) -> dict[str, Any]:
     }
 
 
+_PDF_RATE_LOCK = threading.Lock()
+_PDF_LAST_REQ_MONO = 0.0
+_PDF_MIN_INTERVAL_S = 0.22  # Polite ~4.5 req/s cap to respect Akamai CDN limits
+_PDF_TLS_LOCAL = threading.local()
+
+
+def _get_thread_tls_context() -> ssl.SSLContext:
+    ctx = getattr(_PDF_TLS_LOCAL, "ctx", None)
+    if ctx is None:
+        ctx = ssl.create_default_context()
+        _PDF_TLS_LOCAL.ctx = ctx
+    return ctx
+
+
 def _fetch_pdf_bytes_https(url: str, timeout: int = 15) -> bytes | None:
     parsed = urllib.parse.urlparse(url)
     if parsed.scheme != "https" or parsed.hostname != "ak-static.cms.nba.com":
         raise ValueError(f"Refusing non-allowlisted or non-HTTPS PDF URL: {url}")
     if parsed.username or parsed.password:
         raise ValueError("Refusing PDF URL with embedded credentials")
-    req = urllib.request.Request(
-        url,
-        headers={
-            "User-Agent": "Mozilla/5.0",
-            "Accept": "application/pdf,*/*",
-        },
-    )
-    try:
-        with _HTTPS_OPENER.open(req, timeout=timeout) as resp:
-            if resp.status != 200:
-                return None
-            return resp.read()
-    except Exception:
-        return None
+    path = parsed.path or "/"
+    if parsed.query:
+        path = f"{path}?{parsed.query}"
+    global _PDF_LAST_REQ_MONO
+    for attempt in range(3):
+        with _PDF_RATE_LOCK:
+            now = time.monotonic()
+            wait_s = _PDF_MIN_INTERVAL_S - (now - _PDF_LAST_REQ_MONO)
+            if wait_s > 0.0:
+                time.sleep(wait_s)
+            _PDF_LAST_REQ_MONO = time.monotonic()
+        conn = http.client.HTTPSConnection(
+            "ak-static.cms.nba.com",
+            port=parsed.port or 443,
+            timeout=timeout,
+            context=_get_thread_tls_context(),
+        )
+        try:
+            conn.request(
+                "GET",
+                path,
+                headers={
+                    "Host": "ak-static.cms.nba.com",
+                    "User-Agent": "Mozilla/5.0",
+                    "Accept": "application/pdf,*/*",
+                    "Connection": "close",
+                },
+            )
+            resp = conn.getresponse()
+            body = resp.read()
+            if resp.status == 200:
+                return body
+            if resp.status in (429, 500, 502, 503, 504) and attempt < 2:
+                time.sleep(0.5 * (2**attempt))
+                continue
+            return None
+        except Exception:
+            if attempt < 2:
+                time.sleep(0.5 * (2**attempt))
+                continue
+            return None
+        finally:
+            conn.close()
+    return None
 
 
 def _format_nba_pdf_slot(et_dt: dt.datetime) -> tuple[str, str]:

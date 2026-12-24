@@ -67,4 +67,8 @@ python3 -m python.nba_backtest.cli backtest-player-injury --dataset /tmp/nba-pla
 # 9. Strict-PIT Q3->Q4 dead-ball Ontology causal subgraph study & L2 artifact export
 python3 -m python.nba_backtest.cli fetch-q4-ontology --season-start-date 2026-10-18 --eval-start-date 2026-11-01 --end-date 2026-12-22 --out /tmp/nba-q4-ont.jsonl
 python3 -m python.nba_backtest.cli backtest-q4-ontology --dataset /tmp/nba-q4-ont.jsonl --artifact-out /tmp/nba-q4-model.json --output-json /tmp/nba-q4-report.json
+
+# 10. Cross-Season (2025-26 Prior -> 2026-27 OOS) Boxscore-Prior Ridge RAPM + Official Injury PDF Study
+python3 -m python.nba_backtest.cli fetch-cross-season-rapm --out /tmp/nba-cross-season-rapm.jsonl
+python3 -m python.nba_backtest.cli backtest-cross-season-rapm --dataset /tmp/nba-cross-season-rapm.jsonl --output-json /tmp/nba-cross-season-rapm-report.json
 ```

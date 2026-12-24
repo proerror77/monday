@@ -29,6 +29,10 @@ from .q4_ontology_study import (
     fetch_q4_ontology_dataset,
     run_q4_ontology_study,
 )
+from .cross_season_study import (
+    fetch_cross_season_rapm_dataset,
+    run_cross_season_rapm_study,
+)
 from .settlement import (
     extract_games_meta_from_state_dir,
     load_outcomes_json,
@@ -205,6 +209,30 @@ def main(argv: list[str] | None = None) -> int:
     p_bt_q4.add_argument("--artifact-out", type=Path)
     p_bt_q4.add_argument("--output-json", type=Path)
 
+    p_fetch_xs = sub.add_parser(
+        "fetch-cross-season-rapm",
+        help="Fetch 2025-26 prior season + 2026-27 eval season boxscores, Ridge RAPM, official Injury PDFs, and Kalshi quotes.",
+    )
+    p_fetch_xs.add_argument("--prior-season-start", default="2025-10-21", help="YYYY-MM-DD prior season start")
+    p_fetch_xs.add_argument("--prior-season-end", default="2026-04-12", help="YYYY-MM-DD prior season end")
+    p_fetch_xs.add_argument("--prior-train-start", default="2025-11-15", help="YYYY-MM-DD prior season training rows start")
+    p_fetch_xs.add_argument("--cur-season-start", default="2026-10-18", help="YYYY-MM-DD current season start")
+    p_fetch_xs.add_argument("--eval-start-date", default="2026-11-01", help="YYYY-MM-DD eval window start")
+    p_fetch_xs.add_argument("--end-date", default="2026-12-22", help="YYYY-MM-DD eval window end inclusive")
+    p_fetch_xs.add_argument("--out", required=True, type=Path)
+    p_fetch_xs.add_argument("--pdf-cache-dir", type=Path, help="Optional disk cache directory for official NBA Injury PDFs")
+    p_fetch_xs.add_argument("--max-workers", type=int, default=8)
+
+    p_bt_xs = sub.add_parser(
+        "backtest-cross-season-rapm",
+        help="Evaluate 2025-26 Cross-Season Ridge RAPM + Injury PDF vs single-season control & Kalshi.",
+    )
+    p_bt_xs.add_argument("--dataset", required=True, type=Path)
+    p_bt_xs.add_argument("--min-single-season-train", type=int, default=80)
+    p_bt_xs.add_argument("--min-cross-season-train", type=int, default=200)
+    p_bt_xs.add_argument("--l2-lambda", type=float, default=20.0)
+    p_bt_xs.add_argument("--output-json", type=Path)
+
     args = parser.parse_args(argv)
     spec = NbaBacktestSpec()
     spec.validate()
@@ -380,6 +408,33 @@ def main(argv: list[str] | None = None) -> int:
             min_train_games=args.min_train_games,
             l2_lambda=args.l2_lambda,
             artifact_out_path=args.artifact_out,
+        )
+        if args.output_json is not None:
+            write_json_canonical(args.output_json, report)
+        print(json.dumps(report, indent=2, sort_keys=True))
+        return 0
+
+    if args.command == "fetch-cross-season-rapm":
+        manifest = fetch_cross_season_rapm_dataset(
+            args.prior_season_start,
+            args.prior_season_end,
+            args.prior_train_start,
+            args.cur_season_start,
+            args.eval_start_date,
+            args.end_date,
+            args.out,
+            max_workers=args.max_workers,
+            pdf_cache_dir=args.pdf_cache_dir,
+        )
+        print(json.dumps(manifest, indent=2, sort_keys=True))
+        return 0
+
+    if args.command == "backtest-cross-season-rapm":
+        report = run_cross_season_rapm_study(
+            args.dataset,
+            min_single_season_train=args.min_single_season_train,
+            min_cross_season_train=args.min_cross_season_train,
+            l2_lambda=args.l2_lambda,
         )
         if args.output_json is not None:
             write_json_canonical(args.output_json, report)
