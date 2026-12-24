@@ -60,7 +60,11 @@ python3 -m python.nba_backtest.cli backtest-alpha-study --dataset /tmp/nba-alpha
 python3 -m python.nba_backtest.cli fetch-prediction-dip --season-start-date 2026-10-18 --eval-start-date 2026-11-01 --end-date 2026-12-22 --out /tmp/nba-pred-dip.jsonl
 python3 -m python.nba_backtest.cli backtest-prediction-dip --dataset /tmp/nba-pred-dip.jsonl --output-json /tmp/nba-pred-dip-report.json
 
-# 8. Strict-PIT Q3->Q4 dead-ball Ontology causal subgraph study & L2 artifact export
+# 8. Strict-PIT Player Rolling Impact + Official NBA 30m Injury Report PDF Brier Challenge
+python3 -m python.nba_backtest.cli fetch-player-injury --season-start-date 2026-10-18 --eval-start-date 2026-11-01 --end-date 2026-12-22 --out /tmp/nba-player-injury.jsonl
+python3 -m python.nba_backtest.cli backtest-player-injury --dataset /tmp/nba-player-injury.jsonl --output-json /tmp/nba-player-injury-report.json
+
+# 9. Strict-PIT Q3->Q4 dead-ball Ontology causal subgraph study & L2 artifact export
 python3 -m python.nba_backtest.cli fetch-q4-ontology --season-start-date 2026-10-18 --eval-start-date 2026-11-01 --end-date 2026-12-22 --out /tmp/nba-q4-ont.jsonl
 python3 -m python.nba_backtest.cli backtest-q4-ontology --dataset /tmp/nba-q4-ont.jsonl --artifact-out /tmp/nba-q4-model.json --output-json /tmp/nba-q4-report.json
 ```
