@@ -48,7 +48,7 @@ from .prediction_dip_study import (
     _score_forecast_series,
     compute_strict_pit_season_features,
 )
-from .settlement import _parse_iso_to_utc_ms, fetch_json_https
+from .settlement import _HTTPS_OPENER, _parse_iso_to_utc_ms, fetch_json_https
 from .spec import (
     build_kalshi_nba_event_ticker,
     is_valid_prob,
@@ -410,6 +410,11 @@ def parse_nba_injury_pdf_bytes(pdf_bytes: bytes) -> dict[str, Any]:
 
 
 def _fetch_pdf_bytes_https(url: str, timeout: int = 15) -> bytes | None:
+    parsed = urllib.parse.urlparse(url)
+    if parsed.scheme != "https" or parsed.hostname != "ak-static.cms.nba.com":
+        raise ValueError(f"Refusing non-allowlisted or non-HTTPS PDF URL: {url}")
+    if parsed.username or parsed.password:
+        raise ValueError("Refusing PDF URL with embedded credentials")
     req = urllib.request.Request(
         url,
         headers={
@@ -418,7 +423,7 @@ def _fetch_pdf_bytes_https(url: str, timeout: int = 15) -> bytes | None:
         },
     )
     try:
-        with urllib.request.urlopen(req, timeout=timeout) as resp:
+        with _HTTPS_OPENER.open(req, timeout=timeout) as resp:
             if resp.status != 200:
                 return None
             return resp.read()

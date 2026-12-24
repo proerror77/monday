@@ -14,6 +14,7 @@ from python.nba_backtest.player_injury_study import (
     PLAYER_INJURY_REPORT_SCHEMA,
     PLAYER_INJURY_ROW_SCHEMA,
     NbaInjuryReportCache,
+    _fetch_pdf_bytes_https,
     extract_boxscore_player_stats,
     normalize_player_name,
     parse_nba_injury_pdf_bytes,
@@ -220,6 +221,14 @@ class PlayerInjuryStudyTests(unittest.TestCase):
             self.assertEqual(rep_eval["oos_games"], 3)
             self.assertEqual(rep_eval["oos_t1h_games"], 3)
             self.assertIsInstance(rep_eval["falsified"], bool)
+
+    def test_pdf_fetcher_rejects_non_https_and_non_allowlisted_hosts(self) -> None:
+        with self.assertRaises(ValueError):
+            _fetch_pdf_bytes_https("file:///etc/passwd")
+        with self.assertRaises(ValueError):
+            _fetch_pdf_bytes_https("http://ak-static.cms.nba.com/referee/injury/a.pdf")
+        with self.assertRaises(ValueError):
+            _fetch_pdf_bytes_https("https://example.com/a.pdf")
 
 
 if __name__ == "__main__":
