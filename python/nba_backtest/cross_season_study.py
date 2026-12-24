@@ -157,6 +157,7 @@ class CrossSeasonInjuryReportCache:
         max_lookback_hours: int = 3,
     ) -> dict[str, Any] | None:
         hard_cutoff = tipoff_utc_s - max(180, int(min_lead_secs))
+        target_game_date_et = dt.datetime.fromtimestamp(tipoff_utc_s, tz=ET_TZ).strftime("%m/%d/%Y")
         et_cutoff = dt.datetime.fromtimestamp(hard_cutoff, tz=ET_TZ)
         date_iso_init = et_cutoff.strftime("%Y-%m-%d")
         if date_iso_init < NBA_PDF_30M_SWITCH_DATE:
@@ -177,7 +178,9 @@ class CrossSeasonInjuryReportCache:
                     game_rows = [
                         r
                         for r in parsed["rows"]
-                        if r["away_team"] == away_team and r["home_team"] == home_team
+                        if r["away_team"] == away_team
+                        and r["home_team"] == home_team
+                        and str(r.get("game_date") or "").strip() == target_game_date_et
                     ]
                     nys_away = any(
                         r["not_yet_submitted"] and r["team_abbr"] == away_team
@@ -833,6 +836,7 @@ def fetch_cross_season_rapm_dataset(
 
     global_box_stats: dict[str, dict[str, Any]] = {}
     team_roster_mins: dict[str, dict[str, dict[str, Any]]] = defaultdict(dict)
+    player_current_team: dict[str, str] = {}
     recent_team_rosters: dict[str, deque[set[str]]] = defaultdict(lambda: deque(maxlen=5))
     prior_stints: list[dict[str, Any]] = []
     cur_stints: list[dict[str, Any]] = []
@@ -960,6 +964,10 @@ def fetch_cross_season_rapm_dataset(
                     grec["total_min"] += m_val
                     grec["total_gmsc"] += float(p["gmsc"])
                     grec["total_pm"] += float(p["plus_minus"])
+                    prev_team = player_current_team.get(pnorm)
+                    if prev_team is not None and prev_team != team_abbr:
+                        team_roster_mins[prev_team].pop(pnorm, None)
+                    player_current_team[pnorm] = team_abbr
                     trec = team_roster_mins[team_abbr].get(pnorm)
                     if trec is None:
                         trec = {"gp": 0, "total_min": 0.0}
@@ -988,6 +996,7 @@ def fetch_cross_season_rapm_dataset(
     last10_margins.clear()
     played_dates.clear()
     team_roster_mins.clear()
+    player_current_team.clear()
     recent_team_rosters.clear()
     # 3. Decay 2025-26 global boxscore stats so 2026-27 evidence progressively dominates
     for pnorm, grec in global_box_stats.items():
@@ -1089,6 +1098,12 @@ def fetch_cross_season_rapm_dataset(
                     grec["total_gmsc"] += float(p["gmsc"])
                     grec["total_pm"] += float(p["plus_minus"])
                     grec["cur_season_min"] += m_val
+
+                    prev_team = player_current_team.get(pnorm)
+                    if prev_team is not None and prev_team != team_abbr:
+                        team_roster_mins[prev_team].pop(pnorm, None)
+                        ss_team_players[prev_team].pop(pnorm, None)
+                    player_current_team[pnorm] = team_abbr
 
                     trec = team_roster_mins[team_abbr].get(pnorm)
                     if trec is None:
@@ -1293,8 +1308,24 @@ def run_cross_season_rapm_study(
 
     for d in eval_dates:
         day_rows = by_date[d]
-        t3m_cutoff_ms = min(int(r["tipoff_utc_s"]) - 180 for r in day_rows) * 1000
-        t1h_cutoff_ms = min(int(r["tipoff_utc_s"]) - 3600 for r in day_rows) * 1000
+        # Bind training label cutoffs to the earliest ACTUAL quote candle_end_ts on this day
+        # (never later than nominal T-3m / T-1h), preventing leakage into earlier quotes.
+        t3m_cutoff_ms = (
+            min(
+                min(int(r["tipoff_utc_s"]) - 180, int(r["kalshi_t3m"]["candle_end_ts"]))
+                for r in day_rows
+            )
+            * 1000
+        )
+        t1h_cutoff_ms = (
+            min(
+                min(int(r["tipoff_utc_s"]) - 3600, int(r["kalshi_t1h"]["candle_end_ts"]))
+                if isinstance(r.get("kalshi_t1h"), dict)
+                else (int(r["tipoff_utc_s"]) - 3600)
+                for r in day_rows
+            )
+            * 1000
+        )
 
         xs_pool_t3m = [
             r for r in (prior_rows + prior_cur_settled) if int(r["settled_utc_ms"]) <= t3m_cutoff_ms

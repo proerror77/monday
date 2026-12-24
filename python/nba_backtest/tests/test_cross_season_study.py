@@ -74,6 +74,20 @@ class CrossSeasonRapmStudyTests(unittest.TestCase):
         self.assertTrue(any(u.endswith("2025-11-15_05PM.pdf") for u in seen_urls))
         self.assertEqual(res["rows"][0]["player_norm"], "jayson tatum")
 
+        # PDF containing only NEXT day's rematch (11/16/2025) must be rejected for 11/15/2025 tipoff
+        wrong_date_pdf = _make_synthetic_nba_injury_pdf(
+            "Injury Report: 11/15/25 05:00 PM",
+            [("11/16/2025", "BOS@NYK", "Boston Celtics", "Tatum, Jayson", "Out", "Injury - Knee")],
+        )
+        cache_wrong = CrossSeasonInjuryReportCache(
+            fetch_pdf_fn=lambda u: wrong_date_pdf if u.endswith("2025-11-15_05PM.pdf") else None
+        )
+        self.assertIsNone(
+            cache_wrong.find_latest_strict_pit_report(
+                tipoff_utc_s=tip, away_team="BOS", home_team="NYK", min_lead_secs=900
+            )
+        )
+
     def test_run_cross_season_study_enforces_pit_and_paired_control(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
             ds = Path(tmp) / "xs.jsonl"
@@ -165,6 +179,13 @@ class CrossSeasonRapmStudyTests(unittest.TestCase):
                     }
                 )
 
+            # Make eval row[3]'s T-3m quote sit at T-20m (-1200s) and prior eval row[2] settle at T-10m (-600s)
+            # before row[3]'s tipoff: row[2] MUST NOT enter single-season training for row[3] because
+            # settled_utc_ms (-600s) > actual quote candle_end_ts (-1200s)!
+            eval_rows = [r for r in rows if r["row_role"] == "oos_eval"]
+            eval_rows[3]["kalshi_t3m"]["candle_end_ts"] = eval_rows[3]["tipoff_utc_s"] - 1200
+            eval_rows[2]["settled_utc_ms"] = (eval_rows[3]["tipoff_utc_s"] - 600) * 1000
+
             ds.write_text("\n".join(json.dumps(r) for r in rows) + "\n", encoding="utf-8")
             rep = run_cross_season_rapm_study(
                 ds, min_single_season_train=3, min_cross_season_train=8
@@ -172,7 +193,8 @@ class CrossSeasonRapmStudyTests(unittest.TestCase):
             self.assertEqual(rep["schema_version"], CROSS_SEASON_REPORT_SCHEMA)
             self.assertEqual(rep["prior_train_games"], 12)
             self.assertEqual(rep["full_oos_benchmark"]["oos_games"], 6)
-            self.assertEqual(rep["paired_single_vs_cross_season_benchmark"]["oos_games"], 3)
+            # Row[3] has only 2 prior eval games settled <= actual quote T-20m -> paired slice skips row[3] -> 2 games
+            self.assertEqual(rep["paired_single_vs_cross_season_benchmark"]["oos_games"], 2)
             self.assertEqual(rep["pit_violations"], 0)
             self.assertEqual(rep["evaluation_status"], "evaluated")
 

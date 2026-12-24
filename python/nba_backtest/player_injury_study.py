@@ -17,7 +17,6 @@ from __future__ import annotations
 
 import concurrent.futures
 import datetime as dt
-import http.client
 import json
 import math
 import re
@@ -27,6 +26,7 @@ import time
 import unicodedata
 import urllib.error
 import urllib.parse
+import urllib.request
 import zlib
 from collections import Counter, defaultdict, deque
 from pathlib import Path
@@ -416,12 +416,16 @@ _PDF_MIN_INTERVAL_S = 0.22  # Polite ~4.5 req/s cap to respect Akamai CDN limits
 _PDF_TLS_LOCAL = threading.local()
 
 
-def _get_thread_tls_context() -> ssl.SSLContext:
-    ctx = getattr(_PDF_TLS_LOCAL, "ctx", None)
-    if ctx is None:
+def _get_thread_pdf_opener() -> urllib.request.OpenerDirector:
+    opener = getattr(_PDF_TLS_LOCAL, "opener", None)
+    if opener is None:
         ctx = ssl.create_default_context()
-        _PDF_TLS_LOCAL.ctx = ctx
-    return ctx
+        opener = urllib.request.OpenerDirector()
+        opener.add_handler(urllib.request.HTTPSHandler(context=ctx))
+        opener.add_handler(urllib.request.HTTPDefaultErrorHandler())
+        opener.add_handler(urllib.request.HTTPErrorProcessor())
+        _PDF_TLS_LOCAL.opener = opener
+    return opener
 
 
 def _fetch_pdf_bytes_https(url: str, timeout: int = 15) -> bytes | None:
@@ -430,10 +434,14 @@ def _fetch_pdf_bytes_https(url: str, timeout: int = 15) -> bytes | None:
         raise ValueError(f"Refusing non-allowlisted or non-HTTPS PDF URL: {url}")
     if parsed.username or parsed.password:
         raise ValueError("Refusing PDF URL with embedded credentials")
-    path = parsed.path or "/"
-    if parsed.query:
-        path = f"{path}?{parsed.query}"
     global _PDF_LAST_REQ_MONO
+    req = urllib.request.Request(
+        url,
+        headers={
+            "User-Agent": "Mozilla/5.0",
+            "Accept": "application/pdf,*/*",
+        },
+    )
     for attempt in range(3):
         with _PDF_RATE_LOCK:
             now = time.monotonic()
@@ -441,28 +449,13 @@ def _fetch_pdf_bytes_https(url: str, timeout: int = 15) -> bytes | None:
             if wait_s > 0.0:
                 time.sleep(wait_s)
             _PDF_LAST_REQ_MONO = time.monotonic()
-        conn = http.client.HTTPSConnection(
-            "ak-static.cms.nba.com",
-            port=parsed.port or 443,
-            timeout=timeout,
-            context=_get_thread_tls_context(),
-        )
         try:
-            conn.request(
-                "GET",
-                path,
-                headers={
-                    "Host": "ak-static.cms.nba.com",
-                    "User-Agent": "Mozilla/5.0",
-                    "Accept": "application/pdf,*/*",
-                    "Connection": "close",
-                },
-            )
-            resp = conn.getresponse()
-            body = resp.read()
-            if resp.status == 200:
-                return body
-            if resp.status in (429, 500, 502, 503, 504) and attempt < 2:
+            with _get_thread_pdf_opener().open(req, timeout=timeout) as resp:
+                if getattr(resp, "status", 200) == 200:
+                    return resp.read()
+                return None
+        except urllib.error.HTTPError as exc:
+            if exc.code in (429, 500, 502, 503, 504) and attempt < 2:
                 time.sleep(0.5 * (2**attempt))
                 continue
             return None
@@ -471,8 +464,6 @@ def _fetch_pdf_bytes_https(url: str, timeout: int = 15) -> bytes | None:
                 time.sleep(0.5 * (2**attempt))
                 continue
             return None
-        finally:
-            conn.close()
     return None
 
 
