@@ -30,6 +30,7 @@ from .q4_ontology_study import (
     run_q4_ontology_study,
 )
 from .cross_season_study import (
+    export_cross_season_rapm_player_table,
     fetch_cross_season_rapm_dataset,
     run_cross_season_rapm_study,
 )
@@ -232,6 +233,17 @@ def main(argv: list[str] | None = None) -> int:
     p_bt_xs.add_argument("--min-cross-season-train", type=int, default=200)
     p_bt_xs.add_argument("--l2-lambda", type=float, default=20.0)
     p_bt_xs.add_argument("--output-json", type=Path)
+
+    p_exp_rapm = sub.add_parser(
+        "export-rapm-table",
+        help="Export RFC-8785 JCS SHA-256-sealed Cross-Season Ridge RAPM player valuation table for Rust Shadow repricing.",
+    )
+    p_exp_rapm.add_argument("--prior-season-start", default="2025-10-21")
+    p_exp_rapm.add_argument("--prior-season-end", default="2026-04-12")
+    p_exp_rapm.add_argument("--cur-season-start", default="2026-10-18")
+    p_exp_rapm.add_argument("--as-of-date", required=True, help="YYYY-MM-DD inclusive cutoff")
+    p_exp_rapm.add_argument("--out", required=True, type=Path)
+    p_exp_rapm.add_argument("--max-workers", type=int, default=8)
 
     args = parser.parse_args(argv)
     spec = NbaBacktestSpec()
@@ -439,6 +451,32 @@ def main(argv: list[str] | None = None) -> int:
         if args.output_json is not None:
             write_json_canonical(args.output_json, report)
         print(json.dumps(report, indent=2, sort_keys=True))
+        return 0
+
+    if args.command == "export-rapm-table":
+        artifact = export_cross_season_rapm_player_table(
+            args.prior_season_start,
+            args.prior_season_end,
+            args.cur_season_start,
+            args.as_of_date,
+            args.out,
+            max_workers=args.max_workers,
+        )
+        print(
+            json.dumps(
+                {
+                    "schema_version": artifact["schema_version"],
+                    "as_of_date": artifact["as_of_date"],
+                    "player_count": artifact["player_count"],
+                    "prior_games_used": artifact["prior_games_used"],
+                    "cur_games_used": artifact["cur_games_used"],
+                    "artifact_sha256": artifact["artifact_sha256"],
+                    "out": str(args.out),
+                },
+                indent=2,
+                sort_keys=True,
+            )
+        )
         return 0
 
     return 2

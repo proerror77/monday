@@ -909,6 +909,15 @@ impl NbaMarketDataClient {
         Ok(map)
     }
 
+    /// Fast single-GET Kalshi `KXNBAGAME` public ticker snapshot across all open NBA matchups.
+    /// Returns `(date_iso, away_team, home_team) -> (event_ticker, away_mid, home_mid)` without
+    /// per-market orderbook fan-out, safe for polite 2-second pre-game shock polling.
+    pub async fn fetch_kalshi_nba_fast_quotes(&self) -> Result<KalshiFastQuoteMap> {
+        let url = "https://api.elections.kalshi.com/trade-api/v2/events?series_ticker=KXNBAGAME&status=open&with_nested_markets=true&limit=100";
+        let val = self.get_json(url).await?;
+        Ok(parse_kalshi_fast_events_quotes(&val))
+    }
+
     pub async fn fetch_espn_nba_context(&self, date_iso: &str) -> Result<EspnNbaContext> {
         let compact = date_iso.replace('-', "");
         let sb_url = format!(
@@ -1449,4 +1458,89 @@ pub fn enrich_espn_anchor_from_summary(anchor: &mut EspnGameAnchor, summary_json
             }
         }
     }
+}
+
+fn kalshi_month_number(mmm: &str) -> Option<&'static str> {
+    match mmm.to_ascii_uppercase().as_str() {
+        "JAN" => Some("01"),
+        "FEB" => Some("02"),
+        "MAR" => Some("03"),
+        "APR" => Some("04"),
+        "MAY" => Some("05"),
+        "JUN" => Some("06"),
+        "JUL" => Some("07"),
+        "AUG" => Some("08"),
+        "SEP" => Some("09"),
+        "OCT" => Some("10"),
+        "NOV" => Some("11"),
+        "DEC" => Some("12"),
+        _ => None,
+    }
+}
+
+/// Parses a Kalshi `KXNBAGAME-YYMMMDD<AWAY><HOME>` event ticker into `(YYYY-MM-DD, AWAY, HOME)`.
+pub fn parse_kalshi_nba_event_ticker(event_ticker: &str) -> Option<(String, String, String)> {
+    let tail = event_ticker.strip_prefix("KXNBAGAME-")?;
+    if tail.len() != 13 {
+        return None;
+    }
+    let yy = &tail[0..2];
+    let mmm = &tail[2..5];
+    let dd = &tail[5..7];
+    if !yy.bytes().all(|b| b.is_ascii_digit()) || !dd.bytes().all(|b| b.is_ascii_digit()) {
+        return None;
+    }
+    let mm = kalshi_month_number(mmm)?;
+    let away = normalize_espn_team_abbr(&tail[7..10]);
+    let home = normalize_espn_team_abbr(&tail[10..13]);
+    Some((format!("20{yy}-{mm}-{dd}"), away, home))
+}
+
+/// Map of `(date_iso, away_team, home_team)` to `(kalshi_event_ticker, away_mid, home_mid)`.
+pub type KalshiFastQuoteMap =
+    HashMap<(String, String, String), (String, Option<f64>, Option<f64>)>;
+
+/// Parses Kalshi `/events?series_ticker=KXNBAGAME&with_nested_markets=true` into
+/// `(date_iso, away_team, home_team) -> (event_ticker, away_mid, home_mid)`.
+pub fn parse_kalshi_fast_events_quotes(val: &Value) -> KalshiFastQuoteMap {
+    let mut out = HashMap::new();
+    let Some(events) = val.get("events").and_then(Value::as_array) else {
+        return out;
+    };
+    for ev in events {
+        let Some(ev_ticker) = ev.get("event_ticker").and_then(Value::as_str) else {
+            continue;
+        };
+        let Some((date_iso, away_team, home_team)) = parse_kalshi_nba_event_ticker(ev_ticker)
+        else {
+            continue;
+        };
+        let Some(mkts) = ev.get("markets").and_then(Value::as_array) else {
+            continue;
+        };
+        let mut away_mid = None;
+        let mut home_mid = None;
+        for m in mkts {
+            let Some(mkt_ticker) = m.get("ticker").and_then(Value::as_str) else {
+                continue;
+            };
+            let Some(suffix) = mkt_ticker.rsplit('-').next() else {
+                continue;
+            };
+            let team = normalize_espn_team_abbr(suffix);
+            let mid = parse_kalshi_nested_mid(m);
+            if team == away_team {
+                away_mid = mid;
+            } else if team == home_team {
+                home_mid = mid;
+            }
+        }
+        if away_mid.is_some() || home_mid.is_some() {
+            out.insert(
+                (date_iso, away_team, home_team),
+                (ev_ticker.to_owned(), away_mid, home_mid),
+            );
+        }
+    }
+    out
 }

@@ -12,10 +12,13 @@ from zoneinfo import ZoneInfo
 from python.nba_backtest.cross_season_study import (
     CROSS_SEASON_REPORT_SCHEMA,
     CROSS_SEASON_ROW_SCHEMA,
+    RAPM_PLAYER_TABLE_SCHEMA,
     CrossSeasonInjuryReportCache,
+    export_cross_season_rapm_player_table,
     fit_boxscore_prior_ridge_rapm,
     run_cross_season_rapm_study,
 )
+from python.nba_backtest.spec import sha256_jcs_value
 from python.nba_backtest.tests.test_player_injury_study import _make_synthetic_nba_injury_pdf
 
 
@@ -197,6 +200,132 @@ class CrossSeasonRapmStudyTests(unittest.TestCase):
             self.assertEqual(rep["paired_single_vs_cross_season_benchmark"]["oos_games"], 2)
             self.assertEqual(rep["pit_violations"], 0)
             self.assertEqual(rep["evaluation_status"], "evaluated")
+
+    def test_export_cross_season_rapm_player_table_jcs_seal_and_trade_eviction(self) -> None:
+        # Synthetic 2-game fixture: prior season + current season with a traded star
+        def fake_fetch(url: str) -> dict:
+            if "scoreboard?dates=20251101" in url:
+                return {
+                    "events": [
+                        {
+                            "id": "ev-prior-1",
+                            "date": "2025-11-01T23:00Z",
+                            "season": {"type": 2},
+                            "competitions": [
+                                {
+                                    "status": {"type": {"state": "post", "completed": True}},
+                                    "competitors": [
+                                        {"homeAway": "away", "team": {"abbreviation": "DAL"}, "score": "118"},
+                                        {"homeAway": "home", "team": {"abbreviation": "BOS"}, "score": "104"},
+                                    ],
+                                }
+                            ],
+                        }
+                    ]
+                }
+            if "scoreboard?dates=20261101" in url:
+                return {
+                    "events": [
+                        {
+                            "id": "ev-cur-1",
+                            "date": "2026-11-01T23:00Z",
+                            "season": {"type": 2},
+                            "competitions": [
+                                {
+                                    "status": {"type": {"state": "post", "completed": True}},
+                                    "competitors": [
+                                        {"homeAway": "away", "team": {"abbreviation": "LAL"}, "score": "120"},
+                                        {"homeAway": "home", "team": {"abbreviation": "BOS"}, "score": "105"},
+                                    ],
+                                }
+                            ],
+                        }
+                    ]
+                }
+            if "summary?event=ev-prior-1" in url:
+                return {
+                    "boxscore": {
+                        "players": [
+                            {
+                                "team": {"abbreviation": "DAL"},
+                                "statistics": [
+                                    {
+                                        "labels": ["MIN", "FG", "FT", "OREB", "DREB", "AST", "STL", "BLK", "PF", "TO", "+/-", "PTS"],
+                                        "athletes": [
+                                            {"athlete": {"displayName": "Luka Dončić"}, "starter": True, "stats": ["36", "12-20", "8-9", "1", "8", "10", "2", "0", "2", "3", "+16", "34"]},
+                                            {"athlete": {"displayName": "Role Player A"}, "starter": False, "stats": ["24", "3-8", "0-0", "0", "2", "1", "0", "0", "2", "1", "+2", "7"]},
+                                        ],
+                                    }
+                                ],
+                            },
+                            {
+                                "team": {"abbreviation": "BOS"},
+                                "statistics": [
+                                    {
+                                        "labels": ["MIN", "FG", "FT", "OREB", "DREB", "AST", "STL", "BLK", "PF", "TO", "+/-", "PTS"],
+                                        "athletes": [
+                                            {"athlete": {"displayName": "Jayson Tatum"}, "starter": True, "stats": ["35", "9-20", "5-6", "1", "7", "4", "1", "0", "2", "2", "-10", "25"]},
+                                        ],
+                                    }
+                                ],
+                            },
+                        ]
+                    }
+                }
+            if "summary?event=ev-cur-1" in url:
+                return {
+                    "boxscore": {
+                        "players": [
+                            {
+                                "team": {"abbreviation": "LAL"},
+                                "statistics": [
+                                    {
+                                        "labels": ["MIN", "FG", "FT", "OREB", "DREB", "AST", "STL", "BLK", "PF", "TO", "+/-", "PTS"],
+                                        "athletes": [
+                                            {"athlete": {"displayName": "Luka Dončić"}, "starter": True, "stats": ["38", "13-22", "6-7", "1", "9", "11", "2", "0", "2", "2", "+18", "36"]},
+                                        ],
+                                    }
+                                ],
+                            },
+                            {
+                                "team": {"abbreviation": "BOS"},
+                                "statistics": [
+                                    {
+                                        "labels": ["MIN", "FG", "FT", "OREB", "DREB", "AST", "STL", "BLK", "PF", "TO", "+/-", "PTS"],
+                                        "athletes": [
+                                            {"athlete": {"displayName": "Jayson Tatum"}, "starter": True, "stats": ["36", "8-19", "4-5", "1", "6", "5", "1", "0", "3", "3", "-12", "22"]},
+                                        ],
+                                    }
+                                ],
+                            },
+                        ]
+                    }
+                }
+            return {"events": []}
+
+        with tempfile.TemporaryDirectory() as td:
+            out_file = Path(td) / "rapm_table.json"
+            artifact = export_cross_season_rapm_player_table(
+                "2025-11-01",
+                "2025-11-01",
+                "2026-11-01",
+                "2026-11-01",
+                out_file,
+                max_workers=1,
+                fetch_fn=fake_fetch,
+            )
+            self.assertEqual(artifact["schema_version"], RAPM_PLAYER_TABLE_SCHEMA)
+            self.assertEqual(artifact["execution_mode"], "SHADOW_ONLY_ZERO_REAL_MONEY")
+            self.assertTrue(out_file.exists())
+            loaded = json.loads(out_file.read_text(encoding="utf-8"))
+            digest = loaded.pop("artifact_sha256")
+            self.assertEqual(digest, sha256_jcs_value(loaded))
+            by_norm = {p["player_norm"]: p for p in artifact["players"]}
+            self.assertIn("luka doncic", by_norm)
+            # Traded player MUST reflect latest current team (LAL, not DAL)
+            self.assertEqual(by_norm["luka doncic"]["team_abbr"], "LAL")
+            self.assertGreater(by_norm["luka doncic"]["out_logit_shift"], 0.15)
+            self.assertTrue(by_norm["luka doncic"]["typical_starter"])
 
 
 if __name__ == "__main__":

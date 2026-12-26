@@ -69,6 +69,7 @@ from .spec import (
 
 CROSS_SEASON_ROW_SCHEMA = "monday.nba_cross_season_rapm_row.v1"
 CROSS_SEASON_REPORT_SCHEMA = "monday.nba_cross_season_rapm_report.v1"
+RAPM_PLAYER_TABLE_SCHEMA = "monday.nba_rapm_player_table.v1"
 CROSS_SEASON_FIDELITY = "CROSS_SEASON_2025_26_RIDGE_RAPM_X_NBA_OFFICIAL_INJURY_PDF_X_KALSHI_1M"
 
 # Pre-registered zero-fit cross-season domain priors
@@ -81,6 +82,11 @@ RAPM_MARGIN_CAP = 25.0
 RAPM_PRIOR_GAME_WEIGHT = 0.55
 BOX_BPM_LEAGUE_AVG_GMSC36 = 10.0
 BOX_BPM_GMSC_SCALE = 0.65
+
+# Pre-registered point-spread & logit conversion for breaking injury shocks
+RAPM_REPLACEMENT_DISCOUNT = 0.32
+NBA_LOGIT_PER_POINT = 0.145
+MAX_SINGLE_PLAYER_OUT_LOGIT = 0.80
 
 
 NBA_PDF_30M_SWITCH_DATE = "2025-12-22"  # NBA switched from hourly HHPM.pdf to 30m HH_MMPM.pdf
@@ -1577,3 +1583,212 @@ def run_cross_season_rapm_study(
     }
     report_sha256 = sha256_jcs_value(body)
     return {**body, "report_sha256": report_sha256}
+
+
+def export_cross_season_rapm_player_table(
+    prior_season_start: str,
+    prior_season_end: str,
+    cur_season_start: str,
+    as_of_date: str,
+    out_path: Path | None = None,
+    *,
+    max_workers: int = 8,
+    fetch_fn: Any = fetch_json_https,
+) -> dict[str, Any]:
+    """Export an RFC-8785 JCS SHA-256-sealed Cross-Season Ridge RAPM player valuation table.
+
+    Uses strictly completed ESPN boxscores from `prior_season_start..prior_season_end`
+    (with 0.75 offseason RAPM retention) plus `cur_season_start..as_of_date` inclusive.
+    Consumed read-only by the Rust sub-second breaking-injury Shadow repricer.
+    """
+    prior_games = _fetch_season_scoreboard_games(
+        prior_season_start, prior_season_end, season_label="2025-26", fetch_fn=fetch_fn
+    )
+    cur_games = _fetch_season_scoreboard_games(
+        cur_season_start, as_of_date, season_label="2026-27", fetch_fn=fetch_fn
+    )
+    all_games = prior_games + cur_games
+
+    boxscores_by_ev: dict[str, dict[str, list[dict[str, Any]]]] = {}
+    with concurrent.futures.ThreadPoolExecutor(max_workers=max(1, int(max_workers))) as pool:
+        futs = [pool.submit(_fetch_espn_boxscore_for_game, g, fetch_fn=fetch_fn) for g in all_games]
+        for fut in concurrent.futures.as_completed(futs):
+            ev_id, bmap = fut.result()
+            if bmap:
+                boxscores_by_ev[ev_id] = bmap
+
+    global_box_stats: dict[str, dict[str, Any]] = {}
+    prior_stints: list[dict[str, Any]] = []
+    cur_stints: list[dict[str, Any]] = []
+    player_display_name: dict[str, str] = {}
+    player_latest_team: dict[str, str] = {}
+    cur_team_stats: dict[str, dict[str, Any]] = {}
+    prior_team_stats: dict[str, dict[str, Any]] = {}
+
+    for g in sorted(prior_games, key=lambda x: (str(x["date_iso"]), int(x["tipoff_utc_s"]), str(x["ev_id"]))):
+        bmap = boxscores_by_ev.get(str(g["ev_id"]))
+        if not bmap:
+            continue
+        st = _build_stint_entry(g, bmap, weight=RAPM_PRIOR_GAME_WEIGHT)
+        if st is not None:
+            prior_stints.append(st)
+        for team_abbr in (g["away_team"], g["home_team"]):
+            for p in bmap.get(team_abbr) or []:
+                pnorm = p["player_norm"]
+                m_val = float(p["minutes"])
+                if p.get("player_raw"):
+                    player_display_name[pnorm] = str(p["player_raw"])
+                player_latest_team[pnorm] = team_abbr
+                grec = global_box_stats.get(pnorm)
+                if grec is None:
+                    grec = {"eff_gp": 0.0, "total_min": 0.0, "total_gmsc": 0.0, "total_pm": 0.0, "cur_season_min": 0.0}
+                    global_box_stats[pnorm] = grec
+                grec["eff_gp"] += 1.0
+                grec["total_min"] += m_val
+                grec["total_gmsc"] += float(p["gmsc"])
+                grec["total_pm"] += float(p["plus_minus"])
+
+                prec = prior_team_stats.get(pnorm)
+                if prec is None:
+                    prec = {"gp": 0, "starts": 0, "total_min": 0.0}
+                    prior_team_stats[pnorm] = prec
+                prec["gp"] += 1
+                if p.get("starter"):
+                    prec["starts"] += 1
+                prec["total_min"] += m_val
+
+    rapm_prior_full, _ = fit_boxscore_prior_ridge_rapm(prior_stints, global_box_stats)
+    prior_rapm_center = {
+        p: round(RAPM_OFFSEASON_RETENTION * val, 4) for p, val in rapm_prior_full.items()
+    }
+
+    for grec in global_box_stats.values():
+        if grec["total_min"] > 0.0:
+            eff_min = min(BOXSCORE_PRIOR_MIN_CAP, grec["total_min"] * BOXSCORE_OFFSEASON_DECAY)
+            ratio = eff_min / grec["total_min"]
+            grec["eff_gp"] *= ratio
+            grec["total_min"] = eff_min
+            grec["total_gmsc"] *= ratio
+            grec["total_pm"] *= ratio
+        grec["cur_season_min"] = 0.0
+
+    for g in sorted(cur_games, key=lambda x: (str(x["date_iso"]), int(x["tipoff_utc_s"]), str(x["ev_id"]))):
+        bmap = boxscores_by_ev.get(str(g["ev_id"]))
+        if not bmap:
+            continue
+        st = _build_stint_entry(g, bmap, weight=1.0)
+        if st is not None:
+            cur_stints.append(st)
+        for team_abbr in (g["away_team"], g["home_team"]):
+            for p in bmap.get(team_abbr) or []:
+                pnorm = p["player_norm"]
+                m_val = float(p["minutes"])
+                if p.get("player_raw"):
+                    player_display_name[pnorm] = str(p["player_raw"])
+                prev_team = player_latest_team.get(pnorm)
+                if prev_team is not None and prev_team != team_abbr:
+                    # Reset current-team minute accumulator after mid-season trade
+                    cur_team_stats.pop(pnorm, None)
+                player_latest_team[pnorm] = team_abbr
+
+                grec = global_box_stats.get(pnorm)
+                if grec is None:
+                    grec = {"eff_gp": 0.0, "total_min": 0.0, "total_gmsc": 0.0, "total_pm": 0.0, "cur_season_min": 0.0}
+                    global_box_stats[pnorm] = grec
+                grec["eff_gp"] += 1.0
+                grec["total_min"] += m_val
+                grec["total_gmsc"] += float(p["gmsc"])
+                grec["total_pm"] += float(p["plus_minus"])
+                grec["cur_season_min"] += m_val
+
+                crec = cur_team_stats.get(pnorm)
+                if crec is None:
+                    crec = {"gp": 0, "starts": 0, "total_min": 0.0}
+                    cur_team_stats[pnorm] = crec
+                crec["gp"] += 1
+                if p.get("starter"):
+                    crec["starts"] += 1
+                crec["total_min"] += m_val
+
+    rapm_final, home_away_intercept = fit_boxscore_prior_ridge_rapm(
+        prior_stints + cur_stints,
+        global_box_stats,
+        prior_rapm_center=prior_rapm_center,
+    )
+
+    players_out: list[dict[str, Any]] = []
+    for pnorm in sorted(rapm_final.keys()):
+        team_abbr = player_latest_team.get(pnorm, "")
+        if not team_abbr:
+            continue
+        crec = cur_team_stats.get(pnorm)
+        prec = prior_team_stats.get(pnorm)
+        cur_gp = int(crec["gp"]) if crec else 0
+        prior_min = float(prec["total_min"]) if prec else 0.0
+        # Keep every active 2026-27 player plus injured/returning 2025-26 regulars (>= 200 prior min)
+        if cur_gp == 0 and prior_min < 200.0:
+            continue
+
+        if crec and crec["gp"] > 0:
+            gp = int(crec["gp"])
+            exp_min = (float(crec["total_min"]) / gp) * (gp / (gp + MIN_SHRINK_GAMES))
+            if prec and prec["gp"] > 0:
+                prior_mpg = float(prec["total_min"]) / int(prec["gp"])
+                w_cur = gp / (gp + 8.0)
+                exp_min = w_cur * (float(crec["total_min"]) / gp) + (1.0 - w_cur) * prior_mpg
+            starter_rate = float(crec["starts"]) / gp
+        elif prec and prec["gp"] > 0:
+            pgp = int(prec["gp"])
+            exp_min = (float(prec["total_min"]) / pgp) * (pgp / (pgp + 4.0))
+            starter_rate = float(prec["starts"]) / pgp
+        else:
+            continue
+
+        if exp_min < 6.0:
+            continue
+
+        rapm48 = float(rapm_final[pnorm])
+        vor_pts = max(0.0, rapm48 + 2.0) * (exp_min / 48.0)
+        spread_impact_pts = vor_pts * RAPM_REPLACEMENT_DISCOUNT
+        out_logit_shift = min(MAX_SINGLE_PLAYER_OUT_LOGIT, spread_impact_pts * NBA_LOGIT_PER_POINT)
+        typical_starter = bool(
+            exp_min >= 25.0 and starter_rate >= 0.55 and out_logit_shift >= 0.14
+        )
+        players_out.append(
+            {
+                "player_norm": pnorm,
+                "display_name": player_display_name.get(pnorm, pnorm.title()),
+                "team_abbr": team_abbr,
+                "rapm_per48": round(rapm48, 4),
+                "expected_min_per_game": round(exp_min, 2),
+                "vor_pts_per_game": round(vor_pts, 4),
+                "spread_impact_pts": round(spread_impact_pts, 4),
+                "out_logit_shift": round(out_logit_shift, 4),
+                "typical_starter": typical_starter,
+                "cur_season_gp": cur_gp,
+            }
+        )
+
+    body = {
+        "schema_version": RAPM_PLAYER_TABLE_SCHEMA,
+        "execution_mode": "SHADOW_ONLY_ZERO_REAL_MONEY",
+        "prior_season_range": [prior_season_start, prior_season_end],
+        "cur_season_range": [cur_season_start, as_of_date],
+        "as_of_date": as_of_date,
+        "prior_games_used": len(prior_stints),
+        "cur_games_used": len(cur_stints),
+        "home_away_intercept_pts": round(home_away_intercept, 4),
+        "rapm_replacement_discount": RAPM_REPLACEMENT_DISCOUNT,
+        "nba_logit_per_point": NBA_LOGIT_PER_POINT,
+        "player_count": len(players_out),
+        "players": players_out,
+    }
+    artifact = {**body, "artifact_sha256": sha256_jcs_value(body)}
+
+    if out_path is not None:
+        out_path.parent.mkdir(parents=True, exist_ok=True)
+        tmp = out_path.with_suffix(out_path.suffix + ".tmp")
+        tmp.write_text(json.dumps(artifact, indent=2, sort_keys=True) + "\n", encoding="utf-8")
+        tmp.replace(out_path)
+
+    return artifact

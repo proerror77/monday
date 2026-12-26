@@ -1,0 +1,1233 @@
+//! Sub-Second Dual-Venue Pre-Game NBA Shock Detector, Live L2 Depth Recorder,
+//! and Post-Shock Markout Engine (`SHADOW_ONLY_ZERO_REAL_MONEY`).
+//!
+//! Combines:
+//! 1. Live Polymarket CLOB Market WebSocket (`adapter_polymarket_data::PolymarketMarketStream`)
+//!    maintaining millisecond-fresh top-20 L2 orderbooks per active NBA game token.
+//! 2. Batched high-frequency Kalshi `KXNBAGAME` public ticker polling (1 single GET per cycle
+//!    covering all open NBA matchups) with rolling 30s shock detection.
+//! 3. Live Breaking NBA Injury & Starting Lineup Stream (`breaking_injury_stream`) priced
+//!    against the RFC-8785 JCS SHA-256-verified Cross-Season Ridge RAPM player table.
+//! 4. Automatic `+5s / +15s / +30s / +60s / +180s` post-event markout capture into an
+//!    RFC-8785 JCS SHA-256 hash-chained `shock_events.jsonl` plus atomic `shock_watcher_status.json`.
+
+use std::collections::{HashMap, VecDeque};
+use std::fs::{File, OpenOptions};
+use std::io::{BufRead, BufReader, Write};
+use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::Arc;
+use std::time::Duration;
+
+use adapter_polymarket_data::{
+    MarketEvent, MarketStream, PolymarketBook, PolymarketMarketStream, Symbol,
+};
+use anyhow::{bail, Context, Result};
+use chrono::Utc;
+use futures::StreamExt;
+use hft_fs_safety::{ensure_real_directory, write_json_atomic, WritePolicy};
+use rust_decimal::prelude::ToPrimitive;
+use serde::{Deserialize, Serialize};
+use serde_json::{json, Value};
+use tokio::sync::mpsc;
+use tokio::task::JoinHandle;
+
+use super::breaking_injury_stream::{
+    evaluate_injury_repricing, parse_breaking_nba_post, resolve_bluesky_handles,
+    spawn_bluesky_jetstream_task, spawn_x_filtered_stream_task, IncomingSocialPost,
+    InjuryRepricingInput, RapmPlayerTable, ShadowSnipeVerdict, SocialStreamTelemetry,
+};
+use super::ledger::StateDirWriterLock;
+use super::market_data::{BookLevel, NbaMarketDataClient, OutcomeOrderBook};
+use super::spec::{
+    polymarket_v2_taker_fee_per_share, sha256_jcs_value, EXECUTION_MODE,
+};
+
+pub const SHOCK_TAPE_SCHEMA_VERSION: &str = "monday.nba_subsecond_shock_tape.v1";
+pub const DEFAULT_MARKOUT_HORIZONS_SECS: &[i64] = &[5, 15, 30, 60, 180];
+
+/// Configuration for the read-only sub-second NBA shock & breaking-injury Shadow watcher.
+#[derive(Debug, Clone)]
+pub struct ShockWatchConfig {
+    pub shock_dir: PathBuf,
+    pub rapm_table_path: PathBuf,
+    pub date_override: Option<String>,
+    pub kalshi_poll_secs: u64,
+    pub min_kalshi_shock_bps: f64,
+    pub shock_lookback_ms: i64,
+    pub min_lag_net_edge_bps: f64,
+    pub min_rapm_net_edge_prob: f64,
+    pub min_fillable_usd: f64,
+    pub tipoff_freeze_secs: i64,
+    pub max_poly_ws_age_ms: i64,
+    pub bluesky_handles: Vec<String>,
+    pub x_bearer_token: Option<String>,
+    pub max_runtime_secs: u64,
+    pub source_revision: String,
+}
+
+/// Tracked pre-game NBA matchup state in memory.
+#[derive(Debug, Clone)]
+pub struct TrackedNbaGame {
+    pub date_iso: String,
+    pub poly_slug: String,
+    pub kalshi_event_ticker: Option<String>,
+    pub away_team: String,
+    pub home_team: String,
+    pub away_token_id: String,
+    pub home_token_id: String,
+    pub tipoff_utc_ms: Option<i64>,
+    pub espn_state: Option<String>,
+    pub away_book: OutcomeOrderBook,
+    pub home_book: OutcomeOrderBook,
+    pub away_ws_updated_ms: Option<i64>,
+    pub home_ws_updated_ms: Option<i64>,
+    pub kalshi_away_history: VecDeque<(i64, f64)>,
+    pub kalshi_home_history: VecDeque<(i64, f64)>,
+    pub last_shock_trigger_ms: Option<i64>,
+}
+
+impl TrackedNbaGame {
+    pub fn is_pregame_eligible(&self, now_utc_ms: i64, tipoff_freeze_secs: i64) -> bool {
+        if let Some(ref st) = self.espn_state {
+            let low = st.trim().to_ascii_lowercase();
+            if low == "in" || low == "post" {
+                return false;
+            }
+        }
+        let Some(tip_ms) = self.tipoff_utc_ms else {
+            return false;
+        };
+        let secs_to_tip = (tip_ms - now_utc_ms) / 1_000;
+        secs_to_tip > tipoff_freeze_secs && secs_to_tip <= 36 * 3_600
+    }
+
+    pub fn latest_kalshi_away_mid(&self) -> Option<f64> {
+        self.kalshi_away_history.back().map(|(_, m)| *m)
+    }
+
+    pub fn latest_kalshi_home_mid(&self) -> Option<f64> {
+        self.kalshi_home_history.back().map(|(_, m)| *m)
+    }
+
+    /// Returns a clean pre-news anchor probability for `away_team`, preferring Kalshi from
+    /// 20-60s prior to `now_utc_ms` so breaking-news repricing never double-counts an already-moved quote.
+    pub fn pre_shock_away_anchor_prob(&self, now_utc_ms: i64) -> Option<f64> {
+        let target_lo = now_utc_ms - 90_000;
+        let target_hi = now_utc_ms - 15_000;
+        if let Some((_, mid)) = self
+            .kalshi_away_history
+            .iter()
+            .rev()
+            .find(|(ts, _)| *ts >= target_lo && *ts <= target_hi)
+        {
+            return Some(*mid);
+        }
+        self.latest_kalshi_away_mid()
+            .or_else(|| self.away_book.mid_price())
+    }
+
+    pub fn push_kalshi_sample(&mut self, utc_ms: i64, away_mid: Option<f64>, home_mid: Option<f64>) {
+        let cutoff = utc_ms - 120_000;
+        if let Some(m) = away_mid.filter(|v| v.is_finite() && *v > 0.01 && *v < 0.99) {
+            self.kalshi_away_history.push_back((utc_ms, m));
+            while self
+                .kalshi_away_history
+                .front()
+                .is_some_and(|(ts, _)| *ts < cutoff)
+            {
+                self.kalshi_away_history.pop_front();
+            }
+        }
+        if let Some(m) = home_mid.filter(|v| v.is_finite() && *v > 0.01 && *v < 0.99) {
+            self.kalshi_home_history.push_back((utc_ms, m));
+            while self
+                .kalshi_home_history
+                .front()
+                .is_some_and(|(ts, _)| *ts < cutoff)
+            {
+                self.kalshi_home_history.pop_front();
+            }
+        }
+    }
+}
+
+/// Detected pre-game dual-venue Kalshi shock vs live Polymarket WS L2 book.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct CrossVenueShockSignal {
+    pub execution_mode: String,
+    pub event_id: String,
+    pub poly_slug: String,
+    pub kalshi_event_ticker: Option<String>,
+    pub away_team: String,
+    pub home_team: String,
+    pub rising_team: String,
+    pub detected_utc_ms: i64,
+    pub secs_to_tipoff: Option<i64>,
+    pub kalshi_prev_mid: f64,
+    pub kalshi_now_mid: f64,
+    pub kalshi_delta_bps: f64,
+    pub kalshi_lookback_ms: i64,
+    pub poly_best_bid: Option<f64>,
+    pub poly_best_ask: Option<f64>,
+    pub poly_ws_age_ms: Option<i64>,
+    pub poly_v2_fee_at_ask: Option<f64>,
+    pub net_lag_edge_bps: Option<f64>,
+    pub fillable_usd_below_kalshi: f64,
+    pub top5_ask_levels: Vec<BookLevel>,
+    pub verdict: ShadowSnipeVerdict,
+    pub reason: String,
+}
+
+/// Scheduled post-event markout checkpoint recorded at `+5s / +15s / +30s / +60s / +180s`.
+#[derive(Debug, Clone)]
+struct PendingMarkout {
+    parent_event_id: String,
+    parent_kind: String,
+    poly_slug: String,
+    beneficiary_team: String,
+    trigger_utc_ms: i64,
+    horizon_secs: i64,
+    due_utc_ms: i64,
+    trigger_poly_ask: Option<f64>,
+    trigger_kalshi_mid: Option<f64>,
+}
+
+/// Persisted markout sample comparing live books at `trigger + horizon_secs` against entry ask.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct MarkoutSampleRecord {
+    pub parent_event_id: String,
+    pub parent_kind: String,
+    pub poly_slug: String,
+    pub beneficiary_team: String,
+    pub trigger_utc_ms: i64,
+    pub horizon_secs: i64,
+    pub captured_utc_ms: i64,
+    pub trigger_poly_ask: Option<f64>,
+    pub trigger_kalshi_mid: Option<f64>,
+    pub poly_best_bid_now: Option<f64>,
+    pub poly_best_ask_now: Option<f64>,
+    pub poly_mid_now: Option<f64>,
+    pub kalshi_mid_now: Option<f64>,
+    pub gross_markout_bps_vs_poly_mid: Option<f64>,
+    pub net_markout_bps_vs_poly_mid: Option<f64>,
+    pub gross_markout_bps_vs_kalshi: Option<f64>,
+}
+
+/// Top-level hash-chained JSONL tape record written to `shock_events.jsonl`.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct ShockTapeRecord {
+    pub schema_version: String,
+    pub execution_mode: String,
+    pub seq: u64,
+    pub recorded_utc_ms: i64,
+    pub record_type: String,
+    pub payload: Value,
+    pub prev_record_sha256: String,
+    pub record_sha256: String,
+}
+
+/// Atomic status file written to `<shock-dir>/shock_watcher_status.json`.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct ShockWatcherStatus {
+    pub schema_version: String,
+    pub execution_mode: String,
+    pub source_revision: String,
+    pub rapm_as_of_date: String,
+    pub rapm_table_sha256: String,
+    pub rapm_player_count: usize,
+    pub bluesky_handles: Vec<String>,
+    pub x_stream_enabled: bool,
+    pub poly_ws_connected: bool,
+    pub poly_ws_updates_total: u64,
+    pub kalshi_polls_total: u64,
+    pub bluesky_ws_connected: bool,
+    pub bluesky_posts_total: u64,
+    pub x_stream_connected: bool,
+    pub x_posts_total: u64,
+    pub tracked_games_total: usize,
+    pub active_pregame_games: usize,
+    pub shocks_detected_total: u64,
+    pub injury_signals_detected_total: u64,
+    pub shadow_actionable_snipes_total: u64,
+    pub overshoot_blocked_total: u64,
+    pub markouts_recorded_total: u64,
+    pub pending_markouts: usize,
+    pub last_record_sha256: String,
+    pub last_heartbeat_utc_ms: i64,
+}
+
+/// Summary emitted by `verify_shock_tape_chain`.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct ShockTapeVerificationSummary {
+    pub schema_version: String,
+    pub execution_mode: String,
+    pub record_count: u64,
+    pub cross_venue_shocks: u64,
+    pub breaking_injury_signals: u64,
+    pub markout_samples: u64,
+    pub last_record_sha256: String,
+}
+
+/// Threshold parameters for pre-game cross-venue Kalshi shock detection.
+#[derive(Debug, Clone, Copy)]
+pub struct CrossVenueShockParams {
+    pub min_kalshi_shock_bps: f64,
+    pub shock_lookback_ms: i64,
+    pub min_lag_net_edge_bps: f64,
+    pub min_fillable_usd: f64,
+    pub tipoff_freeze_secs: i64,
+    pub max_poly_ws_age_ms: i64,
+}
+
+/// Evaluates whether `game` experienced a pre-game Kalshi shock (`>= min_kalshi_shock_bps`
+/// within `shock_lookback_ms`) and scores the live Polymarket WS L2 book for lag vs overshoot.
+pub fn evaluate_cross_venue_shock(
+    game: &TrackedNbaGame,
+    now_utc_ms: i64,
+    params: &CrossVenueShockParams,
+) -> Option<CrossVenueShockSignal> {
+    let CrossVenueShockParams {
+        min_kalshi_shock_bps,
+        shock_lookback_ms,
+        min_lag_net_edge_bps,
+        min_fillable_usd,
+        tipoff_freeze_secs,
+        max_poly_ws_age_ms,
+    } = *params;
+    if !game.is_pregame_eligible(now_utc_ms, tipoff_freeze_secs) {
+        return None;
+    }
+    if game
+        .last_shock_trigger_ms
+        .is_some_and(|prev| now_utc_ms - prev < 60_000)
+    {
+        return None;
+    }
+
+    let check_side = |hist: &VecDeque<(i64, f64)>,
+                      team: &str,
+                      book: &OutcomeOrderBook,
+                      ws_updated_ms: Option<i64>|
+     -> Option<CrossVenueShockSignal> {
+        let &(now_ts, now_mid) = hist.back()?;
+        if now_utc_ms - now_ts > 15_000 {
+            return None;
+        }
+        let window_start = now_ts - shock_lookback_ms;
+        let &(prev_ts, prev_mid) = hist
+            .iter()
+            .find(|(ts, _)| *ts >= window_start && *ts < now_ts)?;
+        let delta_bps = (now_mid - prev_mid) * 10_000.0;
+        if delta_bps < min_kalshi_shock_bps {
+            return None;
+        }
+
+        let best_bid = book.best_bid();
+        let best_ask = book.best_ask();
+        let ws_age_ms = ws_updated_ms.map(|t| (now_utc_ms - t).max(0));
+        let v2_fee = best_ask.map(|a| polymarket_v2_taker_fee_per_share(a, 0.05, 1.0));
+        let net_lag_edge_bps = best_ask.map(|ask| {
+            let fee = polymarket_v2_taker_fee_per_share(ask, 0.05, 1.0);
+            (now_mid - ask - fee) * 10_000.0
+        });
+
+        let mut fillable_usd = 0.0;
+        for lvl in &book.asks {
+            let fee = polymarket_v2_taker_fee_per_share(lvl.price, 0.05, 1.0);
+            if (now_mid - lvl.price - fee) * 10_000.0 >= min_lag_net_edge_bps {
+                fillable_usd += lvl.price * lvl.size_shares;
+            } else {
+                break;
+            }
+        }
+
+        let ws_fresh = ws_age_ms.is_some_and(|age| age <= max_poly_ws_age_ms);
+        let two_sided = book.has_valid_two_sided_book();
+        let (verdict, reason) = match (two_sided, best_ask, net_lag_edge_bps) {
+            (false, _, _) | (_, None, _) => (
+                ShadowSnipeVerdict::InsufficientEdgeOrDepth,
+                "invalid_or_one_sided_polymarket_book".to_owned(),
+            ),
+            (true, Some(ask), Some(edge_bps)) => {
+                if ask > now_mid + 0.005 {
+                    (
+                        ShadowSnipeVerdict::OvershootBlocked,
+                        format!("poly_ask={ask:.3} overshot kalshi_mid={now_mid:.3}"),
+                    )
+                } else if ws_fresh
+                    && edge_bps >= min_lag_net_edge_bps
+                    && fillable_usd >= min_fillable_usd
+                {
+                    (
+                        ShadowSnipeVerdict::ActionableShadowSnipe,
+                        format!(
+                            "poly_lag_net_edge={edge_bps:+.0}bps fillable=${fillable_usd:.0} ws_age={}ms",
+                            ws_age_ms.unwrap_or(-1)
+                        ),
+                    )
+                } else {
+                    (
+                        ShadowSnipeVerdict::InsufficientEdgeOrDepth,
+                        format!(
+                            "ws_fresh={ws_fresh} edge={edge_bps:+.0}bps fillable=${fillable_usd:.0}"
+                        ),
+                    )
+                }
+            }
+            _ => (
+                ShadowSnipeVerdict::InsufficientEdgeOrDepth,
+                "incomplete_quote".to_owned(),
+            ),
+        };
+
+        let secs_to_tipoff = game.tipoff_utc_ms.map(|t| (t - now_utc_ms) / 1_000);
+        Some(CrossVenueShockSignal {
+            execution_mode: EXECUTION_MODE.to_owned(),
+            event_id: format!("shock:{}:{team}:{now_utc_ms}", game.poly_slug),
+            poly_slug: game.poly_slug.clone(),
+            kalshi_event_ticker: game.kalshi_event_ticker.clone(),
+            away_team: game.away_team.clone(),
+            home_team: game.home_team.clone(),
+            rising_team: team.to_owned(),
+            detected_utc_ms: now_utc_ms,
+            secs_to_tipoff,
+            kalshi_prev_mid: prev_mid,
+            kalshi_now_mid: now_mid,
+            kalshi_delta_bps: delta_bps,
+            kalshi_lookback_ms: now_ts - prev_ts,
+            poly_best_bid: best_bid,
+            poly_best_ask: best_ask,
+            poly_ws_age_ms: ws_age_ms,
+            poly_v2_fee_at_ask: v2_fee,
+            net_lag_edge_bps,
+            fillable_usd_below_kalshi: fillable_usd,
+            top5_ask_levels: book.asks.iter().take(5).cloned().collect(),
+            verdict,
+            reason,
+        })
+    };
+
+    check_side(
+        &game.kalshi_away_history,
+        &game.away_team,
+        &game.away_book,
+        game.away_ws_updated_ms,
+    )
+    .or_else(|| {
+        check_side(
+            &game.kalshi_home_history,
+            &game.home_team,
+            &game.home_book,
+            game.home_ws_updated_ms,
+        )
+    })
+}
+
+/// Append-only RFC-8785 JCS SHA-256 hash-chained JSONL writer for `shock_events.jsonl`.
+pub struct ShockTapeWriter {
+    path: PathBuf,
+    seq: u64,
+    last_sha256: String,
+}
+
+impl ShockTapeWriter {
+    pub fn open(shock_dir: &Path) -> Result<Self> {
+        ensure_real_directory(shock_dir)?;
+        let path = shock_dir.join("shock_events.jsonl");
+        let (seq, last_sha256) = if path.exists() {
+            let summary = verify_shock_tape_chain(shock_dir)?;
+            (summary.record_count, summary.last_record_sha256)
+        } else {
+            (0, "0".repeat(64))
+        };
+        Ok(Self {
+            path,
+            seq,
+            last_sha256,
+        })
+    }
+
+    pub fn last_sha256(&self) -> &str {
+        &self.last_sha256
+    }
+
+    pub fn append(
+        &mut self,
+        record_type: &str,
+        recorded_utc_ms: i64,
+        payload: Value,
+    ) -> Result<ShockTapeRecord> {
+        let next_seq = self.seq + 1;
+        let body = json!({
+            "schema_version": SHOCK_TAPE_SCHEMA_VERSION,
+            "execution_mode": EXECUTION_MODE,
+            "seq": next_seq,
+            "recorded_utc_ms": recorded_utc_ms,
+            "record_type": record_type,
+            "payload": payload,
+            "prev_record_sha256": self.last_sha256,
+        });
+        let record_sha256 = sha256_jcs_value(&body);
+        let rec = ShockTapeRecord {
+            schema_version: SHOCK_TAPE_SCHEMA_VERSION.to_owned(),
+            execution_mode: EXECUTION_MODE.to_owned(),
+            seq: next_seq,
+            recorded_utc_ms,
+            record_type: record_type.to_owned(),
+            payload,
+            prev_record_sha256: self.last_sha256.clone(),
+            record_sha256: record_sha256.clone(),
+        };
+        let mut file = OpenOptions::new()
+            .create(true)
+            .append(true)
+            .open(&self.path)
+            .with_context(|| format!("failed opening {}", self.path.display()))?;
+        let line = serde_json::to_string(&rec)?;
+        writeln!(file, "{line}")?;
+        file.sync_data()?;
+        self.seq = next_seq;
+        self.last_sha256 = record_sha256;
+        Ok(rec)
+    }
+}
+
+/// Verifies every record's RFC-8785 JCS SHA-256 hash chain in `<shock-dir>/shock_events.jsonl`.
+pub fn verify_shock_tape_chain(shock_dir: &Path) -> Result<ShockTapeVerificationSummary> {
+    let path = shock_dir.join("shock_events.jsonl");
+    if !path.exists() {
+        return Ok(ShockTapeVerificationSummary {
+            schema_version: SHOCK_TAPE_SCHEMA_VERSION.to_owned(),
+            execution_mode: EXECUTION_MODE.to_owned(),
+            record_count: 0,
+            cross_venue_shocks: 0,
+            breaking_injury_signals: 0,
+            markout_samples: 0,
+            last_record_sha256: "0".repeat(64),
+        });
+    }
+    let file = File::open(&path)
+        .with_context(|| format!("failed opening shock tape {}", path.display()))?;
+    let reader = BufReader::new(file);
+    let mut expected_prev = "0".repeat(64);
+    let mut expected_seq = 1u64;
+    let mut cross_venue_shocks = 0u64;
+    let mut breaking_injury_signals = 0u64;
+    let mut markout_samples = 0u64;
+
+    for (line_idx, line_res) in reader.lines().enumerate() {
+        let line = line_res?;
+        let trimmed = line.trim();
+        if trimmed.is_empty() {
+            continue;
+        }
+        let rec: ShockTapeRecord = serde_json::from_str(trimmed)
+            .with_context(|| format!("invalid JSON at line {}", line_idx + 1))?;
+        if rec.schema_version != SHOCK_TAPE_SCHEMA_VERSION {
+            bail!("line {}: unexpected schema_version '{}'", line_idx + 1, rec.schema_version);
+        }
+        if rec.execution_mode != EXECUTION_MODE {
+            bail!("line {}: unexpected execution_mode '{}'", line_idx + 1, rec.execution_mode);
+        }
+        if rec.seq != expected_seq {
+            bail!("line {}: expected seq={expected_seq}, got {}", line_idx + 1, rec.seq);
+        }
+        if rec.prev_record_sha256 != expected_prev {
+            bail!("line {}: prev_record_sha256 chain break", line_idx + 1);
+        }
+        let body = json!({
+            "schema_version": rec.schema_version,
+            "execution_mode": rec.execution_mode,
+            "seq": rec.seq,
+            "recorded_utc_ms": rec.recorded_utc_ms,
+            "record_type": rec.record_type,
+            "payload": rec.payload,
+            "prev_record_sha256": rec.prev_record_sha256,
+        });
+        let recomputed = sha256_jcs_value(&body);
+        if recomputed != rec.record_sha256 {
+            bail!(
+                "line {}: record_sha256 mismatch (claimed={}, computed={})",
+                line_idx + 1,
+                rec.record_sha256,
+                recomputed
+            );
+        }
+        match rec.record_type.as_str() {
+            "cross_venue_shock" => cross_venue_shocks += 1,
+            "breaking_injury_rapm_signal" => breaking_injury_signals += 1,
+            "markout_sample" => markout_samples += 1,
+            _ => {}
+        }
+        expected_prev = rec.record_sha256;
+        expected_seq += 1;
+    }
+
+    Ok(ShockTapeVerificationSummary {
+        schema_version: SHOCK_TAPE_SCHEMA_VERSION.to_owned(),
+        execution_mode: EXECUTION_MODE.to_owned(),
+        record_count: expected_seq - 1,
+        cross_venue_shocks,
+        breaking_injury_signals,
+        markout_samples,
+        last_record_sha256: expected_prev,
+    })
+}
+
+/// Live Polymarket WS book update delivered from the Polymarket CLOB WebSocket task.
+struct PolyWsBookUpdate {
+    token_id: String,
+    book: OutcomeOrderBook,
+    received_utc_ms: i64,
+}
+
+#[expect(
+    clippy::disallowed_methods,
+    reason = "Live WS watcher boundary stamps wall-clock UTC milliseconds on live network ticks"
+)]
+fn watcher_utc_now() -> (i64, String, String) {
+    let now = Utc::now();
+    let today = now.format("%Y-%m-%d").to_string();
+    let tomorrow = (now + chrono::Duration::days(1))
+        .format("%Y-%m-%d")
+        .to_string();
+    (now.timestamp_millis(), today, tomorrow)
+}
+
+fn convert_adapter_snapshot_to_outcome_book(
+    token_id: &str,
+    bids: &[adapter_polymarket_data::BookLevel],
+    asks: &[adapter_polymarket_data::BookLevel],
+) -> OutcomeOrderBook {
+    let bid_levels: Vec<BookLevel> = bids
+        .iter()
+        .take(20)
+        .filter_map(|lvl| {
+            let p = lvl.price.0.to_f64()?;
+            let s = lvl.quantity.0.to_f64()?;
+            Some(BookLevel {
+                price: p,
+                size_shares: s,
+            })
+        })
+        .collect();
+    let ask_levels: Vec<BookLevel> = asks
+        .iter()
+        .take(20)
+        .filter_map(|lvl| {
+            let p = lvl.price.0.to_f64()?;
+            let s = lvl.quantity.0.to_f64()?;
+            Some(BookLevel {
+                price: p,
+                size_shares: s,
+            })
+        })
+        .collect();
+    OutcomeOrderBook::from_unsorted_levels(token_id, bid_levels, ask_levels)
+}
+
+fn spawn_polymarket_ws_book_task(
+    token_ids: Vec<String>,
+    tx: mpsc::Sender<PolyWsBookUpdate>,
+    connected_flag: Arc<AtomicBool>,
+    updates_counter: Arc<AtomicU64>,
+) -> JoinHandle<()> {
+    tokio::spawn(async move {
+        if token_ids.is_empty() {
+            connected_flag.store(false, Ordering::Relaxed);
+            return;
+        }
+        let symbols: Vec<Symbol> = token_ids.iter().map(|t| Symbol::new(t.clone())).collect();
+        let mut backoff_secs = 2u64;
+
+        loop {
+            let stream_client = PolymarketMarketStream::new();
+            match stream_client.subscribe(symbols.clone()).await {
+                Ok(mut stream) => {
+                    connected_flag.store(true, Ordering::Relaxed);
+                    backoff_secs = 2;
+                    let mut books: HashMap<String, PolymarketBook> = HashMap::new();
+
+                    while let Some(ev_res) = stream.next().await {
+                        match ev_res {
+                            Ok(event) => {
+                                let tok = match &event {
+                                    MarketEvent::Snapshot(s) => Some(s.symbol.as_str().to_owned()),
+                                    MarketEvent::Update(u) => Some(u.symbol.as_str().to_owned()),
+                                    MarketEvent::Disconnect { .. } => {
+                                        books.clear();
+                                        connected_flag.store(false, Ordering::Relaxed);
+                                        None
+                                    }
+                                    _ => None,
+                                };
+                                if let Some(token_id) = tok {
+                                    let entry = books.entry(token_id.clone()).or_default();
+                                    match entry.apply(&event) {
+                                        Ok(Some(snap)) => {
+                                            connected_flag.store(true, Ordering::Relaxed);
+                                            let out_book = convert_adapter_snapshot_to_outcome_book(
+                                                &token_id,
+                                                &snap.bids,
+                                                &snap.asks,
+                                            );
+                                            updates_counter.fetch_add(1, Ordering::Relaxed);
+                                            let (now_ms, _, _) = watcher_utc_now();
+                                            if tx
+                                                .send(PolyWsBookUpdate {
+                                                    token_id,
+                                                    book: out_book,
+                                                    received_utc_ms: now_ms,
+                                                })
+                                                .await
+                                                .is_err()
+                                            {
+                                                connected_flag.store(false, Ordering::Relaxed);
+                                                return;
+                                            }
+                                        }
+                                        Ok(None) => {}
+                                        Err(err) => {
+                                            tracing::debug!(
+                                                token = %token_id,
+                                                error = %err,
+                                                "Polymarket WS book state invalidated; awaiting fresh snapshot"
+                                            );
+                                            entry.invalidate();
+                                        }
+                                    }
+                                }
+                            }
+                            Err(err) => {
+                                tracing::warn!(error = %err, "Polymarket WS stream error");
+                                break;
+                            }
+                        }
+                    }
+                    connected_flag.store(false, Ordering::Relaxed);
+                }
+                Err(err) => {
+                    connected_flag.store(false, Ordering::Relaxed);
+                    tracing::warn!(error = %err, "Polymarket WS subscribe failed");
+                }
+            }
+
+            tokio::time::sleep(Duration::from_secs(backoff_secs)).await;
+            backoff_secs = (backoff_secs * 2).min(30);
+        }
+    })
+}
+
+async fn refresh_tracked_games(
+    client: &NbaMarketDataClient,
+    date_override: Option<&str>,
+    games: &mut HashMap<String, TrackedNbaGame>,
+) -> Result<Vec<String>> {
+    let (_, today, tomorrow) = watcher_utc_now();
+    let dates: Vec<String> = match date_override {
+        Some(d) => vec![d.to_owned()],
+        None => vec![today, tomorrow],
+    };
+
+    let mut active_slugs = Vec::new();
+    for d in &dates {
+        let poly_games = match client.fetch_polymarket_nba_games(d).await {
+            Ok(g) => g,
+            Err(err) => {
+                tracing::warn!(date = %d, error = %err, "Polymarket NBA discovery failed for date");
+                continue;
+            }
+        };
+        let espn_ctx = client.fetch_espn_nba_context(d).await.ok();
+
+        for pg in poly_games {
+            if pg.poly_venue_settled || !pg.poly_accepting_orders {
+                continue;
+            }
+            let pair = (pg.away_team.clone(), pg.home_team.clone());
+            let espn_anchor = espn_ctx
+                .as_ref()
+                .and_then(|c| c.games_by_pair.get(&pair));
+            let tipoff = espn_anchor
+                .and_then(|a| a.tipoff_utc_ms)
+                .or(pg.start_time_utc_ms);
+            let espn_state = espn_anchor.map(|a| a.state.clone());
+
+            active_slugs.push(pg.slug.clone());
+            let entry = games
+                .entry(pg.slug.clone())
+                .or_insert_with(|| TrackedNbaGame {
+                    date_iso: pg.date_iso.clone(),
+                    poly_slug: pg.slug.clone(),
+                    kalshi_event_ticker: None,
+                    away_team: pg.away_team.clone(),
+                    home_team: pg.home_team.clone(),
+                    away_token_id: pg.away_token_id.clone(),
+                    home_token_id: pg.home_token_id.clone(),
+                    tipoff_utc_ms: tipoff,
+                    espn_state: espn_state.clone(),
+                    away_book: pg.away_book.clone(),
+                    home_book: pg.home_book.clone(),
+                    away_ws_updated_ms: None,
+                    home_ws_updated_ms: None,
+                    kalshi_away_history: VecDeque::new(),
+                    kalshi_home_history: VecDeque::new(),
+                    last_shock_trigger_ms: None,
+                });
+            entry.tipoff_utc_ms = tipoff.or(entry.tipoff_utc_ms);
+            entry.espn_state = espn_state.or_else(|| entry.espn_state.clone());
+            // Seed books from REST only if WS has not yet updated them
+            if entry.away_ws_updated_ms.is_none() {
+                entry.away_book = pg.away_book;
+            }
+            if entry.home_ws_updated_ms.is_none() {
+                entry.home_book = pg.home_book;
+            }
+        }
+    }
+
+    // Prune settled/old games no longer in active discovery
+    if !active_slugs.is_empty() {
+        let active_set: std::collections::HashSet<&str> =
+            active_slugs.iter().map(String::as_str).collect();
+        games.retain(|slug, _| active_set.contains(slug.as_str()));
+    }
+
+    let mut tokens = Vec::with_capacity(games.len() * 2);
+    for g in games.values() {
+        tokens.push(g.away_token_id.clone());
+        tokens.push(g.home_token_id.clone());
+    }
+    tokens.sort();
+    tokens.dedup();
+    Ok(tokens)
+}
+
+/// Runs the live Sub-Second Dual-Venue Shock & Breaking-Injury RAPM Shadow Watcher
+/// until SIGINT/SIGTERM or `--max-runtime-secs` (`0` = indefinite).
+pub async fn run_subsecond_shock_watcher(
+    client: &NbaMarketDataClient,
+    config: &ShockWatchConfig,
+) -> Result<ShockWatcherStatus> {
+    let _writer_lock = StateDirWriterLock::try_acquire(&config.shock_dir)?;
+    let rapm_table = RapmPlayerTable::load_verified(&config.rapm_table_path)?;
+    let mut tape = ShockTapeWriter::open(&config.shock_dir)?;
+
+    let resolved_bsky = resolve_bluesky_handles(&config.bluesky_handles).await?;
+    let resolved_handle_labels: Vec<String> = resolved_bsky
+        .iter()
+        .map(|(h, did)| format!("{h}({did})"))
+        .collect();
+
+    let social_telemetry = Arc::new(SocialStreamTelemetry::default());
+    let (social_tx, mut social_rx) = mpsc::channel::<IncomingSocialPost>(1_024);
+    let bsky_task = spawn_bluesky_jetstream_task(
+        resolved_bsky,
+        social_tx.clone(),
+        Arc::clone(&social_telemetry),
+    );
+    let x_stream_enabled = config.x_bearer_token.is_some();
+    let x_task = config.x_bearer_token.clone().map(|tok| {
+        spawn_x_filtered_stream_task(tok, social_tx.clone(), Arc::clone(&social_telemetry))
+    });
+
+    let poly_ws_connected = Arc::new(AtomicBool::new(false));
+    let poly_ws_updates_total = Arc::new(AtomicU64::new(0));
+    let (poly_tx, mut poly_rx) = mpsc::channel::<PolyWsBookUpdate>(4_096);
+
+    let mut games: HashMap<String, TrackedNbaGame> = HashMap::new();
+    let mut token_to_game_side: HashMap<String, (String, bool)> = HashMap::new();
+    let mut subscribed_tokens =
+        refresh_tracked_games(client, config.date_override.as_deref(), &mut games).await?;
+    for g in games.values() {
+        token_to_game_side.insert(g.away_token_id.clone(), (g.poly_slug.clone(), true));
+        token_to_game_side.insert(g.home_token_id.clone(), (g.poly_slug.clone(), false));
+    }
+
+    let mut poly_ws_task = spawn_polymarket_ws_book_task(
+        subscribed_tokens.clone(),
+        poly_tx.clone(),
+        Arc::clone(&poly_ws_connected),
+        Arc::clone(&poly_ws_updates_total),
+    );
+
+    let mut pending_markouts: Vec<PendingMarkout> = Vec::new();
+    let mut seen_post_ids: VecDeque<String> = VecDeque::new();
+    let mut seen_post_set: std::collections::HashSet<String> = std::collections::HashSet::new();
+    let mut kalshi_polls_total = 0u64;
+    let mut shocks_detected_total = 0u64;
+    let mut injury_signals_detected_total = 0u64;
+    let mut shadow_actionable_snipes_total = 0u64;
+    let mut overshoot_blocked_total = 0u64;
+    let mut markouts_recorded_total = 0u64;
+
+    let (start_ms, _, _) = watcher_utc_now();
+    let mut kalshi_tick = tokio::time::interval(Duration::from_secs(config.kalshi_poll_secs.max(2)));
+    let mut discovery_tick = tokio::time::interval(Duration::from_secs(300));
+    let mut markout_tick = tokio::time::interval(Duration::from_secs(1));
+    let mut heartbeat_tick = tokio::time::interval(Duration::from_secs(30));
+
+    // Skip immediate first discovery tick since we already ran initial discovery above
+    discovery_tick.tick().await;
+
+    let status_path = config.shock_dir.join("shock_watcher_status.json");
+
+    let build_status = |now_ms: i64,
+                        games_map: &HashMap<String, TrackedNbaGame>,
+                        last_sha: &str,
+                        k_polls: u64,
+                        shocks: u64,
+                        inj: u64,
+                        snipes: u64,
+                        overshoots: u64,
+                        markouts: u64,
+                        pending_cnt: usize|
+     -> ShockWatcherStatus {
+        let active_pre = games_map
+            .values()
+            .filter(|g| g.is_pregame_eligible(now_ms, config.tipoff_freeze_secs))
+            .count();
+        ShockWatcherStatus {
+            schema_version: SHOCK_TAPE_SCHEMA_VERSION.to_owned(),
+            execution_mode: EXECUTION_MODE.to_owned(),
+            source_revision: config.source_revision.clone(),
+            rapm_as_of_date: rapm_table.as_of_date.clone(),
+            rapm_table_sha256: rapm_table.artifact_sha256.clone(),
+            rapm_player_count: rapm_table.by_norm.len(),
+            bluesky_handles: resolved_handle_labels.clone(),
+            x_stream_enabled,
+            poly_ws_connected: poly_ws_connected.load(Ordering::Relaxed),
+            poly_ws_updates_total: poly_ws_updates_total.load(Ordering::Relaxed),
+            kalshi_polls_total: k_polls,
+            bluesky_ws_connected: social_telemetry.bluesky_connected.load(Ordering::Relaxed),
+            bluesky_posts_total: social_telemetry.bluesky_posts_total.load(Ordering::Relaxed),
+            x_stream_connected: social_telemetry.x_stream_connected.load(Ordering::Relaxed),
+            x_posts_total: social_telemetry.x_posts_total.load(Ordering::Relaxed),
+            tracked_games_total: games_map.len(),
+            active_pregame_games: active_pre,
+            shocks_detected_total: shocks,
+            injury_signals_detected_total: inj,
+            shadow_actionable_snipes_total: snipes,
+            overshoot_blocked_total: overshoots,
+            markouts_recorded_total: markouts,
+            pending_markouts: pending_cnt,
+            last_record_sha256: last_sha.to_owned(),
+            last_heartbeat_utc_ms: now_ms,
+        }
+    };
+
+    println!(
+        "NBA Sub-Second Shock & Breaking-Injury Shadow Watcher started | mode={EXECUTION_MODE} | rapm_players={} (sha={}) | tracked_games={} | bsky_dids={} | x_stream={x_stream_enabled}",
+        rapm_table.by_norm.len(),
+        &rapm_table.artifact_sha256[..16],
+        games.len(),
+        resolved_handle_labels.len(),
+    );
+
+    loop {
+        let (loop_now_ms, _, _) = watcher_utc_now();
+        if config.max_runtime_secs > 0
+            && (loop_now_ms - start_ms) >= (config.max_runtime_secs as i64) * 1_000
+        {
+            break;
+        }
+
+        tokio::select! {
+            _ = tokio::signal::ctrl_c() => {
+                eprintln!("Received shutdown signal; flushing shock watcher status.");
+                break;
+            }
+            Some(ws_upd) = poly_rx.recv() => {
+                if let Some((slug, is_away)) = token_to_game_side.get(&ws_upd.token_id) {
+                    if let Some(g) = games.get_mut(slug) {
+                        if *is_away {
+                            g.away_book = ws_upd.book;
+                            g.away_ws_updated_ms = Some(ws_upd.received_utc_ms);
+                        } else {
+                            g.home_book = ws_upd.book;
+                            g.home_ws_updated_ms = Some(ws_upd.received_utc_ms);
+                        }
+                    }
+                }
+            }
+            Some(post) = social_rx.recv() => {
+                if !seen_post_set.insert(post.post_id.clone()) {
+                    continue;
+                }
+                seen_post_ids.push_back(post.post_id.clone());
+                while seen_post_ids.len() > 4_096 {
+                    if let Some(oldest) = seen_post_ids.pop_front() {
+                        seen_post_set.remove(&oldest);
+                    }
+                }
+                let (now_ms, _, _) = watcher_utc_now();
+                let parsed_events = parse_breaking_nba_post(&post, &rapm_table);
+                for ev in parsed_events {
+                    injury_signals_detected_total += 1;
+                    // Match against any pre-game tracked matchup involving ev.team_abbr
+                    let matching_slug = games
+                        .values()
+                        .find(|g| {
+                            g.is_pregame_eligible(now_ms, config.tipoff_freeze_secs)
+                                && (g.away_team == ev.team_abbr || g.home_team == ev.team_abbr)
+                        })
+                        .map(|g| g.poly_slug.clone());
+
+                    let decision = matching_slug.as_deref().and_then(|slug| {
+                        let g = games.get(slug)?;
+                        let away_anchor = g.pre_shock_away_anchor_prob(now_ms)?;
+                        evaluate_injury_repricing(&InjuryRepricingInput {
+                            event: &ev,
+                            away_team: &g.away_team,
+                            home_team: &g.home_team,
+                            away_anchor_prob: away_anchor,
+                            away_book: &g.away_book,
+                            home_book: &g.home_book,
+                            kalshi_away_mid: g.latest_kalshi_away_mid(),
+                            kalshi_home_mid: g.latest_kalshi_home_mid(),
+                            min_net_edge_prob: config.min_rapm_net_edge_prob,
+                            min_fillable_usd: config.min_fillable_usd,
+                        })
+                    });
+
+                    if let Some(ref dec) = decision {
+                        match dec.verdict {
+                            ShadowSnipeVerdict::ActionableShadowSnipe => {
+                                shadow_actionable_snipes_total += 1;
+                            }
+                            ShadowSnipeVerdict::OvershootBlocked => {
+                                overshoot_blocked_total += 1;
+                            }
+                            ShadowSnipeVerdict::InsufficientEdgeOrDepth => {}
+                        }
+                        if let Some(ref slug) = matching_slug {
+                            let ev_id = format!("injury:{}:{}:{now_ms}", ev.player_norm, ev.team_abbr);
+                            for &h_secs in DEFAULT_MARKOUT_HORIZONS_SECS {
+                                pending_markouts.push(PendingMarkout {
+                                    parent_event_id: ev_id.clone(),
+                                    parent_kind: "breaking_injury_rapm_signal".to_owned(),
+                                    poly_slug: slug.clone(),
+                                    beneficiary_team: dec.beneficiary_team.clone(),
+                                    trigger_utc_ms: now_ms,
+                                    horizon_secs: h_secs,
+                                    due_utc_ms: now_ms + h_secs * 1_000,
+                                    trigger_poly_ask: dec.poly_best_ask,
+                                    trigger_kalshi_mid: dec.kalshi_beneficiary_mid,
+                                });
+                            }
+                        }
+                    }
+
+                    let payload = json!({
+                        "event": ev,
+                        "matched_poly_slug": matching_slug,
+                        "repricing_decision": decision,
+                    });
+                    if let Err(err) = tape.append("breaking_injury_rapm_signal", now_ms, payload) {
+                        tracing::error!(error = %err, "Failed appending breaking_injury_rapm_signal");
+                    } else {
+                        println!(
+                            "[INJURY] {} ({}) {:?} rapm={:+.2} shift={:.3} | slug={:?} | verdict={:?}",
+                            ev.display_name,
+                            ev.team_abbr,
+                            ev.status,
+                            ev.rapm_per48,
+                            ev.out_logit_shift,
+                            matching_slug,
+                            decision.as_ref().map(|d| d.verdict),
+                        );
+                    }
+                }
+            }
+            _ = kalshi_tick.tick() => {
+                let (now_ms, _, _) = watcher_utc_now();
+                if let Ok(quotes) = client.fetch_kalshi_nba_fast_quotes().await {
+                    kalshi_polls_total += 1;
+                    for g in games.values_mut() {
+                        let key = (g.date_iso.clone(), g.away_team.clone(), g.home_team.clone());
+                        if let Some((ev_ticker, away_mid, home_mid)) = quotes.get(&key) {
+                            g.kalshi_event_ticker = Some(ev_ticker.clone());
+                            g.push_kalshi_sample(now_ms, *away_mid, *home_mid);
+                        }
+                        let shock_params = CrossVenueShockParams {
+                            min_kalshi_shock_bps: config.min_kalshi_shock_bps,
+                            shock_lookback_ms: config.shock_lookback_ms,
+                            min_lag_net_edge_bps: config.min_lag_net_edge_bps,
+                            min_fillable_usd: config.min_fillable_usd,
+                            tipoff_freeze_secs: config.tipoff_freeze_secs,
+                            max_poly_ws_age_ms: config.max_poly_ws_age_ms,
+                        };
+                        if let Some(shock) = evaluate_cross_venue_shock(g, now_ms, &shock_params) {
+                            g.last_shock_trigger_ms = Some(now_ms);
+                            shocks_detected_total += 1;
+                            match shock.verdict {
+                                ShadowSnipeVerdict::ActionableShadowSnipe => {
+                                    shadow_actionable_snipes_total += 1;
+                                }
+                                ShadowSnipeVerdict::OvershootBlocked => {
+                                    overshoot_blocked_total += 1;
+                                }
+                                ShadowSnipeVerdict::InsufficientEdgeOrDepth => {}
+                            }
+                            for &h_secs in DEFAULT_MARKOUT_HORIZONS_SECS {
+                                pending_markouts.push(PendingMarkout {
+                                    parent_event_id: shock.event_id.clone(),
+                                    parent_kind: "cross_venue_shock".to_owned(),
+                                    poly_slug: shock.poly_slug.clone(),
+                                    beneficiary_team: shock.rising_team.clone(),
+                                    trigger_utc_ms: now_ms,
+                                    horizon_secs: h_secs,
+                                    due_utc_ms: now_ms + h_secs * 1_000,
+                                    trigger_poly_ask: shock.poly_best_ask,
+                                    trigger_kalshi_mid: Some(shock.kalshi_now_mid),
+                                });
+                            }
+                            if let Ok(payload) = serde_json::to_value(&shock) {
+                                if let Err(err) = tape.append("cross_venue_shock", now_ms, payload) {
+                                    tracing::error!(error = %err, "Failed appending cross_venue_shock");
+                                } else {
+                                    println!(
+                                        "[SHOCK] {} rising={} kalshi_delta={:+.0}bps poly_ask={:?} net_edge={:?} verdict={:?}",
+                                        shock.poly_slug,
+                                        shock.rising_team,
+                                        shock.kalshi_delta_bps,
+                                        shock.poly_best_ask,
+                                        shock.net_lag_edge_bps,
+                                        shock.verdict,
+                                    );
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+            _ = markout_tick.tick() => {
+                let (now_ms, _, _) = watcher_utc_now();
+                let mut still_pending = Vec::with_capacity(pending_markouts.len());
+                for pm in pending_markouts.drain(..) {
+                    if now_ms < pm.due_utc_ms {
+                        still_pending.push(pm);
+                        continue;
+                    }
+                    let (poly_bid, poly_ask, poly_mid, kalshi_mid) = games
+                        .get(&pm.poly_slug)
+                        .map(|g| {
+                            if g.away_team == pm.beneficiary_team {
+                                (
+                                    g.away_book.best_bid(),
+                                    g.away_book.best_ask(),
+                                    g.away_book.mid_price(),
+                                    g.latest_kalshi_away_mid(),
+                                )
+                            } else {
+                                (
+                                    g.home_book.best_bid(),
+                                    g.home_book.best_ask(),
+                                    g.home_book.mid_price(),
+                                    g.latest_kalshi_home_mid(),
+                                )
+                            }
+                        })
+                        .unwrap_or((None, None, None, None));
+
+                    let gross_vs_poly = pm
+                        .trigger_poly_ask
+                        .zip(poly_mid)
+                        .map(|(ask, mid)| (mid - ask) * 10_000.0);
+                    let net_vs_poly = pm.trigger_poly_ask.zip(poly_mid).map(|(ask, mid)| {
+                        let fee = polymarket_v2_taker_fee_per_share(ask, 0.05, 1.0);
+                        (mid - ask - fee) * 10_000.0
+                    });
+                    let gross_vs_kalshi = pm
+                        .trigger_poly_ask
+                        .zip(kalshi_mid)
+                        .map(|(ask, kmid)| (kmid - ask) * 10_000.0);
+
+                    let sample = MarkoutSampleRecord {
+                        parent_event_id: pm.parent_event_id,
+                        parent_kind: pm.parent_kind,
+                        poly_slug: pm.poly_slug,
+                        beneficiary_team: pm.beneficiary_team,
+                        trigger_utc_ms: pm.trigger_utc_ms,
+                        horizon_secs: pm.horizon_secs,
+                        captured_utc_ms: now_ms,
+                        trigger_poly_ask: pm.trigger_poly_ask,
+                        trigger_kalshi_mid: pm.trigger_kalshi_mid,
+                        poly_best_bid_now: poly_bid,
+                        poly_best_ask_now: poly_ask,
+                        poly_mid_now: poly_mid,
+                        kalshi_mid_now: kalshi_mid,
+                        gross_markout_bps_vs_poly_mid: gross_vs_poly,
+                        net_markout_bps_vs_poly_mid: net_vs_poly,
+                        gross_markout_bps_vs_kalshi: gross_vs_kalshi,
+                    };
+                    if let Ok(payload) = serde_json::to_value(&sample) {
+                        if tape.append("markout_sample", now_ms, payload).is_ok() {
+                            markouts_recorded_total += 1;
+                        }
+                    }
+                }
+                pending_markouts = still_pending;
+            }
+            _ = discovery_tick.tick() => {
+                if let Ok(new_tokens) = refresh_tracked_games(client, config.date_override.as_deref(), &mut games).await {
+                    token_to_game_side.clear();
+                    for g in games.values() {
+                        token_to_game_side.insert(g.away_token_id.clone(), (g.poly_slug.clone(), true));
+                        token_to_game_side.insert(g.home_token_id.clone(), (g.poly_slug.clone(), false));
+                    }
+                    if new_tokens != subscribed_tokens {
+                        poly_ws_task.abort();
+                        subscribed_tokens = new_tokens;
+                        poly_ws_task = spawn_polymarket_ws_book_task(
+                            subscribed_tokens.clone(),
+                            poly_tx.clone(),
+                            Arc::clone(&poly_ws_connected),
+                            Arc::clone(&poly_ws_updates_total),
+                        );
+                    }
+                }
+            }
+            _ = heartbeat_tick.tick() => {
+                let (now_ms, _, _) = watcher_utc_now();
+                let st = build_status(
+                    now_ms,
+                    &games,
+                    tape.last_sha256(),
+                    kalshi_polls_total,
+                    shocks_detected_total,
+                    injury_signals_detected_total,
+                    shadow_actionable_snipes_total,
+                    overshoot_blocked_total,
+                    markouts_recorded_total,
+                    pending_markouts.len(),
+                );
+                let _ = write_json_atomic(&status_path, &st, WritePolicy::default());
+            }
+        }
+    }
+
+    poly_ws_task.abort();
+    bsky_task.abort();
+    if let Some(xt) = x_task {
+        xt.abort();
+    }
+
+    let (end_ms, _, _) = watcher_utc_now();
+    let final_status = build_status(
+        end_ms,
+        &games,
+        tape.last_sha256(),
+        kalshi_polls_total,
+        shocks_detected_total,
+        injury_signals_detected_total,
+        shadow_actionable_snipes_total,
+        overshoot_blocked_total,
+        markouts_recorded_total,
+        pending_markouts.len(),
+    );
+    write_json_atomic(&status_path, &final_status, WritePolicy::default())
+        .with_context(|| format!("failed writing final status {}", status_path.display()))?;
+    Ok(final_status)
+}
