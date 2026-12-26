@@ -4054,10 +4054,11 @@ mod tests {
     fn cross_venue_shock_detector_and_jcs_shock_tape_chain_detect_lag_overshoot_and_tamper() {
         use super::market_data::{parse_kalshi_fast_events_quotes, parse_kalshi_nba_event_ticker};
         use super::ws_shock_recorder::{
-            absence_weight_at_anchor, build_fresh_markout_sample,
+            absence_weight_at_anchor, apply_poly_ws_invalidation, build_fresh_markout_sample,
             default_discovery_dates_for_utc_ms, evaluate_cross_venue_shock, is_backfill_stale_post,
-            merge_discovered_games, verify_shock_tape_chain, CrossVenueShockParams,
-            DiscoveredGamesSnapshot, MarkoutSampleInput, ShockTapeWriter, TrackedNbaGame,
+            merge_discovered_games, record_player_absence_transition, verify_shock_tape_chain,
+            CrossVenueShockParams, DiscoveredGamesSnapshot, MarkoutSampleInput, ShockTapeWriter,
+            TrackedNbaGame,
         };
         use super::breaking_injury_stream::{InjuryStatus, ShadowSnipeVerdict};
         use std::collections::VecDeque;
@@ -4173,6 +4174,27 @@ mod tests {
             absence_weight_at_anchor(Some(&hist), now_ms + 30_000, InjuryStatus::Available),
             Some(1.0)
         );
+
+        // Out-of-order backfill MUST NOT roll back a newer Available update
+        let mut ooo_hist = Vec::new();
+        record_player_absence_transition(&mut ooo_hist, now_ms + 60_000, InjuryStatus::Available, 0.0);
+        record_player_absence_transition(&mut ooo_hist, now_ms, InjuryStatus::Out, 1.0);
+        assert_eq!(
+            absence_weight_at_anchor(Some(&ooo_hist), now_ms + 90_000, InjuryStatus::Available),
+            Some(-0.35),
+            "chronologically newer Available must remain active after older Out backfill arrives"
+        );
+
+        // WS invalidation MUST immediately clear cached depth and freshness timestamp fail-closed
+        let mut inv_games = std::collections::HashMap::new();
+        inv_games.insert(game.poly_slug.clone(), game.clone());
+        let mut tok_map = std::collections::HashMap::new();
+        tok_map.insert(game.away_token_id.clone(), (game.poly_slug.clone(), true));
+        apply_poly_ws_invalidation(&mut inv_games, &tok_map, Some(&game.away_token_id));
+        let inv_g = inv_games.get(&game.poly_slug).expect("game present");
+        assert!(inv_g.away_ws_updated_ms.is_none());
+        assert!(inv_g.away_book.asks.is_empty());
+        assert!(inv_g.home_ws_updated_ms.is_some());
 
         // Partial discovery failure MUST preserve games belonging to the failed date (2026-12-25)
         let mut tracked = std::collections::HashMap::new();

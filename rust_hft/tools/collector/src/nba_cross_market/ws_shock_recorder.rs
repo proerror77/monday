@@ -715,11 +715,53 @@ pub fn verify_shock_tape_chain(shock_dir: &Path) -> Result<ShockTapeVerification
     })
 }
 
-/// Live Polymarket WS book update delivered from the Polymarket CLOB WebSocket task.
-struct PolyWsBookUpdate {
-    token_id: String,
-    book: OutcomeOrderBook,
-    received_utc_ms: i64,
+/// Live Polymarket WS event delivered from the Polymarket CLOB WebSocket task.
+pub enum PolyWsEvent {
+    BookSnapshot {
+        token_id: String,
+        book: OutcomeOrderBook,
+        received_utc_ms: i64,
+    },
+    InvalidateToken {
+        token_id: String,
+    },
+    InvalidateAll,
+}
+
+/// Clears cached Polymarket WS depth and freshness timestamp fail-closed when the adapter
+/// signals a token invalidation or stream disconnect.
+pub fn apply_poly_ws_invalidation(
+    games: &mut HashMap<String, TrackedNbaGame>,
+    token_to_game_side: &HashMap<String, (String, bool)>,
+    token_id: Option<&str>,
+) {
+    match token_id {
+        Some(tok) => {
+            if let Some((slug, is_away)) = token_to_game_side.get(tok) {
+                if let Some(g) = games.get_mut(slug) {
+                    if *is_away {
+                        g.away_book.bids.clear();
+                        g.away_book.asks.clear();
+                        g.away_ws_updated_ms = None;
+                    } else {
+                        g.home_book.bids.clear();
+                        g.home_book.asks.clear();
+                        g.home_ws_updated_ms = None;
+                    }
+                }
+            }
+        }
+        None => {
+            for g in games.values_mut() {
+                g.away_book.bids.clear();
+                g.away_book.asks.clear();
+                g.away_ws_updated_ms = None;
+                g.home_book.bids.clear();
+                g.home_book.asks.clear();
+                g.home_ws_updated_ms = None;
+            }
+        }
+    }
 }
 
 #[expect(
@@ -769,7 +811,7 @@ fn convert_adapter_snapshot_to_outcome_book(
 
 fn spawn_polymarket_ws_book_task(
     token_ids: Vec<String>,
-    tx: mpsc::Sender<PolyWsBookUpdate>,
+    tx: mpsc::Sender<PolyWsEvent>,
     connected_flag: Arc<AtomicBool>,
     updates_counter: Arc<AtomicU64>,
 ) -> JoinHandle<()> {
@@ -798,6 +840,9 @@ fn spawn_polymarket_ws_book_task(
                                     MarketEvent::Disconnect { .. } => {
                                         books.clear();
                                         connected_flag.store(false, Ordering::Relaxed);
+                                        if tx.send(PolyWsEvent::InvalidateAll).await.is_err() {
+                                            return;
+                                        }
                                         None
                                     }
                                     _ => None,
@@ -815,7 +860,7 @@ fn spawn_polymarket_ws_book_task(
                                             updates_counter.fetch_add(1, Ordering::Relaxed);
                                             let (now_ms, _, _) = watcher_utc_now();
                                             if tx
-                                                .send(PolyWsBookUpdate {
+                                                .send(PolyWsEvent::BookSnapshot {
                                                     token_id,
                                                     book: out_book,
                                                     received_utc_ms: now_ms,
@@ -835,20 +880,31 @@ fn spawn_polymarket_ws_book_task(
                                                 "Polymarket WS book state invalidated; awaiting fresh snapshot"
                                             );
                                             entry.invalidate();
+                                            if tx
+                                                .send(PolyWsEvent::InvalidateToken { token_id })
+                                                .await
+                                                .is_err()
+                                            {
+                                                connected_flag.store(false, Ordering::Relaxed);
+                                                return;
+                                            }
                                         }
                                     }
                                 }
                             }
                             Err(err) => {
                                 tracing::warn!(error = %err, "Polymarket WS stream error");
+                                let _ = tx.send(PolyWsEvent::InvalidateAll).await;
                                 break;
                             }
                         }
                     }
                     connected_flag.store(false, Ordering::Relaxed);
+                    let _ = tx.send(PolyWsEvent::InvalidateAll).await;
                 }
                 Err(err) => {
                     connected_flag.store(false, Ordering::Relaxed);
+                    let _ = tx.send(PolyWsEvent::InvalidateAll).await;
                     tracing::warn!(error = %err, "Polymarket WS subscribe failed");
                 }
             }
@@ -931,6 +987,36 @@ pub struct DiscoveredGameMeta {
 pub struct DiscoveredGamesSnapshot {
     pub games: Vec<DiscoveredGameMeta>,
     pub succeeded_dates: std::collections::HashSet<String>,
+}
+
+/// Inserts a player absence transition into a chronologically sorted `(ts_ms, weight)` history,
+/// ensuring out-of-order social backfills never roll back newer status updates.
+pub fn record_player_absence_transition(
+    hist: &mut Vec<(i64, f64)>,
+    ts_mark: i64,
+    status: InjuryStatus,
+    absence_weight: f64,
+) {
+    let prior_at_ts = hist
+        .iter()
+        .rev()
+        .find(|(ts, _)| *ts <= ts_mark)
+        .map(|(_, w)| *w);
+    let new_recorded_w = match (prior_at_ts, status) {
+        (None, InjuryStatus::Available) => -0.35,
+        (Some(prev), InjuryStatus::Available) if prev <= 0.0 => prev,
+        _ => absence_weight,
+    };
+    if let Some(existing) = hist.iter_mut().find(|(ts, _)| *ts == ts_mark) {
+        existing.1 = new_recorded_w;
+    } else {
+        hist.push((ts_mark, new_recorded_w));
+        hist.sort_by_key(|(ts, _)| *ts);
+    }
+    if hist.len() > 32 {
+        let excess = hist.len() - 32;
+        hist.drain(..excess);
+    }
 }
 
 /// Resolves the player absence weight already reflected in a quote captured at `anchor_ts_ms`,
@@ -1123,7 +1209,7 @@ pub async fn run_subsecond_shock_watcher(
 
     let poly_ws_connected = Arc::new(AtomicBool::new(false));
     let poly_ws_updates_total = Arc::new(AtomicU64::new(0));
-    let (poly_tx, mut poly_rx) = mpsc::channel::<PolyWsBookUpdate>(4_096);
+    let (poly_tx, mut poly_rx) = mpsc::channel::<PolyWsEvent>(4_096);
 
     let mut games: HashMap<String, TrackedNbaGame> = HashMap::new();
     let mut token_to_game_side: HashMap<String, (String, bool)> = HashMap::new();
@@ -1259,16 +1345,30 @@ pub async fn run_subsecond_shock_watcher(
                 eprintln!("Received shutdown signal; flushing shock watcher status.");
                 break;
             }
-            Some(ws_upd) = poly_rx.recv() => {
-                if let Some((slug, is_away)) = token_to_game_side.get(&ws_upd.token_id) {
-                    if let Some(g) = games.get_mut(slug) {
-                        if *is_away {
-                            g.away_book = ws_upd.book;
-                            g.away_ws_updated_ms = Some(ws_upd.received_utc_ms);
-                        } else {
-                            g.home_book = ws_upd.book;
-                            g.home_ws_updated_ms = Some(ws_upd.received_utc_ms);
+            Some(ws_ev) = poly_rx.recv() => {
+                match ws_ev {
+                    PolyWsEvent::BookSnapshot {
+                        token_id,
+                        book,
+                        received_utc_ms,
+                    } => {
+                        if let Some((slug, is_away)) = token_to_game_side.get(&token_id) {
+                            if let Some(g) = games.get_mut(slug) {
+                                if *is_away {
+                                    g.away_book = book;
+                                    g.away_ws_updated_ms = Some(received_utc_ms);
+                                } else {
+                                    g.home_book = book;
+                                    g.home_ws_updated_ms = Some(received_utc_ms);
+                                }
+                            }
                         }
+                    }
+                    PolyWsEvent::InvalidateToken { token_id } => {
+                        apply_poly_ws_invalidation(&mut games, &token_to_game_side, Some(&token_id));
+                    }
+                    PolyWsEvent::InvalidateAll => {
+                        apply_poly_ws_invalidation(&mut games, &token_to_game_side, None);
                     }
                 }
             }
@@ -1330,17 +1430,13 @@ pub async fn run_subsecond_shock_watcher(
                     if let Some(ref slug) = matching_slug {
                         let key = (slug.clone(), ev.player_norm.clone());
                         let hist = player_absence_history_by_game.entry(key).or_default();
-                        let latest_prev = hist.last().map(|(_, w)| *w);
-                        let new_recorded_w = match (latest_prev, ev.status) {
-                            (None, InjuryStatus::Available) => -0.35,
-                            (Some(prev), InjuryStatus::Available) if prev <= 0.0 => prev,
-                            _ => ev.absence_weight,
-                        };
                         let ts_mark = post.created_utc_ms.min(now_ms);
-                        hist.push((ts_mark, new_recorded_w));
-                        if hist.len() > 32 {
-                            hist.drain(..hist.len() - 32);
-                        }
+                        record_player_absence_transition(
+                            hist,
+                            ts_mark,
+                            ev.status,
+                            ev.absence_weight,
+                        );
                     }
 
                     if let Some(ref dec) = decision {
