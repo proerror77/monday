@@ -1,3 +1,4 @@
+use std::collections::BTreeMap;
 use std::fs;
 use std::path::PathBuf;
 use std::time::Duration;
@@ -13,8 +14,9 @@ use hft_collector::nba_cross_market::{
     },
     inplay_ontology::{build_event_checkpoint_for_game, BuildEventCheckpointInput},
     l2_inplay_tape::{
-        arm_ontology_adjudicated_dead_ball_quotes, persist_l2_tape_acquisition_failure_cancel,
-        persist_l2_tape_frame, revoke_unapproved_ontology_dead_ball_quotes, verify_l2_tape_chain,
+        arm_ontology_adjudicated_dead_ball_quotes, classify_inplay_shadow_phase,
+        persist_l2_tape_acquisition_failure_cancel, persist_l2_tape_frame,
+        revoke_unapproved_ontology_dead_ball_quotes, verify_l2_tape_chain, InPlayShadowPhase,
         NbaL2GameTapeRecord, DEFAULT_L2_TAPE_DEPTH,
     },
     ledger::{
@@ -113,13 +115,162 @@ struct DaemonArgs {
     #[command(flatten)]
     scan: ScanArgs,
 
-    /// Seconds between consecutive cross-market scans.
+    /// Seconds between consecutive cross-market scans in calm (pre-game / post-game) mode.
     #[arg(long, default_value_t = 120)]
     interval_secs: u64,
+
+    /// High-frequency L2 capture interval (seconds) during dead-ball intermissions,
+    /// tipoff freeze, and the post-dead-ball volatility-expansion tail.
+    #[arg(long, default_value_t = 10)]
+    deadball_interval_secs: u64,
+
+    /// In-play L2 capture interval (seconds) during active live play outside the
+    /// post-dead-ball hold window.
+    #[arg(long, default_value_t = 20)]
+    live_interval_secs: u64,
+
+    /// Seconds to hold high-frequency dead-ball cadence after a dead-ball ends so
+    /// post-intermission volatility expansion and 5m Maker markouts are captured.
+    #[arg(long, default_value_t = 300)]
+    post_deadball_hold_secs: u64,
+
+    /// Minimum seconds between routine `--push-foundry` calls during high-frequency bursts.
+    /// Entering or leaving dead-ball / tipoff freeze always bypasses this throttle.
+    #[arg(long, default_value_t = 60)]
+    foundry_push_interval_secs: u64,
 
     /// Optional bounded cycle count (`0` = run until SIGINT/SIGTERM).
     #[arg(long, default_value_t = 0)]
     max_cycles: usize,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct AdaptiveCadenceConfig {
+    calm_interval_secs: u64,
+    deadball_interval_secs: u64,
+    live_interval_secs: u64,
+    post_deadball_hold_secs: u64,
+    foundry_push_interval_secs: u64,
+}
+
+impl From<&DaemonArgs> for AdaptiveCadenceConfig {
+    fn from(args: &DaemonArgs) -> Self {
+        let calm = args.interval_secs.max(5);
+        Self {
+            calm_interval_secs: calm,
+            deadball_interval_secs: args.deadball_interval_secs.clamp(5, calm),
+            live_interval_secs: args.live_interval_secs.clamp(5, calm),
+            post_deadball_hold_secs: args.post_deadball_hold_secs,
+            foundry_push_interval_secs: args.foundry_push_interval_secs,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Default)]
+struct AdaptiveCadenceState {
+    deadball_hold_until_ms: i64,
+    last_foundry_push_ms: Option<i64>,
+    last_game_phases: BTreeMap<String, InPlayShadowPhase>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct AdaptiveCadenceDecision {
+    regime: &'static str,
+    next_interval_secs: u64,
+    critical_phase_transition: bool,
+}
+
+fn is_critical_deadball_phase(phase: InPlayShadowPhase) -> bool {
+    matches!(
+        phase,
+        InPlayShadowPhase::InPlayDeadBallIntermission | InPlayShadowPhase::TipoffFreezeCancel
+    )
+}
+
+fn has_critical_phase_transition(
+    prev: &BTreeMap<String, InPlayShadowPhase>,
+    curr: &BTreeMap<String, InPlayShadowPhase>,
+) -> bool {
+    for (slug, &curr_phase) in curr {
+        let prev_phase = prev.get(slug).copied();
+        if prev_phase != Some(curr_phase)
+            && (is_critical_deadball_phase(curr_phase)
+                || prev_phase.is_some_and(is_critical_deadball_phase))
+        {
+            return true;
+        }
+    }
+    for (slug, &prev_phase) in prev {
+        if !curr.contains_key(slug) && is_critical_deadball_phase(prev_phase) {
+            return true;
+        }
+    }
+    false
+}
+
+fn should_push_foundry_this_cycle(
+    push_enabled: bool,
+    now_utc_ms: i64,
+    last_foundry_push_ms: Option<i64>,
+    critical_phase_transition: bool,
+    foundry_push_interval_secs: u64,
+) -> bool {
+    if !push_enabled {
+        return false;
+    }
+    if critical_phase_transition {
+        return true;
+    }
+    match last_foundry_push_ms {
+        None => true,
+        Some(prev_ms) => {
+            let min_gap_ms = i64::try_from(foundry_push_interval_secs)
+                .unwrap_or(60)
+                .saturating_mul(1_000);
+            now_utc_ms.saturating_sub(prev_ms) >= min_gap_ms
+        }
+    }
+}
+
+fn compute_adaptive_cadence(
+    now_utc_ms: i64,
+    game_phases: &BTreeMap<String, InPlayShadowPhase>,
+    state: &mut AdaptiveCadenceState,
+    cfg: &AdaptiveCadenceConfig,
+) -> AdaptiveCadenceDecision {
+    let critical_phase_transition =
+        has_critical_phase_transition(&state.last_game_phases, game_phases);
+    let has_deadball = game_phases
+        .values()
+        .copied()
+        .any(is_critical_deadball_phase);
+    let has_live_active = game_phases
+        .values()
+        .any(|&p| p == InPlayShadowPhase::InPlayLiveActive);
+
+    if has_deadball {
+        let hold_ms = i64::try_from(cfg.post_deadball_hold_secs)
+            .unwrap_or(300)
+            .saturating_mul(1_000);
+        state.deadball_hold_until_ms = now_utc_ms.saturating_add(hold_ms);
+    }
+
+    let (regime, next_interval_secs) = if has_deadball {
+        ("deadball_hf_burst", cfg.deadball_interval_secs)
+    } else if has_live_active && now_utc_ms < state.deadball_hold_until_ms {
+        ("post_deadball_hold_burst", cfg.deadball_interval_secs)
+    } else if has_live_active {
+        ("inplay_live_fast", cfg.live_interval_secs)
+    } else {
+        ("calm", cfg.calm_interval_secs)
+    };
+
+    state.last_game_phases = game_phases.clone();
+    AdaptiveCadenceDecision {
+        regime,
+        next_interval_secs,
+        critical_phase_transition,
+    }
 }
 
 #[derive(Debug, Serialize)]
@@ -134,6 +285,10 @@ struct CliRunSummary {
     actionable_signals: usize,
     open_maker_quotes: usize,
     filled_positions: usize,
+    cadence_regime: String,
+    next_interval_secs: Option<u64>,
+    game_phases: BTreeMap<String, String>,
+    foundry_push_throttled: bool,
     l2_tape_frame_sha256: Option<String>,
     shadow_etl_receipt: Option<ShadowEtlReceipt>,
     foundry_push: Option<FoundryPushReceipt>,
@@ -208,7 +363,8 @@ async fn execute_single_scan(
     spec: &NbaCrossMarketSpec,
     args: &ScanArgs,
     state_lock: &StateDirWriterLock,
-) -> Result<CliRunSummary> {
+    daemon_cadence: Option<(&AdaptiveCadenceConfig, &mut AdaptiveCadenceState)>,
+) -> Result<(CliRunSummary, Option<AdaptiveCadenceDecision>)> {
     let bound_code_digest = if args.push_foundry {
         Some(resolve_verified_code_digest(option_env!(
             "MONDAY_SOURCE_REVISION"
@@ -258,6 +414,34 @@ async fn execute_single_scan(
     let observed_iso = chrono::DateTime::<Utc>::from_timestamp_millis(captured_utc_ms)
         .context("invalid captured_utc_ms timestamp")?
         .to_rfc3339_opts(chrono::SecondsFormat::Millis, true);
+
+    let mut current_game_phases: BTreeMap<String, InPlayShadowPhase> = BTreeMap::new();
+    for pg in &poly_games {
+        let pair = (pg.away_team.clone(), pg.home_team.clone());
+        let eg = espn_ctx.games_by_pair.get(&pair);
+        let phase =
+            classify_inplay_shadow_phase(pg, eg, captured_utc_ms, spec.tipoff_freeze_seconds);
+        current_game_phases.insert(pg.slug.clone(), phase);
+    }
+
+    let mut daemon_cadence = daemon_cadence;
+    let (cadence_decision, push_foundry_now) = match daemon_cadence.as_mut() {
+        Some((cfg, cadence_state)) => {
+            let decision =
+                compute_adaptive_cadence(captured_utc_ms, &current_game_phases, cadence_state, cfg);
+            let push_now = should_push_foundry_this_cycle(
+                bound_code_digest.is_some(),
+                captured_utc_ms,
+                cadence_state.last_foundry_push_ms,
+                decision.critical_phase_transition,
+                cfg.foundry_push_interval_secs,
+            );
+            (Some(decision), push_now)
+        }
+        None => (None, bound_code_digest.is_some()),
+    };
+    let foundry_push_throttled = bound_code_digest.is_some() && !push_foundry_now;
+
     let (inplay_subgraphs, team_q4_priors) =
         client.resolve_inplay_ontology_context(&date_iso).await;
     let current_ledger = load_replayed_shadow_ledger_locked(state_lock, spec)?;
@@ -325,14 +509,16 @@ async fn execute_single_scan(
     );
 
     let mut deferred_foundry_err: Option<anyhow::Error> = None;
-    let (shadow_etl_receipt, foundry_push) = if let Some(code_digest) = bound_code_digest {
+    let (shadow_etl_receipt, foundry_push) = if let (true, Some(code_digest)) =
+        (push_foundry_now, bound_code_digest.as_deref())
+    {
         let foundry_attempt: Result<(ShadowEtlReceipt, FoundryPushReceipt)> = async {
             let (projection_now_ms, _) = boundary_utc_now();
             let built = build_monday_v3_batches(&ProjectionBuildInput {
                 frame: &frame,
                 ledger: &ledger,
                 frame_count,
-                code_digest: &code_digest,
+                code_digest,
                 now_utc_ms: projection_now_ms.max(captured_utc_ms),
                 max_stale_ms: DEFAULT_MAX_STALE_MS,
             })?;
@@ -360,6 +546,9 @@ async fn execute_single_scan(
 
         match foundry_attempt {
             Ok((etl_receipt, receipt)) => {
+                if let Some((_, cadence_state)) = daemon_cadence.as_mut() {
+                    cadence_state.last_foundry_push_ms = Some(captured_utc_ms);
+                }
                 if let Some(tape_dir) = &args.record_l2_tape {
                     revoke_unapproved_ontology_dead_ball_quotes(
                         tape_dir,
@@ -455,6 +644,11 @@ async fn execute_single_scan(
         );
     }
 
+    let game_phases_str: BTreeMap<String, String> = current_game_phases
+        .iter()
+        .map(|(k, v)| (k.clone(), v.as_str().to_owned()))
+        .collect();
+
     let summary = CliRunSummary {
         producer: "polymarket-nba-cross-market",
         source_revision: BUILD_SOURCE_REVISION,
@@ -466,6 +660,12 @@ async fn execute_single_scan(
         actionable_signals,
         open_maker_quotes,
         filled_positions,
+        cadence_regime: cadence_decision
+            .as_ref()
+            .map_or_else(|| "single_scan".to_owned(), |d| d.regime.to_owned()),
+        next_interval_secs: cadence_decision.as_ref().map(|d| d.next_interval_secs),
+        game_phases: game_phases_str,
+        foundry_push_throttled,
         l2_tape_frame_sha256,
         shadow_etl_receipt,
         foundry_push,
@@ -476,7 +676,7 @@ async fn execute_single_scan(
             .with_context(|| format!("failed writing --output-json {}", out_path.display()))?;
     }
 
-    Ok(summary)
+    Ok((summary, cadence_decision))
 }
 
 fn print_scan_table(date_iso: &str, games: &[GameScanReport]) {
@@ -566,7 +766,7 @@ async fn main() {
                     std::process::exit(1);
                 }
             };
-            if let Err(err) = execute_single_scan(&client, &spec, &args, &state_lock).await {
+            if let Err(err) = execute_single_scan(&client, &spec, &args, &state_lock, None).await {
                 eprintln!("polymarket-nba-cross-market scan failed: {err:#}");
                 std::process::exit(1);
             }
@@ -579,20 +779,41 @@ async fn main() {
                     std::process::exit(1);
                 }
             };
-            let interval = Duration::from_secs(daemon_args.interval_secs.max(15));
+            let cadence_cfg = AdaptiveCadenceConfig::from(&daemon_args);
+            let mut cadence_state = AdaptiveCadenceState::default();
             let mut cycle = 0usize;
             loop {
                 cycle += 1;
-                if let Err(err) =
-                    execute_single_scan(&client, &spec, &daemon_args.scan, &state_lock).await
+                let sleep_secs = match execute_single_scan(
+                    &client,
+                    &spec,
+                    &daemon_args.scan,
+                    &state_lock,
+                    Some((&cadence_cfg, &mut cadence_state)),
+                )
+                .await
                 {
-                    eprintln!("daemon cycle {cycle} error: {err:#}");
-                }
+                    Ok((summary, Some(decision))) => {
+                        println!(
+                            "Adaptive cadence: regime={} next_sleep={}s foundry_throttled={} critical_transition={}",
+                            decision.regime,
+                            decision.next_interval_secs,
+                            summary.foundry_push_throttled,
+                            decision.critical_phase_transition,
+                        );
+                        decision.next_interval_secs
+                    }
+                    Ok((_, None)) => cadence_cfg.calm_interval_secs,
+                    Err(err) => {
+                        eprintln!("daemon cycle {cycle} error: {err:#}");
+                        cadence_cfg.calm_interval_secs
+                    }
+                };
                 if daemon_args.max_cycles > 0 && cycle >= daemon_args.max_cycles {
                     break;
                 }
                 tokio::select! {
-                    _ = tokio::time::sleep(interval) => {}
+                    _ = tokio::time::sleep(Duration::from_secs(sleep_secs)) => {}
                     _ = tokio::signal::ctrl_c() => {
                         eprintln!("Received shutdown signal; exiting cleanly.");
                         break;
@@ -618,9 +839,110 @@ async fn main() {
 
 #[cfg(test)]
 mod tests {
-    use super::{resolve_verified_code_digest, validate_date_iso, Cli, Command};
+    use super::{
+        compute_adaptive_cadence, resolve_verified_code_digest, should_push_foundry_this_cycle,
+        validate_date_iso, AdaptiveCadenceConfig, AdaptiveCadenceState, Cli, Command,
+    };
     use clap::Parser;
+    use hft_collector::nba_cross_market::l2_inplay_tape::InPlayShadowPhase;
+    use std::collections::BTreeMap;
     use std::path::PathBuf;
+
+    #[test]
+    fn adaptive_cadence_accelerates_on_deadball_holds_5m_tail_and_bypasses_foundry_throttle() {
+        let cfg = AdaptiveCadenceConfig {
+            calm_interval_secs: 60,
+            deadball_interval_secs: 10,
+            live_interval_secs: 20,
+            post_deadball_hold_secs: 300,
+            foundry_push_interval_secs: 60,
+        };
+        let mut st = AdaptiveCadenceState::default();
+        let t0 = 1_798_200_000_000i64;
+
+        // 1. Calm pre-game -> 60s cadence, first cycle pushes to Foundry
+        let mut phases = BTreeMap::from([(
+            "nba-sas-nyk-2026-12-25".to_owned(),
+            InPlayShadowPhase::PreGameObserving,
+        )]);
+        let d0 = compute_adaptive_cadence(t0, &phases, &mut st, &cfg);
+        assert_eq!(d0.regime, "calm");
+        assert_eq!(d0.next_interval_secs, 60);
+        assert!(!d0.critical_phase_transition);
+        assert!(should_push_foundry_this_cycle(
+            true,
+            t0,
+            st.last_foundry_push_ms,
+            d0.critical_phase_transition,
+            cfg.foundry_push_interval_secs
+        ));
+        st.last_foundry_push_ms = Some(t0);
+
+        // 2. Game enters dead-ball 15s later -> 10s burst AND bypasses 60s Foundry throttle!
+        phases.insert(
+            "nba-sas-nyk-2026-12-25".to_owned(),
+            InPlayShadowPhase::InPlayDeadBallIntermission,
+        );
+        let t1 = t0 + 15_000;
+        let d1 = compute_adaptive_cadence(t1, &phases, &mut st, &cfg);
+        assert_eq!(d1.regime, "deadball_hf_burst");
+        assert_eq!(d1.next_interval_secs, 10);
+        assert!(d1.critical_phase_transition);
+        assert!(should_push_foundry_this_cycle(
+            true,
+            t1,
+            st.last_foundry_push_ms,
+            d1.critical_phase_transition,
+            cfg.foundry_push_interval_secs
+        ));
+        st.last_foundry_push_ms = Some(t1);
+
+        // 3. 10s later still in dead-ball -> keeps 10s L2 burst, throttles routine Foundry push
+        let t2 = t1 + 10_000;
+        let d2 = compute_adaptive_cadence(t2, &phases, &mut st, &cfg);
+        assert_eq!(d2.regime, "deadball_hf_burst");
+        assert_eq!(d2.next_interval_secs, 10);
+        assert!(!d2.critical_phase_transition);
+        assert!(!should_push_foundry_this_cycle(
+            true,
+            t2,
+            st.last_foundry_push_ms,
+            d2.critical_phase_transition,
+            cfg.foundry_push_interval_secs
+        ));
+
+        // 4. 10s later resumes live play -> immediate Foundry push to revoke quotes, AND holds 10s tail!
+        phases.insert(
+            "nba-sas-nyk-2026-12-25".to_owned(),
+            InPlayShadowPhase::InPlayLiveActive,
+        );
+        let t3 = t2 + 10_000;
+        let d3 = compute_adaptive_cadence(t3, &phases, &mut st, &cfg);
+        assert_eq!(d3.regime, "post_deadball_hold_burst");
+        assert_eq!(d3.next_interval_secs, 10);
+        assert!(d3.critical_phase_transition);
+        assert!(should_push_foundry_this_cycle(
+            true,
+            t3,
+            st.last_foundry_push_ms,
+            d3.critical_phase_transition,
+            cfg.foundry_push_interval_secs
+        ));
+        st.last_foundry_push_ms = Some(t3);
+
+        // 5. After 300s hold expires while still live -> transitions to 20s inplay_live_fast
+        let t4 = t2 + 310_000;
+        let d4 = compute_adaptive_cadence(t4, &phases, &mut st, &cfg);
+        assert_eq!(d4.regime, "inplay_live_fast");
+        assert_eq!(d4.next_interval_secs, 20);
+        assert!(should_push_foundry_this_cycle(
+            true,
+            t4,
+            st.last_foundry_push_ms,
+            d4.critical_phase_transition,
+            cfg.foundry_push_interval_secs
+        ));
+    }
 
     #[test]
     fn parses_scan_and_daemon_subcommands_and_enforces_bound_code_digest() {
