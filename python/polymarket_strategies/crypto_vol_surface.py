@@ -92,17 +92,25 @@ def _parse_iso_utc(raw: str | None) -> datetime.datetime | None:
         return None
 
 
-def _walk_l2_for_shares(levels: list[tuple[float, float]], target_shares: float) -> dict[str, Any]:
+def _walk_l2_for_shares(
+    levels: list[tuple[float, float]],
+    target_shares: float,
+    *,
+    fee_rate: float = 0.0,
+) -> dict[str, Any]:
     if target_shares <= 0.0 or not levels:
-        return {"fillable": False, "vwap": None, "filled_shares": 0.0}
+        return {"fillable": False, "vwap": None, "filled_shares": 0.0, "avg_fee_per_share": None, "total_fee_usd": 0.0}
     rem = float(target_shares)
     cost = 0.0
     filled = 0.0
+    total_fee = 0.0
     for px, sz in levels:
         if not (math.isfinite(px) and math.isfinite(sz) and 0.0 < px < 1.0 and sz > 0.0):
             continue
         take = min(rem, sz)
         cost += take * px
+        if fee_rate > 0.0:
+            total_fee += take * polymarket_v2_taker_fee_per_share(px, fee_rate, 1.0)
         filled += take
         rem -= take
         if rem <= 1e-9:
@@ -111,6 +119,8 @@ def _walk_l2_for_shares(levels: list[tuple[float, float]], target_shares: float)
         "fillable": rem <= 1e-6 and filled > 0.0,
         "vwap": round(cost / filled, 6) if filled > 0.0 else None,
         "filled_shares": round(filled, 6),
+        "avg_fee_per_share": round(total_fee / filled, 8) if filled > 0.0 else None,
+        "total_fee_usd": round(total_fee, 8),
     }
 
 
@@ -225,20 +235,38 @@ def interpolate_deribit_smile_iv(
 
 
 def _digital_prob_at_single_expiry(exp_obj: dict[str, Any], strike: float) -> float | None:
+    """Estimate smooth local `-dC/dK` at `strike` by linearly interpolating interval slopes at midpoints.
+
+    Each adjacent strike pair `[k_i, k_{i+1}]` defines exact secant survival slope
+    `s_i = (C(k_i) - C(k_{i+1})) / (k_{i+1} - k_i)` centered at midpoint `m_i = 0.5*(k_i + k_{i+1})`.
+    Interpolating `(m_i, s_i)` at `strike` eliminates grid-crossing discontinuities and stays
+    fail-closed (`None`) outside `[m_0, m_{-1}]`.
+    """
     calls: dict[float, float] = exp_obj["calls_usd"]
     ks = sorted(calls.keys())
-    lo_ks = [k for k in ks if k < strike]
-    hi_ks = [k for k in ks if k > strike]
-    if not lo_ks or not hi_ks:
+    if len(ks) < 2:
         return None
-    k1 = lo_ks[-1]
-    k2 = hi_ks[0]
-    if k2 <= k1:
+    mids_slopes: list[tuple[float, float]] = []
+    for i in range(len(ks) - 1):
+        k1, k2 = ks[i], ks[i + 1]
+        if k2 <= k1:
+            continue
+        s = (calls[k1] - calls[k2]) / (k2 - k1)
+        if not math.isfinite(s):
+            return None
+        mids_slopes.append((0.5 * (k1 + k2), max(0.0, min(1.0, s))))
+    if not mids_slopes:
         return None
-    p = (calls[k1] - calls[k2]) / (k2 - k1)
-    if not math.isfinite(p):
+    if strike < mids_slopes[0][0] or strike > mids_slopes[-1][0]:
         return None
-    return max(0.0, min(1.0, p))
+    for i, (m_i, s_i) in enumerate(mids_slopes):
+        if abs(strike - m_i) <= 1e-9:
+            return s_i
+        if i + 1 < len(mids_slopes) and m_i < strike < mids_slopes[i + 1][0]:
+            m_next, s_next = mids_slopes[i + 1]
+            w = (strike - m_i) / (m_next - m_i)
+            return max(0.0, min(1.0, s_i * (1.0 - w) + s_next * w))
+    return None
 
 
 def breeden_litzenberger_digital_prob(
@@ -422,8 +450,46 @@ def verify_crypto_vol_tape(tape_path: str | Path) -> tuple[int, str, int]:
     return (count, expected_prev, prev_ts)
 
 
+def _extract_verified_window_range(
+    res: dict[str, Any],
+    *,
+    start_ms: int,
+    end_ms: int,
+    step_ms: int = 3_600_000,
+) -> tuple[float, float] | None:
+    """Fail-closed validate Deribit TradingView OHLC coverage across `[start_ms, end_ms]`."""
+    if not isinstance(res, dict) or res.get("status") != "ok" or end_ms <= start_ms:
+        return None
+    ticks = res.get("ticks")
+    highs = res.get("high")
+    lows = res.get("low")
+    if not (isinstance(ticks, list) and isinstance(highs, list) and isinstance(lows, list)):
+        return None
+    n = len(ticks)
+    if n == 0 or len(highs) != n or len(lows) != n:
+        return None
+    parsed_ticks: list[int] = []
+    parsed_highs: list[float] = []
+    parsed_lows: list[float] = []
+    for t_raw, h_raw, l_raw in zip(ticks, highs, lows):
+        if not (isinstance(t_raw, (int, float)) and isinstance(h_raw, (int, float)) and isinstance(l_raw, (int, float))):
+            return None
+        tf, hf, lf = int(t_raw), float(h_raw), float(l_raw)
+        if not (math.isfinite(hf) and math.isfinite(lf) and hf >= lf > 0.0):
+            return None
+        if parsed_ticks and (tf <= parsed_ticks[-1] or (tf - parsed_ticks[-1]) > step_ms):
+            return None
+        parsed_ticks.append(tf)
+        parsed_highs.append(hf)
+        parsed_lows.append(lf)
+    # Require candle coverage at both boundaries (within one bar resolution)
+    if parsed_ticks[0] > start_ms + step_ms or parsed_ticks[-1] < end_ms - step_ms:
+        return None
+    return (min(parsed_lows), max(parsed_highs))
+
+
 def _fetch_deribit_window_range(asset: str, start_ms: int, end_ms: int) -> tuple[float, float] | None:
-    """Fetch observed `[min_low, max_high]` over `[start_ms, end_ms]` from Deribit perpetual 1h candles."""
+    """Fetch and verify complete `[min_low, max_high]` over `[start_ms, end_ms]` from Deribit 1h candles."""
     if end_ms <= start_ms:
         return None
     inst = f"{asset.upper()}-PERPETUAL"
@@ -434,14 +500,7 @@ def _fetch_deribit_window_range(asset: str, start_ms: int, end_ms: int) -> tuple
     )
     try:
         resp = _fetch_public_json(url, timeout_secs=10.0)
-        res = resp.get("result") or {}
-        if res.get("status") != "ok":
-            return None
-        highs = [float(x) for x in (res.get("high") or []) if isinstance(x, (int, float))]
-        lows = [float(x) for x in (res.get("low") or []) if isinstance(x, (int, float))]
-        if not highs or not lows:
-            return None
-        return (min(lows), max(highs))
+        return _extract_verified_window_range(resp.get("result") or {}, start_ms=start_ms, end_ms=end_ms)
     except Exception:
         return None
 
@@ -513,16 +572,15 @@ def evaluate_crypto_leg_against_deribit(
     else:
         return None
 
-    # Determine optimal side (BUY_YES if fair_yes > mid else BUY_NO)
+    # Determine optimal side (BUY_YES if fair_yes > mid else BUY_NO) with per-level nonlinear V2 fee accumulation
     if fair_yes >= mid:
         side = "BUY_YES"
         mid_edge_bps = round((fair_yes - mid) * 10_000.0, 2)
         raw_maker_edge_bps = (fair_yes - bb) * 10_000.0
         maker_quote_px = bb
-        walk = _walk_l2_for_shares(yes_book["asks"], clip_shares)
-        if walk["fillable"] and walk["vwap"] is not None:
-            t_fee = polymarket_v2_taker_fee_per_share(walk["vwap"], fee_rate, 1.0)
-            taker_edge_bps = round((fair_yes - walk["vwap"] - t_fee) * 10_000.0, 2)
+        walk = _walk_l2_for_shares(yes_book["asks"], clip_shares, fee_rate=fee_rate)
+        if walk["fillable"] and walk["vwap"] is not None and walk["avg_fee_per_share"] is not None:
+            taker_edge_bps = round((fair_yes - walk["vwap"] - walk["avg_fee_per_share"]) * 10_000.0, 2)
         else:
             taker_edge_bps = None
     else:
@@ -536,10 +594,9 @@ def evaluate_crypto_leg_against_deribit(
         # Buying NO on CLOB is economically equivalent to selling YES into YES bids
         no_asks = [(round(1.0 - px, 6), sz) for px, sz in yes_book["bids"]]
         no_asks.sort(key=lambda x: x[0])
-        walk = _walk_l2_for_shares(no_asks, clip_shares)
-        if walk["fillable"] and walk["vwap"] is not None:
-            t_fee = polymarket_v2_taker_fee_per_share(walk["vwap"], fee_rate, 1.0)
-            taker_edge_bps = round((fair_no - walk["vwap"] - t_fee) * 10_000.0, 2)
+        walk = _walk_l2_for_shares(no_asks, clip_shares, fee_rate=fee_rate)
+        if walk["fillable"] and walk["vwap"] is not None and walk["avg_fee_per_share"] is not None:
+            taker_edge_bps = round((fair_no - walk["vwap"] - walk["avg_fee_per_share"]) * 10_000.0, 2)
         else:
             taker_edge_bps = None
 
@@ -631,14 +688,15 @@ def detect_cross_event_parity_violations(
                 "executable": False,
             })
 
-    # 2. One-Touch(H) >= Above(H) when One-Touch expires on or after Above expiry
+    # 2. One-Touch(H) >= Above(H) ONLY when the One-Touch monitoring window covers Above's expiry (`start_ts <= above.end_ts <= end_ts`)
     for ab in above_legs:
         for tc in touch_legs:
             if tc["asset"] != ab["asset"] or abs(tc["strike"] - ab["strike"]) > 1e-6:
                 continue
             if tc["payoff_type"] != "one_touch_up":
                 continue
-            if tc["end_ts"] < ab["end_ts"]:
+            tc_start = tc.get("start_ts")
+            if tc_start is None or tc_start > ab["end_ts"] or tc["end_ts"] < ab["end_ts"]:
                 continue
             # Strictly P(max S_t >= H) >= P(S_T > H)
             viol_mid_bps = round((ab["yes_book"]["mid"] - tc["yes_book"]["mid"]) * 10_000.0, 1)

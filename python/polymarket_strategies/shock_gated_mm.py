@@ -76,17 +76,25 @@ def _opposing_depth(levels: list[tuple[float, float]], side: str, limit_px: floa
     return total
 
 
-def _walk_l2_for_shares(levels: list[tuple[float, float]], target_shares: float) -> dict[str, Any]:
+def _walk_l2_for_shares(
+    levels: list[tuple[float, float]],
+    target_shares: float,
+    *,
+    fee_rate: float = 0.0,
+) -> dict[str, Any]:
     if target_shares <= 0.0 or not levels:
-        return {"fillable": False, "vwap": None, "filled_shares": 0.0}
+        return {"fillable": False, "vwap": None, "filled_shares": 0.0, "total_fee_usd": 0.0}
     rem = float(target_shares)
     cost = 0.0
     filled = 0.0
+    total_fee = 0.0
     for px, sz in levels:
         if not (math.isfinite(px) and math.isfinite(sz) and 0.0 < px < 1.0 and sz > 0.0):
             continue
         take = min(rem, sz)
         cost += take * px
+        if fee_rate > 0.0:
+            total_fee += take * polymarket_v2_taker_fee_per_share(px, fee_rate, 1.0)
         filled += take
         rem -= take
         if rem <= 1e-9:
@@ -95,6 +103,7 @@ def _walk_l2_for_shares(levels: list[tuple[float, float]], target_shares: float)
         "fillable": rem <= 1e-6 and filled > 0.0,
         "vwap": round(cost / filled, 6) if filled > 0.0 else None,
         "filled_shares": round(filled, 6),
+        "total_fee_usd": round(total_fee, 8),
     }
 
 
@@ -261,19 +270,17 @@ def _simulate_mm_on_series(
                 m_evaluable = False
                 unclosed_illiquid_markets += 1
             elif inv_shares > 0.0:
-                walk = _walk_l2_for_shares(terminal_pt["bids"], inv_shares)
+                walk = _walk_l2_for_shares(terminal_pt["bids"], inv_shares, fee_rate=spec.fee_rate)
                 if walk["fillable"] and walk["vwap"] is not None:
-                    fee = polymarket_v2_taker_fee_per_share(walk["vwap"], spec.fee_rate, 1.0)
-                    m_pnl += (walk["vwap"] - fee) * inv_shares
+                    m_pnl += walk["vwap"] * inv_shares - walk["total_fee_usd"]
                 else:
                     m_evaluable = False
                     unclosed_illiquid_markets += 1
             else:
                 need = abs(inv_shares)
-                walk = _walk_l2_for_shares(terminal_pt["asks"], need)
+                walk = _walk_l2_for_shares(terminal_pt["asks"], need, fee_rate=spec.fee_rate)
                 if walk["fillable"] and walk["vwap"] is not None:
-                    fee = polymarket_v2_taker_fee_per_share(walk["vwap"], spec.fee_rate, 1.0)
-                    m_pnl -= (walk["vwap"] + fee) * need
+                    m_pnl -= walk["vwap"] * need + walk["total_fee_usd"]
                 else:
                     m_evaluable = False
                     unclosed_illiquid_markets += 1

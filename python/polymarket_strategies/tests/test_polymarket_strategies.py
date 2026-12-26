@@ -12,6 +12,8 @@ from pathlib import Path
 from python.nba_backtest.long_gamma_study import NBA_L2_TAPE_SCHEMA
 from python.nba_backtest.spec import EXECUTION_MODE, sha256_jcs_value
 from python.polymarket_strategies.crypto_vol_surface import (
+    _extract_verified_window_range,
+    _walk_l2_for_shares,
     bgk_one_touch_prob,
     breeden_litzenberger_digital_prob,
     detect_cross_event_parity_violations,
@@ -131,6 +133,57 @@ class CryptoVolSurfaceTests(unittest.TestCase):
         self.assertLess(p_1m, p_cont)
         self.assertGreater(p_1m, 0.0)
 
+        # Smooth local derivative across strike grid: no jump between 49999.99 / 50000 / 50000.01
+        p_lo = breeden_litzenberger_digital_prob(chain, strike=49_999.99, t_years=t_31h)
+        p_mid = breeden_litzenberger_digital_prob(chain, strike=50_000.00, t_years=t_31h)
+        p_hi = breeden_litzenberger_digital_prob(chain, strike=50_000.01, t_years=t_31h)
+        self.assertIsNotNone(p_lo)
+        self.assertIsNotNone(p_mid)
+        self.assertIsNotNone(p_hi)
+        self.assertLess(abs(p_lo - p_mid), 0.001)
+        self.assertLess(abs(p_mid - p_hi), 0.001)
+
+        # Fail-closed candle coverage validator: partial/gapped windows MUST return None
+        t_start = 1_798_000_000_000
+        t_end = t_start + 5 * 3_600_000
+        # Only trailing candle returned -> incomplete coverage -> None
+        self.assertIsNone(
+            _extract_verified_window_range(
+                {"status": "ok", "ticks": [t_end], "high": [51000.0], "low": [49000.0]},
+                start_ms=t_start,
+                end_ms=t_end,
+            )
+        )
+        # Missing middle candle (2h gap) -> None
+        self.assertIsNone(
+            _extract_verified_window_range(
+                {
+                    "status": "ok",
+                    "ticks": [t_start, t_start + 3_600_000, t_start + 3 * 3_600_000, t_start + 4 * 3_600_000, t_end],
+                    "high": [50100.0] * 5,
+                    "low": [49900.0] * 5,
+                },
+                start_ms=t_start,
+                end_ms=t_end,
+            )
+        )
+        # Complete contiguous hourly coverage -> returns exact (min_low, max_high)
+        full_ticks = [t_start + i * 3_600_000 for i in range(6)]
+        self.assertEqual(
+            _extract_verified_window_range(
+                {"status": "ok", "ticks": full_ticks, "high": [50100, 50500, 50200, 50300, 50400, 50000], "low": [49800, 49500, 49900, 49700, 49600, 49900]},
+                start_ms=t_start,
+                end_ms=t_end,
+            ),
+            (49500.0, 50500.0),
+        )
+
+        # Per-level nonlinear V2 taker fee accumulation must strictly differ from VWAP fee on split fills
+        w_split = _walk_l2_for_shares([(0.21, 12.5), (0.80, 12.5)], 25.0, fee_rate=0.072)
+        expected_avg_fee = 0.5 * (0.21 * 0.79 * 0.072 + 0.80 * 0.20 * 0.072)
+        self.assertTrue(w_split["fillable"])
+        self.assertAlmostEqual(w_split["avg_fee_per_share"], expected_avg_fee, places=6)
+
         # Fail-closed when target maturity is wildly beyond Deribit coverage
         self.assertIsNone(breeden_litzenberger_digital_prob(chain, strike=50_000.0, t_years=1.0))
 
@@ -209,7 +262,19 @@ class CryptoVolSurfaceTests(unittest.TestCase):
         )
         self.assertEqual(viols_diff_ts, [])
 
-        # Exact end_ts parity violation IS detected
+        # Disjoint One-Touch window (starts AFTER Above expiry) MUST NOT report monotonicity violation
+        viols_disjoint = detect_cross_event_parity_violations(
+            above_legs=[
+                {"asset": "BTC", "end_date_day": "2026-12-27", "end_ts": 1000.0, "strike": 52000.0, "yes_book": {"best_bid": 0.55, "best_ask": 0.57, "mid": 0.56}},
+            ],
+            bracket_legs=[],
+            touch_legs=[
+                {"asset": "BTC", "end_date_day": "2026-12-28", "start_ts": 2000.0, "end_ts": 3000.0, "strike": 52000.0, "payoff_type": "one_touch_up", "yes_book": {"best_bid": 0.15, "best_ask": 0.17, "mid": 0.16}},
+            ],
+        )
+        self.assertEqual(viols_disjoint, [])
+
+        # Exact end_ts parity & overlapping One-Touch window violation IS detected
         viols = detect_cross_event_parity_violations(
             above_legs=[
                 {"asset": "BTC", "end_date_day": "2026-12-27", "end_ts": 1000.0, "strike": 50000.0, "yes_book": {"best_bid": 0.49, "best_ask": 0.51, "mid": 0.50}},
@@ -219,7 +284,7 @@ class CryptoVolSurfaceTests(unittest.TestCase):
                 {"asset": "BTC", "end_date_day": "2026-12-27", "end_ts": 1000.0, "strike_lo": 50000.0, "strike_hi": 52000.0, "yes_book": {"best_bid": 0.35, "best_ask": 0.37, "mid": 0.36}},
             ],
             touch_legs=[
-                {"asset": "BTC", "end_date_day": "2026-12-28", "end_ts": 2000.0, "strike": 52000.0, "payoff_type": "one_touch_up", "yes_book": {"best_bid": 0.15, "best_ask": 0.17, "mid": 0.16}},
+                {"asset": "BTC", "end_date_day": "2026-12-28", "start_ts": 500.0, "end_ts": 2000.0, "strike": 52000.0, "payoff_type": "one_touch_up", "yes_book": {"best_bid": 0.15, "best_ask": 0.17, "mid": 0.16}},
             ],
         )
         types = {v["parity_type"] for v in viols}
