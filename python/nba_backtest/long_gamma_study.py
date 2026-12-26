@@ -451,6 +451,27 @@ def _simulate_gamma_bracket_on_series(
                         else:
                             illiquid_hold_baselines += 1
                         resting_entry = None
+                        # Immediately evaluate stop-loss on the fill frame itself (gap-down protection)
+                        if sl_prob is not None and bb <= (open_pos["entry_px"] - sl_prob + 1e-9):
+                            exit_walk = _walk_l2_for_shares(bids, spec.clip_shares)
+                            if not exit_walk["fillable"] or exit_walk["vwap"] is None:
+                                illiquid_sl_blocks += 1
+                            else:
+                                exit_px = exit_walk["vwap"]
+                                fee_prob = polymarket_v2_taker_fee_per_share(exit_px, spec.fee_rate, 1.0)
+                                pnl_bps = (exit_px - open_pos["entry_px"] - fee_prob) * 10_000.0
+                                total_pnl_bps += pnl_bps
+                                closed_entries += 1
+                                sl_exits += 1
+                                trades.append({
+                                    "slug": slug,
+                                    "entry_px": open_pos["entry_px"],
+                                    "exit_px": exit_px,
+                                    "exit_reason": "taker_stop_loss_on_fill_frame",
+                                    "pnl_bps": round(pnl_bps, 2),
+                                    "hold_secs": 0.0,
+                                })
+                                open_pos = None
                         continue
 
             # 3. Arm new passive 0-fee Maker entry in eligible phase & convexity band
@@ -502,7 +523,9 @@ def _simulate_gamma_bracket_on_series(
         verdict = "UNEVALUABLE_ILLIQUID_EXIT"
     elif entries_filled < 15:
         verdict = "INSUFFICIENT_SAMPLES"
-    elif mean_pnl_bps is not None and mean_pnl_bps > 0.0 and (mean_hold_bps is None or mean_pnl_bps > mean_hold_bps):
+    elif mean_hold_bps is None:
+        verdict = "UNEVALUABLE_CONTROL_BASELINE"
+    elif mean_pnl_bps is not None and mean_pnl_bps > 0.0 and mean_pnl_bps > mean_hold_bps:
         verdict = "SHADOW_CANDIDATE_POSITIVE_GAMMA_HARVEST"
     else:
         verdict = "NO_PROMOTION_NEGATIVE_OR_UNDERPERFORMS_HOLD"

@@ -220,6 +220,81 @@ class LongGammaStudyTests(unittest.TestCase):
             self.assertIsNone(row_b["buy_and_hold_control_mean_bps"])
             self.assertEqual(row_b["verdict"], "UNEVALUABLE_ILLIQUID_EXIT")
 
+    def test_l2_replay_triggers_stop_loss_on_gap_down_fill_frame_and_blocks_promotion_without_control(self) -> None:
+        t0 = 1_798_200_000_000
+        # 1. Gap-down fill frame (0.49/0.51 -> 0.20/0.21 -> 0.58/0.60) MUST trigger stop-loss immediately,
+        #    never claiming a +800bp TP harvest on the rebound.
+        frames_gap = []
+        prev = "0" * 64
+        for dt_ms, ph, bb, ba in [
+            (0, "in_play_dead_ball_intermission", 0.49, 0.51),
+            (10_000, "in_play_live_active", 0.20, 0.21),
+            (20_000, "in_play_live_active", 0.58, 0.60),
+        ]:
+            f = _mk_nba_frame(t0 + dt_ms, prev, phase=ph, bb=bb, ba=ba, bid_sz=100.0, ask_sz=100.0)
+            prev = f["frame_sha256"]
+            frames_gap.append(f)
+
+        # 2. 15 games with +800bp TP harvest but illiquid terminal bid (1 share) MUST NOT promote to candidate
+        frames_ctrl = []
+        prev = "0" * 64
+        for g_idx in range(15):
+            base = t0 + g_idx * 100_000
+            slug = f"nba-g{g_idx:02d}-opp-2026-12-25"
+            for dt_ms, ph, bb, ba, bsz, bsz2 in [
+                (0, "in_play_dead_ball_intermission", 0.49, 0.51, 100.0, 200.0),
+                (10_000, "in_play_dead_ball_intermission", 0.47, 0.48, 100.0, 200.0),
+                (20_000, "in_play_live_active", 0.58, 0.60, 100.0, 200.0),
+                (30_000, "in_play_live_active", 0.45, 0.47, 1.0, 0.0),
+            ]:
+                body = {
+                    "schema_version": NBA_L2_TAPE_SCHEMA,
+                    "execution_mode": EXECUTION_MODE,
+                    "date_iso": "2026-12-25",
+                    "captured_utc_ms": base + dt_ms,
+                    "prev_frame_sha256": prev,
+                    "acquisition_error": None,
+                    "games": [{
+                        "poly_slug": slug,
+                        "away_team": "SAS",
+                        "home_team": "NYK",
+                        "phase": ph,
+                        "away_l2": {
+                            "best_bid": bb,
+                            "best_ask": ba,
+                            "mid_price": round(0.5 * (bb + ba), 4),
+                            "spread_bps": round((ba - bb) * 10_000.0, 2),
+                            "crossed": False,
+                            "bids": [{"price": bb, "size_shares": bsz}] + ([{"price": round(bb - 0.01, 2), "size_shares": bsz2}] if bsz2 > 0 else []),
+                            "asks": [{"price": ba, "size_shares": 100.0}],
+                        },
+                    }],
+                }
+                f = {**body, "frame_sha256": sha256_jcs_value(body)}
+                prev = f["frame_sha256"]
+                frames_ctrl.append(f)
+
+        with tempfile.TemporaryDirectory() as tmp:
+            tape_gap = Path(tmp) / "gap.jsonl"
+            tape_gap.write_text("\n".join(json.dumps(r) for r in frames_gap) + "\n", encoding="utf-8")
+            rep_gap = replay_l2_tape_long_gamma(tape_gap, clip_shares=25.0, tp_grid_bps=(800,), sl_grid_bps=(1200,))
+            row_gap = next(r for r in rep_gap["bracket_grid"] if r["entry_mode"] == "deadball_at_bid")
+            self.assertEqual(row_gap["entries_filled"], 1)
+            self.assertEqual(row_gap["sl_exits"], 1)
+            self.assertEqual(row_gap["tp_harvests"], 0)
+            self.assertLess(row_gap["mean_pnl_bps_per_fill"], -2000.0)
+
+            tape_ctrl = Path(tmp) / "ctrl.jsonl"
+            tape_ctrl.write_text("\n".join(json.dumps(r) for r in frames_ctrl) + "\n", encoding="utf-8")
+            rep_ctrl = replay_l2_tape_long_gamma(tape_ctrl, clip_shares=25.0, tp_grid_bps=(800,), sl_grid_bps=(1200,))
+            row_ctrl = next(r for r in rep_ctrl["bracket_grid"] if r["entry_mode"] == "deadball_at_bid")
+            self.assertEqual(row_ctrl["entries_filled"], 15)
+            self.assertEqual(row_ctrl["tp_harvests"], 15)
+            self.assertEqual(row_ctrl["mean_pnl_bps_per_fill"], 800.0)
+            self.assertEqual(row_ctrl["illiquid_hold_baselines"], 15)
+            self.assertIsNone(row_ctrl["buy_and_hold_control_mean_bps"])
+            self.assertEqual(row_ctrl["verdict"], "UNEVALUABLE_CONTROL_BASELINE")
+
 
 if __name__ == "__main__":
     unittest.main()
