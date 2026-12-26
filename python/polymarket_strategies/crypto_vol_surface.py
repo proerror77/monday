@@ -29,11 +29,11 @@ import math
 import re
 import time
 import urllib.parse
-import urllib.request
 from concurrent.futures import ThreadPoolExecutor, as_completed
 from pathlib import Path
 from typing import Any
 
+from python.nba_backtest.settlement import fetch_json_https
 from python.nba_backtest.spec import (
     EXECUTION_MODE,
     polymarket_v2_taker_fee_per_share,
@@ -53,7 +53,7 @@ ALLOWED_CRYPTO_HOSTS = frozenset({
 # Broadie-Glasserman-Kou (1997) discrete barrier monitoring constant: -zeta(1/2) / sqrt(2*pi)
 BGK_BETA = 0.582597
 ONE_MIN_YEARS = 60.0 / (365.0 * 86400.0)
-POLYMARKET_CRYPTO_V2_FEE_RATE = 0.025  # conservative V2 rate; overridden by live /fee-rate when available
+POLYMARKET_CRYPTO_V2_FEE_RATE = 0.072  # live CLOB crypto_fees_v2 fee_rate (0% Maker)
 
 ABOVE_RE = re.compile(r"above\s+\$([0-9,]+(?:\.[0-9]+)?)", re.IGNORECASE)
 REACH_RE = re.compile(r"(?:reach|hit)\s+\$([0-9,]+(?:\.[0-9]+)?)", re.IGNORECASE)
@@ -72,12 +72,7 @@ def _fetch_public_json(url: str, *, timeout_secs: float = 12.0) -> Any:
     parsed = urllib.parse.urlparse(url)
     if parsed.scheme != "https" or parsed.hostname not in ALLOWED_CRYPTO_HOSTS:
         raise ValueError(f"Refusing non-allowlisted URL: {url}")
-    req = urllib.request.Request(
-        url,
-        headers={"User-Agent": "MondayCryptoVolSurface/1.0 (+shadow-read-only)"},
-    )
-    with urllib.request.urlopen(req, timeout=timeout_secs) as resp:
-        return json.loads(resp.read().decode("utf-8"))
+    return fetch_json_https(url, timeout_secs=timeout_secs)
 
 
 def _parse_strike(raw: str) -> float:

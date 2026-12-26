@@ -479,8 +479,31 @@ def replay_combinatorial_tape_mm(
                 break
             rec = json.loads(ln)
             ts = int(rec.get("captured_utc_ms") or rec.get("timestamp_ms") or 0)
-            books = rec.get("l2_books") or rec.get("books") or {}
-            if not isinstance(books, dict) or not books:
+            books: dict[str, dict[str, Any]] = {}
+            raw_books = rec.get("l2_books") or rec.get("books")
+            if isinstance(raw_books, dict):
+                for tid, bk in raw_books.items():
+                    if isinstance(bk, dict):
+                        books[str(tid)] = bk
+            # Also extract production `monday.polymarket_combinatorial_l2.v1` schema legs
+            for pair in rec.get("implication_pairs") or []:
+                if not isinstance(pair, dict):
+                    continue
+                for side_key in ("child_market", "parent_market"):
+                    leg = pair.get(side_key)
+                    if isinstance(leg, dict):
+                        lid = str(leg.get("market_id") or leg.get("yes_token_id") or "")
+                        if lid and lid not in books:
+                            books[lid] = {"bids": leg.get("top_bids"), "asks": leg.get("top_asks")}
+            for basket in rec.get("negrisk_baskets") or []:
+                if not isinstance(basket, dict):
+                    continue
+                for leg in basket.get("legs") or []:
+                    if isinstance(leg, dict):
+                        lid = str(leg.get("market_id") or leg.get("yes_token_id") or "")
+                        if lid and lid not in books:
+                            books[lid] = {"bids": leg.get("top_bids"), "asks": leg.get("top_asks")}
+            if not books:
                 for mk in list(series.keys()):
                     series[mk].append({"ts": ts, "phase": "fail_closed_blocked", "control_cancel_only": True, "book_valid": False})
                 continue
