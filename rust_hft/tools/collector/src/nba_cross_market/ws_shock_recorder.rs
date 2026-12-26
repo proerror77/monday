@@ -1733,8 +1733,8 @@ pub async fn run_subsecond_shock_watcher(
                                     away_team: g.away_team.clone(),
                                     home_team: g.home_team.clone(),
                                     rapm_table_sha256: rapm_table.artifact_sha256.clone(),
-                                    event: ev.clone(),
-                                    decision: dec.clone(),
+                                    event: Box::new(ev.clone()),
+                                    decision: Box::new(dec.clone()),
                                 },
                             );
                         }
@@ -1827,7 +1827,7 @@ pub async fn run_subsecond_shock_watcher(
                                 observed_utc_ms: now_ms,
                                 date_iso: g.date_iso.clone(),
                                 rapm_table_sha256: rapm_table.artifact_sha256.clone(),
-                                signal: shock.clone(),
+                                signal: Box::new(shock.clone()),
                             },
                         );
                         println!(
@@ -1899,7 +1899,7 @@ pub async fn run_subsecond_shock_watcher(
                         &foundry_telemetry,
                         ShockFoundryPushEvent::MarkoutUpdate {
                             record_sha256: mk_rec.record_sha256,
-                            sample,
+                            sample: Box::new(sample),
                         },
                     );
                     markouts_recorded_total += 1;

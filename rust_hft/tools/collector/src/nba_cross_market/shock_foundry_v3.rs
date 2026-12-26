@@ -89,19 +89,19 @@ pub enum ShockFoundryPushEvent {
         away_team: String,
         home_team: String,
         rapm_table_sha256: String,
-        event: BreakingInjuryEvent,
-        decision: InjuryRepricingDecision,
+        event: Box<BreakingInjuryEvent>,
+        decision: Box<InjuryRepricingDecision>,
     },
     CrossVenueShock {
         record_sha256: String,
         observed_utc_ms: i64,
         date_iso: String,
         rapm_table_sha256: String,
-        signal: CrossVenueShockSignal,
+        signal: Box<CrossVenueShockSignal>,
     },
     MarkoutUpdate {
         record_sha256: String,
-        sample: MarkoutSampleRecord,
+        sample: Box<MarkoutSampleRecord>,
     },
 }
 
