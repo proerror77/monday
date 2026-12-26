@@ -4069,9 +4069,10 @@ mod tests {
             absence_weight_at_anchor, adjust_away_anchor_for_other_post_anchor_injuries,
             apply_poly_ws_invalidation, build_fresh_markout_sample,
             default_discovery_dates_for_utc_ms, evaluate_cross_venue_shock, is_backfill_stale_post,
-            merge_discovered_games, record_player_absence_transition, verify_shock_tape_chain,
-            CrossVenueShockParams, DiscoveredGamesSnapshot, MarkoutSampleInput,
-            PlayerAbsenceRecord, PostAnchorAdjustInput, ShockTapeWriter, TrackedNbaGame,
+            is_superseded_by_newer_record, merge_discovered_games,
+            record_player_absence_transition, verify_shock_tape_chain, CrossVenueShockParams,
+            DiscoveredGamesSnapshot, MarkoutSampleInput, PlayerAbsenceRecord,
+            PostAnchorAdjustInput, ShockTapeWriter, TrackedNbaGame,
         };
         use super::breaking_injury_stream::{InjuryStatus, ShadowSnipeVerdict};
         use std::collections::VecDeque;
@@ -4193,10 +4194,12 @@ mod tests {
             Some(1.0)
         );
 
-        // Out-of-order backfill MUST NOT roll back a newer Available update, AND real recorded weight
-        // stays 0.0 (never synthetic -0.35) so a subsequent Out produces delta=1.0 instead of 1.35!
+        // Out-of-order backfill MUST NOT roll back a newer Available update, MUST be flagged as
+        // superseded for live repricing, AND real recorded weight stays 0.0 (never synthetic -0.35)!
         let mut ooo_hist = Vec::new();
         record_player_absence_transition(&mut ooo_hist, now_ms + 60_000, "LAL", 0.50, 0.0);
+        assert!(is_superseded_by_newer_record(Some(&ooo_hist), now_ms));
+        assert!(!is_superseded_by_newer_record(Some(&ooo_hist), now_ms + 70_000));
         record_player_absence_transition(&mut ooo_hist, now_ms, "LAL", 0.50, 1.0);
         assert_eq!(
             absence_weight_at_anchor(Some(&ooo_hist), now_ms + 90_000, InjuryStatus::Available, true),

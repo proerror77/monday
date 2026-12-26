@@ -1023,6 +1023,17 @@ pub struct PlayerAbsenceRecord {
     pub out_logit_shift: f64,
 }
 
+/// Returns `true` when an incoming event's timestamp predates an already-recorded newer
+/// status transition for the same `(game, player)` (out-of-order cross-source arrival).
+pub fn is_superseded_by_newer_record(
+    history: Option<&[PlayerAbsenceRecord]>,
+    event_ts_ms: i64,
+) -> bool {
+    history
+        .and_then(|h| h.last())
+        .is_some_and(|latest| event_ts_ms < latest.ts_ms)
+}
+
 /// Inserts a player absence transition into a chronologically sorted history using actual
 /// absence weights (`[0.0, 1.0]`), ensuring out-of-order social backfills never roll back
 /// newer updates and never corrupt subsequent `Out` deltas with synthetic negative weights.
@@ -1511,8 +1522,17 @@ pub async fn run_subsecond_shock_watcher(
                         config.tipoff_freeze_secs,
                     );
 
+                    let ts_mark = post.created_utc_ms.min(now_ms);
                     let stale_backfill = is_backfill_stale_post(post.created_utc_ms, now_ms);
-                    let decision = if stale_backfill {
+                    let superseded_out_of_order = matching_slug.as_ref().is_some_and(|slug| {
+                        is_superseded_by_newer_record(
+                            player_absence_history_by_game
+                                .get(&(slug.clone(), ev.player_norm.clone()))
+                                .map(Vec::as_slice),
+                            ts_mark,
+                        )
+                    });
+                    let decision = if stale_backfill || superseded_out_of_order {
                         None
                     } else {
                         matching_slug.as_deref().and_then(|slug| {
@@ -1565,11 +1585,10 @@ pub async fn run_subsecond_shock_watcher(
 
                     if let Some(ref slug) = matching_slug {
                         let key = (slug.clone(), ev.player_norm.clone());
-                        if matches!(ev.status, InjuryStatus::Available) {
+                        if !superseded_out_of_order && matches!(ev.status, InjuryStatus::Available) {
                             first_available_credited.insert(key.clone());
                         }
                         let hist = player_absence_history_by_game.entry(key).or_default();
-                        let ts_mark = post.created_utc_ms.min(now_ms);
                         record_player_absence_transition(
                             hist,
                             ts_mark,
@@ -1612,6 +1631,7 @@ pub async fn run_subsecond_shock_watcher(
                     let payload = json!({
                         "session_id": session_id,
                         "backfill_stale_post": stale_backfill,
+                        "superseded_out_of_order": superseded_out_of_order,
                         "event": ev,
                         "matched_poly_slug": matching_slug,
                         "repricing_decision": decision,
