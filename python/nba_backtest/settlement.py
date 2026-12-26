@@ -30,6 +30,7 @@ ALLOWED_PUBLIC_HOSTS = frozenset(
     {
         "site.api.espn.com",
         "gamma-api.polymarket.com",
+        "clob.polymarket.com",
         "api.elections.kalshi.com",
         "data-api.polymarket.com",
     }

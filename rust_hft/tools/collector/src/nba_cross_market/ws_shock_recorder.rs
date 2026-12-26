@@ -1014,29 +1014,38 @@ pub struct DiscoveredGamesSnapshot {
     pub succeeded_dates: std::collections::HashSet<String>,
 }
 
-/// Inserts a player absence transition into a chronologically sorted `(ts_ms, weight)` history,
-/// ensuring out-of-order social backfills never roll back newer status updates.
+/// One chronologically recorded player absence-weight observation for a game.
+#[derive(Debug, Clone, PartialEq)]
+pub struct PlayerAbsenceRecord {
+    pub ts_ms: i64,
+    pub absence_weight: f64,
+    pub team_abbr: String,
+    pub out_logit_shift: f64,
+}
+
+/// Inserts a player absence transition into a chronologically sorted history using actual
+/// absence weights (`[0.0, 1.0]`), ensuring out-of-order social backfills never roll back
+/// newer updates and never corrupt subsequent `Out` deltas with synthetic negative weights.
 pub fn record_player_absence_transition(
-    hist: &mut Vec<(i64, f64)>,
+    hist: &mut Vec<PlayerAbsenceRecord>,
     ts_mark: i64,
-    status: InjuryStatus,
+    team_abbr: &str,
+    out_logit_shift: f64,
     absence_weight: f64,
 ) {
-    let prior_at_ts = hist
-        .iter()
-        .rev()
-        .find(|(ts, _)| *ts <= ts_mark)
-        .map(|(_, w)| *w);
-    let new_recorded_w = match (prior_at_ts, status) {
-        (None, InjuryStatus::Available) => -0.35,
-        (Some(prev), InjuryStatus::Available) if prev <= 0.0 => prev,
-        _ => absence_weight,
-    };
-    if let Some(existing) = hist.iter_mut().find(|(ts, _)| *ts == ts_mark) {
-        existing.1 = new_recorded_w;
+    let real_w = absence_weight.clamp(0.0, 1.0);
+    if let Some(existing) = hist.iter_mut().find(|r| r.ts_ms == ts_mark) {
+        existing.absence_weight = real_w;
+        existing.team_abbr = team_abbr.to_owned();
+        existing.out_logit_shift = out_logit_shift;
     } else {
-        hist.push((ts_mark, new_recorded_w));
-        hist.sort_by_key(|(ts, _)| *ts);
+        hist.push(PlayerAbsenceRecord {
+            ts_ms: ts_mark,
+            absence_weight: real_w,
+            team_abbr: team_abbr.to_owned(),
+            out_logit_shift,
+        });
+        hist.sort_by_key(|r| r.ts_ms);
     }
     if hist.len() > 32 {
         let excess = hist.len() - 32;
@@ -1044,24 +1053,100 @@ pub fn record_player_absence_transition(
     }
 }
 
-/// Resolves the player absence weight already reflected in a quote captured at `anchor_ts_ms`,
-/// avoiding double-counting or false bounce-backs when a retraction arrives before the anchor moves.
+/// Resolves the actual player absence weight (`[0.0, 1.0]`) already reflected in a quote captured
+/// at `anchor_ts_ms`. Distinguishes first-ever `Available` (deduplicated separately via
+/// `already_credited_first_available`) from actual post-anchor retractions.
 pub fn absence_weight_at_anchor(
-    history: Option<&[(i64, f64)]>,
+    history: Option<&[PlayerAbsenceRecord]>,
     anchor_ts_ms: i64,
     status: InjuryStatus,
+    already_credited_first_available: bool,
 ) -> Option<f64> {
-    let hist = history?;
-    if let Some(&(_, w)) = hist.iter().rev().find(|(ts, _)| *ts <= anchor_ts_ms) {
-        return Some(w);
+    if let Some(hist) = history {
+        if let Some(rec) = hist.iter().rev().find(|r| r.ts_ms <= anchor_ts_ms) {
+            return Some(rec.absence_weight);
+        }
+        // Anchor predates all recorded transitions: if a rapid retraction to Available arrives
+        // while the anchor still reflects the pre-news healthy market, return Some(0.0) (delta=0).
+        if !hist.is_empty() && matches!(status, InjuryStatus::Available) {
+            return Some(0.0);
+        }
     }
-    // Anchor predates all recorded transitions for this player: if a rapid retraction to Available
-    // arrives while the anchor still reflects the pre-news healthy market, report `Some(0.0)` so
-    // `evaluate_injury_repricing` treats it as delta=0 instead of inventing a fresh return surprise.
-    if !hist.is_empty() && matches!(status, InjuryStatus::Available) {
+    if already_credited_first_available && matches!(status, InjuryStatus::Available) {
         return Some(0.0);
     }
     None
+}
+
+/// Inputs for adjusting a pre-news anchor probability with other post-anchor same-game injuries.
+#[derive(Debug, Clone)]
+pub struct PostAnchorAdjustInput<'a> {
+    pub raw_away_anchor_prob: f64,
+    pub all_histories: &'a HashMap<(String, String), Vec<PlayerAbsenceRecord>>,
+    pub poly_slug: &'a str,
+    pub exclude_player_norm: &'a str,
+    pub away_team: &'a str,
+    pub home_team: &'a str,
+    pub anchor_ts_ms: i64,
+    pub now_utc_ms: i64,
+}
+
+/// Accumulates the net signed away-team logit shift from all OTHER players in the same game
+/// whose recorded injury status changed AFTER `anchor_ts_ms` (and at/before `now_utc_ms`).
+/// Prevents stale pre-news anchors from ignoring concurrent opposing/same-team breaking scratches.
+pub fn adjust_away_anchor_for_other_post_anchor_injuries(input: &PostAnchorAdjustInput<'_>) -> f64 {
+    let PostAnchorAdjustInput {
+        raw_away_anchor_prob,
+        all_histories,
+        poly_slug,
+        exclude_player_norm,
+        away_team,
+        home_team,
+        anchor_ts_ms,
+        now_utc_ms,
+    } = *input;
+    if !raw_away_anchor_prob.is_finite()
+        || raw_away_anchor_prob <= 0.01
+        || raw_away_anchor_prob >= 0.99
+    {
+        return raw_away_anchor_prob;
+    }
+    let mut away_logit_delta = 0.0;
+    for ((slug, pnorm), hist) in all_histories {
+        if slug != poly_slug || pnorm == exclude_player_norm || hist.is_empty() {
+            continue;
+        }
+        let latest = match hist.iter().rev().find(|r| r.ts_ms <= now_utc_ms) {
+            Some(r) => r,
+            None => continue,
+        };
+        if latest.ts_ms <= anchor_ts_ms {
+            continue;
+        }
+        let w_at_anchor = hist
+            .iter()
+            .rev()
+            .find(|r| r.ts_ms <= anchor_ts_ms)
+            .map_or(0.0, |r| r.absence_weight);
+        let delta_w = latest.absence_weight - w_at_anchor;
+        if delta_w.abs() < 1e-6 {
+            continue;
+        }
+        let signed_shift = delta_w * latest.out_logit_shift;
+        if latest.team_abbr == home_team {
+            // Home player became more absent -> helps Away team
+            away_logit_delta += signed_shift;
+        } else if latest.team_abbr == away_team {
+            // Away player became more absent -> hurts Away team
+            away_logit_delta -= signed_shift;
+        }
+    }
+    if away_logit_delta.abs() < 1e-9 {
+        return raw_away_anchor_prob;
+    }
+    let q = raw_away_anchor_prob.clamp(0.01, 0.99);
+    let z = (q / (1.0 - q)).ln() + away_logit_delta.clamp(-1.5, 1.5);
+    (1.0 / (1.0 + (-z).exp())).clamp(0.01, 0.99)
 }
 
 async fn fetch_discovered_games_snapshot(
@@ -1263,8 +1348,10 @@ pub async fn run_subsecond_shock_watcher(
     let mut pending_markouts: Vec<PendingMarkout> = Vec::new();
     let mut seen_post_ids: VecDeque<String> = VecDeque::new();
     let mut seen_post_set: std::collections::HashSet<String> = std::collections::HashSet::new();
-    let mut player_absence_history_by_game: HashMap<(String, String), Vec<(i64, f64)>> =
+    let mut player_absence_history_by_game: HashMap<(String, String), Vec<PlayerAbsenceRecord>> =
         HashMap::new();
+    let mut first_available_credited: std::collections::HashSet<(String, String)> =
+        std::collections::HashSet::new();
     let mut kalshi_polls_total = 0u64;
     let mut shocks_detected_total = 0u64;
     let mut injury_signals_detected_total = 0u64;
@@ -1430,13 +1517,31 @@ pub async fn run_subsecond_shock_watcher(
                     } else {
                         matching_slug.as_deref().and_then(|slug| {
                             let g = games.get(slug)?;
-                            let (anchor_ts_ms, away_anchor) =
+                            let (anchor_ts_ms, raw_away_anchor) =
                                 g.pre_shock_away_anchor_prob(now_ms, config.max_poly_ws_age_ms)?;
+                            let away_anchor = adjust_away_anchor_for_other_post_anchor_injuries(
+                                &PostAnchorAdjustInput {
+                                    raw_away_anchor_prob: raw_away_anchor,
+                                    all_histories: &player_absence_history_by_game,
+                                    poly_slug: slug,
+                                    exclude_player_norm: &ev.player_norm,
+                                    away_team: &g.away_team,
+                                    home_team: &g.home_team,
+                                    anchor_ts_ms,
+                                    now_utc_ms: now_ms,
+                                },
+                            );
+                            let key = (slug.to_owned(), ev.player_norm.clone());
                             let hist = player_absence_history_by_game
-                                .get(&(slug.to_owned(), ev.player_norm.clone()))
+                                .get(&key)
                                 .map(Vec::as_slice);
-                            let prior_w_at_anchor =
-                                absence_weight_at_anchor(hist, anchor_ts_ms, ev.status);
+                            let already_credited_avail = first_available_credited.contains(&key);
+                            let prior_w_at_anchor = absence_weight_at_anchor(
+                                hist,
+                                anchor_ts_ms,
+                                ev.status,
+                                already_credited_avail,
+                            );
                             let away_ws_age = g.away_ws_updated_ms.map(|t| (now_ms - t).max(0));
                             let home_ws_age = g.home_ws_updated_ms.map(|t| (now_ms - t).max(0));
                             evaluate_injury_repricing(&InjuryRepricingInput {
@@ -1460,12 +1565,16 @@ pub async fn run_subsecond_shock_watcher(
 
                     if let Some(ref slug) = matching_slug {
                         let key = (slug.clone(), ev.player_norm.clone());
+                        if matches!(ev.status, InjuryStatus::Available) {
+                            first_available_credited.insert(key.clone());
+                        }
                         let hist = player_absence_history_by_game.entry(key).or_default();
                         let ts_mark = post.created_utc_ms.min(now_ms);
                         record_player_absence_transition(
                             hist,
                             ts_mark,
-                            ev.status,
+                            &ev.team_abbr,
+                            ev.out_logit_shift,
                             ev.absence_weight,
                         );
                     }
@@ -1668,6 +1777,7 @@ pub async fn run_subsecond_shock_watcher(
                 }
                 // Prune player absence cache for settled/removed games
                 player_absence_history_by_game.retain(|(slug, _), _| games.contains_key(slug));
+                first_available_credited.retain(|(slug, _)| games.contains_key(slug));
                 if new_tokens != subscribed_tokens {
                     poly_ws_task.abort();
                     poly_ws_generation = poly_ws_generation.saturating_add(1);

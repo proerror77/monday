@@ -4066,11 +4066,12 @@ mod tests {
     fn cross_venue_shock_detector_and_jcs_shock_tape_chain_detect_lag_overshoot_and_tamper() {
         use super::market_data::{parse_kalshi_fast_events_quotes, parse_kalshi_nba_event_ticker};
         use super::ws_shock_recorder::{
-            absence_weight_at_anchor, apply_poly_ws_invalidation, build_fresh_markout_sample,
+            absence_weight_at_anchor, adjust_away_anchor_for_other_post_anchor_injuries,
+            apply_poly_ws_invalidation, build_fresh_markout_sample,
             default_discovery_dates_for_utc_ms, evaluate_cross_venue_shock, is_backfill_stale_post,
             merge_discovered_games, record_player_absence_transition, verify_shock_tape_chain,
-            CrossVenueShockParams, DiscoveredGamesSnapshot, MarkoutSampleInput, ShockTapeWriter,
-            TrackedNbaGame,
+            CrossVenueShockParams, DiscoveredGamesSnapshot, MarkoutSampleInput,
+            PlayerAbsenceRecord, PostAnchorAdjustInput, ShockTapeWriter, TrackedNbaGame,
         };
         use super::breaking_injury_stream::{InjuryStatus, ShadowSnipeVerdict};
         use std::collections::VecDeque;
@@ -4176,26 +4177,55 @@ mod tests {
 
         // Rapid retraction alignment: Out recorded at t=0, retraction Available at t=+10s while anchor
         // is still at t=-10s -> absence_weight_at_anchor returns Some(0.0) (delta=0, no false bounce!)
-        let hist = vec![(now_ms, 1.0_f64)];
+        let hist = vec![PlayerAbsenceRecord {
+            ts_ms: now_ms,
+            absence_weight: 1.0,
+            team_abbr: "LAL".to_owned(),
+            out_logit_shift: 0.50,
+        }];
         assert_eq!(
-            absence_weight_at_anchor(Some(&hist), now_ms - 10_000, InjuryStatus::Available),
+            absence_weight_at_anchor(Some(&hist), now_ms - 10_000, InjuryStatus::Available, false),
             Some(0.0)
         );
         // After anchor updates past t=0, absence_weight_at_anchor returns Some(1.0) (real upgrade delta!)
         assert_eq!(
-            absence_weight_at_anchor(Some(&hist), now_ms + 30_000, InjuryStatus::Available),
+            absence_weight_at_anchor(Some(&hist), now_ms + 30_000, InjuryStatus::Available, false),
             Some(1.0)
         );
 
-        // Out-of-order backfill MUST NOT roll back a newer Available update
+        // Out-of-order backfill MUST NOT roll back a newer Available update, AND real recorded weight
+        // stays 0.0 (never synthetic -0.35) so a subsequent Out produces delta=1.0 instead of 1.35!
         let mut ooo_hist = Vec::new();
-        record_player_absence_transition(&mut ooo_hist, now_ms + 60_000, InjuryStatus::Available, 0.0);
-        record_player_absence_transition(&mut ooo_hist, now_ms, InjuryStatus::Out, 1.0);
+        record_player_absence_transition(&mut ooo_hist, now_ms + 60_000, "LAL", 0.50, 0.0);
+        record_player_absence_transition(&mut ooo_hist, now_ms, "LAL", 0.50, 1.0);
         assert_eq!(
-            absence_weight_at_anchor(Some(&ooo_hist), now_ms + 90_000, InjuryStatus::Available),
-            Some(-0.35),
-            "chronologically newer Available must remain active after older Out backfill arrives"
+            absence_weight_at_anchor(Some(&ooo_hist), now_ms + 90_000, InjuryStatus::Available, true),
+            Some(0.0),
+            "chronologically newer Available must remain 0.0 after older Out backfill arrives"
         );
+        assert_eq!(
+            absence_weight_at_anchor(Some(&ooo_hist), now_ms + 90_000, InjuryStatus::Out, true),
+            Some(0.0),
+            "subsequent Out after Available uses real prior weight 0.0 (delta=1.0, never 1.35)"
+        );
+
+        // Concurrent opposing-star injuries after the same pre-news anchor must offset cleanly
+        let mut all_hist = std::collections::HashMap::new();
+        all_hist.insert((game.poly_slug.clone(), "luka doncic".to_owned()), hist);
+        let adj_away_anchor = adjust_away_anchor_for_other_post_anchor_injuries(
+            &PostAnchorAdjustInput {
+                raw_away_anchor_prob: 0.50,
+                all_histories: &all_hist,
+                poly_slug: &game.poly_slug,
+                exclude_player_norm: "joel embiid",
+                away_team: "PHI",
+                home_team: "LAL",
+                anchor_ts_ms: now_ms - 15_000,
+                now_utc_ms: now_ms + 10_000,
+            },
+        );
+        // LAL star Out (+0.50 logit) raises PHI effective anchor from 0.50 to sigmoid(0.50) ~ 0.6225
+        assert!((adj_away_anchor - 0.622_459_33).abs() < 1e-4);
 
         // WS invalidation MUST immediately clear cached depth and freshness timestamp fail-closed
         let mut inv_games = std::collections::HashMap::new();
