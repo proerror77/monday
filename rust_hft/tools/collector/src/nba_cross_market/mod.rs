@@ -5,6 +5,7 @@
 //! weak-signal shrinkage. Emits read-only shadow snapshots and pushes 15 typed stream batches
 //! plus native TimeSeries points into MDN Foundry `MondayV3 3.5.9` (`executable = false`).
 
+pub mod breaking_injury_stream;
 pub mod foundry_v3;
 pub mod inplay_ontology;
 pub mod l2_inplay_tape;
@@ -12,6 +13,7 @@ pub mod ledger;
 pub mod market_data;
 pub mod model;
 pub mod spec;
+pub mod ws_shock_recorder;
 
 #[cfg(test)]
 mod tests {
@@ -3613,5 +3615,696 @@ mod tests {
             vec![hold_rec3],
         )
         .is_err());
+    }
+
+    #[test]
+    fn breaking_injury_rapm_repricing_matches_dec25_luka_shock_and_blocks_overshoot() {
+        use super::breaking_injury_stream::{
+            evaluate_injury_repricing, parse_breaking_nba_post, parse_jetstream_message,
+            parse_x_filtered_stream_line, BreakingEventKind, IncomingSocialPost,
+            InjuryRepricingInput, InjuryStatus, RapmPlayerTable, ShadowSnipeVerdict,
+            SocialSourceKind, RAPM_PLAYER_TABLE_SCHEMA,
+        };
+        use super::spec::{sha256_jcs_value, EXECUTION_MODE};
+        use std::collections::HashMap;
+
+        let body = json!({
+            "schema_version": RAPM_PLAYER_TABLE_SCHEMA,
+            "execution_mode": EXECUTION_MODE,
+            "as_of_date": "2026-12-24",
+            "prior_games_used": 1235,
+            "cur_games_used": 438,
+            "player_count": 8,
+            "players": [
+                {
+                    "player_norm": "luka doncic",
+                    "display_name": "Luka Doncic",
+                    "team_abbr": "LAL",
+                    "rapm_per48": 12.51,
+                    "expected_min_per_game": 36.2,
+                    "vor_pts_per_game": 10.94,
+                    "spread_impact_pts": 3.50,
+                    "out_logit_shift": 0.5075,
+                    "typical_starter": true,
+                    "cur_season_gp": 25
+                },
+                {
+                    "player_norm": "austin reaves",
+                    "display_name": "Austin Reaves",
+                    "team_abbr": "LAL",
+                    "rapm_per48": 3.2,
+                    "expected_min_per_game": 33.0,
+                    "vor_pts_per_game": 3.57,
+                    "spread_impact_pts": 1.14,
+                    "out_logit_shift": 0.165,
+                    "typical_starter": true,
+                    "cur_season_gp": 26
+                },
+                {
+                    "player_norm": "quentin grimes",
+                    "display_name": "Quentin Grimes",
+                    "team_abbr": "LAL",
+                    "rapm_per48": 0.5,
+                    "expected_min_per_game": 22.0,
+                    "vor_pts_per_game": 1.14,
+                    "spread_impact_pts": 0.36,
+                    "out_logit_shift": 0.052,
+                    "typical_starter": false,
+                    "cur_season_gp": 24
+                },
+                {
+                    "player_norm": "matisse thybulle",
+                    "display_name": "Matisse Thybulle",
+                    "team_abbr": "LAL",
+                    "rapm_per48": 0.2,
+                    "expected_min_per_game": 20.0,
+                    "vor_pts_per_game": 0.91,
+                    "spread_impact_pts": 0.29,
+                    "out_logit_shift": 0.042,
+                    "typical_starter": false,
+                    "cur_season_gp": 22
+                },
+                {
+                    "player_norm": "walker kessler",
+                    "display_name": "Walker Kessler",
+                    "team_abbr": "LAL",
+                    "rapm_per48": 1.8,
+                    "expected_min_per_game": 28.0,
+                    "vor_pts_per_game": 2.21,
+                    "spread_impact_pts": 0.71,
+                    "out_logit_shift": 0.103,
+                    "typical_starter": false,
+                    "cur_season_gp": 25
+                },
+                {
+                    "player_norm": "karl anthony towns",
+                    "display_name": "Karl-Anthony Towns",
+                    "team_abbr": "NYK",
+                    "rapm_per48": 7.5,
+                    "expected_min_per_game": 34.0,
+                    "vor_pts_per_game": 6.73,
+                    "spread_impact_pts": 2.15,
+                    "out_logit_shift": 0.312,
+                    "typical_starter": true,
+                    "cur_season_gp": 27
+                },
+                {
+                    "player_norm": "pj washington",
+                    "display_name": "P.J. Washington",
+                    "team_abbr": "DAL",
+                    "rapm_per48": 2.4,
+                    "expected_min_per_game": 31.0,
+                    "vor_pts_per_game": 2.84,
+                    "spread_impact_pts": 0.91,
+                    "out_logit_shift": 0.132,
+                    "typical_starter": true,
+                    "cur_season_gp": 24
+                },
+                {
+                    "player_norm": "jaren jackson",
+                    "display_name": "Jaren Jackson Jr.",
+                    "team_abbr": "MEM",
+                    "rapm_per48": 5.8,
+                    "expected_min_per_game": 32.0,
+                    "vor_pts_per_game": 5.20,
+                    "spread_impact_pts": 1.66,
+                    "out_logit_shift": 0.241,
+                    "typical_starter": true,
+                    "cur_season_gp": 25
+                }
+            ]
+        });
+        let valid_sha = sha256_jcs_value(&body);
+        let mut sealed = body.clone();
+        sealed
+            .as_object_mut()
+            .expect("obj")
+            .insert("artifact_sha256".to_owned(), json!(valid_sha));
+
+        let table = RapmPlayerTable::from_json_str_verified(&sealed.to_string())
+            .expect("verified JCS RAPM table");
+        assert_eq!(table.by_norm.len(), 8);
+
+        // Tamper detection MUST fail closed
+        let mut tampered = sealed.clone();
+        tampered["players"][0]["out_logit_shift"] = json!(0.99);
+        assert!(RapmPlayerTable::from_json_str_verified(&tampered.to_string()).is_err());
+
+        // 1. Exact Dec 25 Shams Luka Doncic OUT post parsed cleanly via Bluesky Jetstream format
+        let jetstream_frame = json!({
+            "did": "did:plc:sa73fbx3vxzh2fw5pu5wmief",
+            "time_us": 1_798_160_718_200_000_i64,
+            "kind": "commit",
+            "commit": {
+                "operation": "create",
+                "collection": "app.bsky.feed.post",
+                "rkey": "abc123",
+                "record": {
+                    "createdAt": "2026-12-25T01:05:18.000Z",
+                    "text": "Lakers' Luka Doncic is out for Christmas Day against the Philadelphia 76ers due to a right quad contusion."
+                }
+            }
+        });
+        let mut handle_map = HashMap::new();
+        handle_map.insert(
+            "did:plc:sa73fbx3vxzh2fw5pu5wmief".to_owned(),
+            "shamsbot.bsky.social".to_owned(),
+        );
+        let (_ts, post_opt) =
+            parse_jetstream_message(&jetstream_frame.to_string(), &handle_map, 1_798_160_718_400)
+                .expect("jetstream parsed");
+        let post = post_opt.expect("post extracted");
+        let events = parse_breaking_nba_post(&post, &table);
+        assert_eq!(events.len(), 1);
+        assert_eq!(events[0].player_norm, "luka doncic");
+        assert_eq!(events[0].status, InjuryStatus::Out);
+        assert_eq!(events[0].kind, BreakingEventKind::DirectInjuryReport);
+
+        // 1a. Early stale Polymarket book (PHI @ 0.42 ask) -> ActionableShadowSnipe
+        let phi_early = OutcomeOrderBook::from_unsorted_levels(
+            "phi-tok",
+            vec![BookLevel {
+                price: 0.41,
+                size_shares: 2_000.0,
+            }],
+            vec![BookLevel {
+                price: 0.42,
+                size_shares: 2_350.0,
+            }],
+        );
+        let lal_book = OutcomeOrderBook::from_unsorted_levels(
+            "lal-tok",
+            vec![BookLevel {
+                price: 0.58,
+                size_shares: 2_000.0,
+            }],
+            vec![BookLevel {
+                price: 0.59,
+                size_shares: 2_000.0,
+            }],
+        );
+        let dec_early = evaluate_injury_repricing(&InjuryRepricingInput {
+            event: &events[0],
+            away_team: "PHI",
+            home_team: "LAL",
+            away_anchor_prob: 0.41,
+            away_book: &phi_early,
+            home_book: &lal_book,
+            away_ws_age_ms: Some(250),
+            home_ws_age_ms: Some(250),
+            max_poly_ws_age_ms: 30_000,
+            kalshi_away_mid: Some(0.41),
+            kalshi_home_mid: Some(0.59),
+            prior_absence_weight: None,
+            min_net_edge_prob: 0.015,
+            min_fillable_usd: 25.0,
+        })
+        .expect("repricing decision");
+        assert_eq!(dec_early.beneficiary_team, "PHI");
+        assert_eq!(events[0].opponent_hint.as_deref(), Some("PHI"));
+        assert!(dec_early.theoretical_fair_prob > 0.52 && dec_early.theoretical_fair_prob < 0.55);
+        assert_eq!(dec_early.verdict, ShadowSnipeVerdict::ActionableShadowSnipe);
+        assert!(dec_early.fillable_usd_under_ceiling > 900.0);
+
+        // 1a-ii. Stale/unconfirmed WS book MUST fail closed (never snipe REST seed or stale WS)
+        let dec_stale = evaluate_injury_repricing(&InjuryRepricingInput {
+            event: &events[0],
+            away_team: "PHI",
+            home_team: "LAL",
+            away_anchor_prob: 0.41,
+            away_book: &phi_early,
+            home_book: &lal_book,
+            away_ws_age_ms: None,
+            home_ws_age_ms: Some(100),
+            max_poly_ws_age_ms: 30_000,
+            kalshi_away_mid: Some(0.41),
+            kalshi_home_mid: Some(0.59),
+            prior_absence_weight: None,
+            min_net_edge_prob: 0.015,
+            min_fillable_usd: 25.0,
+        })
+        .expect("stale decision");
+        assert_eq!(dec_stale.verdict, ShadowSnipeVerdict::InsufficientEdgeOrDepth);
+        assert_eq!(dec_stale.reason, "stale_or_unconfirmed_polymarket_ws_book");
+
+        // 1a-iii. Duplicate confirmation of already-recorded Out status MUST yield delta=0 (no double-counting)
+        let dec_dup = evaluate_injury_repricing(&InjuryRepricingInput {
+            event: &events[0],
+            away_team: "PHI",
+            home_team: "LAL",
+            away_anchor_prob: 0.51,
+            away_book: &phi_early,
+            home_book: &lal_book,
+            away_ws_age_ms: Some(250),
+            home_ws_age_ms: Some(250),
+            max_poly_ws_age_ms: 30_000,
+            kalshi_away_mid: Some(0.51),
+            kalshi_home_mid: Some(0.49),
+            prior_absence_weight: Some(1.0),
+            min_net_edge_prob: 0.015,
+            min_fillable_usd: 25.0,
+        })
+        .expect("duplicate status decision");
+        assert_eq!(dec_dup.verdict, ShadowSnipeVerdict::InsufficientEdgeOrDepth);
+        assert_eq!(dec_dup.reason, "duplicate_or_unchanged_player_status");
+        assert!((dec_dup.delta_absence_weight).abs() < 1e-9);
+
+        // 1b. Retail overshoot book at dt=+145s (PHI @ 0.54 ask vs Kalshi 0.515) -> OvershootBlocked!
+        let phi_overshoot = OutcomeOrderBook::from_unsorted_levels(
+            "phi-tok",
+            vec![BookLevel {
+                price: 0.53,
+                size_shares: 2_000.0,
+            }],
+            vec![BookLevel {
+                price: 0.54,
+                size_shares: 2_000.0,
+            }],
+        );
+        let dec_over = evaluate_injury_repricing(&InjuryRepricingInput {
+            event: &events[0],
+            away_team: "PHI",
+            home_team: "LAL",
+            away_anchor_prob: 0.41,
+            away_book: &phi_overshoot,
+            home_book: &lal_book,
+            away_ws_age_ms: Some(250),
+            home_ws_age_ms: Some(250),
+            max_poly_ws_age_ms: 30_000,
+            kalshi_away_mid: Some(0.515),
+            kalshi_home_mid: Some(0.485),
+            prior_absence_weight: None,
+            min_net_edge_prob: 0.015,
+            min_fillable_usd: 25.0,
+        })
+        .expect("overshoot decision");
+        assert_eq!(dec_over.verdict, ShadowSnipeVerdict::OvershootBlocked);
+
+        // 2. Non-injury contract extension post MUST be ignored (zero false positives)
+        let ext_post = IncomingSocialPost {
+            source_kind: SocialSourceKind::BlueskyJetstream,
+            author_handle: "shamsbot.bsky.social".to_owned(),
+            post_id: "at://ext".to_owned(),
+            created_utc_ms: 1_798_160_000_000,
+            received_utc_ms: 1_798_160_000_200,
+            text: "BREAKING: New York Knicks All-Star Karl-Anthony Towns has agreed on a four-year, $220 million contract extension.".to_owned(),
+            image_alts: Vec::new(),
+        };
+        assert!(parse_breaking_nba_post(&ext_post, &table).is_empty());
+
+        // 3. Negation guard ("is not out") MUST not trigger Out
+        let neg_post = IncomingSocialPost {
+            source_kind: SocialSourceKind::XFilteredStream,
+            author_handle: "@ShamsCharania".to_owned(),
+            post_id: "x:999".to_owned(),
+            created_utc_ms: 1_798_160_000_000,
+            received_utc_ms: 1_798_160_000_200,
+            text: "Update: Luka Doncic is not out tonight and is expected to play.".to_owned(),
+            image_alts: Vec::new(),
+        };
+        let neg_events = parse_breaking_nba_post(&neg_post, &table);
+        assert_eq!(neg_events.len(), 1);
+        assert_eq!(neg_events[0].status, InjuryStatus::Available);
+
+        // 4. Starting lineup card alt-text detects Luka Doncic SurpriseLineupOmission
+        let lineup_post = IncomingSocialPost {
+            source_kind: SocialSourceKind::BlueskyJetstream,
+            author_handle: "dailynbalineups.bsky.social".to_owned(),
+            post_id: "at://lineup".to_owned(),
+            created_utc_ms: 1_798_160_000_000,
+            received_utc_ms: 1_798_160_000_200,
+            text: "🏀 12/25 Lakers Starting Lineup vs 76ers".to_owned(),
+            image_alts: vec!["Graphical lineup card for the Lakers starting 5 against the 76ers. Flex: Austin Reaves. Flex: Quentin Grimes. Flex: Matisse Thybulle. Flex: Walker Kessler.".to_owned()],
+        };
+        let lineup_events = parse_breaking_nba_post(&lineup_post, &table);
+        assert_eq!(lineup_events.len(), 1);
+        assert_eq!(lineup_events[0].kind, BreakingEventKind::SurpriseLineupOmission);
+        assert_eq!(lineup_events[0].player_norm, "luka doncic");
+
+        // 5. X API v2 Filtered Stream NDJSON parsing
+        let x_line = json!({
+            "data": {
+                "id": "2004000001",
+                "text": "Luka Doncic has been ruled out tonight.",
+                "author_id": "42",
+                "created_at": "2026-12-25T01:05:18.000Z"
+            },
+            "includes": {
+                "users": [{"id": "42", "username": "ShamsCharania"}]
+            }
+        });
+        let x_post = parse_x_filtered_stream_line(&x_line.to_string(), 1_798_160_718_500)
+            .expect("x stream post");
+        assert_eq!(x_post.author_handle, "@ShamsCharania");
+        assert_eq!(parse_breaking_nba_post(&x_post, &table).len(), 1);
+
+        // 6. Multi-player contrasting status sentence splits cleanly without cross-contaminating statuses
+        let multi_post = IncomingSocialPost {
+            source_kind: SocialSourceKind::BlueskyJetstream,
+            author_handle: "shamsbot.bsky.social".to_owned(),
+            post_id: "at://multi".to_owned(),
+            created_utc_ms: 1_798_160_000_000,
+            received_utc_ms: 1_798_160_000_200,
+            text: "Luka Doncic is out, but Austin Reaves will play tonight.".to_owned(),
+            image_alts: Vec::new(),
+        };
+        let multi_ev = parse_breaking_nba_post(&multi_post, &table);
+        assert_eq!(multi_ev.len(), 2);
+        assert_eq!(multi_ev[0].player_norm, "luka doncic");
+        assert_eq!(multi_ev[0].status, InjuryStatus::Out);
+        assert_eq!(multi_ev[1].player_norm, "austin reaves");
+        assert_eq!(multi_ev[1].status, InjuryStatus::Available);
+
+        // 6b. Single-player mixed historical + current status in one clause MUST fail closed
+        let mixed_single_post = IncomingSocialPost {
+            source_kind: SocialSourceKind::BlueskyJetstream,
+            author_handle: "shamsbot.bsky.social".to_owned(),
+            post_id: "at://mixed-single".to_owned(),
+            created_utc_ms: 1_798_160_000_000,
+            received_utc_ms: 1_798_160_000_200,
+            text: "Luka Doncic was ruled out yesterday and will play tonight.".to_owned(),
+            image_alts: Vec::new(),
+        };
+        assert!(parse_breaking_nba_post(&mixed_single_post, &table).is_empty());
+
+        // 7. Abbreviations/suffixes ("P.J.", "Jr.") MUST NOT break sentence splitting
+        let abbrev_post = IncomingSocialPost {
+            source_kind: SocialSourceKind::BlueskyJetstream,
+            author_handle: "shamsbot.bsky.social".to_owned(),
+            post_id: "at://abbrev".to_owned(),
+            created_utc_ms: 1_798_160_000_000,
+            received_utc_ms: 1_798_160_000_200,
+            text: "P.J. Washington is out tonight. Jaren Jackson Jr. has been ruled out tonight.".to_owned(),
+            image_alts: Vec::new(),
+        };
+        let abbrev_ev = parse_breaking_nba_post(&abbrev_post, &table);
+        assert_eq!(abbrev_ev.len(), 2);
+        assert!(abbrev_ev.iter().any(|e| e.player_norm == "pj washington" && e.status == InjuryStatus::Out));
+        assert!(abbrev_ev.iter().any(|e| e.player_norm == "jaren jackson" && e.status == InjuryStatus::Out));
+
+        // 8. Back-to-back deterministic game selection: opponent hint disambiguates, ambiguous fails closed
+        let mut b2b_games = HashMap::new();
+        let now_ms = 1_798_160_000_000_i64;
+        b2b_games.insert(
+            "nba-phi-lal-2026-12-25".to_owned(),
+            super::ws_shock_recorder::TrackedNbaGame {
+                date_iso: "2026-12-25".to_owned(),
+                poly_slug: "nba-phi-lal-2026-12-25".to_owned(),
+                kalshi_event_ticker: None,
+                away_team: "PHI".to_owned(),
+                home_team: "LAL".to_owned(),
+                away_token_id: "phi-tok".to_owned(),
+                home_token_id: "lal-tok".to_owned(),
+                tipoff_utc_ms: Some(now_ms + 8 * 3_600 * 1_000),
+                espn_state: Some("pre".to_owned()),
+                away_book: phi_early.clone(),
+                home_book: lal_book.clone(),
+                away_ws_updated_ms: Some(now_ms - 100),
+                home_ws_updated_ms: Some(now_ms - 100),
+                kalshi_away_history: std::collections::VecDeque::new(),
+                kalshi_home_history: std::collections::VecDeque::new(),
+                last_shock_trigger_ms: None,
+            },
+        );
+        b2b_games.insert(
+            "nba-lal-sac-2026-12-26".to_owned(),
+            super::ws_shock_recorder::TrackedNbaGame {
+                date_iso: "2026-12-26".to_owned(),
+                poly_slug: "nba-lal-sac-2026-12-26".to_owned(),
+                kalshi_event_ticker: None,
+                away_team: "LAL".to_owned(),
+                home_team: "SAC".to_owned(),
+                away_token_id: "lal2-tok".to_owned(),
+                home_token_id: "sac-tok".to_owned(),
+                tipoff_utc_ms: Some(now_ms + 32 * 3_600 * 1_000),
+                espn_state: Some("pre".to_owned()),
+                away_book: lal_book.clone(),
+                home_book: phi_early.clone(),
+                away_ws_updated_ms: Some(now_ms - 100),
+                home_ws_updated_ms: Some(now_ms - 100),
+                kalshi_away_history: std::collections::VecDeque::new(),
+                kalshi_home_history: std::collections::VecDeque::new(),
+                last_shock_trigger_ms: None,
+            },
+        );
+        // Opponent hint "PHI" selects PHI@LAL deterministically
+        assert_eq!(
+            super::ws_shock_recorder::select_matching_pregame_slug(&b2b_games, &events[0], now_ms, 60).as_deref(),
+            Some("nba-phi-lal-2026-12-25")
+        );
+        // Ambiguous post without opponent or "tonight" fails closed (None)
+        let mut ambiguous_ev = events[0].clone();
+        ambiguous_ev.opponent_hint = None;
+        ambiguous_ev.mentions_tonight = false;
+        assert_eq!(
+            super::ws_shock_recorder::select_matching_pregame_slug(&b2b_games, &ambiguous_ev, now_ms, 60),
+            None
+        );
+    }
+
+    #[test]
+    fn cross_venue_shock_detector_and_jcs_shock_tape_chain_detect_lag_overshoot_and_tamper() {
+        use super::market_data::{parse_kalshi_fast_events_quotes, parse_kalshi_nba_event_ticker};
+        use super::ws_shock_recorder::{
+            absence_weight_at_anchor, adjust_away_anchor_for_other_post_anchor_injuries,
+            apply_poly_ws_invalidation, build_fresh_markout_sample,
+            default_discovery_dates_for_utc_ms, evaluate_cross_venue_shock, is_backfill_stale_post,
+            is_superseded_by_newer_record, merge_discovered_games,
+            record_player_absence_transition, verify_shock_tape_chain, CrossVenueShockParams,
+            DiscoveredGamesSnapshot, MarkoutSampleInput, PlayerAbsenceRecord,
+            PostAnchorAdjustInput, ShockTapeWriter, TrackedNbaGame,
+        };
+        use super::breaking_injury_stream::{InjuryStatus, ShadowSnipeVerdict};
+        use std::collections::VecDeque;
+
+        assert_eq!(
+            parse_kalshi_nba_event_ticker("KXNBAGAME-26DEC25PHILAL"),
+            Some(("2026-12-25".to_owned(), "PHI".to_owned(), "LAL".to_owned()))
+        );
+        let fast_quotes = parse_kalshi_fast_events_quotes(&json!({
+            "events": [{
+                "event_ticker": "KXNBAGAME-26DEC25PHILAL",
+                "markets": [
+                    {"ticker": "KXNBAGAME-26DEC25PHILAL-PHI", "yes_bid_dollars": "0.5100", "yes_ask_dollars": "0.5300"},
+                    {"ticker": "KXNBAGAME-26DEC25PHILAL-LAL", "yes_bid_dollars": "0.4700", "yes_ask_dollars": "0.4900"}
+                ]
+            }]
+        }));
+        let (ev_t, a_m, h_m) = fast_quotes
+            .get(&("2026-12-25".to_owned(), "PHI".to_owned(), "LAL".to_owned()))
+            .expect("fast kalshi quote");
+        assert_eq!(ev_t, "KXNBAGAME-26DEC25PHILAL");
+        assert!((a_m.expect("phi mid") - 0.52).abs() < 1e-9);
+        assert!((h_m.expect("lal mid") - 0.48).abs() < 1e-9);
+
+        let now_ms = 1_798_160_765_000_i64; // T-20h before tipoff
+        let tipoff_ms = now_ms + 72_000_000;
+        let mut game = TrackedNbaGame {
+            date_iso: "2026-12-25".to_owned(),
+            poly_slug: "nba-phi-lal-2026-12-25".to_owned(),
+            kalshi_event_ticker: Some("KXNBAGAME-26DEC25PHILAL".to_owned()),
+            away_team: "PHI".to_owned(),
+            home_team: "LAL".to_owned(),
+            away_token_id: "phi-tok".to_owned(),
+            home_token_id: "lal-tok".to_owned(),
+            tipoff_utc_ms: Some(tipoff_ms),
+            espn_state: Some("pre".to_owned()),
+            away_book: OutcomeOrderBook::from_unsorted_levels(
+                "phi-tok",
+                vec![BookLevel { price: 0.48, size_shares: 1_000.0 }],
+                vec![BookLevel { price: 0.49, size_shares: 2_000.0 }],
+            ),
+            home_book: OutcomeOrderBook::from_unsorted_levels(
+                "lal-tok",
+                vec![BookLevel { price: 0.51, size_shares: 1_000.0 }],
+                vec![BookLevel { price: 0.52, size_shares: 2_000.0 }],
+            ),
+            away_ws_updated_ms: Some(now_ms - 500),
+            home_ws_updated_ms: Some(now_ms - 500),
+            kalshi_away_history: VecDeque::new(),
+            kalshi_home_history: VecDeque::new(),
+            last_shock_trigger_ms: None,
+        };
+        game.push_kalshi_sample(now_ms - 25_000, Some(0.41), Some(0.59));
+        game.push_kalshi_sample(now_ms - 1_000, Some(0.52), Some(0.48));
+
+        let shock_params = CrossVenueShockParams {
+            min_kalshi_shock_bps: 300.0,
+            shock_lookback_ms: 30_000,
+            min_lag_net_edge_bps: 100.0,
+            min_fillable_usd: 25.0,
+            tipoff_freeze_secs: 60,
+            max_poly_ws_age_ms: 30_000,
+        };
+
+        // Kalshi PHI jumped +1100bps to 0.52 while Poly WS ask sits at 0.49 -> net edge ~175bps -> ActionableShadowSnipe
+        let shock = evaluate_cross_venue_shock(&game, now_ms, &shock_params).expect("shock detected");
+        assert_eq!(shock.rising_team, "PHI");
+        assert!(shock.kalshi_delta_bps > 1000.0);
+        assert_eq!(shock.verdict, ShadowSnipeVerdict::ActionableShadowSnipe);
+
+        // Tipoff freeze (30s before tipoff) MUST suppress shock detection
+        let frozen_game = TrackedNbaGame {
+            tipoff_utc_ms: Some(now_ms + 30_000),
+            ..game.clone()
+        };
+        assert!(evaluate_cross_venue_shock(&frozen_game, now_ms, &shock_params).is_none());
+
+        // Hash-chained shock_events.jsonl + session_start + freshness-gated markouts + tamper fail-closed check
+        // UTC 2026-12-26 01:00:00Z MUST include 2026-12-25 so US evening NBA slates are never dropped at UTC midnight
+        let dec26_0100_utc_ms = 1_798_246_800_000_i64;
+        assert_eq!(
+            default_discovery_dates_for_utc_ms(dec26_0100_utc_ms),
+            vec![
+                "2026-12-25".to_owned(),
+                "2026-12-26".to_owned(),
+                "2026-12-27".to_owned(),
+            ]
+        );
+        // Backfill stale social posts (> 120s old) must be separated from live breaking shocks
+        assert!(!is_backfill_stale_post(now_ms - 10_000, now_ms));
+        assert!(is_backfill_stale_post(now_ms - 180_000, now_ms));
+
+        // Stale Kalshi fallback anchor (>120s) + stale Poly WS MUST return None fail-closed
+        let mut stale_anchor_game = game.clone();
+        stale_anchor_game.kalshi_away_history.clear();
+        stale_anchor_game
+            .kalshi_away_history
+            .push_back((now_ms - 300_000, 0.41));
+        stale_anchor_game.away_ws_updated_ms = Some(now_ms - 120_000);
+        assert!(stale_anchor_game
+            .pre_shock_away_anchor_prob(now_ms, 30_000)
+            .is_none());
+
+        // Rapid retraction alignment: Out recorded at t=0, retraction Available at t=+10s while anchor
+        // is still at t=-10s -> absence_weight_at_anchor returns Some(0.0) (delta=0, no false bounce!)
+        let hist = vec![PlayerAbsenceRecord {
+            ts_ms: now_ms,
+            absence_weight: 1.0,
+            team_abbr: "LAL".to_owned(),
+            out_logit_shift: 0.50,
+        }];
+        assert_eq!(
+            absence_weight_at_anchor(Some(&hist), now_ms - 10_000, InjuryStatus::Available, false),
+            Some(0.0)
+        );
+        // After anchor updates past t=0, absence_weight_at_anchor returns Some(1.0) (real upgrade delta!)
+        assert_eq!(
+            absence_weight_at_anchor(Some(&hist), now_ms + 30_000, InjuryStatus::Available, false),
+            Some(1.0)
+        );
+
+        // Out-of-order backfill MUST NOT roll back a newer Available update, MUST be flagged as
+        // superseded for live repricing, AND real recorded weight stays 0.0 (never synthetic -0.35)!
+        let mut ooo_hist = Vec::new();
+        record_player_absence_transition(&mut ooo_hist, now_ms + 60_000, "LAL", 0.50, 0.0);
+        assert!(is_superseded_by_newer_record(Some(&ooo_hist), now_ms));
+        assert!(!is_superseded_by_newer_record(Some(&ooo_hist), now_ms + 70_000));
+        record_player_absence_transition(&mut ooo_hist, now_ms, "LAL", 0.50, 1.0);
+        assert_eq!(
+            absence_weight_at_anchor(Some(&ooo_hist), now_ms + 90_000, InjuryStatus::Available, true),
+            Some(0.0),
+            "chronologically newer Available must remain 0.0 after older Out backfill arrives"
+        );
+        assert_eq!(
+            absence_weight_at_anchor(Some(&ooo_hist), now_ms + 90_000, InjuryStatus::Out, true),
+            Some(0.0),
+            "subsequent Out after Available uses real prior weight 0.0 (delta=1.0, never 1.35)"
+        );
+
+        // Concurrent opposing-star injuries after the same pre-news anchor must offset cleanly
+        let mut all_hist = std::collections::HashMap::new();
+        all_hist.insert((game.poly_slug.clone(), "luka doncic".to_owned()), hist);
+        let adj_away_anchor = adjust_away_anchor_for_other_post_anchor_injuries(
+            &PostAnchorAdjustInput {
+                raw_away_anchor_prob: 0.50,
+                all_histories: &all_hist,
+                poly_slug: &game.poly_slug,
+                exclude_player_norm: "joel embiid",
+                away_team: "PHI",
+                home_team: "LAL",
+                anchor_ts_ms: now_ms - 15_000,
+                now_utc_ms: now_ms + 10_000,
+            },
+        );
+        // LAL star Out (+0.50 logit) raises PHI effective anchor from 0.50 to sigmoid(0.50) ~ 0.6225
+        assert!((adj_away_anchor - 0.622_459_33).abs() < 1e-4);
+
+        // WS invalidation MUST immediately clear cached depth and freshness timestamp fail-closed
+        let mut inv_games = std::collections::HashMap::new();
+        inv_games.insert(game.poly_slug.clone(), game.clone());
+        let mut tok_map = std::collections::HashMap::new();
+        tok_map.insert(game.away_token_id.clone(), (game.poly_slug.clone(), true));
+        apply_poly_ws_invalidation(&mut inv_games, &tok_map, Some(&game.away_token_id));
+        let inv_g = inv_games.get(&game.poly_slug).expect("game present");
+        assert!(inv_g.away_ws_updated_ms.is_none());
+        assert!(inv_g.away_book.asks.is_empty());
+        assert!(inv_g.home_ws_updated_ms.is_some());
+
+        // Partial discovery failure MUST preserve games belonging to the failed date (2026-12-25)
+        let mut tracked = std::collections::HashMap::new();
+        tracked.insert(game.poly_slug.clone(), game.clone());
+        let mut only_dec26 = std::collections::HashSet::new();
+        only_dec26.insert("2026-12-26".to_owned());
+        let _ = merge_discovered_games(
+            DiscoveredGamesSnapshot {
+                games: Vec::new(),
+                succeeded_dates: only_dec26,
+            },
+            &mut tracked,
+        );
+        assert!(
+            tracked.contains_key(&game.poly_slug),
+            "2026-12-25 game must be preserved when 2026-12-25 discovery failed"
+        );
+
+        // Freshness-gated markout: stale Poly WS (>30s) emits None Poly markout while fresh Kalshi still records
+        let mut stale_poly_game = game.clone();
+        stale_poly_game.away_ws_updated_ms = Some(now_ms - 60_000);
+        let mk_stale = build_fresh_markout_sample(
+            &MarkoutSampleInput {
+                session_id: "shock-session:test",
+                parent_event_id: &shock.event_id,
+                parent_kind: "cross_venue_shock",
+                poly_slug: &shock.poly_slug,
+                beneficiary_team: "PHI",
+                trigger_utc_ms: now_ms,
+                horizon_secs: 30,
+                captured_utc_ms: now_ms,
+                trigger_poly_ask: Some(0.49),
+                trigger_kalshi_mid: Some(0.52),
+            },
+            Some(&stale_poly_game),
+            30_000,
+            30_000,
+        );
+        assert!(!mk_stale.poly_quote_fresh);
+        assert!(mk_stale.poly_mid_now.is_none());
+        assert!(mk_stale.gross_markout_bps_vs_poly_mid.is_none());
+        assert!(mk_stale.kalshi_quote_fresh);
+        assert!(mk_stale.kalshi_mid_now.is_some());
+
+        let td = tempdir().expect("shock tempdir");
+        let mut writer = ShockTapeWriter::open(td.path()).expect("open shock tape");
+        writer
+            .append("session_start", now_ms, json!({"session_id": "shock-session:test"}))
+            .expect("append session_start");
+        writer
+            .append("cross_venue_shock", now_ms, serde_json::to_value(&shock).expect("val"))
+            .expect("append 1");
+        writer
+            .append("markout_sample", now_ms + 5_000, serde_json::to_value(&mk_stale).expect("mk"))
+            .expect("append 2");
+        let summary = verify_shock_tape_chain(td.path()).expect("verify chain");
+        assert_eq!(summary.record_count, 3);
+        assert_eq!(summary.session_starts, 1);
+        assert_eq!(summary.cross_venue_shocks, 1);
+        assert_eq!(summary.markout_samples, 1);
+
+        // Tamper line 1 -> fail-closed error
+        let tape_path = td.path().join("shock_events.jsonl");
+        let orig = fs::read_to_string(&tape_path).expect("read tape");
+        fs::write(&tape_path, orig.replace("\"PHI\"", "\"BOS\"")).expect("tamper tape");
+        assert!(verify_shock_tape_chain(td.path()).is_err());
     }
 }

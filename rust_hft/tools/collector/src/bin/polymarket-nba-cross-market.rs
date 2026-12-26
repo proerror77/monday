@@ -7,6 +7,7 @@ use anyhow::{bail, Context, Result};
 use chrono::Utc;
 use clap::{Args, Parser, Subcommand};
 use hft_collector::nba_cross_market::{
+    breaking_injury_stream::DEFAULT_BLUESKY_HANDLES,
     foundry_v3::{
         build_monday_v3_batches, push_projection_to_foundry, write_shadow_etl_snapshot,
         FoundryPushReceipt, FoundryTargetConfig, ProjectionBuildInput, ShadowEtlReceipt,
@@ -26,6 +27,9 @@ use hft_collector::nba_cross_market::{
     market_data::NbaMarketDataClient,
     model::{evaluate_aligned_game, AlignedGameInput, GameScanReport},
     spec::{sha256_hex, ExecutionAction, NbaCrossMarketSpec},
+    ws_shock_recorder::{
+        run_subsecond_shock_watcher, verify_shock_tape_chain, ShockWatchConfig,
+    },
 };
 use hft_collector::polymarket_live_recorder::install_tls_crypto_provider;
 use hft_fs_safety::{write_json_atomic, WritePolicy};
@@ -55,6 +59,10 @@ enum Command {
     Daemon(DaemonArgs),
     /// Verify RFC-8785 JCS SHA-256 hash chain and Shadow state summary of a recorded L2 tape dir.
     VerifyTape(VerifyTapeArgs),
+    /// Run the read-only sub-second Dual-Venue WS Shock Detector & Breaking-Injury RAPM Shadow Watcher.
+    WatchShocks(WatchShocksArgs),
+    /// Verify RFC-8785 JCS SHA-256 hash chain of `<shock-dir>/shock_events.jsonl`.
+    VerifyShockTape(VerifyShockTapeArgs),
 }
 
 #[derive(Debug, Clone, Args)]
@@ -62,6 +70,64 @@ struct VerifyTapeArgs {
     /// Directory containing `l2_tape.jsonl` and `inplay_shadow_state.json`.
     #[arg(long)]
     tape_dir: PathBuf,
+}
+
+#[derive(Debug, Clone, Args)]
+struct VerifyShockTapeArgs {
+    /// Directory containing `shock_events.jsonl`.
+    #[arg(long)]
+    shock_dir: PathBuf,
+}
+
+#[derive(Debug, Clone, Args)]
+struct WatchShocksArgs {
+    /// Directory for hash-chained `shock_events.jsonl` and atomic `shock_watcher_status.json`.
+    #[arg(long)]
+    shock_dir: PathBuf,
+
+    /// Path to RFC-8785 JCS SHA-256-sealed `monday.nba_rapm_player_table.v1` JSON artifact.
+    #[arg(long)]
+    rapm_table: PathBuf,
+
+    /// Optional single NBA slate date (`YYYY-MM-DD`); defaults to today + tomorrow UTC.
+    #[arg(long)]
+    date: Option<String>,
+
+    /// Seconds between single-GET Kalshi `KXNBAGAME` public ticker polls (minimum 2s).
+    #[arg(long, default_value_t = 2)]
+    kalshi_poll_secs: u64,
+
+    /// Minimum 30s Kalshi jump in basis points to record a cross-venue shock.
+    #[arg(long, default_value_t = 300.0)]
+    min_kalshi_shock_bps: f64,
+
+    /// Minimum net Polymarket lag edge in basis points (after V2 taker fee) for Shadow snipe.
+    #[arg(long, default_value_t = 100.0)]
+    min_lag_net_edge_bps: f64,
+
+    /// Minimum net RAPM edge in probability units (after V2 taker fee) for breaking-injury snipe.
+    #[arg(long, default_value_t = 0.015)]
+    min_rapm_net_edge_prob: f64,
+
+    /// Minimum fillable USD under ceiling for an actionable Shadow snipe.
+    #[arg(long, default_value_t = 25.0)]
+    min_fillable_usd: f64,
+
+    /// Pre-tipoff freeze buffer in seconds (never fires after tipoff minus this window).
+    #[arg(long, default_value_t = 60)]
+    tipoff_freeze_secs: i64,
+
+    /// Comma-separated Bluesky handles or `did:plc:...` IDs watched via official Jetstream WS.
+    #[arg(long)]
+    bluesky_handles: Option<String>,
+
+    /// Optional file containing X API v2 Filtered Stream bearer token (never passed as CLI arg).
+    #[arg(long)]
+    x_bearer_token_file: Option<PathBuf>,
+
+    /// Optional bounded runtime in seconds (`0` = run until SIGINT/SIGTERM).
+    #[arg(long, default_value_t = 0)]
+    max_runtime_secs: u64,
 }
 
 #[derive(Debug, Clone, Args)]
@@ -834,6 +900,91 @@ async fn main() {
                 std::process::exit(1);
             }
         },
+        Command::VerifyShockTape(vs_args) => match verify_shock_tape_chain(&vs_args.shock_dir) {
+            Ok(summary) => match serde_json::to_string_pretty(&summary) {
+                Ok(s) => println!("{s}"),
+                Err(err) => {
+                    eprintln!("failed serializing shock tape summary: {err:#}");
+                    std::process::exit(1);
+                }
+            },
+            Err(err) => {
+                eprintln!("Shock tape verification failed: {err:#}");
+                std::process::exit(1);
+            }
+        },
+        Command::WatchShocks(ws_args) => {
+            let date_override = match ws_args.date.as_deref() {
+                Some(raw) => match validate_date_iso(raw) {
+                    Ok(d) => Some(d),
+                    Err(err) => {
+                        eprintln!("Invalid --date: {err:#}");
+                        std::process::exit(1);
+                    }
+                },
+                None => None,
+            };
+            let bluesky_handles: Vec<String> = match ws_args.bluesky_handles.as_deref() {
+                Some(raw) => raw
+                    .split(',')
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .map(str::to_owned)
+                    .collect(),
+                None => DEFAULT_BLUESKY_HANDLES
+                    .iter()
+                    .map(|s| (*s).to_owned())
+                    .collect(),
+            };
+            let x_bearer_token = match ws_args.x_bearer_token_file.as_ref() {
+                Some(path) => match fs::read_to_string(path) {
+                    Ok(raw) => {
+                        let trimmed = raw.trim().to_owned();
+                        if trimmed.is_empty() {
+                            eprintln!("--x-bearer-token-file {} is empty", path.display());
+                            std::process::exit(1);
+                        }
+                        Some(trimmed)
+                    }
+                    Err(err) => {
+                        eprintln!(
+                            "Failed reading --x-bearer-token-file {}: {err:#}",
+                            path.display()
+                        );
+                        std::process::exit(1);
+                    }
+                },
+                None => None,
+            };
+            let cfg = ShockWatchConfig {
+                shock_dir: ws_args.shock_dir,
+                rapm_table_path: ws_args.rapm_table,
+                date_override,
+                kalshi_poll_secs: ws_args.kalshi_poll_secs,
+                min_kalshi_shock_bps: ws_args.min_kalshi_shock_bps,
+                shock_lookback_ms: 30_000,
+                min_lag_net_edge_bps: ws_args.min_lag_net_edge_bps,
+                min_rapm_net_edge_prob: ws_args.min_rapm_net_edge_prob,
+                min_fillable_usd: ws_args.min_fillable_usd,
+                tipoff_freeze_secs: ws_args.tipoff_freeze_secs,
+                max_poly_ws_age_ms: 30_000,
+                bluesky_handles,
+                x_bearer_token,
+                max_runtime_secs: ws_args.max_runtime_secs,
+                source_revision: BUILD_SOURCE_REVISION.to_owned(),
+            };
+            match run_subsecond_shock_watcher(&client, &cfg).await {
+                Ok(status) => {
+                    if let Ok(s) = serde_json::to_string_pretty(&status) {
+                        println!("{s}");
+                    }
+                }
+                Err(err) => {
+                    eprintln!("polymarket-nba-cross-market watch-shocks failed: {err:#}");
+                    std::process::exit(1);
+                }
+            }
+        }
     }
 }
 
@@ -967,7 +1118,10 @@ mod tests {
                 assert_eq!(args.record_l2_tape, Some(PathBuf::from("/tmp/nba-l2-tape")));
                 assert!(args.push_foundry);
             }
-            Command::Daemon(_) | Command::VerifyTape(_) => panic!("expected Scan"),
+            Command::Daemon(_)
+            | Command::VerifyTape(_)
+            | Command::WatchShocks(_)
+            | Command::VerifyShockTape(_) => panic!("expected Scan"),
         }
 
         let vt = Cli::try_parse_from([
@@ -981,7 +1135,33 @@ mod tests {
             Command::VerifyTape(args) => {
                 assert_eq!(args.tape_dir, PathBuf::from("/tmp/nba-l2-tape"));
             }
-            Command::Scan(_) | Command::Daemon(_) => panic!("expected VerifyTape"),
+            Command::Scan(_)
+            | Command::Daemon(_)
+            | Command::WatchShocks(_)
+            | Command::VerifyShockTape(_) => panic!("expected VerifyTape"),
+        }
+
+        let ws = Cli::try_parse_from([
+            "polymarket-nba-cross-market",
+            "watch-shocks",
+            "--shock-dir",
+            "/tmp/nba-shock-shadow",
+            "--rapm-table",
+            "/tmp/rapm.json",
+            "--kalshi-poll-secs",
+            "2",
+            "--max-runtime-secs",
+            "30",
+        ])
+        .expect("valid watch-shocks args");
+        match ws.command {
+            Command::WatchShocks(args) => {
+                assert_eq!(args.shock_dir, PathBuf::from("/tmp/nba-shock-shadow"));
+                assert_eq!(args.rapm_table, PathBuf::from("/tmp/rapm.json"));
+                assert_eq!(args.kalshi_poll_secs, 2);
+                assert_eq!(args.max_runtime_secs, 30);
+            }
+            _ => panic!("expected WatchShocks"),
         }
 
         assert!(validate_date_iso("2026-12-23").is_ok());
