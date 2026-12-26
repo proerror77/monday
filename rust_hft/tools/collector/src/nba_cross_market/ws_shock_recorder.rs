@@ -42,6 +42,10 @@ use super::ledger::StateDirWriterLock;
 use super::market_data::{
     BookLevel, KalshiFastQuoteMap, NbaMarketDataClient, OutcomeOrderBook, PolymarketNbaGame,
 };
+use super::shock_foundry_v3::{
+    spawn_shock_foundry_pusher_task, ShockFoundryConfig, ShockFoundryPushEvent,
+    ShockFoundryTelemetry,
+};
 use super::spec::{
     polymarket_v2_taker_fee_per_share, sha256_jcs_value, EXECUTION_MODE,
 };
@@ -69,6 +73,7 @@ pub struct ShockWatchConfig {
     pub x_bearer_token: Option<String>,
     pub max_runtime_secs: u64,
     pub source_revision: String,
+    pub foundry_config: Option<ShockFoundryConfig>,
 }
 
 /// Tracked pre-game NBA matchup state in memory.
@@ -388,6 +393,10 @@ pub struct ShockWatcherStatus {
     pub overshoot_blocked_total: u64,
     pub markouts_recorded_total: u64,
     pub pending_markouts: usize,
+    pub foundry_push_enabled: bool,
+    pub foundry_pushes_ok_total: u64,
+    pub foundry_pushes_failed_total: u64,
+    pub foundry_events_dropped_total: u64,
     pub last_record_sha256: String,
     pub last_heartbeat_utc_ms: i64,
 }
@@ -1300,6 +1309,20 @@ fn spawn_kalshi_poller_task(
     })
 }
 
+fn enqueue_foundry_event(
+    tx_opt: Option<&mpsc::Sender<ShockFoundryPushEvent>>,
+    telemetry: &ShockFoundryTelemetry,
+    ev: ShockFoundryPushEvent,
+) {
+    if let Some(tx) = tx_opt {
+        if tx.try_send(ev).is_err() {
+            telemetry
+                .events_dropped_total
+                .fetch_add(1, Ordering::Relaxed);
+        }
+    }
+}
+
 /// Runs the live Sub-Second Dual-Venue Shock & Breaking-Injury RAPM Shadow Watcher
 /// until SIGINT/SIGTERM or `--max-runtime-secs` (`0` = indefinite).
 pub async fn run_subsecond_shock_watcher(
@@ -1370,9 +1393,46 @@ pub async fn run_subsecond_shock_watcher(
     let mut overshoot_blocked_total = 0u64;
     let mut markouts_recorded_total = 0u64;
 
+    let foundry_telemetry = Arc::new(ShockFoundryTelemetry::default());
+    let foundry_push_enabled = config.foundry_config.is_some();
+    let (foundry_tx, foundry_task) = match config.foundry_config.clone() {
+        Some(fcfg) => {
+            let (tx, rx) = mpsc::channel::<ShockFoundryPushEvent>(256);
+            let handle =
+                spawn_shock_foundry_pusher_task(fcfg, rx, Arc::clone(&foundry_telemetry))?;
+            (Some(tx), Some(handle))
+        }
+        None => (None, None),
+    };
+
     let (start_ms, _, _) = watcher_utc_now();
     let rev_prefix: String = config.source_revision.chars().take(12).collect();
     let session_id = format!("shock-session:{start_ms}:{rev_prefix}");
+
+    // Register sub-second shock PlaybookProgram in MondayV3 asynchronously (non-blocking)
+    let mut initial_underlyings: Vec<String> = games
+        .values()
+        .map(|g| {
+            format!(
+                "src:underlying:nba:{}:{}-{}",
+                g.date_iso, g.away_team, g.home_team
+            )
+        })
+        .collect();
+    initial_underlyings.sort();
+    initial_underlyings.dedup();
+    enqueue_foundry_event(
+        foundry_tx.as_ref(),
+        &foundry_telemetry,
+        ShockFoundryPushEvent::RegisterProgram {
+            observed_utc_ms: start_ms,
+            session_id: session_id.clone(),
+            rapm_as_of_date: rapm_table.as_of_date.clone(),
+            rapm_table_sha256: rapm_table.artifact_sha256.clone(),
+            rapm_player_count: rapm_table.by_norm.len(),
+            tracked_underlyings: initial_underlyings,
+        },
+    );
 
     // Append immutable session provenance record binding code revision, RAPM SHA-256, and thresholds
     tape.append(
@@ -1442,6 +1502,14 @@ pub async fn run_subsecond_shock_watcher(
             overshoot_blocked_total: overshoots,
             markouts_recorded_total: markouts,
             pending_markouts: pending_cnt,
+            foundry_push_enabled,
+            foundry_pushes_ok_total: foundry_telemetry.pushes_ok_total.load(Ordering::Relaxed),
+            foundry_pushes_failed_total: foundry_telemetry
+                .pushes_failed_total
+                .load(Ordering::Relaxed),
+            foundry_events_dropped_total: foundry_telemetry
+                .events_dropped_total
+                .load(Ordering::Relaxed),
             last_record_sha256: last_sha.to_owned(),
             last_heartbeat_utc_ms: now_ms,
         }
@@ -1598,6 +1666,7 @@ pub async fn run_subsecond_shock_watcher(
                         );
                     }
 
+                    let mut injury_ev_id_opt: Option<String> = None;
                     if let Some(ref dec) = decision {
                         match dec.verdict {
                             ShadowSnipeVerdict::ActionableShadowSnipe => {
@@ -1611,6 +1680,7 @@ pub async fn run_subsecond_shock_watcher(
                         if dec.delta_absence_weight.abs() >= 0.05 {
                             if let Some(ref slug) = matching_slug {
                                 let ev_id = format!("injury:{}:{}:{now_ms}", ev.player_norm, ev.team_abbr);
+                                injury_ev_id_opt = Some(ev_id.clone());
                                 for &h_secs in DEFAULT_MARKOUT_HORIZONS_SECS {
                                     pending_markouts.push(PendingMarkout {
                                         parent_event_id: ev_id.clone(),
@@ -1636,11 +1706,37 @@ pub async fn run_subsecond_shock_watcher(
                         "matched_poly_slug": matching_slug,
                         "repricing_decision": decision,
                     });
-                    if let Err(err) = tape.append("breaking_injury_rapm_signal", now_ms, payload) {
-                        fatal_persistence_err = Some(
-                            err.context("failed persisting breaking_injury_rapm_signal to shock_events.jsonl"),
-                        );
-                        break;
+                    let tape_rec = match tape.append("breaking_injury_rapm_signal", now_ms, payload) {
+                        Ok(r) => r,
+                        Err(err) => {
+                            fatal_persistence_err = Some(
+                                err.context("failed persisting breaking_injury_rapm_signal to shock_events.jsonl"),
+                            );
+                            break;
+                        }
+                    };
+                    if let (Some(slug), Some(dec), Some(ev_id)) = (
+                        matching_slug.as_deref(),
+                        decision.as_ref(),
+                        injury_ev_id_opt,
+                    ) {
+                        if let Some(g) = games.get(slug) {
+                            enqueue_foundry_event(
+                                foundry_tx.as_ref(),
+                                &foundry_telemetry,
+                                ShockFoundryPushEvent::BreakingInjurySignal {
+                                    event_id: ev_id,
+                                    record_sha256: tape_rec.record_sha256,
+                                    observed_utc_ms: now_ms,
+                                    date_iso: g.date_iso.clone(),
+                                    away_team: g.away_team.clone(),
+                                    home_team: g.home_team.clone(),
+                                    rapm_table_sha256: rapm_table.artifact_sha256.clone(),
+                                    event: ev.clone(),
+                                    decision: dec.clone(),
+                                },
+                            );
+                        }
                     }
                     println!(
                         "[INJURY] {} ({}) {:?} rapm={:+.2} shift={:.3} | slug={:?} | verdict={:?}",
@@ -1713,12 +1809,26 @@ pub async fn run_subsecond_shock_watcher(
                                 break;
                             }
                         };
-                        if let Err(err) = tape.append("cross_venue_shock", now_ms, payload) {
-                            fatal_persistence_err = Some(
-                                err.context("failed persisting cross_venue_shock to shock_events.jsonl"),
-                            );
-                            break;
-                        }
+                        let shock_rec = match tape.append("cross_venue_shock", now_ms, payload) {
+                            Ok(r) => r,
+                            Err(err) => {
+                                fatal_persistence_err = Some(
+                                    err.context("failed persisting cross_venue_shock to shock_events.jsonl"),
+                                );
+                                break;
+                            }
+                        };
+                        enqueue_foundry_event(
+                            foundry_tx.as_ref(),
+                            &foundry_telemetry,
+                            ShockFoundryPushEvent::CrossVenueShock {
+                                record_sha256: shock_rec.record_sha256,
+                                observed_utc_ms: now_ms,
+                                date_iso: g.date_iso.clone(),
+                                rapm_table_sha256: rapm_table.artifact_sha256.clone(),
+                                signal: shock.clone(),
+                            },
+                        );
                         println!(
                             "[SHOCK] {} rising={} kalshi_delta={:+.0}bps poly_ask={:?} net_edge={:?} verdict={:?}",
                             shock.poly_slug,
@@ -1773,13 +1883,24 @@ pub async fn run_subsecond_shock_watcher(
                             break;
                         }
                     };
-                    if let Err(err) = tape.append("markout_sample", now_ms, payload) {
-                        fatal_persistence_err = Some(
-                            err.context("failed persisting markout_sample to shock_events.jsonl"),
-                        );
-                        still_pending.extend(pending_markouts[idx..].iter().cloned());
-                        break;
-                    }
+                    let mk_rec = match tape.append("markout_sample", now_ms, payload) {
+                        Ok(r) => r,
+                        Err(err) => {
+                            fatal_persistence_err = Some(
+                                err.context("failed persisting markout_sample to shock_events.jsonl"),
+                            );
+                            still_pending.extend(pending_markouts[idx..].iter().cloned());
+                            break;
+                        }
+                    };
+                    enqueue_foundry_event(
+                        foundry_tx.as_ref(),
+                        &foundry_telemetry,
+                        ShockFoundryPushEvent::MarkoutUpdate {
+                            record_sha256: mk_rec.record_sha256,
+                            sample,
+                        },
+                    );
                     markouts_recorded_total += 1;
                     idx += 1;
                 }
@@ -1811,6 +1932,30 @@ pub async fn run_subsecond_shock_watcher(
                         Arc::clone(&poly_ws_connected),
                         Arc::clone(&poly_ws_updates_total),
                     );
+                    let (now_ms, _, _) = watcher_utc_now();
+                    let mut refreshed_underlyings: Vec<String> = games
+                        .values()
+                        .map(|g| {
+                            format!(
+                                "src:underlying:nba:{}:{}-{}",
+                                g.date_iso, g.away_team, g.home_team
+                            )
+                        })
+                        .collect();
+                    refreshed_underlyings.sort();
+                    refreshed_underlyings.dedup();
+                    enqueue_foundry_event(
+                        foundry_tx.as_ref(),
+                        &foundry_telemetry,
+                        ShockFoundryPushEvent::RegisterProgram {
+                            observed_utc_ms: now_ms,
+                            session_id: session_id.clone(),
+                            rapm_as_of_date: rapm_table.as_of_date.clone(),
+                            rapm_table_sha256: rapm_table.artifact_sha256.clone(),
+                            rapm_player_count: rapm_table.by_norm.len(),
+                            tracked_underlyings: refreshed_underlyings,
+                        },
+                    );
                 }
             }
             _ = heartbeat_tick.tick() => {
@@ -1840,6 +1985,11 @@ pub async fn run_subsecond_shock_watcher(
     bsky_task.abort();
     if let Some(xt) = x_task {
         xt.abort();
+    }
+    // Gracefully drain queued Foundry Ontology pushes on clean shutdown (bounded 15s timeout)
+    drop(foundry_tx);
+    if let Some(ft) = foundry_task {
+        let _ = tokio::time::timeout(Duration::from_secs(15), ft).await;
     }
 
     if let Some(err) = fatal_persistence_err {

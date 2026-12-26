@@ -12,6 +12,7 @@ pub mod l2_inplay_tape;
 pub mod ledger;
 pub mod market_data;
 pub mod model;
+pub mod shock_foundry_v3;
 pub mod spec;
 pub mod ws_shock_recorder;
 
@@ -4306,5 +4307,77 @@ mod tests {
         let orig = fs::read_to_string(&tape_path).expect("read tape");
         fs::write(&tape_path, orig.replace("\"PHI\"", "\"BOS\"")).expect("tamper tape");
         assert!(verify_shock_tape_chain(td.path()).is_err());
+
+        // Async Foundry MondayV3 shock projection: Program, Cross-Venue Shock, Markout decay update,
+        // and strict executable=false + forbidden-shadow-source boundary enforcement
+        use super::shock_foundry_v3::{
+            assert_shock_foundry_boundary, build_cross_venue_shock_foundry_batch,
+            build_markout_decay_update_batch, build_shock_program_batch,
+            validate_shock_foundry_url, ShockProgramBatchInput, NBA_SHOCK_ADDRESSED_DIRECTIVES,
+        };
+        let rapm_sha = "a".repeat(64);
+        let code_sha = "b".repeat(64);
+        let rec_sha = "c".repeat(64);
+        let prog_built = build_shock_program_batch(&ShockProgramBatchInput {
+            observed_utc_ms: now_ms,
+            session_id: "shock-session:test",
+            rapm_as_of_date: "2026-12-25",
+            rapm_table_sha256: &rapm_sha,
+            rapm_player_count: 540,
+            tracked_underlyings: &["src:underlying:nba:2026-12-25:PHI-LAL".to_owned()],
+            code_digest: &code_sha,
+        })
+        .expect("program batch");
+        assert_eq!(prog_built.batches[0].source, "PlaybookProgramSource");
+        assert_eq!(
+            prog_built.batches[0].rows[0].pointer("/properties/addressedDirectiveRefs"),
+            Some(&json!(NBA_SHOCK_ADDRESSED_DIRECTIVES))
+        );
+        assert_shock_foundry_boundary(&prog_built).expect("program boundary clean");
+
+        let shock_built = build_cross_venue_shock_foundry_batch(
+            &rec_sha,
+            now_ms,
+            "2026-12-25",
+            &rapm_sha,
+            &shock,
+        )
+        .expect("shock batch");
+        let opp_row = &shock_built.batches[1].rows[0];
+        assert_eq!(opp_row.pointer("/properties/executable"), Some(&json!(false)));
+        assert_eq!(
+            opp_row.pointer("/properties/horizonKind"),
+            Some(&json!("sub_second"))
+        );
+        assert!(opp_row.pointer("/properties/mandateRef").is_none());
+        assert_eq!(
+            opp_row.pointer("/properties/forecastAssessment/recommendedExecutionTier"),
+            Some(&json!("taker_shock_snipe"))
+        );
+        assert!(
+            opp_row.pointer("/properties/decayWindow/peakNetBps").is_none(),
+            "theoretical pre-trade edge must not pollute realized decayWindow.peakNetBps"
+        );
+
+        let mut closed_mk = mk_stale.clone();
+        closed_mk.horizon_secs = 180;
+        closed_mk.poly_quote_fresh = true;
+        closed_mk.net_markout_bps_vs_poly_mid = Some(-125.0);
+        let mk_built = build_markout_decay_update_batch(opp_row, &rec_sha, &closed_mk)
+            .expect("markout decay update");
+        assert_eq!(
+            mk_built.batches[0].rows[0].pointer("/properties/decayWindow/closeReason"),
+            Some(&json!("confirmed_closed"))
+        );
+        assert_eq!(
+            mk_built.batches[0].rows[0].pointer("/properties/decayWindow/survivedMs"),
+            Some(&json!(180_000))
+        );
+        assert_eq!(
+            mk_built.batches[0].rows[0].pointer("/properties/decayWindow/peakNetBps"),
+            Some(&json!(-125.0))
+        );
+        assert!(validate_shock_foundry_url("http://127.0.0.1:4780").is_ok());
+        assert!(validate_shock_foundry_url("http://evil.example.com").is_err());
     }
 }
