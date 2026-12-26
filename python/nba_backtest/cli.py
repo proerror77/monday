@@ -264,6 +264,7 @@ def main(argv: list[str] | None = None) -> int:
     p_lg_str.add_argument("--date", required=True, help="Target NBA slate date YYYY-MM-DD")
     p_lg_str.add_argument("--clip-shares", type=float, default=25.0)
     p_lg_str.add_argument("--max-workers", type=int, default=10)
+    p_lg_str.add_argument("--empirical-margins", type=Path, default=None)
     p_lg_str.add_argument("--output-json", type=Path)
 
     args = parser.parse_args(argv)
@@ -512,6 +513,7 @@ def main(argv: list[str] | None = None) -> int:
             args.date,
             clip_shares=args.clip_shares,
             max_workers=args.max_workers,
+            empirical_margins_path=args.empirical_margins,
         )
         if args.output_json is not None:
             write_json_canonical(args.output_json, report)
