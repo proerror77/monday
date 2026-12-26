@@ -136,6 +136,43 @@ class CryptoVolReplayTests(unittest.TestCase):
             with self.assertRaises(ValueError):
                 replay_crypto_vol_tape(tp)
 
+    def test_control_side_is_causal_and_horizon_recovers_within_tolerance_window(self) -> None:
+        t0 = 1_798_280_000_000
+        # Digital leg fills at t+10s, is missing at exact t+310s (300s), then recovers valid book at t+320s (within 90s tol)
+        base_seq = [
+            (0, [_leg("tok_dig_z", payoff_type="european_digital", bb=0.49, ba=0.51, deribit_fair=0.55, side="BUY_YES", maker_edge_bps=500.0)]),
+            (10_000, [_leg("tok_dig_z", payoff_type="european_digital", bb=0.47, ba=0.48, deribit_fair=0.55, side="BUY_YES", maker_edge_bps=500.0)]),
+            (310_000, []),  # missing at exact 300s horizon
+            (320_000, [_leg("tok_dig_z", payoff_type="european_digital", bb=0.54, ba=0.56, deribit_fair=0.55, side="BUY_YES", maker_edge_bps=50.0)]),
+        ]
+        # Adding an unrelated token `aaa_future_tok` at t+400s MUST NOT change `naive_control_digital_blind` historical fills!
+        ext_seq = base_seq + [
+            (400_000, [_leg("aaa_future_tok", payoff_type="one_touch_up", bb=0.30, ba=0.32)]),
+        ]
+        with tempfile.TemporaryDirectory() as tmp:
+            def _write(name: str, seq: list) -> Path:
+                prev = "0" * 64
+                out = []
+                for dt, legs in seq:
+                    f = _mk_vol_frame(t0 + dt, prev, legs)
+                    prev = f["frame_sha256"]
+                    out.append(f)
+                p = Path(tmp) / name
+                p.write_text("\n".join(json.dumps(r) for r in out) + "\n", encoding="utf-8")
+                return p
+
+            r1 = replay_crypto_vol_tape(_write("base.jsonl", base_seq), min_edge_bps=150.0, min_samples=1)
+            r2 = replay_crypto_vol_tape(_write("ext.jsonl", ext_seq), min_edge_bps=150.0, min_samples=1)
+            # Horizon recovered at t+320s (310s after fill at t+10s, within 90s tolerance)
+            h300 = r1["arms"]["european_digital_bl_maker"]["horizons"]["300s"]
+            self.assertEqual(h300["resolved_count"], 1)
+            self.assertEqual(h300["illiquid_or_missing_count"], 0)
+            # Future token did NOT alter historical blind-control fills
+            self.assertEqual(
+                r1["arms"]["naive_control_digital_blind"]["fills_count"],
+                r2["arms"]["naive_control_digital_blind"]["fills_count"],
+            )
+
 
 if __name__ == "__main__":
     unittest.main()

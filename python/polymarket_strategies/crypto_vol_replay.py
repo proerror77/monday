@@ -28,6 +28,7 @@ Key scientific controls:
 
 from __future__ import annotations
 
+import hashlib
 import json
 import math
 from collections import defaultdict
@@ -35,12 +36,12 @@ from pathlib import Path
 from typing import Any
 
 from python.nba_backtest.long_gamma_study import STRICT_THROUGH_TICK
-from python.nba_backtest.spec import EXECUTION_MODE
+from python.nba_backtest.spec import EXECUTION_MODE, sha256_jcs_value
 
 from .crypto_vol_surface import (
+    CRYPTO_VOL_SURFACE_SCHEMA,
     POLYMARKET_CRYPTO_V2_FEE_RATE,
     _walk_l2_for_shares,
-    verify_crypto_vol_tape,
 )
 
 CRYPTO_VOL_REPLAY_SCHEMA = "monday.polymarket_crypto_vol_replay.v1"
@@ -99,10 +100,12 @@ def _eval_horizon_markout(
             continue
         if p["ts"] > max_ms:
             break
+        if p.get("control_cancel_only") or not p.get("book_valid"):
+            continue
         chosen = p
         break
 
-    if chosen is None or chosen.get("control_cancel_only") or not chosen.get("book_valid"):
+    if chosen is None:
         return {"status": "missing_or_invalid_book"}
 
     mid_yes = chosen["mid_yes"]
@@ -159,9 +162,11 @@ def _simulate_arm(
     cancels_fail_closed = 0
     fills: list[dict[str, Any]] = []
 
-    for leg_ord, (tid, pts) in enumerate(sorted(series_by_tid.items())):
+    for tid, pts in sorted(series_by_tid.items()):
         resting: dict[str, Any] | None = None
         cooldown_until_ms = 0
+        # Causal token-local deterministic side selector (independent of future tokens in tape)
+        tid_bucket = int(hashlib.sha256(tid.encode("utf-8")).hexdigest()[:8], 16)
 
         for idx, p in enumerate(pts):
             ts = int(p["ts"])
@@ -238,11 +243,11 @@ def _simulate_arm(
                     if sig_side not in side_filter or sig_edge < min_edge_bps:
                         continue
                 else:
-                    # Strictly Deribit-blind naive control: NEVER reads `recommended_side` or `deribit_fair_yes`
+                    # Strictly Deribit-blind naive control: NEVER reads `recommended_side` or future tokens
                     if naive_fixed_side is not None:
                         sig_side = naive_fixed_side
                     else:
-                        sig_side = side_filter[leg_ord % len(side_filter)]
+                        sig_side = side_filter[tid_bucket % len(side_filter)]
                     sig_edge = 0.0
 
                 if sig_side == "BUY_YES":
@@ -316,6 +321,43 @@ def _simulate_arm(
     }
 
 
+def _load_verified_tape_snapshot(tape_path: str | Path) -> tuple[list[dict[str, Any]], str, int]:
+    """Read immutable tape bytes once, fail-closed verify JCS hash chain + monotonicity, and return frames."""
+    p = Path(tape_path)
+    if not p.exists() or p.stat().st_size == 0:
+        return ([], "0" * 64, -1)
+    raw_bytes = p.read_bytes()
+    if not raw_bytes.endswith(b"\n"):
+        raise ValueError(f"Corrupted tape {p}: truncated tail without trailing newline")
+    expected_prev = "0" * 64
+    prev_ts = -1
+    frames: list[dict[str, Any]] = []
+    for line_no, raw in enumerate(raw_bytes.decode("utf-8").splitlines(), start=1):
+        ln = raw.strip()
+        if not ln:
+            raise ValueError(f"Corrupted tape {p} line {line_no}: unexpected blank line")
+        rec = json.loads(ln)
+        if rec.get("schema_version") != CRYPTO_VOL_SURFACE_SCHEMA:
+            raise ValueError(f"Corrupted tape {p} line {line_no}: unexpected schema_version={rec.get('schema_version')}")
+        if rec.get("execution_mode") != EXECUTION_MODE:
+            raise ValueError(f"Corrupted tape {p} line {line_no}: non-shadow execution_mode={rec.get('execution_mode')}")
+        rec_hash = rec.get("frame_sha256")
+        if not isinstance(rec_hash, str) or len(rec_hash) != 64:
+            raise ValueError(f"Corrupted tape {p} line {line_no}: invalid frame_sha256")
+        if rec.get("prev_frame_sha256") != expected_prev:
+            raise ValueError(f"Corrupted tape {p} line {line_no}: prev_frame_sha256 chain mismatch")
+        body = {k: v for k, v in rec.items() if k != "frame_sha256"}
+        if sha256_jcs_value(body) != rec_hash:
+            raise ValueError(f"Corrupted tape {p} line {line_no}: RFC-8785 JCS SHA-256 mismatch")
+        ts = int(rec.get("captured_utc_ms") or 0)
+        if ts < prev_ts:
+            raise ValueError(f"Corrupted tape {p} line {line_no}: non-monotonic captured_utc_ms")
+        prev_ts = ts
+        expected_prev = rec_hash
+        frames.append(rec)
+    return (frames, expected_prev, prev_ts)
+
+
 def replay_crypto_vol_tape(
     tape_path: str | Path,
     *,
@@ -324,62 +366,57 @@ def replay_crypto_vol_tape(
     clip_shares: float = 25.0,
     min_samples: int = 20,
 ) -> dict[str, Any]:
-    """Verify hash-chained crypto vol surface tape and run strict-PIT 0-fee Maker markout replay."""
-    frame_count, tail_sha, last_ts = verify_crypto_vol_tape(tape_path)
-    p = Path(tape_path)
+    """Verify immutable hash-chained crypto vol surface snapshot once and run strict-PIT 0-fee Maker replay."""
+    frames, tail_sha, last_ts = _load_verified_tape_snapshot(tape_path)
+    frame_count = len(frames)
     series: dict[str, list[dict[str, Any]]] = defaultdict(list)
     frames_with_full_l2 = 0
     first_ts: int | None = None
 
-    with p.open("r", encoding="utf-8") as fh:
-        for raw in fh:
-            ln = raw.strip()
-            if not ln:
-                continue
-            rec = json.loads(ln)
-            ts = int(rec["captured_utc_ms"])
-            if first_ts is None:
-                first_ts = ts
-            legs = rec.get("legs_l2")
-            if not isinstance(legs, list) or not legs:
-                # Frame lacks full_l2 snapshot: cancel any previously tracked resting quotes fail-closed
-                for tid in list(series.keys()):
-                    series[tid].append({"ts": ts, "control_cancel_only": True, "book_valid": False})
-                continue
-            frames_with_full_l2 += 1
-            seen: set[str] = set()
-            for leg in legs:
-                tid = str(leg.get("token_id") or "")
-                if not tid:
-                    continue
-                seen.add(tid)
-                bids = _parse_levels(leg.get("bids"), reverse=True)
-                asks = _parse_levels(leg.get("asks"), reverse=False)
-                if not bids or not asks or not (0.0 < bids[0][0] < asks[0][0] < 1.0):
-                    series[tid].append({"ts": ts, "control_cancel_only": True, "book_valid": False})
-                    continue
-                bb, ba = bids[0][0], asks[0][0]
-                series[tid].append({
-                    "ts": ts,
-                    "control_cancel_only": False,
-                    "book_valid": True,
-                    "asset": str(leg.get("asset") or ""),
-                    "event_slug": str(leg.get("event_slug") or ""),
-                    "payoff_type": str(leg.get("payoff_type") or ""),
-                    "strike_usd": float(leg.get("strike_usd") or 0.0),
-                    "deribit_fair_yes": float(leg["deribit_fair_yes"]) if leg.get("deribit_fair_yes") is not None else None,
-                    "recommended_side": str(leg.get("recommended_side") or "BUY_YES"),
-                    "maker_edge_bps": float(leg.get("maker_edge_bps") or 0.0),
-                    "spread_bps": float(leg.get("spread_bps") or round((ba - bb) * 10_000.0, 1)),
-                    "best_bid": bb,
-                    "best_ask": ba,
-                    "mid_yes": round(0.5 * (bb + ba), 6),
-                    "bids": bids,
-                    "asks": asks,
-                })
+    for rec in frames:
+        ts = int(rec["captured_utc_ms"])
+        if first_ts is None:
+            first_ts = ts
+        legs = rec.get("legs_l2")
+        if not isinstance(legs, list) or not legs:
+            # Frame lacks full_l2 snapshot: cancel any previously tracked resting quotes fail-closed
             for tid in list(series.keys()):
-                if tid not in seen:
-                    series[tid].append({"ts": ts, "control_cancel_only": True, "book_valid": False})
+                series[tid].append({"ts": ts, "control_cancel_only": True, "book_valid": False})
+            continue
+        frames_with_full_l2 += 1
+        seen: set[str] = set()
+        for leg in legs:
+            tid = str(leg.get("token_id") or "")
+            if not tid:
+                continue
+            seen.add(tid)
+            bids = _parse_levels(leg.get("bids"), reverse=True)
+            asks = _parse_levels(leg.get("asks"), reverse=False)
+            if not bids or not asks or not (0.0 < bids[0][0] < asks[0][0] < 1.0):
+                series[tid].append({"ts": ts, "control_cancel_only": True, "book_valid": False})
+                continue
+            bb, ba = bids[0][0], asks[0][0]
+            series[tid].append({
+                "ts": ts,
+                "control_cancel_only": False,
+                "book_valid": True,
+                "asset": str(leg.get("asset") or ""),
+                "event_slug": str(leg.get("event_slug") or ""),
+                "payoff_type": str(leg.get("payoff_type") or ""),
+                "strike_usd": float(leg.get("strike_usd") or 0.0),
+                "deribit_fair_yes": float(leg["deribit_fair_yes"]) if leg.get("deribit_fair_yes") is not None else None,
+                "recommended_side": str(leg.get("recommended_side") or "BUY_YES"),
+                "maker_edge_bps": float(leg.get("maker_edge_bps") or 0.0),
+                "spread_bps": float(leg.get("spread_bps") or round((ba - bb) * 10_000.0, 1)),
+                "best_bid": bb,
+                "best_ask": ba,
+                "mid_yes": round(0.5 * (bb + ba), 6),
+                "bids": bids,
+                "asks": asks,
+            })
+        for tid in list(series.keys()):
+            if tid not in seen:
+                series[tid].append({"ts": ts, "control_cancel_only": True, "book_valid": False})
 
     arms = {
         "upside_lottery_buy_no": _simulate_arm(
