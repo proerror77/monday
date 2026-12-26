@@ -44,10 +44,12 @@ CRYPTO_VOL_SURFACE_SCHEMA = "monday.polymarket_crypto_vol_surface.v1"
 GAMMA_API_BASE = "https://gamma-api.polymarket.com"
 CLOB_API_BASE = "https://clob.polymarket.com"
 DERIBIT_API_BASE = "https://www.deribit.com/api/v2/public"
+BINANCE_API_BASE = "https://api.binance.com/api/v3"
 ALLOWED_CRYPTO_HOSTS = frozenset({
     "gamma-api.polymarket.com",
     "clob.polymarket.com",
     "www.deribit.com",
+    "api.binance.com",
 })
 
 # Broadie-Glasserman-Kou (1997) discrete barrier monitoring constant: -zeta(1/2) / sqrt(2*pi)
@@ -353,6 +355,14 @@ def invert_one_touch_iv(
     if abs(barrier - spot) / spot <= 1e-6:
         return None
     lo, hi = 0.05, 3.0
+    p_lo = bgk_one_touch_prob(
+        spot=spot, barrier=barrier, t_years=t_years, sigma=lo, monitoring_dt_years=monitoring_dt_years
+    )
+    p_hi = bgk_one_touch_prob(
+        spot=spot, barrier=barrier, t_years=t_years, sigma=hi, monitoring_dt_years=monitoring_dt_years
+    )
+    if not (p_lo - 1e-9 <= target_prob <= p_hi + 1e-9):
+        return None
     for _ in range(56):
         mid = 0.5 * (lo + hi)
         if bgk_one_touch_prob(
@@ -365,7 +375,13 @@ def invert_one_touch_iv(
             lo = mid
         else:
             hi = mid
-    return round(0.5 * (lo + hi) * 100.0, 2)
+    sol = 0.5 * (lo + hi)
+    p_sol = bgk_one_touch_prob(
+        spot=spot, barrier=barrier, t_years=t_years, sigma=sol, monitoring_dt_years=monitoring_dt_years
+    )
+    if abs(p_sol - target_prob) > 1e-3:
+        return None
+    return round(sol * 100.0, 2)
 
 
 def invert_digital_iv(*, spot: float, strike: float, t_years: float, target_prob: float) -> float | None:
@@ -488,21 +504,65 @@ def _extract_verified_window_range(
     return (min(parsed_lows), max(parsed_highs))
 
 
-def _fetch_deribit_window_range(asset: str, start_ms: int, end_ms: int) -> tuple[float, float] | None:
-    """Fetch and verify complete `[min_low, max_high]` over `[start_ms, end_ms]` from Deribit 1h candles."""
+def _extract_verified_binance_klines_range(
+    klines: list[Any],
+    *,
+    start_ms: int,
+    end_ms: int,
+    step_ms: int = 3_600_000,
+) -> tuple[float, float] | None:
+    """Fail-closed validate Binance spot klines OHLC coverage across `[start_ms, end_ms]`."""
+    if not isinstance(klines, list) or not klines or end_ms <= start_ms:
+        return None
+    parsed_ticks: list[int] = []
+    parsed_highs: list[float] = []
+    parsed_lows: list[float] = []
+    for row in klines:
+        if not isinstance(row, list) or len(row) < 4:
+            return None
+        try:
+            tf = int(row[0])
+            hf = float(row[2])
+            lf = float(row[3])
+        except (TypeError, ValueError):
+            return None
+        if not (math.isfinite(hf) and math.isfinite(lf) and hf >= lf > 0.0):
+            return None
+        if parsed_ticks and (tf <= parsed_ticks[-1] or (tf - parsed_ticks[-1]) > step_ms):
+            return None
+        parsed_ticks.append(tf)
+        parsed_highs.append(hf)
+        parsed_lows.append(lf)
+    if parsed_ticks[0] > start_ms + step_ms or parsed_ticks[-1] < end_ms - step_ms:
+        return None
+    return (min(parsed_lows), max(parsed_highs))
+
+
+def _fetch_binance_window_range(asset: str, start_ms: int, end_ms: int) -> tuple[float, float] | None:
+    """Fetch and verify complete `[min_low, max_high]` over `[start_ms, end_ms]` from Binance spot 1h klines."""
     if end_ms <= start_ms:
         return None
-    inst = f"{asset.upper()}-PERPETUAL"
-    url = (
-        f"{DERIBIT_API_BASE}/get_tradingview_chart_data?"
-        f"instrument_name={urllib.parse.quote(inst)}&start_timestamp={int(start_ms)}"
-        f"&end_timestamp={int(end_ms)}&resolution=60"
-    )
-    try:
-        resp = _fetch_public_json(url, timeout_secs=10.0)
-        return _extract_verified_window_range(resp.get("result") or {}, start_ms=start_ms, end_ms=end_ms)
-    except Exception:
-        return None
+    sym = f"{asset.upper()}USDT"
+    all_rows: list[Any] = []
+    cursor = int(start_ms)
+    step_ms = 3_600_000
+    for _ in range(10):
+        url = (
+            f"{BINANCE_API_BASE}/klines?symbol={urllib.parse.quote(sym)}"
+            f"&interval=1h&startTime={cursor}&endTime={int(end_ms)}&limit=1000"
+        )
+        try:
+            batch = _fetch_public_json(url, timeout_secs=10.0)
+        except Exception:
+            return None
+        if not isinstance(batch, list) or not batch:
+            break
+        all_rows.extend(batch)
+        last_open = int(batch[-1][0])
+        if len(batch) < 1000 or last_open >= end_ms - step_ms:
+            break
+        cursor = last_open + step_ms
+    return _extract_verified_binance_klines_range(all_rows, start_ms=start_ms, end_ms=end_ms, step_ms=step_ms)
 
 
 def evaluate_crypto_leg_against_deribit(
@@ -837,6 +897,8 @@ def scan_live_crypto_vol_surface(
                 if payoff_type is None or strike is None or not (0.4 * spot <= strike <= 2.5 * spot):
                     continue
                 m_start = _parse_iso_utc(m.get("startDate")) or _parse_iso_utc(ev.get("startDate"))
+                res_text = f"{m.get('resolutionSource') or ''} {m.get('description') or ''} {ev.get('description') or ''}".lower()
+                is_binance_settled = "binance" in res_text
                 seen_tids.add(tid)
                 raw_legs.append({
                     "asset": asset,
@@ -847,23 +909,29 @@ def scan_live_crypto_vol_surface(
                     "strike": strike,
                     "t_years": t_years,
                     "start_ts": m_start.timestamp() if m_start else None,
+                    "binance_settled": is_binance_settled,
                     "end_date_day": end_day,
                     "end_ts": m_end.timestamp(),
                 })
 
-    # Verify prior-touch status over each One-Touch event's observed monitoring window using Deribit candles
+    # Verify prior-touch status strictly against the contract's settlement venue (Binance spot klines);
+    # skip forward-starting contracts (`start_ts > now_ts`) and non-Binance / unverified windows fail-closed.
     now_ms = int(now_utc.timestamp() * 1000)
     window_ranges: dict[tuple[str, int], tuple[float, float] | None] = {}
     for leg in raw_legs:
         if not leg["payoff_type"].startswith("one_touch"):
             continue
+        if not leg.get("binance_settled"):
+            continue
         st_ts = leg.get("start_ts")
         if st_ts is None:
             continue
         st_ms = int(st_ts * 1000)
+        if st_ms > now_ms:
+            continue  # Skip forward-starting barrier contracts not yet in monitoring window
         key = (leg["asset"], st_ms)
         if key not in window_ranges:
-            window_ranges[key] = _fetch_deribit_window_range(leg["asset"], st_ms, now_ms) if st_ms < now_ms else (chains[leg["asset"]]["spot_usd"], chains[leg["asset"]]["spot_usd"])
+            window_ranges[key] = _fetch_binance_window_range(leg["asset"], st_ms, now_ms)
 
     books: dict[str, dict[str, Any]] = {}
     with ThreadPoolExecutor(max_workers=max(1, int(max_workers))) as pool:
@@ -891,12 +959,14 @@ def scan_live_crypto_vol_surface(
         prior_untouched: bool | None = None
         if leg["payoff_type"].startswith("one_touch"):
             st_ts = leg.get("start_ts")
-            rng = window_ranges.get((leg["asset"], int(st_ts * 1000))) if st_ts is not None else None
+            st_ms = int(st_ts * 1000) if st_ts is not None else None
+            rng = (
+                window_ranges.get((leg["asset"], st_ms))
+                if (leg.get("binance_settled") and st_ms is not None and st_ms <= now_ms)
+                else None
+            )
             if rng is not None:
                 obs_low, obs_high = rng
-                spot_cur = chains[leg["asset"]]["spot_usd"]
-                obs_low = min(obs_low, spot_cur)
-                obs_high = max(obs_high, spot_cur)
                 if leg["payoff_type"] == "one_touch_up":
                     prior_untouched = bool(leg["strike"] > obs_high)
                 else:

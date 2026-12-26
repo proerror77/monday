@@ -12,6 +12,7 @@ from pathlib import Path
 from python.nba_backtest.long_gamma_study import NBA_L2_TAPE_SCHEMA
 from python.nba_backtest.spec import EXECUTION_MODE, sha256_jcs_value
 from python.polymarket_strategies.crypto_vol_surface import (
+    _extract_verified_binance_klines_range,
     _extract_verified_window_range,
     _walk_l2_for_shares,
     bgk_one_touch_prob,
@@ -19,6 +20,7 @@ from python.polymarket_strategies.crypto_vol_surface import (
     detect_cross_event_parity_violations,
     evaluate_crypto_leg_against_deribit,
     invert_digital_iv,
+    invert_one_touch_iv,
     parse_deribit_chain,
     run_crypto_vol_surface_daemon,
     verify_crypto_vol_tape,
@@ -176,6 +178,21 @@ class CryptoVolSurfaceTests(unittest.TestCase):
                 end_ms=t_end,
             ),
             (49500.0, 50500.0),
+        )
+
+        # Unreachable One-Touch IV (spot=50k, barrier=60k, 2h, p=0.5) MUST return None instead of 300.0
+        self.assertIsNone(
+            invert_one_touch_iv(spot=50_000.0, barrier=60_000.0, t_years=2.0 / (365.0 * 24.0), target_prob=0.5)
+        )
+
+        # Binance klines coverage validator: reject gaps / partial windows, accept full contiguous 1h coverage
+        b_full = [[t_start + i * 3_600_000, "50000", "50500", "49500", "50000"] for i in range(6)]
+        self.assertEqual(
+            _extract_verified_binance_klines_range(b_full, start_ms=t_start, end_ms=t_end),
+            (49500.0, 50500.0),
+        )
+        self.assertIsNone(
+            _extract_verified_binance_klines_range([b_full[-1]], start_ms=t_start, end_ms=t_end)
         )
 
         # Per-level nonlinear V2 taker fee accumulation must strictly differ from VWAP fee on split fills
@@ -384,6 +401,19 @@ class ShockGatedMarketMakingTests(unittest.TestCase):
             self.assertEqual(arm2["unclosed_illiquid_markets"], 1)
             self.assertIsNone(arm2["net_pnl_usd"])
             self.assertEqual(arm2["verdict"], "UNEVALUABLE_ILLIQUID_TERMINAL")
+
+            # Out-of-order timestamps (1000 -> 3000 -> 2000) MUST fail-closed with ValueError
+            sp3 = Path(tmp) / "snaps_ooo.jsonl"
+            sp3.write_text(
+                "\n".join(json.dumps(r) for r in [
+                    {"captured_utc_ms": 1000, "l2_books": {"tok1": {"bids": [[0.48, 100.0]], "asks": [[0.52, 100.0]]}}},
+                    {"captured_utc_ms": 3000, "l2_books": {"tok1": {"bids": [[0.45, 100.0]], "asks": [[0.46, 100.0]]}}},
+                    {"captured_utc_ms": 2000, "l2_books": {"tok1": {"bids": [[0.50, 100.0]], "asks": [[0.52, 100.0]]}}},
+                ]) + "\n",
+                encoding="utf-8",
+            )
+            with self.assertRaises(ValueError):
+                replay_combinatorial_tape_mm(sp3, clip_shares=25.0)
 
 
 if __name__ == "__main__":

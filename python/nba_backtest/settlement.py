@@ -34,6 +34,7 @@ ALLOWED_PUBLIC_HOSTS = frozenset(
         "api.elections.kalshi.com",
         "data-api.polymarket.com",
         "www.deribit.com",
+        "api.binance.com",
     }
 )
 

@@ -787,14 +787,24 @@ class EmpiricalMarginModel:
         sigma_pts = statistics.stdev(pool) if n >= 2 else 14.0
         # Silverman Gaussian KDE smoothing eliminates integer/bin-edge quantization artifacts
         # while preserving empirical bucket variance, skewness, kurtosis, and tail truncation.
-        # Scale centered residuals slightly by sqrt(var / (var + h^2)) so KDE variance equals empirical variance.
+        # Also evaluate residual-scale perturbation (0.99x / 1.00x / 1.01x) on the SAME empirical
+        # KDE distribution so skewed buckets never misclassify empirical negative-vega as Long-Gamma.
+        def _kde_pin_at_scale(scale: float) -> float:
+            eff_sigma = max(1e-6, sigma_pts * scale)
+            bw_s = max(1.0, 1.06 * eff_sigma * (n ** (-0.2)))
+            shrink_s = eff_sigma / math.sqrt(eff_sigma * eff_sigma + bw_s * bw_s)
+            total = 0.0
+            for r in pool:
+                m_i = mu + (r - mean_r) * scale * shrink_s
+                total += _norm_cdf((spread_line_abs - m_i) / bw_s) - _norm_cdf((0.0 - m_i) / bw_s)
+            return max(0.0, min(1.0, total / n))
+
         bw = max(1.0, 1.06 * sigma_pts * (n ** (-0.2)))
-        shrink = sigma_pts / math.sqrt(sigma_pts * sigma_pts + bw * bw)
-        p_sum = 0.0
-        for r in pool:
-            m_i = mu + (r - mean_r) * shrink
-            p_sum += _norm_cdf((spread_line_abs - m_i) / bw) - _norm_cdf((0.0 - m_i) / bw)
-        p_pin = max(0.0, min(1.0, p_sum / n))
+        p_dn = _kde_pin_at_scale(0.99)
+        p_pin = _kde_pin_at_scale(1.00)
+        p_up = _kde_pin_at_scale(1.01)
+        emp_vega_per_pct_bps = round(((1.0 - p_up) - (1.0 - p_dn)) / 2.0 * 10_000.0, 2)
+        emp_is_long_gamma = bool(p_dn > p_pin > p_up and emp_vega_per_pct_bps > 0.0)
         se = math.sqrt(max(p_pin * (1.0 - p_pin), 1e-6) / n)
         return {
             "bucket_label": label,
@@ -802,6 +812,8 @@ class EmpiricalMarginModel:
             "bucket_sigma_pts": round(sigma_pts, 2),
             "kde_bandwidth_pts": round(bw, 2),
             "pin_prob": round(p_pin, 4),
+            "empirical_is_long_gamma": emp_is_long_gamma,
+            "empirical_vega_bps_per_pct_scale": emp_vega_per_pct_bps,
             "se_bps": round(se * 10_000.0, 1),
         }
 
@@ -925,8 +937,25 @@ def evaluate_nba_strangle_from_books(
         if vegas_ml_dislocation_bps is not None:
             pure_empirical_vol_edge_bps = round(emp_mid_ev_bps - vegas_ml_dislocation_bps, 2)
 
-    if not is_long_gamma:
-        verdict = "NON_LONG_GAMMA_NEGATIVE_VEGA" if has_positive_ev_and_tight_spread else "NO_TRADE_EFFICIENT_PIN"
+    effective_long_gamma = (
+        bool(emp_info["empirical_is_long_gamma"])
+        if emp_info is not None
+        else is_long_gamma
+    )
+    has_emp_positive_ev_and_tight_spread = (
+        empirical_model is not None
+        and combined_spread_bps <= 300.0
+        and (
+            (emp_taker_ev_bps is not None and emp_taker_ev_bps >= 50.0 and emp_taker_z is not None and emp_taker_z >= 1.5)
+            or (emp_maker_ev_bps is not None and emp_maker_ev_bps >= 100.0 and emp_mid_z is not None and emp_mid_z >= 2.0)
+        )
+    )
+    if not effective_long_gamma:
+        verdict = (
+            "NON_LONG_GAMMA_NEGATIVE_VEGA"
+            if (has_emp_positive_ev_and_tight_spread if empirical_model is not None else has_positive_ev_and_tight_spread)
+            else "NO_TRADE_EFFICIENT_PIN"
+        )
     elif empirical_model is not None:
         # Strict empirical z-gated verdict (prevents slow-pace/heavy-spread Gaussian false positives)
         if (
@@ -966,7 +995,8 @@ def evaluate_nba_strangle_from_books(
         "closing_ou": closing_ou,
         "calibrated_margin_mu_pts": round(calibrated_mu, 4) if calibrated_mu is not None else None,
         "market_implied_sigma_pts": market_implied_sigma,
-        "is_long_gamma": is_long_gamma,
+        "is_long_gamma": effective_long_gamma,
+        "normal_is_long_gamma": is_long_gamma,
         "spread_line_abs": spread_line_abs,
         "pin_corridor": f"{favorite_team} wins by 1..{int(math.floor(spread_line_abs))} pts",
         "clip_shares": clip_shares,

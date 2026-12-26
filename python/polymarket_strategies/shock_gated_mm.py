@@ -499,9 +499,10 @@ def replay_combinatorial_tape_mm(
 
     series: dict[str, list[dict[str, Any]]] = defaultdict(list)
     frame_count = 0
+    prev_ts = -1
 
     with p.open("r", encoding="utf-8") as fh:
-        for raw in fh:
+        for line_no, raw in enumerate(fh, start=1):
             ln = raw.strip()
             if not ln:
                 continue
@@ -510,7 +511,17 @@ def replay_combinatorial_tape_mm(
                 frame_count -= 1
                 break
             rec = json.loads(ln)
-            ts = int(rec.get("captured_utc_ms") or rec.get("timestamp_ms") or 0)
+            ts_raw = rec.get("captured_utc_ms")
+            if ts_raw is None:
+                ts_raw = rec.get("timestamp_ms")
+            if not isinstance(ts_raw, (int, float)) or isinstance(ts_raw, bool) or int(ts_raw) <= 0:
+                raise ValueError(f"Line {line_no}: missing or non-positive snapshot timestamp")
+            ts = int(ts_raw)
+            if ts < prev_ts:
+                raise ValueError(
+                    f"Line {line_no}: non-monotonic snapshot timestamp ({ts} < {prev_ts}); refusing out-of-order PIT replay"
+                )
+            prev_ts = ts
             books: dict[str, dict[str, Any]] = {}
             raw_books = rec.get("l2_books") or rec.get("books")
             if isinstance(raw_books, dict):

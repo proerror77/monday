@@ -350,6 +350,29 @@ class LongGammaStudyTests(unittest.TestCase):
         self.assertGreater(fast_rep["empirical_mid_ev_bps"], 100.0)
         self.assertIn(fast_rep["verdict"], ("EMPIRICAL_TAKER_LONG_GAMMA_CANDIDATE", "EMPIRICAL_MAKER_LONG_GAMMA_CANDIDATE"))
 
+        # Skewed empirical negative-vega pool (900x -2 and 100x +18, mu=10, K=7.5): MUST NOT promote as Long-Gamma
+        skewed_games = [{"closing_spread_abs": 10.0, "closing_ou": 225.0, "residual": -2.0}] * 900 + [
+            {"closing_spread_abs": 10.0, "closing_ou": 225.0, "residual": 18.0}
+        ] * 100
+        skewed_model = EmpiricalMarginModel(skewed_games, min_cell_n=100)
+        skewed_rep = evaluate_nba_strangle_from_books(
+            event_slug="nba-skewed-2026-12-26",
+            underdog_team="Dog",
+            favorite_team="Fav",
+            underdog_ml_book={"best_bid": 0.23, "best_ask": 0.24, "mid": 0.235, "asks": [(0.24, 100.0)]},
+            favorite_ml_mid=0.765,
+            spread_line_abs=7.5,
+            fav_spread_book={"best_bid": 0.36, "best_ask": 0.37, "mid": 0.365, "asks": [(0.37, 100.0)]},
+            main_spread_abs=10.0,
+            main_spread_prob=0.50,
+            empirical_model=skewed_model,
+            closing_ou=225.0,
+            clip_shares=25.0,
+        )
+        self.assertFalse(skewed_rep["empirical_calibration"]["empirical_is_long_gamma"])
+        self.assertFalse(skewed_rep["is_long_gamma"])
+        self.assertEqual(skewed_rep["verdict"], "NON_LONG_GAMMA_NEGATIVE_VEGA")
+
 
 if __name__ == "__main__":
     unittest.main()
