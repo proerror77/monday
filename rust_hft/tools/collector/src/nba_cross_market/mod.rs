@@ -3634,7 +3634,7 @@ mod tests {
             "as_of_date": "2026-12-24",
             "prior_games_used": 1235,
             "cur_games_used": 438,
-            "player_count": 6,
+            "player_count": 8,
             "players": [
                 {
                     "player_norm": "luka doncic",
@@ -3707,6 +3707,30 @@ mod tests {
                     "out_logit_shift": 0.312,
                     "typical_starter": true,
                     "cur_season_gp": 27
+                },
+                {
+                    "player_norm": "pj washington",
+                    "display_name": "P.J. Washington",
+                    "team_abbr": "DAL",
+                    "rapm_per48": 2.4,
+                    "expected_min_per_game": 31.0,
+                    "vor_pts_per_game": 2.84,
+                    "spread_impact_pts": 0.91,
+                    "out_logit_shift": 0.132,
+                    "typical_starter": true,
+                    "cur_season_gp": 24
+                },
+                {
+                    "player_norm": "jaren jackson",
+                    "display_name": "Jaren Jackson Jr.",
+                    "team_abbr": "MEM",
+                    "rapm_per48": 5.8,
+                    "expected_min_per_game": 32.0,
+                    "vor_pts_per_game": 5.20,
+                    "spread_impact_pts": 1.66,
+                    "out_logit_shift": 0.241,
+                    "typical_starter": true,
+                    "cur_season_gp": 25
                 }
             ]
         });
@@ -3719,7 +3743,7 @@ mod tests {
 
         let table = RapmPlayerTable::from_json_str_verified(&sealed.to_string())
             .expect("verified JCS RAPM table");
-        assert_eq!(table.by_norm.len(), 6);
+        assert_eq!(table.by_norm.len(), 8);
 
         // Tamper detection MUST fail closed
         let mut tampered = sealed.clone();
@@ -3786,16 +3810,64 @@ mod tests {
             away_anchor_prob: 0.41,
             away_book: &phi_early,
             home_book: &lal_book,
+            away_ws_age_ms: Some(250),
+            home_ws_age_ms: Some(250),
+            max_poly_ws_age_ms: 30_000,
             kalshi_away_mid: Some(0.41),
             kalshi_home_mid: Some(0.59),
+            prior_absence_weight: None,
             min_net_edge_prob: 0.015,
             min_fillable_usd: 25.0,
         })
         .expect("repricing decision");
         assert_eq!(dec_early.beneficiary_team, "PHI");
+        assert_eq!(events[0].opponent_hint.as_deref(), Some("PHI"));
         assert!(dec_early.theoretical_fair_prob > 0.52 && dec_early.theoretical_fair_prob < 0.55);
         assert_eq!(dec_early.verdict, ShadowSnipeVerdict::ActionableShadowSnipe);
         assert!(dec_early.fillable_usd_under_ceiling > 900.0);
+
+        // 1a-ii. Stale/unconfirmed WS book MUST fail closed (never snipe REST seed or stale WS)
+        let dec_stale = evaluate_injury_repricing(&InjuryRepricingInput {
+            event: &events[0],
+            away_team: "PHI",
+            home_team: "LAL",
+            away_anchor_prob: 0.41,
+            away_book: &phi_early,
+            home_book: &lal_book,
+            away_ws_age_ms: None,
+            home_ws_age_ms: Some(100),
+            max_poly_ws_age_ms: 30_000,
+            kalshi_away_mid: Some(0.41),
+            kalshi_home_mid: Some(0.59),
+            prior_absence_weight: None,
+            min_net_edge_prob: 0.015,
+            min_fillable_usd: 25.0,
+        })
+        .expect("stale decision");
+        assert_eq!(dec_stale.verdict, ShadowSnipeVerdict::InsufficientEdgeOrDepth);
+        assert_eq!(dec_stale.reason, "stale_or_unconfirmed_polymarket_ws_book");
+
+        // 1a-iii. Duplicate confirmation of already-recorded Out status MUST yield delta=0 (no double-counting)
+        let dec_dup = evaluate_injury_repricing(&InjuryRepricingInput {
+            event: &events[0],
+            away_team: "PHI",
+            home_team: "LAL",
+            away_anchor_prob: 0.51,
+            away_book: &phi_early,
+            home_book: &lal_book,
+            away_ws_age_ms: Some(250),
+            home_ws_age_ms: Some(250),
+            max_poly_ws_age_ms: 30_000,
+            kalshi_away_mid: Some(0.51),
+            kalshi_home_mid: Some(0.49),
+            prior_absence_weight: Some(1.0),
+            min_net_edge_prob: 0.015,
+            min_fillable_usd: 25.0,
+        })
+        .expect("duplicate status decision");
+        assert_eq!(dec_dup.verdict, ShadowSnipeVerdict::InsufficientEdgeOrDepth);
+        assert_eq!(dec_dup.reason, "duplicate_or_unchanged_player_status");
+        assert!((dec_dup.delta_absence_weight).abs() < 1e-9);
 
         // 1b. Retail overshoot book at dt=+145s (PHI @ 0.54 ask vs Kalshi 0.515) -> OvershootBlocked!
         let phi_overshoot = OutcomeOrderBook::from_unsorted_levels(
@@ -3816,8 +3888,12 @@ mod tests {
             away_anchor_prob: 0.41,
             away_book: &phi_overshoot,
             home_book: &lal_book,
+            away_ws_age_ms: Some(250),
+            home_ws_age_ms: Some(250),
+            max_poly_ws_age_ms: 30_000,
             kalshi_away_mid: Some(0.515),
             kalshi_home_mid: Some(0.485),
+            prior_absence_weight: None,
             min_net_edge_prob: 0.015,
             min_fillable_usd: 25.0,
         })
@@ -3881,6 +3957,97 @@ mod tests {
             .expect("x stream post");
         assert_eq!(x_post.author_handle, "@ShamsCharania");
         assert_eq!(parse_breaking_nba_post(&x_post, &table).len(), 1);
+
+        // 6. Multi-player contrasting status sentence splits cleanly without cross-contaminating statuses
+        let multi_post = IncomingSocialPost {
+            source_kind: SocialSourceKind::BlueskyJetstream,
+            author_handle: "shamsbot.bsky.social".to_owned(),
+            post_id: "at://multi".to_owned(),
+            created_utc_ms: 1_798_160_000_000,
+            received_utc_ms: 1_798_160_000_200,
+            text: "Luka Doncic is out, but Austin Reaves will play tonight.".to_owned(),
+            image_alts: Vec::new(),
+        };
+        let multi_ev = parse_breaking_nba_post(&multi_post, &table);
+        assert_eq!(multi_ev.len(), 2);
+        assert_eq!(multi_ev[0].player_norm, "luka doncic");
+        assert_eq!(multi_ev[0].status, InjuryStatus::Out);
+        assert_eq!(multi_ev[1].player_norm, "austin reaves");
+        assert_eq!(multi_ev[1].status, InjuryStatus::Available);
+
+        // 7. Abbreviations/suffixes ("P.J.", "Jr.") MUST NOT break sentence splitting
+        let abbrev_post = IncomingSocialPost {
+            source_kind: SocialSourceKind::BlueskyJetstream,
+            author_handle: "shamsbot.bsky.social".to_owned(),
+            post_id: "at://abbrev".to_owned(),
+            created_utc_ms: 1_798_160_000_000,
+            received_utc_ms: 1_798_160_000_200,
+            text: "P.J. Washington is out tonight. Jaren Jackson Jr. has been ruled out tonight.".to_owned(),
+            image_alts: Vec::new(),
+        };
+        let abbrev_ev = parse_breaking_nba_post(&abbrev_post, &table);
+        assert_eq!(abbrev_ev.len(), 2);
+        assert!(abbrev_ev.iter().any(|e| e.player_norm == "pj washington" && e.status == InjuryStatus::Out));
+        assert!(abbrev_ev.iter().any(|e| e.player_norm == "jaren jackson" && e.status == InjuryStatus::Out));
+
+        // 8. Back-to-back deterministic game selection: opponent hint disambiguates, ambiguous fails closed
+        let mut b2b_games = HashMap::new();
+        let now_ms = 1_798_160_000_000_i64;
+        b2b_games.insert(
+            "nba-phi-lal-2026-12-25".to_owned(),
+            super::ws_shock_recorder::TrackedNbaGame {
+                date_iso: "2026-12-25".to_owned(),
+                poly_slug: "nba-phi-lal-2026-12-25".to_owned(),
+                kalshi_event_ticker: None,
+                away_team: "PHI".to_owned(),
+                home_team: "LAL".to_owned(),
+                away_token_id: "phi-tok".to_owned(),
+                home_token_id: "lal-tok".to_owned(),
+                tipoff_utc_ms: Some(now_ms + 8 * 3_600 * 1_000),
+                espn_state: Some("pre".to_owned()),
+                away_book: phi_early.clone(),
+                home_book: lal_book.clone(),
+                away_ws_updated_ms: Some(now_ms - 100),
+                home_ws_updated_ms: Some(now_ms - 100),
+                kalshi_away_history: std::collections::VecDeque::new(),
+                kalshi_home_history: std::collections::VecDeque::new(),
+                last_shock_trigger_ms: None,
+            },
+        );
+        b2b_games.insert(
+            "nba-lal-sac-2026-12-26".to_owned(),
+            super::ws_shock_recorder::TrackedNbaGame {
+                date_iso: "2026-12-26".to_owned(),
+                poly_slug: "nba-lal-sac-2026-12-26".to_owned(),
+                kalshi_event_ticker: None,
+                away_team: "LAL".to_owned(),
+                home_team: "SAC".to_owned(),
+                away_token_id: "lal2-tok".to_owned(),
+                home_token_id: "sac-tok".to_owned(),
+                tipoff_utc_ms: Some(now_ms + 32 * 3_600 * 1_000),
+                espn_state: Some("pre".to_owned()),
+                away_book: lal_book.clone(),
+                home_book: phi_early.clone(),
+                away_ws_updated_ms: Some(now_ms - 100),
+                home_ws_updated_ms: Some(now_ms - 100),
+                kalshi_away_history: std::collections::VecDeque::new(),
+                kalshi_home_history: std::collections::VecDeque::new(),
+                last_shock_trigger_ms: None,
+            },
+        );
+        // Opponent hint "PHI" selects PHI@LAL deterministically
+        assert_eq!(
+            super::ws_shock_recorder::select_matching_pregame_slug(&b2b_games, &events[0], now_ms, 60).as_deref(),
+            Some("nba-phi-lal-2026-12-25")
+        );
+        // Ambiguous post without opponent or "tonight" fails closed (None)
+        let mut ambiguous_ev = events[0].clone();
+        ambiguous_ev.opponent_hint = None;
+        ambiguous_ev.mentions_tonight = false;
+        assert_eq!(
+            super::ws_shock_recorder::select_matching_pregame_slug(&b2b_games, &ambiguous_ev, now_ms, 60),
+            None
+        );
     }
 
     #[test]

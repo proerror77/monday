@@ -362,6 +362,10 @@ pub struct BreakingInjuryEvent {
     pub player_norm: String,
     pub display_name: String,
     pub team_abbr: String,
+    #[serde(default)]
+    pub opponent_hint: Option<String>,
+    #[serde(default)]
+    pub mentions_tonight: bool,
     pub status: InjuryStatus,
     pub absence_weight: f64,
     pub rapm_per48: f64,
@@ -385,10 +389,13 @@ pub struct InjuryRepricingDecision {
     pub beneficiary_team: String,
     pub affected_team: String,
     pub anchor_prob_beneficiary: f64,
+    pub prior_absence_weight: f64,
+    pub delta_absence_weight: f64,
     pub effective_logit_shift: f64,
     pub theoretical_fair_prob: f64,
     pub poly_best_bid: Option<f64>,
     pub poly_best_ask: Option<f64>,
+    pub poly_ws_age_ms: Option<i64>,
     pub poly_v2_fee_at_ask: Option<f64>,
     pub max_buy_price_ceiling: f64,
     pub kalshi_beneficiary_mid: Option<f64>,
@@ -511,7 +518,121 @@ fn extract_lineup_team_code(post: &IncomingSocialPost) -> Option<&'static str> {
     None
 }
 
-fn classify_clause_status(padded_clause: &str) -> Option<InjuryStatus> {
+fn extract_opponent_hint_from_text(text: &str, player_team: &str) -> Option<String> {
+    let lower = text.to_ascii_lowercase();
+    for marker in ["against the ", "against ", "vs. ", "vs ", "versus "] {
+        if let Some(pos) = lower.find(marker) {
+            let tail = &text[pos + marker.len()..];
+            let words: Vec<&str> = tail
+                .split(|c: char| !c.is_ascii_alphanumeric())
+                .filter(|w| !w.is_empty())
+                .take(4)
+                .collect();
+            for take in (1..=3.min(words.len())).rev() {
+                let cand = words[..take].join(" ");
+                if let Some(code) = nba_team_code_from_label(&cand) {
+                    if code != player_team {
+                        return Some(code.to_owned());
+                    }
+                }
+            }
+        }
+    }
+    None
+}
+
+fn post_mentions_tonight(padded_norm: &str) -> bool {
+    ["tonight", "today", "christmas day", "this evening"]
+        .iter()
+        .any(|p| contains_phrase_bounded(padded_norm, p))
+}
+
+fn split_injury_clauses(text: &str) -> Vec<String> {
+    // 1. Split on hard delimiters and contrast conjunctions ("Luka is out, but Reaves will play")
+    //    while preserving abbreviations like "P.J.", "O.G.", "Jr.", "Sr.", "vs."
+    const ABBREV_WORDS: &[&str] = &["jr", "sr", "st", "vs", "dr", "mr", "ms", "no", "ft", "pt"];
+    let mut sentences: Vec<String> = Vec::new();
+    let chars: Vec<char> = text.chars().collect();
+    let mut start = 0usize;
+    let mut i = 0usize;
+    while i < chars.len() {
+        let ch = chars[i];
+        let is_hard_break = ch == '\n' || ch == ';';
+        let is_sentence_period = if ch == '.' {
+            let next_is_ws = i + 1 < chars.len() && chars[i + 1].is_whitespace();
+            if !next_is_ws {
+                false
+            } else {
+                // Inspect the alphabetic token immediately before '.'
+                let mut w_end = i;
+                while w_end > start && !chars[w_end - 1].is_ascii_alphanumeric() {
+                    w_end -= 1;
+                }
+                let mut w_start = w_end;
+                while w_start > start && chars[w_start - 1].is_ascii_alphanumeric() {
+                    w_start -= 1;
+                }
+                let prev_word: String = chars[w_start..w_end]
+                    .iter()
+                    .map(|c| c.to_ascii_lowercase())
+                    .collect();
+                // Single-letter initial ("P.J.", "O.G.") or known suffix ("Jr.", "Sr.", "vs.")
+                !(prev_word.len() == 1 || ABBREV_WORDS.contains(&prev_word.as_str()))
+            }
+        } else {
+            false
+        };
+
+        if is_hard_break || is_sentence_period {
+            let seg: String = chars[start..i].iter().collect();
+            if !seg.trim().is_empty() {
+                sentences.push(seg);
+            }
+            start = i + 1;
+        }
+        i += 1;
+    }
+    if start < chars.len() {
+        let seg: String = chars[start..].iter().collect();
+        if !seg.trim().is_empty() {
+            sentences.push(seg);
+        }
+    }
+
+    // 2. Further split contrast clauses (", but ", ", while ", ", whereas ", " while ", " whereas ")
+    let mut clauses = Vec::new();
+    for sent in sentences {
+        let mut remaining = sent;
+        loop {
+            let low = remaining.to_ascii_lowercase();
+            let split_at = [", but ", ", while ", ", whereas ", " but ", " while ", " whereas "]
+                .iter()
+                .filter_map(|sep| low.find(sep).map(|idx| (idx, sep.len())))
+                .min_by_key(|(idx, _)| *idx);
+            match split_at {
+                Some((idx, sep_len)) => {
+                    let left = remaining[..idx].trim();
+                    if !left.is_empty() {
+                        clauses.push(left.to_owned());
+                    }
+                    remaining = remaining[idx + sep_len..].to_owned();
+                }
+                None => {
+                    let tail = remaining.trim();
+                    if !tail.is_empty() {
+                        clauses.push(tail.to_owned());
+                    }
+                    break;
+                }
+            }
+        }
+    }
+    clauses
+}
+
+/// Returns all distinct non-negated injury statuses detected in a normalized padded clause.
+fn detect_all_clause_statuses(padded_clause: &str) -> Vec<InjuryStatus> {
+    let mut statuses = Vec::new();
     let has_out = OUT_PHRASES
         .iter()
         .any(|p| contains_phrase_bounded(padded_clause, p));
@@ -519,21 +640,21 @@ fn classify_clause_status(padded_clause: &str) -> Option<InjuryStatus> {
         .iter()
         .any(|p| contains_phrase_bounded(padded_clause, p));
     if has_out && !out_negated {
-        return Some(InjuryStatus::Out);
+        statuses.push(InjuryStatus::Out);
     }
 
     if DOUBTFUL_PHRASES
         .iter()
         .any(|p| contains_phrase_bounded(padded_clause, p))
     {
-        return Some(InjuryStatus::Doubtful);
+        statuses.push(InjuryStatus::Doubtful);
     }
 
     if QUESTIONABLE_PHRASES
         .iter()
         .any(|p| contains_phrase_bounded(padded_clause, p))
     {
-        return Some(InjuryStatus::Questionable);
+        statuses.push(InjuryStatus::Questionable);
     }
 
     let has_avail = AVAILABLE_PHRASES
@@ -543,10 +664,10 @@ fn classify_clause_status(padded_clause: &str) -> Option<InjuryStatus> {
         .iter()
         .any(|p| contains_phrase_bounded(padded_clause, p));
     if has_avail && !avail_negated {
-        return Some(InjuryStatus::Available);
+        statuses.push(InjuryStatus::Available);
     }
 
-    None
+    statuses
 }
 
 /// Parses a live Bluesky/X post against the verified RAPM table into high-precision
@@ -571,6 +692,7 @@ pub fn parse_breaking_nba_post(
                 combined.push(' ');
                 combined.push_str(alt);
             }
+            let opp_hint = extract_opponent_hint_from_text(&combined, team_code);
             let norm = normalize_text_for_matching(&combined);
             let padded = format!(" {norm} ");
             let matched = find_matching_players_in_padded(&padded, table);
@@ -597,6 +719,8 @@ pub fn parse_breaking_nba_post(
                                 player_norm: star.player_norm.clone(),
                                 display_name: star.display_name.clone(),
                                 team_abbr: star.team_abbr.clone(),
+                                opponent_hint: opp_hint.clone(),
+                                mentions_tonight: true,
                                 status: InjuryStatus::Out,
                                 absence_weight: 0.85,
                                 rapm_per48: star.rapm_per48,
@@ -619,6 +743,7 @@ pub fn parse_breaking_nba_post(
     // Path 2: Direct breaking injury tweet/post (Shams, Underdog, X insiders)
     let full_norm = normalize_text_for_matching(&post.text);
     let padded_full = format!(" {full_norm} ");
+    let mentions_tonight = post_mentions_tonight(&padded_full);
 
     let has_noise = NON_INJURY_NOISE_PHRASES
         .iter()
@@ -630,7 +755,7 @@ pub fn parse_breaking_nba_post(
         return events;
     }
 
-    for raw_clause in post.text.split(['\n', ';']).flat_map(|s| s.split(". ")) {
+    for raw_clause in split_injury_clauses(&post.text) {
         let trimmed = raw_clause.trim();
         if trimmed.len() < 10 {
             continue;
@@ -640,14 +765,24 @@ pub fn parse_breaking_nba_post(
             continue;
         }
         let padded_clause = format!(" {norm_clause} ");
-        let Some(status) = classify_clause_status(&padded_clause) else {
+        let statuses = detect_all_clause_statuses(&padded_clause);
+        if statuses.is_empty() {
             continue;
-        };
+        }
         let players = find_matching_players_in_padded(&padded_clause, table);
+        if players.is_empty() {
+            continue;
+        }
+        // Fail closed on ambiguous multi-player multi-status clauses that could not be split
+        if statuses.len() > 1 && players.len() > 1 {
+            continue;
+        }
+        let status = statuses[0];
         for entry in players {
             if !seen_players.insert(entry.player_norm.clone()) {
                 continue;
             }
+            let opp_hint = extract_opponent_hint_from_text(&post.text, &entry.team_abbr);
             events.push(BreakingInjuryEvent {
                 kind: BreakingEventKind::DirectInjuryReport,
                 source_kind: post.source_kind,
@@ -658,6 +793,8 @@ pub fn parse_breaking_nba_post(
                 player_norm: entry.player_norm,
                 display_name: entry.display_name,
                 team_abbr: entry.team_abbr,
+                opponent_hint: opp_hint,
+                mentions_tonight,
                 status,
                 absence_weight: status.absence_weight(),
                 rapm_per48: entry.rapm_per48,
@@ -692,14 +829,20 @@ pub struct InjuryRepricingInput<'a> {
     pub away_anchor_prob: f64,
     pub away_book: &'a OutcomeOrderBook,
     pub home_book: &'a OutcomeOrderBook,
+    pub away_ws_age_ms: Option<i64>,
+    pub home_ws_age_ms: Option<i64>,
+    pub max_poly_ws_age_ms: i64,
     pub kalshi_away_mid: Option<f64>,
     pub kalshi_home_mid: Option<f64>,
+    /// Previously known absence weight for `(game, player)` (`None` = no prior status observed).
+    pub prior_absence_weight: Option<f64>,
     pub min_net_edge_prob: f64,
     pub min_fillable_usd: f64,
 }
 
 /// Evaluates an instant RAPM breaking-injury repricing signal against the live Polymarket
-/// L2 orderbook and Kalshi anchor, enforcing a hard fair-value ceiling that blocks retail overshoots.
+/// L2 orderbook and Kalshi anchor, enforcing WS freshness, incremental state transitions,
+/// and a hard fair-value ceiling that blocks retail overshoots.
 pub fn evaluate_injury_repricing(input: &InjuryRepricingInput<'_>) -> Option<InjuryRepricingDecision> {
     let InjuryRepricingInput {
         event,
@@ -708,8 +851,12 @@ pub fn evaluate_injury_repricing(input: &InjuryRepricingInput<'_>) -> Option<Inj
         away_anchor_prob,
         away_book,
         home_book,
+        away_ws_age_ms,
+        home_ws_age_ms,
+        max_poly_ws_age_ms,
         kalshi_away_mid,
         kalshi_home_mid,
+        prior_absence_weight,
         min_net_edge_prob,
         min_fillable_usd,
     } = *input;
@@ -722,34 +869,53 @@ pub fn evaluate_injury_repricing(input: &InjuryRepricingInput<'_>) -> Option<Inj
         return None;
     }
 
-    // When a player is Out/Doubtful/Questionable, the OPPONENT benefits.
-    // When a player is upgraded Available, the PLAYER'S OWN TEAM benefits (moderate surprise weight 0.45).
-    let (beneficiary_is_away, weight_delta) = match event.status {
-        InjuryStatus::Out | InjuryStatus::Doubtful | InjuryStatus::Questionable => {
-            (!player_on_away, event.absence_weight)
+    // Compute incremental absence delta relative to previously known player status for this game.
+    // Repeat confirmations of an already-recorded status yield delta = 0 (no double-counting).
+    let prev_w = prior_absence_weight.unwrap_or(0.0);
+    let (delta_absence, beneficiary_is_away, mag_delta) = match (prior_absence_weight, event.status) {
+        (None, InjuryStatus::Available) => {
+            // First explicit "Available/Will Play" update for a player without prior tracked absence:
+            // conservative one-time return surprise (0.35), recorded as -0.35 so repeats delta to 0.
+            (-0.35, player_on_away, 0.35)
         }
-        InjuryStatus::Available => (player_on_away, 0.45),
+        (Some(prev), InjuryStatus::Available) if prev <= 0.0 => {
+            // Already confirmed available -> duplicate confirmation
+            (0.0, player_on_away, 0.0)
+        }
+        _ => {
+            let delta = event.absence_weight - prev_w;
+            if delta >= 0.0 {
+                // Deterioration (e.g., Healthy -> Out or Questionable -> Out): opponent benefits
+                (delta, !player_on_away, delta)
+            } else {
+                // Upgrade (e.g., Doubtful/Out -> Questionable/Available): player's own team benefits
+                (delta, player_on_away, -delta)
+            }
+        }
     };
 
-    let (beneficiary_team, affected_team, anchor_prob, book, kalshi_mid) = if beneficiary_is_away {
-        (
-            away_team,
-            home_team,
-            away_anchor_prob,
-            away_book,
-            kalshi_away_mid,
-        )
-    } else {
-        (
-            home_team,
-            away_team,
-            1.0 - away_anchor_prob,
-            home_book,
-            kalshi_home_mid,
-        )
-    };
+    let (beneficiary_team, affected_team, anchor_prob, book, ws_age_ms, kalshi_mid) =
+        if beneficiary_is_away {
+            (
+                away_team,
+                home_team,
+                away_anchor_prob,
+                away_book,
+                away_ws_age_ms,
+                kalshi_away_mid,
+            )
+        } else {
+            (
+                home_team,
+                away_team,
+                1.0 - away_anchor_prob,
+                home_book,
+                home_ws_age_ms,
+                kalshi_home_mid,
+            )
+        };
 
-    let effective_logit_shift = (event.out_logit_shift * weight_delta).clamp(0.0, 0.85);
+    let effective_logit_shift = (event.out_logit_shift * mag_delta).clamp(0.0, 0.85);
     let theoretical_fair_prob = sigmoid(logit(anchor_prob) + effective_logit_shift);
 
     let best_bid = book.best_bid();
@@ -761,16 +927,43 @@ pub fn evaluate_injury_repricing(input: &InjuryRepricingInput<'_>) -> Option<Inj
     let max_buy_price_ceiling =
         (theoretical_fair_prob - fee_ref - min_net_edge_prob).clamp(0.01, 0.99);
 
+    if mag_delta < 0.05 {
+        return Some(InjuryRepricingDecision {
+            execution_mode: EXECUTION_MODE.to_owned(),
+            beneficiary_team: beneficiary_team.to_owned(),
+            affected_team: affected_team.to_owned(),
+            anchor_prob_beneficiary: anchor_prob,
+            prior_absence_weight: prev_w,
+            delta_absence_weight: delta_absence,
+            effective_logit_shift: 0.0,
+            theoretical_fair_prob: anchor_prob,
+            poly_best_bid: best_bid,
+            poly_best_ask: best_ask,
+            poly_ws_age_ms: ws_age_ms,
+            poly_v2_fee_at_ask: v2_fee_at_ask,
+            max_buy_price_ceiling,
+            kalshi_beneficiary_mid: kalshi_mid,
+            net_edge_bps_at_best_ask: None,
+            fillable_usd_under_ceiling: 0.0,
+            vwap_under_ceiling: None,
+            verdict: ShadowSnipeVerdict::InsufficientEdgeOrDepth,
+            reason: "duplicate_or_unchanged_player_status".to_owned(),
+        });
+    }
+
     if !book.has_valid_two_sided_book() {
         return Some(InjuryRepricingDecision {
             execution_mode: EXECUTION_MODE.to_owned(),
             beneficiary_team: beneficiary_team.to_owned(),
             affected_team: affected_team.to_owned(),
             anchor_prob_beneficiary: anchor_prob,
+            prior_absence_weight: prev_w,
+            delta_absence_weight: delta_absence,
             effective_logit_shift,
             theoretical_fair_prob,
             poly_best_bid: best_bid,
             poly_best_ask: best_ask,
+            poly_ws_age_ms: ws_age_ms,
             poly_v2_fee_at_ask: v2_fee_at_ask,
             max_buy_price_ceiling,
             kalshi_beneficiary_mid: kalshi_mid,
@@ -779,6 +972,31 @@ pub fn evaluate_injury_repricing(input: &InjuryRepricingInput<'_>) -> Option<Inj
             vwap_under_ceiling: None,
             verdict: ShadowSnipeVerdict::InsufficientEdgeOrDepth,
             reason: "invalid_or_one_sided_polymarket_book".to_owned(),
+        });
+    }
+
+    let ws_fresh = ws_age_ms.is_some_and(|age| age >= 0 && age <= max_poly_ws_age_ms);
+    if !ws_fresh {
+        return Some(InjuryRepricingDecision {
+            execution_mode: EXECUTION_MODE.to_owned(),
+            beneficiary_team: beneficiary_team.to_owned(),
+            affected_team: affected_team.to_owned(),
+            anchor_prob_beneficiary: anchor_prob,
+            prior_absence_weight: prev_w,
+            delta_absence_weight: delta_absence,
+            effective_logit_shift,
+            theoretical_fair_prob,
+            poly_best_bid: best_bid,
+            poly_best_ask: best_ask,
+            poly_ws_age_ms: ws_age_ms,
+            poly_v2_fee_at_ask: v2_fee_at_ask,
+            max_buy_price_ceiling,
+            kalshi_beneficiary_mid: kalshi_mid,
+            net_edge_bps_at_best_ask: None,
+            fillable_usd_under_ceiling: 0.0,
+            vwap_under_ceiling: None,
+            verdict: ShadowSnipeVerdict::InsufficientEdgeOrDepth,
+            reason: "stale_or_unconfirmed_polymarket_ws_book".to_owned(),
         });
     }
 
@@ -843,10 +1061,13 @@ pub fn evaluate_injury_repricing(input: &InjuryRepricingInput<'_>) -> Option<Inj
         beneficiary_team: beneficiary_team.to_owned(),
         affected_team: affected_team.to_owned(),
         anchor_prob_beneficiary: anchor_prob,
+        prior_absence_weight: prev_w,
+        delta_absence_weight: delta_absence,
         effective_logit_shift,
         theoretical_fair_prob,
         poly_best_bid: best_bid,
         poly_best_ask: best_ask,
+        poly_ws_age_ms: ws_age_ms,
         poly_v2_fee_at_ask: v2_fee_at_ask,
         max_buy_price_ceiling,
         kalshi_beneficiary_mid: kalshi_mid,

@@ -34,11 +34,14 @@ use tokio::task::JoinHandle;
 
 use super::breaking_injury_stream::{
     evaluate_injury_repricing, parse_breaking_nba_post, resolve_bluesky_handles,
-    spawn_bluesky_jetstream_task, spawn_x_filtered_stream_task, IncomingSocialPost,
-    InjuryRepricingInput, RapmPlayerTable, ShadowSnipeVerdict, SocialStreamTelemetry,
+    spawn_bluesky_jetstream_task, spawn_x_filtered_stream_task, BreakingInjuryEvent,
+    IncomingSocialPost, InjuryRepricingInput, InjuryStatus, RapmPlayerTable, ShadowSnipeVerdict,
+    SocialStreamTelemetry,
 };
 use super::ledger::StateDirWriterLock;
-use super::market_data::{BookLevel, NbaMarketDataClient, OutcomeOrderBook};
+use super::market_data::{
+    BookLevel, KalshiFastQuoteMap, NbaMarketDataClient, OutcomeOrderBook, PolymarketNbaGame,
+};
 use super::spec::{
     polymarket_v2_taker_fee_per_share, sha256_jcs_value, EXECUTION_MODE,
 };
@@ -719,18 +722,85 @@ fn spawn_polymarket_ws_book_task(
     })
 }
 
-async fn refresh_tracked_games(
+/// Deterministically matches a breaking injury event to a single pre-game eligible NBA matchup.
+/// Disambiguates back-to-back games via explicit opponent hint or "tonight" proximity window;
+/// fails closed (`None`) when multiple candidate games remain ambiguous.
+pub fn select_matching_pregame_slug(
+    games: &HashMap<String, TrackedNbaGame>,
+    event: &BreakingInjuryEvent,
+    now_utc_ms: i64,
+    tipoff_freeze_secs: i64,
+) -> Option<String> {
+    let mut candidates: Vec<&TrackedNbaGame> = games
+        .values()
+        .filter(|g| {
+            g.is_pregame_eligible(now_utc_ms, tipoff_freeze_secs)
+                && (g.away_team == event.team_abbr || g.home_team == event.team_abbr)
+        })
+        .collect();
+    if candidates.is_empty() {
+        return None;
+    }
+    candidates.sort_by(|a, b| {
+        a.tipoff_utc_ms
+            .unwrap_or(i64::MAX)
+            .cmp(&b.tipoff_utc_ms.unwrap_or(i64::MAX))
+            .then_with(|| a.poly_slug.cmp(&b.poly_slug))
+    });
+
+    if let Some(ref opp) = event.opponent_hint {
+        let opp_matches: Vec<&TrackedNbaGame> = candidates
+            .iter()
+            .copied()
+            .filter(|g| {
+                (g.away_team == event.team_abbr && g.home_team == *opp)
+                    || (g.home_team == event.team_abbr && g.away_team == *opp)
+            })
+            .collect();
+        return if opp_matches.len() == 1 {
+            Some(opp_matches[0].poly_slug.clone())
+        } else {
+            None
+        };
+    }
+
+    if candidates.len() == 1 {
+        return Some(candidates[0].poly_slug.clone());
+    }
+
+    // Multiple pre-game games for the same team (back-to-back): only disambiguate when the post
+    // explicitly refers to tonight/today AND the earliest tipoff is clearly the nearer slate.
+    if event.mentions_tonight {
+        if let (Some(t0), Some(t1)) = (candidates[0].tipoff_utc_ms, candidates[1].tipoff_utc_ms) {
+            let lead0_secs = (t0 - now_utc_ms) / 1_000;
+            let gap_secs = (t1 - t0) / 1_000;
+            if lead0_secs <= 16 * 3_600 && gap_secs >= 18 * 3_600 {
+                return Some(candidates[0].poly_slug.clone());
+            }
+        }
+    }
+
+    None
+}
+
+/// Snapshot of discovered active NBA games produced by the off-loop background discovery task.
+struct DiscoveredGameMeta {
+    poly: PolymarketNbaGame,
+    tipoff_utc_ms: Option<i64>,
+    espn_state: Option<String>,
+}
+
+async fn fetch_discovered_games_snapshot(
     client: &NbaMarketDataClient,
     date_override: Option<&str>,
-    games: &mut HashMap<String, TrackedNbaGame>,
-) -> Result<Vec<String>> {
+) -> Vec<DiscoveredGameMeta> {
     let (_, today, tomorrow) = watcher_utc_now();
     let dates: Vec<String> = match date_override {
         Some(d) => vec![d.to_owned()],
         None => vec![today, tomorrow],
     };
 
-    let mut active_slugs = Vec::new();
+    let mut out = Vec::new();
     for d in &dates {
         let poly_games = match client.fetch_polymarket_nba_games(d).await {
             Ok(g) => g,
@@ -746,48 +816,59 @@ async fn refresh_tracked_games(
                 continue;
             }
             let pair = (pg.away_team.clone(), pg.home_team.clone());
-            let espn_anchor = espn_ctx
-                .as_ref()
-                .and_then(|c| c.games_by_pair.get(&pair));
+            let espn_anchor = espn_ctx.as_ref().and_then(|c| c.games_by_pair.get(&pair));
             let tipoff = espn_anchor
                 .and_then(|a| a.tipoff_utc_ms)
                 .or(pg.start_time_utc_ms);
             let espn_state = espn_anchor.map(|a| a.state.clone());
+            out.push(DiscoveredGameMeta {
+                poly: pg,
+                tipoff_utc_ms: tipoff,
+                espn_state,
+            });
+        }
+    }
+    out
+}
 
-            active_slugs.push(pg.slug.clone());
-            let entry = games
-                .entry(pg.slug.clone())
-                .or_insert_with(|| TrackedNbaGame {
-                    date_iso: pg.date_iso.clone(),
-                    poly_slug: pg.slug.clone(),
-                    kalshi_event_ticker: None,
-                    away_team: pg.away_team.clone(),
-                    home_team: pg.home_team.clone(),
-                    away_token_id: pg.away_token_id.clone(),
-                    home_token_id: pg.home_token_id.clone(),
-                    tipoff_utc_ms: tipoff,
-                    espn_state: espn_state.clone(),
-                    away_book: pg.away_book.clone(),
-                    home_book: pg.home_book.clone(),
-                    away_ws_updated_ms: None,
-                    home_ws_updated_ms: None,
-                    kalshi_away_history: VecDeque::new(),
-                    kalshi_home_history: VecDeque::new(),
-                    last_shock_trigger_ms: None,
-                });
-            entry.tipoff_utc_ms = tipoff.or(entry.tipoff_utc_ms);
-            entry.espn_state = espn_state.or_else(|| entry.espn_state.clone());
-            // Seed books from REST only if WS has not yet updated them
-            if entry.away_ws_updated_ms.is_none() {
-                entry.away_book = pg.away_book;
-            }
-            if entry.home_ws_updated_ms.is_none() {
-                entry.home_book = pg.home_book;
-            }
+fn merge_discovered_games(
+    discovered: Vec<DiscoveredGameMeta>,
+    games: &mut HashMap<String, TrackedNbaGame>,
+) -> Vec<String> {
+    let mut active_slugs = Vec::with_capacity(discovered.len());
+    for item in discovered {
+        let pg = item.poly;
+        active_slugs.push(pg.slug.clone());
+        let entry = games
+            .entry(pg.slug.clone())
+            .or_insert_with(|| TrackedNbaGame {
+                date_iso: pg.date_iso.clone(),
+                poly_slug: pg.slug.clone(),
+                kalshi_event_ticker: None,
+                away_team: pg.away_team.clone(),
+                home_team: pg.home_team.clone(),
+                away_token_id: pg.away_token_id.clone(),
+                home_token_id: pg.home_token_id.clone(),
+                tipoff_utc_ms: item.tipoff_utc_ms,
+                espn_state: item.espn_state.clone(),
+                away_book: pg.away_book.clone(),
+                home_book: pg.home_book.clone(),
+                away_ws_updated_ms: None,
+                home_ws_updated_ms: None,
+                kalshi_away_history: VecDeque::new(),
+                kalshi_home_history: VecDeque::new(),
+                last_shock_trigger_ms: None,
+            });
+        entry.tipoff_utc_ms = item.tipoff_utc_ms.or(entry.tipoff_utc_ms);
+        entry.espn_state = item.espn_state.or_else(|| entry.espn_state.clone());
+        if entry.away_ws_updated_ms.is_none() {
+            entry.away_book = pg.away_book;
+        }
+        if entry.home_ws_updated_ms.is_none() {
+            entry.home_book = pg.home_book;
         }
     }
 
-    // Prune settled/old games no longer in active discovery
     if !active_slugs.is_empty() {
         let active_set: std::collections::HashSet<&str> =
             active_slugs.iter().map(String::as_str).collect();
@@ -801,7 +882,44 @@ async fn refresh_tracked_games(
     }
     tokens.sort();
     tokens.dedup();
-    Ok(tokens)
+    tokens
+}
+
+fn spawn_game_discovery_task(
+    client: NbaMarketDataClient,
+    date_override: Option<String>,
+    tx: mpsc::Sender<Vec<DiscoveredGameMeta>>,
+) -> JoinHandle<()> {
+    tokio::spawn(async move {
+        let mut interval = tokio::time::interval(Duration::from_secs(300));
+        interval.tick().await;
+        loop {
+            interval.tick().await;
+            let snapshot = fetch_discovered_games_snapshot(&client, date_override.as_deref()).await;
+            if tx.send(snapshot).await.is_err() {
+                break;
+            }
+        }
+    })
+}
+
+fn spawn_kalshi_poller_task(
+    client: NbaMarketDataClient,
+    poll_secs: u64,
+    tx: mpsc::Sender<(i64, KalshiFastQuoteMap)>,
+) -> JoinHandle<()> {
+    tokio::spawn(async move {
+        let mut interval = tokio::time::interval(Duration::from_secs(poll_secs.max(2)));
+        loop {
+            interval.tick().await;
+            if let Ok(quotes) = client.fetch_kalshi_nba_fast_quotes().await {
+                let (now_ms, _, _) = watcher_utc_now();
+                if tx.send((now_ms, quotes)).await.is_err() {
+                    break;
+                }
+            }
+        }
+    })
 }
 
 /// Runs the live Sub-Second Dual-Venue Shock & Breaking-Injury RAPM Shadow Watcher
@@ -838,8 +956,9 @@ pub async fn run_subsecond_shock_watcher(
 
     let mut games: HashMap<String, TrackedNbaGame> = HashMap::new();
     let mut token_to_game_side: HashMap<String, (String, bool)> = HashMap::new();
-    let mut subscribed_tokens =
-        refresh_tracked_games(client, config.date_override.as_deref(), &mut games).await?;
+    let initial_discovered =
+        fetch_discovered_games_snapshot(client, config.date_override.as_deref()).await;
+    let mut subscribed_tokens = merge_discovered_games(initial_discovered, &mut games);
     for g in games.values() {
         token_to_game_side.insert(g.away_token_id.clone(), (g.poly_slug.clone(), true));
         token_to_game_side.insert(g.home_token_id.clone(), (g.poly_slug.clone(), false));
@@ -851,10 +970,16 @@ pub async fn run_subsecond_shock_watcher(
         Arc::clone(&poly_ws_connected),
         Arc::clone(&poly_ws_updates_total),
     );
+    let (disc_tx, mut disc_rx) = mpsc::channel::<Vec<DiscoveredGameMeta>>(4);
+    let disc_task =
+        spawn_game_discovery_task(client.clone(), config.date_override.clone(), disc_tx);
+    let (kalshi_tx, mut kalshi_rx) = mpsc::channel::<(i64, KalshiFastQuoteMap)>(16);
+    let kalshi_task = spawn_kalshi_poller_task(client.clone(), config.kalshi_poll_secs, kalshi_tx);
 
     let mut pending_markouts: Vec<PendingMarkout> = Vec::new();
     let mut seen_post_ids: VecDeque<String> = VecDeque::new();
     let mut seen_post_set: std::collections::HashSet<String> = std::collections::HashSet::new();
+    let mut player_absence_by_game: HashMap<(String, String), f64> = HashMap::new();
     let mut kalshi_polls_total = 0u64;
     let mut shocks_detected_total = 0u64;
     let mut injury_signals_detected_total = 0u64;
@@ -863,13 +988,8 @@ pub async fn run_subsecond_shock_watcher(
     let mut markouts_recorded_total = 0u64;
 
     let (start_ms, _, _) = watcher_utc_now();
-    let mut kalshi_tick = tokio::time::interval(Duration::from_secs(config.kalshi_poll_secs.max(2)));
-    let mut discovery_tick = tokio::time::interval(Duration::from_secs(300));
     let mut markout_tick = tokio::time::interval(Duration::from_secs(1));
     let mut heartbeat_tick = tokio::time::interval(Duration::from_secs(30));
-
-    // Skip immediate first discovery tick since we already ran initial discovery above
-    discovery_tick.tick().await;
 
     let status_path = config.shock_dir.join("shock_watcher_status.json");
 
@@ -925,6 +1045,8 @@ pub async fn run_subsecond_shock_watcher(
         resolved_handle_labels.len(),
     );
 
+    let mut fatal_persistence_err: Option<anyhow::Error> = None;
+
     loop {
         let (loop_now_ms, _, _) = watcher_utc_now();
         if config.max_runtime_secs > 0
@@ -965,18 +1087,22 @@ pub async fn run_subsecond_shock_watcher(
                 let parsed_events = parse_breaking_nba_post(&post, &rapm_table);
                 for ev in parsed_events {
                     injury_signals_detected_total += 1;
-                    // Match against any pre-game tracked matchup involving ev.team_abbr
-                    let matching_slug = games
-                        .values()
-                        .find(|g| {
-                            g.is_pregame_eligible(now_ms, config.tipoff_freeze_secs)
-                                && (g.away_team == ev.team_abbr || g.home_team == ev.team_abbr)
-                        })
-                        .map(|g| g.poly_slug.clone());
+                    let matching_slug = select_matching_pregame_slug(
+                        &games,
+                        &ev,
+                        now_ms,
+                        config.tipoff_freeze_secs,
+                    );
+
+                    let prior_w = matching_slug
+                        .as_ref()
+                        .and_then(|s| player_absence_by_game.get(&(s.clone(), ev.player_norm.clone())).copied());
 
                     let decision = matching_slug.as_deref().and_then(|slug| {
                         let g = games.get(slug)?;
                         let away_anchor = g.pre_shock_away_anchor_prob(now_ms)?;
+                        let away_ws_age = g.away_ws_updated_ms.map(|t| (now_ms - t).max(0));
+                        let home_ws_age = g.home_ws_updated_ms.map(|t| (now_ms - t).max(0));
                         evaluate_injury_repricing(&InjuryRepricingInput {
                             event: &ev,
                             away_team: &g.away_team,
@@ -984,12 +1110,28 @@ pub async fn run_subsecond_shock_watcher(
                             away_anchor_prob: away_anchor,
                             away_book: &g.away_book,
                             home_book: &g.home_book,
+                            away_ws_age_ms: away_ws_age,
+                            home_ws_age_ms: home_ws_age,
+                            max_poly_ws_age_ms: config.max_poly_ws_age_ms,
                             kalshi_away_mid: g.latest_kalshi_away_mid(),
                             kalshi_home_mid: g.latest_kalshi_home_mid(),
+                            prior_absence_weight: prior_w,
                             min_net_edge_prob: config.min_rapm_net_edge_prob,
                             min_fillable_usd: config.min_fillable_usd,
                         })
                     });
+
+                    if let Some(ref slug) = matching_slug {
+                        let new_recorded_w = match (prior_w, ev.status) {
+                            (None, InjuryStatus::Available) => -0.35,
+                            (Some(prev), InjuryStatus::Available) if prev <= 0.0 => prev,
+                            _ => ev.absence_weight,
+                        };
+                        player_absence_by_game.insert(
+                            (slug.clone(), ev.player_norm.clone()),
+                            new_recorded_w,
+                        );
+                    }
 
                     if let Some(ref dec) = decision {
                         match dec.verdict {
@@ -1001,20 +1143,22 @@ pub async fn run_subsecond_shock_watcher(
                             }
                             ShadowSnipeVerdict::InsufficientEdgeOrDepth => {}
                         }
-                        if let Some(ref slug) = matching_slug {
-                            let ev_id = format!("injury:{}:{}:{now_ms}", ev.player_norm, ev.team_abbr);
-                            for &h_secs in DEFAULT_MARKOUT_HORIZONS_SECS {
-                                pending_markouts.push(PendingMarkout {
-                                    parent_event_id: ev_id.clone(),
-                                    parent_kind: "breaking_injury_rapm_signal".to_owned(),
-                                    poly_slug: slug.clone(),
-                                    beneficiary_team: dec.beneficiary_team.clone(),
-                                    trigger_utc_ms: now_ms,
-                                    horizon_secs: h_secs,
-                                    due_utc_ms: now_ms + h_secs * 1_000,
-                                    trigger_poly_ask: dec.poly_best_ask,
-                                    trigger_kalshi_mid: dec.kalshi_beneficiary_mid,
-                                });
+                        if dec.delta_absence_weight.abs() >= 0.05 {
+                            if let Some(ref slug) = matching_slug {
+                                let ev_id = format!("injury:{}:{}:{now_ms}", ev.player_norm, ev.team_abbr);
+                                for &h_secs in DEFAULT_MARKOUT_HORIZONS_SECS {
+                                    pending_markouts.push(PendingMarkout {
+                                        parent_event_id: ev_id.clone(),
+                                        parent_kind: "breaking_injury_rapm_signal".to_owned(),
+                                        poly_slug: slug.clone(),
+                                        beneficiary_team: dec.beneficiary_team.clone(),
+                                        trigger_utc_ms: now_ms,
+                                        horizon_secs: h_secs,
+                                        due_utc_ms: now_ms + h_secs * 1_000,
+                                        trigger_poly_ask: dec.poly_best_ask,
+                                        trigger_kalshi_mid: dec.kalshi_beneficiary_mid,
+                                    });
+                                }
                             }
                         }
                     }
@@ -1025,91 +1169,109 @@ pub async fn run_subsecond_shock_watcher(
                         "repricing_decision": decision,
                     });
                     if let Err(err) = tape.append("breaking_injury_rapm_signal", now_ms, payload) {
-                        tracing::error!(error = %err, "Failed appending breaking_injury_rapm_signal");
-                    } else {
+                        fatal_persistence_err = Some(
+                            err.context("failed persisting breaking_injury_rapm_signal to shock_events.jsonl"),
+                        );
+                        break;
+                    }
+                    println!(
+                        "[INJURY] {} ({}) {:?} rapm={:+.2} shift={:.3} | slug={:?} | verdict={:?}",
+                        ev.display_name,
+                        ev.team_abbr,
+                        ev.status,
+                        ev.rapm_per48,
+                        ev.out_logit_shift,
+                        matching_slug,
+                        decision.as_ref().map(|d| d.verdict),
+                    );
+                }
+                if fatal_persistence_err.is_some() {
+                    break;
+                }
+            }
+            Some((now_ms, quotes)) = kalshi_rx.recv() => {
+                kalshi_polls_total += 1;
+                let shock_params = CrossVenueShockParams {
+                    min_kalshi_shock_bps: config.min_kalshi_shock_bps,
+                    shock_lookback_ms: config.shock_lookback_ms,
+                    min_lag_net_edge_bps: config.min_lag_net_edge_bps,
+                    min_fillable_usd: config.min_fillable_usd,
+                    tipoff_freeze_secs: config.tipoff_freeze_secs,
+                    max_poly_ws_age_ms: config.max_poly_ws_age_ms,
+                };
+                for g in games.values_mut() {
+                    let key = (g.date_iso.clone(), g.away_team.clone(), g.home_team.clone());
+                    if let Some((ev_ticker, away_mid, home_mid)) = quotes.get(&key) {
+                        g.kalshi_event_ticker = Some(ev_ticker.clone());
+                        g.push_kalshi_sample(now_ms, *away_mid, *home_mid);
+                    }
+                    if let Some(shock) = evaluate_cross_venue_shock(g, now_ms, &shock_params) {
+                        g.last_shock_trigger_ms = Some(now_ms);
+                        shocks_detected_total += 1;
+                        match shock.verdict {
+                            ShadowSnipeVerdict::ActionableShadowSnipe => {
+                                shadow_actionable_snipes_total += 1;
+                            }
+                            ShadowSnipeVerdict::OvershootBlocked => {
+                                overshoot_blocked_total += 1;
+                            }
+                            ShadowSnipeVerdict::InsufficientEdgeOrDepth => {}
+                        }
+                        for &h_secs in DEFAULT_MARKOUT_HORIZONS_SECS {
+                            pending_markouts.push(PendingMarkout {
+                                parent_event_id: shock.event_id.clone(),
+                                parent_kind: "cross_venue_shock".to_owned(),
+                                poly_slug: shock.poly_slug.clone(),
+                                beneficiary_team: shock.rising_team.clone(),
+                                trigger_utc_ms: now_ms,
+                                horizon_secs: h_secs,
+                                due_utc_ms: now_ms + h_secs * 1_000,
+                                trigger_poly_ask: shock.poly_best_ask,
+                                trigger_kalshi_mid: Some(shock.kalshi_now_mid),
+                            });
+                        }
+                        let payload = match serde_json::to_value(&shock) {
+                            Ok(v) => v,
+                            Err(err) => {
+                                fatal_persistence_err = Some(
+                                    anyhow::Error::from(err)
+                                        .context("failed serializing cross_venue_shock"),
+                                );
+                                break;
+                            }
+                        };
+                        if let Err(err) = tape.append("cross_venue_shock", now_ms, payload) {
+                            fatal_persistence_err = Some(
+                                err.context("failed persisting cross_venue_shock to shock_events.jsonl"),
+                            );
+                            break;
+                        }
                         println!(
-                            "[INJURY] {} ({}) {:?} rapm={:+.2} shift={:.3} | slug={:?} | verdict={:?}",
-                            ev.display_name,
-                            ev.team_abbr,
-                            ev.status,
-                            ev.rapm_per48,
-                            ev.out_logit_shift,
-                            matching_slug,
-                            decision.as_ref().map(|d| d.verdict),
+                            "[SHOCK] {} rising={} kalshi_delta={:+.0}bps poly_ask={:?} net_edge={:?} verdict={:?}",
+                            shock.poly_slug,
+                            shock.rising_team,
+                            shock.kalshi_delta_bps,
+                            shock.poly_best_ask,
+                            shock.net_lag_edge_bps,
+                            shock.verdict,
                         );
                     }
                 }
-            }
-            _ = kalshi_tick.tick() => {
-                let (now_ms, _, _) = watcher_utc_now();
-                if let Ok(quotes) = client.fetch_kalshi_nba_fast_quotes().await {
-                    kalshi_polls_total += 1;
-                    for g in games.values_mut() {
-                        let key = (g.date_iso.clone(), g.away_team.clone(), g.home_team.clone());
-                        if let Some((ev_ticker, away_mid, home_mid)) = quotes.get(&key) {
-                            g.kalshi_event_ticker = Some(ev_ticker.clone());
-                            g.push_kalshi_sample(now_ms, *away_mid, *home_mid);
-                        }
-                        let shock_params = CrossVenueShockParams {
-                            min_kalshi_shock_bps: config.min_kalshi_shock_bps,
-                            shock_lookback_ms: config.shock_lookback_ms,
-                            min_lag_net_edge_bps: config.min_lag_net_edge_bps,
-                            min_fillable_usd: config.min_fillable_usd,
-                            tipoff_freeze_secs: config.tipoff_freeze_secs,
-                            max_poly_ws_age_ms: config.max_poly_ws_age_ms,
-                        };
-                        if let Some(shock) = evaluate_cross_venue_shock(g, now_ms, &shock_params) {
-                            g.last_shock_trigger_ms = Some(now_ms);
-                            shocks_detected_total += 1;
-                            match shock.verdict {
-                                ShadowSnipeVerdict::ActionableShadowSnipe => {
-                                    shadow_actionable_snipes_total += 1;
-                                }
-                                ShadowSnipeVerdict::OvershootBlocked => {
-                                    overshoot_blocked_total += 1;
-                                }
-                                ShadowSnipeVerdict::InsufficientEdgeOrDepth => {}
-                            }
-                            for &h_secs in DEFAULT_MARKOUT_HORIZONS_SECS {
-                                pending_markouts.push(PendingMarkout {
-                                    parent_event_id: shock.event_id.clone(),
-                                    parent_kind: "cross_venue_shock".to_owned(),
-                                    poly_slug: shock.poly_slug.clone(),
-                                    beneficiary_team: shock.rising_team.clone(),
-                                    trigger_utc_ms: now_ms,
-                                    horizon_secs: h_secs,
-                                    due_utc_ms: now_ms + h_secs * 1_000,
-                                    trigger_poly_ask: shock.poly_best_ask,
-                                    trigger_kalshi_mid: Some(shock.kalshi_now_mid),
-                                });
-                            }
-                            if let Ok(payload) = serde_json::to_value(&shock) {
-                                if let Err(err) = tape.append("cross_venue_shock", now_ms, payload) {
-                                    tracing::error!(error = %err, "Failed appending cross_venue_shock");
-                                } else {
-                                    println!(
-                                        "[SHOCK] {} rising={} kalshi_delta={:+.0}bps poly_ask={:?} net_edge={:?} verdict={:?}",
-                                        shock.poly_slug,
-                                        shock.rising_team,
-                                        shock.kalshi_delta_bps,
-                                        shock.poly_best_ask,
-                                        shock.net_lag_edge_bps,
-                                        shock.verdict,
-                                    );
-                                }
-                            }
-                        }
-                    }
+                if fatal_persistence_err.is_some() {
+                    break;
                 }
             }
             _ = markout_tick.tick() => {
                 let (now_ms, _, _) = watcher_utc_now();
                 let mut still_pending = Vec::with_capacity(pending_markouts.len());
-                for pm in pending_markouts.drain(..) {
-                    if now_ms < pm.due_utc_ms {
-                        still_pending.push(pm);
+                let mut idx = 0usize;
+                while idx < pending_markouts.len() {
+                    if now_ms < pending_markouts[idx].due_utc_ms {
+                        still_pending.push(pending_markouts[idx].clone());
+                        idx += 1;
                         continue;
                     }
+                    let pm = &pending_markouts[idx];
                     let (poly_bid, poly_ask, poly_mid, kalshi_mid) = games
                         .get(&pm.poly_slug)
                         .map(|g| {
@@ -1145,10 +1307,10 @@ pub async fn run_subsecond_shock_watcher(
                         .map(|(ask, kmid)| (kmid - ask) * 10_000.0);
 
                     let sample = MarkoutSampleRecord {
-                        parent_event_id: pm.parent_event_id,
-                        parent_kind: pm.parent_kind,
-                        poly_slug: pm.poly_slug,
-                        beneficiary_team: pm.beneficiary_team,
+                        parent_event_id: pm.parent_event_id.clone(),
+                        parent_kind: pm.parent_kind.clone(),
+                        poly_slug: pm.poly_slug.clone(),
+                        beneficiary_team: pm.beneficiary_team.clone(),
                         trigger_utc_ms: pm.trigger_utc_ms,
                         horizon_secs: pm.horizon_secs,
                         captured_utc_ms: now_ms,
@@ -1162,31 +1324,50 @@ pub async fn run_subsecond_shock_watcher(
                         net_markout_bps_vs_poly_mid: net_vs_poly,
                         gross_markout_bps_vs_kalshi: gross_vs_kalshi,
                     };
-                    if let Ok(payload) = serde_json::to_value(&sample) {
-                        if tape.append("markout_sample", now_ms, payload).is_ok() {
-                            markouts_recorded_total += 1;
+                    let payload = match serde_json::to_value(&sample) {
+                        Ok(v) => v,
+                        Err(err) => {
+                            fatal_persistence_err = Some(
+                                anyhow::Error::from(err)
+                                    .context("failed serializing markout_sample"),
+                            );
+                            still_pending.extend(pending_markouts[idx..].iter().cloned());
+                            break;
                         }
+                    };
+                    if let Err(err) = tape.append("markout_sample", now_ms, payload) {
+                        fatal_persistence_err = Some(
+                            err.context("failed persisting markout_sample to shock_events.jsonl"),
+                        );
+                        still_pending.extend(pending_markouts[idx..].iter().cloned());
+                        break;
                     }
+                    markouts_recorded_total += 1;
+                    idx += 1;
                 }
                 pending_markouts = still_pending;
+                if fatal_persistence_err.is_some() {
+                    break;
+                }
             }
-            _ = discovery_tick.tick() => {
-                if let Ok(new_tokens) = refresh_tracked_games(client, config.date_override.as_deref(), &mut games).await {
-                    token_to_game_side.clear();
-                    for g in games.values() {
-                        token_to_game_side.insert(g.away_token_id.clone(), (g.poly_slug.clone(), true));
-                        token_to_game_side.insert(g.home_token_id.clone(), (g.poly_slug.clone(), false));
-                    }
-                    if new_tokens != subscribed_tokens {
-                        poly_ws_task.abort();
-                        subscribed_tokens = new_tokens;
-                        poly_ws_task = spawn_polymarket_ws_book_task(
-                            subscribed_tokens.clone(),
-                            poly_tx.clone(),
-                            Arc::clone(&poly_ws_connected),
-                            Arc::clone(&poly_ws_updates_total),
-                        );
-                    }
+            Some(discovered) = disc_rx.recv() => {
+                let new_tokens = merge_discovered_games(discovered, &mut games);
+                token_to_game_side.clear();
+                for g in games.values() {
+                    token_to_game_side.insert(g.away_token_id.clone(), (g.poly_slug.clone(), true));
+                    token_to_game_side.insert(g.home_token_id.clone(), (g.poly_slug.clone(), false));
+                }
+                // Prune player absence cache for settled/removed games
+                player_absence_by_game.retain(|(slug, _), _| games.contains_key(slug));
+                if new_tokens != subscribed_tokens {
+                    poly_ws_task.abort();
+                    subscribed_tokens = new_tokens;
+                    poly_ws_task = spawn_polymarket_ws_book_task(
+                        subscribed_tokens.clone(),
+                        poly_tx.clone(),
+                        Arc::clone(&poly_ws_connected),
+                        Arc::clone(&poly_ws_updates_total),
+                    );
                 }
             }
             _ = heartbeat_tick.tick() => {
@@ -1203,15 +1384,23 @@ pub async fn run_subsecond_shock_watcher(
                     markouts_recorded_total,
                     pending_markouts.len(),
                 );
-                let _ = write_json_atomic(&status_path, &st, WritePolicy::default());
+                if let Err(err) = write_json_atomic(&status_path, &st, WritePolicy::default()) {
+                    tracing::warn!(error = %err, "Failed writing shock_watcher_status.json heartbeat");
+                }
             }
         }
     }
 
     poly_ws_task.abort();
+    disc_task.abort();
+    kalshi_task.abort();
     bsky_task.abort();
     if let Some(xt) = x_task {
         xt.abort();
+    }
+
+    if let Some(err) = fatal_persistence_err {
+        return Err(err);
     }
 
     let (end_ms, _, _) = watcher_utc_now();
