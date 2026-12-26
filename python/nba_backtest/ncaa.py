@@ -46,6 +46,7 @@ from zoneinfo import ZoneInfo
 from .alpha_study import _fit_l2_logistic_residual
 from .settlement import (
     GameOutcome,
+    _is_valid_pregame_forecast_row,
     fetch_json_https,
     settle_shadow_state_dir,
     verify_and_load_snapshots,
@@ -2194,21 +2195,35 @@ def backfill_ncaa_outcomes_for_state_dir(
     all_skipped_by_id: dict[str, dict[str, Any]] = {}
     frame_dates: set[str] = set()
     for f in frames:
+        frame_league = str(f.get("league") or spec.league).strip()
         if f.get("date_iso"):
             frame_dates.add(str(f["date_iso"]))
         for g in f.get("games") or []:
-            if g.get("clock_window") == "pre_game_safe" and g.get("poly_slug"):
-                slug_str = str(g["poly_slug"])
+            if isinstance(g, dict):
+                if g.get("date_iso"):
+                    frame_dates.add(str(g["date_iso"]))
+                if g.get("date_utc"):
+                    frame_dates.add(str(g["date_utc"]))
+            if _is_valid_pregame_forecast_row(g, default_league=frame_league):
+                slug_str = str(g["poly_slug"]).strip()
                 gid_str = str(g.get("game_id") or "").strip()
                 if gid_str:
                     prior_slug = pregame_slug_by_game_id.get(gid_str)
                     if prior_slug and prior_slug != slug_str:
                         latest_pregame_by_slug.pop(prior_slug, None)
                     pregame_slug_by_game_id[gid_str] = slug_str
-                latest_pregame_by_slug[slug_str] = g
+                row = dict(g)
+                if frame_league and not row.get("league"):
+                    row["league"] = frame_league
+                latest_pregame_by_slug[slug_str] = row
         for sk in f.get("skipped_games") or []:
-            if sk.get("game_id"):
-                all_skipped_by_id[str(sk["game_id"])] = sk
+            if isinstance(sk, dict):
+                if sk.get("date_iso"):
+                    frame_dates.add(str(sk["date_iso"]))
+                if sk.get("date_utc"):
+                    frame_dates.add(str(sk["date_utc"]))
+                if sk.get("game_id"):
+                    all_skipped_by_id[str(sk["game_id"])] = sk
 
     dates: set[str] = set(frame_dates)
     for g in latest_pregame_by_slug.values():
@@ -2222,7 +2237,7 @@ def backfill_ncaa_outcomes_for_state_dir(
     if outcomes is None:
         if not fetch_live_outcomes:
             raise ValueError("Provide either `outcomes` or `fetch_live_outcomes=True`")
-        if valid_dates:
+        if valid_dates and latest_pregame_by_slug:
             min_d = shift_iso_date(valid_dates[0], -1)
             max_d = shift_iso_date(valid_dates[-1], 1)
             _, sched_games = fetch_espn_ncaa_schedule_window(

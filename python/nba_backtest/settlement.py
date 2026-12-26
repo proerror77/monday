@@ -353,14 +353,17 @@ def resolve_live_outcomes_for_games(
 
         for lg, lg_games in sorted(ncaa_by_league.items()):
             lg_spec = get_ncaa_league_spec(lg)
-            lg_dates = sorted(
-                {
-                    d
-                    for g in lg_games
-                    for d in (g.get("date_iso"), g.get("date_utc"))
-                    if d and d != "0000-00-00"
-                }
-            )
+            lg_dates_set: set[str] = set()
+            for g in lg_games:
+                for d in (g.get("date_iso"), g.get("date_utc")):
+                    if isinstance(d, str) and d and d != "0000-00-00":
+                        lg_dates_set.add(d)
+                obs_dates = g.get("observed_slate_dates")
+                if isinstance(obs_dates, (list, tuple, set)):
+                    for d in obs_dates:
+                        if isinstance(d, str) and d and d != "0000-00-00":
+                            lg_dates_set.add(d)
+            lg_dates = sorted(lg_dates_set)
             if not lg_dates:
                 continue
             try:
@@ -529,6 +532,84 @@ def settle_single_position(
     return settled
 
 
+def _is_finite_open_unit_prob(val: Any) -> bool:
+    return (
+        isinstance(val, (int, float))
+        and not isinstance(val, bool)
+        and math.isfinite(float(val))
+        and 0.0 < float(val) < 1.0
+    )
+
+
+def _infer_ncaa_league_from_row(g: dict[str, Any], *, default_league: str = "") -> str | None:
+    lg = str(g.get("league") or default_league or "").strip().upper()
+    if lg in ("NCAAM", "NCAAW"):
+        return lg
+    gid = str(g.get("game_id") or "").strip().lower()
+    if gid.startswith("ncaam:espn:"):
+        return "NCAAM"
+    if gid.startswith("ncaaw:espn:"):
+        return "NCAAW"
+    return None
+
+
+def _is_valid_pregame_forecast_row(
+    g: dict[str, Any],
+    *,
+    default_league: str = "",
+) -> bool:
+    """Shared strict pre-game forecast validator across `settlement.py` and `ncaa.py`.
+
+    1. Requires `clock_window == "pre_game_safe"` and a non-empty string `poly_slug`.
+    2. Whenever `known_at_utc_ms` or `tipoff_utc_ms` is present (and mandatorily on all
+       NCAA rows), requires both to be `int` (not `bool`) with `0 < known_at_utc_ms < tipoff_utc_ms`.
+    3. On NCAA rows (`NCAAM` / `NCAAW` or `ncaam:espn:*` / `ncaaw:espn:*`), requires a valid
+       finite probability in `(0, 1)` on `fair_prob_l2` / `predicted_away_win_prob` (rejecting
+       `None`, `NaN`, `Inf`, `<= 0`, or `>= 1`).
+    4. Preserves 100% backward compatibility for legacy NBA rows that omit `known_at_utc_ms`
+       and `tipoff_utc_ms`.
+    """
+    if not isinstance(g, dict):
+        return False
+    if g.get("clock_window") != "pre_game_safe":
+        return False
+    slug = g.get("poly_slug")
+    if not isinstance(slug, str) or not slug.strip():
+        return False
+
+    ncaa_league = _infer_ncaa_league_from_row(g, default_league=default_league)
+    is_ncaa = ncaa_league is not None
+    known_ms = g.get("known_at_utc_ms")
+    tip_ms = g.get("tipoff_utc_ms")
+    if is_ncaa or known_ms is not None or tip_ms is not None:
+        if (
+            not isinstance(known_ms, int)
+            or isinstance(known_ms, bool)
+            or not isinstance(tip_ms, int)
+            or isinstance(tip_ms, bool)
+        ):
+            return False
+        if not (0 < known_ms < tip_ms):
+            return False
+
+    if is_ncaa:
+        away_rep = g.get("away_report")
+        rep_prob = away_rep.get("fair_prob_l2") if isinstance(away_rep, dict) else None
+        top_prob = g.get("predicted_away_win_prob")
+        effective_prob = rep_prob if rep_prob is not None else top_prob
+        if not _is_finite_open_unit_prob(effective_prob):
+            return False
+        if "away_report" in g:
+            if not isinstance(away_rep, dict) or not _is_finite_open_unit_prob(
+                away_rep.get("fair_prob_l2")
+            ):
+                return False
+        if "predicted_away_win_prob" in g and not _is_finite_open_unit_prob(top_prob):
+            return False
+
+    return True
+
+
 def _brier(prob: float, y: float) -> float:
     return (prob - y) ** 2
 
@@ -555,6 +636,19 @@ def compute_forecast_metrics(
     paired_l2: list[tuple[float, float]] = []
     paired_poly: list[tuple[float, float]] = []
     for slug, game_report in sorted(latest_pregame_by_slug.items()):
+        if not isinstance(game_report, dict):
+            continue
+        candidate_row = (
+            game_report
+            if ("clock_window" in game_report and "poly_slug" in game_report)
+            else {
+                **game_report,
+                "clock_window": game_report.get("clock_window", "pre_game_safe"),
+                "poly_slug": game_report.get("poly_slug", slug),
+            }
+        )
+        if not _is_valid_pregame_forecast_row(candidate_row):
+            continue
         outcome = outcomes.get(slug)
         if outcome is None or outcome.status != "final":
             continue
@@ -564,7 +658,7 @@ def compute_forecast_metrics(
             continue
         y_away = 1.0 if outcome.winner_team == away_team else 0.0
         matched_games += 1
-        is_ncaa = str(game_report.get("league") or "").upper() in ("NCAAM", "NCAAW")
+        is_ncaa = _infer_ncaa_league_from_row(game_report) is not None
         for key in series:
             val = away_rep.get(key)
             if isinstance(val, (int, float)) and not isinstance(val, bool):
@@ -641,20 +735,24 @@ def settle_shadow_state_dir(
             f"snapshots.jsonl tail: ledger={ledger_frame_sha}, snapshots={latest_frame_sha}"
         )
 
-    # Collect latest `pre_game_safe` game report per canonical game_id / slug for Brier attribution.
+    # Collect latest valid `pre_game_safe` game report per canonical game_id / slug for Brier attribution.
     latest_pregame_by_slug: dict[str, dict[str, Any]] = {}
     pregame_slug_by_game_id: dict[str, str] = {}
     for frame in frames:
+        frame_league = str(frame.get("league") or "").strip()
         for g in frame.get("games") or []:
-            if g.get("clock_window") == "pre_game_safe" and g.get("poly_slug"):
-                slug_str = str(g["poly_slug"])
+            if _is_valid_pregame_forecast_row(g, default_league=frame_league):
+                slug_str = str(g["poly_slug"]).strip()
                 gid_str = str(g.get("game_id") or "").strip()
                 if gid_str:
                     prior_slug = pregame_slug_by_game_id.get(gid_str)
                     if prior_slug and prior_slug != slug_str:
                         latest_pregame_by_slug.pop(prior_slug, None)
                     pregame_slug_by_game_id[gid_str] = slug_str
-                latest_pregame_by_slug[slug_str] = g
+                row = dict(g)
+                if frame_league and not row.get("league"):
+                    row["league"] = frame_league
+                latest_pregame_by_slug[slug_str] = row
 
     filled_positions = list(ledger.get("filled_positions") or [])
     filled_positions.sort(key=lambda p: (int(p.get("filled_utc_ms", 0)), str(p.get("quote_key", ""))))
@@ -812,17 +910,47 @@ def settle_shadow_state_dir(
     return report_body
 
 
-def extract_games_meta_from_state_dir(state_dir: Path) -> list[dict[str, str]]:
+def extract_games_meta_from_state_dir(state_dir: Path) -> list[dict[str, Any]]:
     frames = verify_and_load_snapshots(state_dir / "snapshots.jsonl")
-    by_slug: dict[str, dict[str, str]] = {}
+    by_slug: dict[str, dict[str, Any]] = {}
     slug_by_game_id: dict[str, str] = {}
+    observed_ncaa_dates: dict[str, set[str]] = {}
+
+    def _record_ncaa_date(lg: str, raw_date: Any) -> None:
+        if isinstance(raw_date, str) and raw_date and raw_date != "0000-00-00":
+            observed_ncaa_dates.setdefault(lg, set()).add(raw_date)
+
     for frame in frames:
         frame_league = str(frame.get("league") or "").strip()
-        for g in frame.get("games") or []:
-            slug = g.get("poly_slug")
-            if not slug:
+        frame_ncaa_lg = (
+            frame_league.upper() if frame_league.upper() in ("NCAAM", "NCAAW") else None
+        )
+        if frame_ncaa_lg is not None:
+            _record_ncaa_date(frame_ncaa_lg, frame.get("date_iso"))
+
+        for sk in frame.get("skipped_games") or []:
+            if not isinstance(sk, dict):
                 continue
-            slug_str = str(slug)
+            sk_ncaa_lg = _infer_ncaa_league_from_row(sk, default_league=frame_league)
+            if sk_ncaa_lg is not None:
+                _record_ncaa_date(sk_ncaa_lg, sk.get("date_iso"))
+                _record_ncaa_date(sk_ncaa_lg, sk.get("date_utc"))
+
+        for g in frame.get("games") or []:
+            if not isinstance(g, dict):
+                continue
+            ncaa_lg = _infer_ncaa_league_from_row(g, default_league=frame_league)
+            if ncaa_lg is not None:
+                _record_ncaa_date(ncaa_lg, frame.get("date_iso"))
+                _record_ncaa_date(ncaa_lg, g.get("date_iso"))
+                _record_ncaa_date(ncaa_lg, g.get("date_utc"))
+                if not _is_valid_pregame_forecast_row(g, default_league=frame_league):
+                    continue
+
+            slug = g.get("poly_slug")
+            if not isinstance(slug, str) or not slug.strip():
+                continue
+            slug_str = slug.strip()
             gid_str = str(g.get("game_id") or "").strip()
             if gid_str:
                 prior_slug = slug_by_game_id.get(gid_str)
@@ -831,13 +959,13 @@ def extract_games_meta_from_state_dir(state_dir: Path) -> list[dict[str, str]]:
                 slug_by_game_id[gid_str] = slug_str
             elif slug_str in by_slug:
                 continue
-            meta = {
+            meta: dict[str, Any] = {
                 "poly_slug": slug_str,
                 "date_iso": str(g.get("date_iso", frame.get("date_iso", ""))),
                 "away_team": str(g.get("away_team", "")),
                 "home_team": str(g.get("home_team", "")),
             }
-            league = str(g.get("league") or frame_league).strip()
+            league = ncaa_lg or str(g.get("league") or frame_league).strip()
             if league:
                 meta["league"] = league
             if gid_str:
@@ -847,6 +975,12 @@ def extract_games_meta_from_state_dir(state_dir: Path) -> list[dict[str, str]]:
             if g.get("date_utc"):
                 meta["date_utc"] = str(g["date_utc"])
             by_slug[slug_str] = meta
+
+    for meta in by_slug.values():
+        lg_upper = str(meta.get("league") or "").strip().upper()
+        if lg_upper in ("NCAAM", "NCAAW") and lg_upper in observed_ncaa_dates:
+            meta["observed_slate_dates"] = sorted(observed_ncaa_dates[lg_upper])
+
     return list(by_slug.values())
 
 

@@ -40,11 +40,16 @@ from python.nba_backtest.ncaa import (
     utc_ms_to_eastern_slate_date,
 )
 from python.nba_backtest.settlement import (
+    GameOutcome,
+    _is_valid_pregame_forecast_row,
+    compute_forecast_metrics,
     extract_games_meta_from_state_dir,
     resolve_live_outcomes_for_games,
     settle_shadow_state_dir,
     verify_and_load_snapshots,
+    write_json_canonical,
 )
+from python.nba_backtest.spec import canonical_jcs_string, sha256_jcs_value
 
 
 def _build_registry(league: str, team_defs: list[tuple[str, str, str]]) -> NcaaTeamRegistry:
@@ -1212,6 +1217,462 @@ class TestRound1AdversarialRemediations(unittest.TestCase):
                         "--prior-season-end",
                         "2026-04-08",
                     ]
+                )
+
+
+class TestRound2SurgicalRemediations(unittest.TestCase):
+    def _setup_rescheduled_frame1_and_espn_mock(
+        self,
+    ) -> tuple[dict[str, Any], int, NcaaScheduleGame, Any]:
+        hist = [
+            _make_game(
+                "NCAAM",
+                f"10{i}",
+                f"2026-11-{10+i:02d}",
+                f"2026-11-{10+i:02d}T23:00:00Z",
+                "150",
+                "DUKE",
+                "238",
+                "VAN",
+                status="final",
+                away_score=82,
+                home_score=71,
+            )
+            for i in range(4)
+        ]
+        g_dec10 = _make_game(
+            "NCAAM",
+            "501",
+            "2026-12-10",
+            "2026-12-10T23:00:00Z",
+            "150",
+            "DUKE",
+            "238",
+            "VAN",
+            status="scheduled",
+        )
+        g_dec12_sched = _make_game(
+            "NCAAM",
+            "501",
+            "2026-12-12",
+            "2026-12-12T23:00:00Z",
+            "150",
+            "DUKE",
+            "238",
+            "VAN",
+            status="scheduled",
+        )
+        known_f1 = int(parse_iso_utc_strict("2026-12-10T18:00:00Z").timestamp() * 1000)  # type: ignore[union-attr]
+        batch_f1 = evaluate_ncaa_pregame_predictions(
+            "NCAAM",
+            season_games=hist,
+            target_games=[g_dec10],
+            known_at_utc_ms=known_f1,
+        )
+
+        def fake_espn_dec12_only(url: str) -> dict[str, Any]:
+            if "/teams?" in url:
+                return {
+                    "sports": [
+                        {
+                            "leagues": [
+                                {
+                                    "teams": [
+                                        {"team": {"id": "150", "abbreviation": "DUKE", "displayName": "Duke Blue Devils"}},
+                                        {"team": {"id": "238", "abbreviation": "VAN", "displayName": "Vanderbilt Commodores"}},
+                                    ]
+                                }
+                            ]
+                        }
+                    ]
+                }
+            if "dates=20261212" in url:
+                return {
+                    "events": [
+                        {
+                            "id": "501",
+                            "date": "2026-12-12T23:00:00Z",
+                            "season": {"year": 2027, "type": 2},
+                            "competitions": [
+                                {
+                                    "date": "2026-12-12T23:00:00Z",
+                                    "timeValid": True,
+                                    "neutralSite": False,
+                                    "status": {
+                                        "period": 2,
+                                        "type": {
+                                            "name": "STATUS_FINAL",
+                                            "state": "post",
+                                            "completed": True,
+                                            "detail": "Final",
+                                        },
+                                    },
+                                    "competitors": [
+                                        {"homeAway": "away", "score": "85", "team": {"id": "150", "abbreviation": "DUKE"}},
+                                        {"homeAway": "home", "score": "77", "team": {"id": "238", "abbreviation": "VAN"}},
+                                    ],
+                                }
+                            ],
+                        }
+                    ]
+                }
+            return {"events": []}
+
+        return batch_f1, known_f1, g_dec12_sched, fake_espn_dec12_only
+
+    @staticmethod
+    def _append_custom_signed_frame(
+        state_dir: Path,
+        *,
+        date_iso: str,
+        captured_utc_ms: int,
+        games: list[dict[str, Any]],
+        skipped_games: list[dict[str, Any]] | None = None,
+    ) -> str:
+        snapshots_path = state_dir / "snapshots.jsonl"
+        existing = verify_and_load_snapshots(snapshots_path) if snapshots_path.is_file() else []
+        prev_sha = existing[-1]["frame_sha256"] if existing else ("0" * 64)
+        skips = list(skipped_games or [])
+        body = {
+            "captured_utc_ms": captured_utc_ms,
+            "content_sha256": sha256_jcs_value(
+                {"date_iso": date_iso, "games": games, "skipped_games": skips}
+            ),
+            "date_iso": date_iso,
+            "division": NCAAM_SPEC.division,
+            "execution_mode": "SHADOW_ONLY_ZERO_REAL_MONEY",
+            "games": games,
+            "league": "NCAAM",
+            "model_id": NCAAM_SPEC.model_id,
+            "model_version": NCAAM_SPEC.model_version,
+            "prev_frame_sha256": prev_sha,
+            "skip_reason_counts": {},
+            "skipped_games": skips,
+            "spec_params": NCAAM_SPEC.to_dict(),
+            "spec_sha256": NCAAM_SPEC.sha256(),
+            "spec_version": NCAAM_SPEC.spec_version,
+        }
+        frame_sha = sha256_jcs_value(body)
+        signed = {**body, "frame_sha256": frame_sha}
+        with snapshots_path.open("a", encoding="utf-8") as fh:
+            fh.write(canonical_jcs_string(signed) + "\n")
+        write_json_canonical(
+            state_dir / "shadow_ledger.json",
+            {
+                "execution_mode": "SHADOW_ONLY_ZERO_REAL_MONEY",
+                "league": "NCAAM",
+                "last_applied_frame_sha256": frame_sha,
+                "open_maker_quotes": {},
+                "filled_positions": [],
+                "canceled_quotes": [],
+            },
+        )
+        return frame_sha
+
+    def test_mode1_post_tipoff_skip_frame2_propagates_rescheduled_date_to_settle_and_backfill(
+        self,
+    ) -> None:
+        from unittest import mock
+
+        batch_f1, known_f1, g_dec12_sched, fake_espn = self._setup_rescheduled_frame1_and_espn_mock()
+        # Producer runs post-tipoff on Dec 12 (23:05Z >= 23:00Z): games=[], skipped_games=[501 on 2026-12-12]
+        known_f2_post = int(parse_iso_utc_strict("2026-12-12T23:05:00Z").timestamp() * 1000)  # type: ignore[union-attr]
+        batch_f2_post = evaluate_ncaa_pregame_predictions(
+            "NCAAM",
+            season_games=[],
+            target_games=[g_dec12_sched],
+            known_at_utc_ms=known_f2_post,
+        )
+        self.assertEqual(batch_f2_post["predicted_game_count"], 0)
+        self.assertEqual(batch_f2_post["skipped_game_count"], 1)
+        self.assertEqual(
+            batch_f2_post["skipped_games"][0]["skip_reason"], "known_at_not_before_tipoff"
+        )
+
+        with tempfile.TemporaryDirectory() as td:
+            sdir = Path(td) / "mode1-state"
+            persist_ncaa_prediction_state_dir(
+                sdir, batch_f1, captured_utc_ms=known_f1, date_iso="2026-12-10"
+            )
+            persist_ncaa_prediction_state_dir(
+                sdir, batch_f2_post, captured_utc_ms=known_f2_post, date_iso="2026-12-12"
+            )
+
+            # 1) `backfill-ncaa --fetch-live-outcomes` queries Dec 12 and reconciles 1/1
+            bf = backfill_ncaa_outcomes_for_state_dir(
+                sdir, fetch_live_outcomes=True, fetch_fn=fake_espn
+            )
+            self.assertEqual(bf["predicted_pregame_games"], 1)
+            self.assertEqual(bf["reconciled_final_games"], 1)
+            self.assertEqual(bf["unresolved_outcome_issues"], [])
+
+            # 2) `cli.py settle --fetch-live-outcomes` ALSO queries Dec 12 via `observed_slate_dates`
+            # and reconciles 1/1 with 0 `game_not_found_on_espn`!
+            settle_out = Path(td) / "mode1-settle.json"
+            with mock.patch("python.nba_backtest.settlement.fetch_json_https", side_effect=fake_espn):
+                # Re-bind default arg via patched wrapper in cli or direct call check:
+                meta = extract_games_meta_from_state_dir(sdir)
+                self.assertEqual(len(meta), 1)
+                self.assertEqual(meta[0]["poly_slug"], "ncaam-duke-van-2026-12-10-501")
+                self.assertIn("2026-12-12", meta[0]["observed_slate_dates"])
+                outcomes, issues = resolve_live_outcomes_for_games(meta, fetch_fn=fake_espn)
+                self.assertEqual(issues, [])
+                self.assertEqual(len(outcomes), 1)
+
+            with mock.patch(
+                "python.nba_backtest.cli.resolve_live_outcomes_for_games",
+                side_effect=lambda gm: resolve_live_outcomes_for_games(gm, fetch_fn=fake_espn),
+            ):
+                rc = cli_main(
+                    [
+                        "settle",
+                        "--state-dir",
+                        str(sdir),
+                        "--fetch-live-outcomes",
+                        "--output-json",
+                        str(settle_out),
+                    ]
+                )
+            self.assertEqual(rc, 0)
+            settled = json.loads(settle_out.read_text(encoding="utf-8"))
+            self.assertEqual(settled["forecast_metrics"]["settled_pregame_games"], 1)
+            self.assertEqual(settled["forecast_metrics"]["models"]["fair_prob_l2"]["n"], 1)
+            self.assertEqual(settled["unresolved_outcome_issues"], [])
+
+    def test_mode2_in_play_frame2_row_never_evicts_frame1_valid_pregame(self) -> None:
+        batch_f1, known_f1, _, fake_espn = self._setup_rescheduled_frame1_and_espn_mock()
+        p1 = batch_f1["predictions"][0]
+        p1_prob = float(p1["predicted_away_win_prob"])
+
+        in_play_row = {
+            **p1,
+            "poly_slug": "ncaam-duke-van-2026-12-12-501",
+            "date_iso": "2026-12-12",
+            "date_utc": "2026-12-12",
+            "clock_window": "in_play",
+            "predicted_away_win_prob": 0.99,
+            "away_report": {**p1["away_report"], "fair_prob_l2": 0.99},
+        }
+        self.assertFalse(_is_valid_pregame_forecast_row(in_play_row))
+
+        with tempfile.TemporaryDirectory() as td:
+            sdir = Path(td) / "mode2-state"
+            persist_ncaa_prediction_state_dir(
+                sdir, batch_f1, captured_utc_ms=known_f1, date_iso="2026-12-10"
+            )
+            self._append_custom_signed_frame(
+                sdir,
+                date_iso="2026-12-12",
+                captured_utc_ms=known_f1 + 172_800_000,
+                games=[in_play_row],
+            )
+
+            meta = extract_games_meta_from_state_dir(sdir)
+            self.assertEqual(len(meta), 1)
+            self.assertEqual(meta[0]["poly_slug"], "ncaam-duke-van-2026-12-10-501")
+            outcomes, issues = resolve_live_outcomes_for_games(meta, fetch_fn=fake_espn)
+            self.assertEqual(issues, [])
+
+            settled = settle_shadow_state_dir(sdir, outcomes=outcomes, unresolved_issues=issues)
+            self.assertEqual(settled["forecast_metrics"]["settled_pregame_games"], 1)
+            self.assertAlmostEqual(
+                settled["forecast_metrics"]["models"]["fair_prob_l2"]["brier"],
+                round((p1_prob - 1.0) ** 2, 6),
+                places=6,
+            )
+
+            bf = backfill_ncaa_outcomes_for_state_dir(
+                sdir, fetch_live_outcomes=True, fetch_fn=fake_espn
+            )
+            self.assertEqual(bf["predicted_pregame_games"], 1)
+            self.assertEqual(bf["reconciled_final_games"], 1)
+            self.assertEqual(bf["unresolved_outcome_issues"], [])
+            self.assertAlmostEqual(
+                bf["ncaa_calibration"]["reconciled_games"][0]["predicted_away_win_prob"],
+                p1_prob,
+                places=6,
+            )
+
+    def test_mode3_forged_post_tipoff_pregame_safe_row_rejected_in_eviction_and_standalone(
+        self,
+    ) -> None:
+        batch_f1, known_f1, _, fake_espn = self._setup_rescheduled_frame1_and_espn_mock()
+        p1 = batch_f1["predictions"][0]
+        p1_prob = float(p1["predicted_away_win_prob"])
+
+        tip_dec12_ms = int(parse_iso_utc_strict("2026-12-12T23:00:00Z").timestamp() * 1000)  # type: ignore[union-attr]
+        forged_leaked_row = {
+            **p1,
+            "poly_slug": "ncaam-duke-van-2026-12-12-501",
+            "date_iso": "2026-12-12",
+            "date_utc": "2026-12-12",
+            "clock_window": "pre_game_safe",
+            "tipoff_utc": "2026-12-12T23:00:00Z",
+            "tipoff_utc_ms": tip_dec12_ms,
+            "known_at_utc": "2026-12-12T23:05:00Z",
+            "known_at_utc_ms": tip_dec12_ms + 300_000,
+            "predicted_away_win_prob": 0.999,
+            "away_report": {**p1["away_report"], "fair_prob_l2": 0.999},
+        }
+        self.assertFalse(_is_valid_pregame_forecast_row(forged_leaked_row))
+        self.assertFalse(
+            _is_valid_pregame_forecast_row(
+                {**forged_leaked_row, "known_at_utc_ms": tip_dec12_ms}
+            )
+        )
+
+        # Part A: Multi-frame — Frame 2 post-tipoff row MUST NOT evict Frame 1!
+        with tempfile.TemporaryDirectory() as td:
+            sdir = Path(td) / "mode3-multiframe"
+            persist_ncaa_prediction_state_dir(
+                sdir, batch_f1, captured_utc_ms=known_f1, date_iso="2026-12-10"
+            )
+            self._append_custom_signed_frame(
+                sdir,
+                date_iso="2026-12-12",
+                captured_utc_ms=tip_dec12_ms + 300_000,
+                games=[forged_leaked_row],
+            )
+
+            meta = extract_games_meta_from_state_dir(sdir)
+            self.assertEqual(len(meta), 1)
+            self.assertEqual(meta[0]["poly_slug"], "ncaam-duke-van-2026-12-10-501")
+            outcomes, issues = resolve_live_outcomes_for_games(meta, fetch_fn=fake_espn)
+            self.assertEqual(issues, [])
+
+            settled = settle_shadow_state_dir(sdir, outcomes=outcomes, unresolved_issues=issues)
+            self.assertEqual(settled["forecast_metrics"]["settled_pregame_games"], 1)
+            self.assertAlmostEqual(
+                settled["forecast_metrics"]["models"]["fair_prob_l2"]["brier"],
+                round((p1_prob - 1.0) ** 2, 6),
+                places=6,
+            )
+
+            bf = backfill_ncaa_outcomes_for_state_dir(
+                sdir, fetch_live_outcomes=True, fetch_fn=fake_espn
+            )
+            self.assertEqual(bf["predicted_pregame_games"], 1)
+            self.assertEqual(bf["reconciled_final_games"], 1)
+            self.assertAlmostEqual(
+                bf["ncaa_calibration"]["reconciled_games"][0]["predicted_away_win_prob"],
+                p1_prob,
+                places=6,
+            )
+
+            # Part B: Standalone state_dir containing ONLY a post-tipoff row MUST score 0!
+            standalone_dir = Path(td) / "mode3-standalone-leaked"
+            standalone_dir.mkdir(parents=True, exist_ok=True)
+            self._append_custom_signed_frame(
+                standalone_dir,
+                date_iso="2026-12-12",
+                captured_utc_ms=tip_dec12_ms + 300_000,
+                games=[forged_leaked_row],
+            )
+            leaked_out = {
+                "ncaam-duke-van-2026-12-12-501": GameOutcome(
+                    poly_slug="ncaam-duke-van-2026-12-12-501",
+                    date_iso="2026-12-12",
+                    away_team="NCAAM:150",
+                    home_team="NCAAM:238",
+                    winner_team="NCAAM:150",
+                    away_score=85,
+                    home_score=77,
+                    status="final",
+                )
+            }
+            standalone_settled = settle_shadow_state_dir(standalone_dir, outcomes=leaked_out)
+            self.assertEqual(standalone_settled["forecast_metrics"]["settled_pregame_games"], 0)
+            self.assertEqual(
+                standalone_settled["forecast_metrics"]["models"]["fair_prob_l2"]["n"], 0
+            )
+            direct_fm = compute_forecast_metrics(
+                {"ncaam-duke-van-2026-12-12-501": forged_leaked_row}, leaked_out
+            )
+            self.assertEqual(direct_fm["settled_pregame_games"], 0)
+            self.assertEqual(direct_fm["models"]["fair_prob_l2"]["n"], 0)
+
+            standalone_bf = backfill_ncaa_outcomes_for_state_dir(
+                standalone_dir, fetch_live_outcomes=True, fetch_fn=fake_espn
+            )
+            self.assertEqual(standalone_bf["predicted_pregame_games"], 0)
+            self.assertEqual(standalone_bf["reconciled_final_games"], 0)
+
+    def test_mode4_malformed_probability_frame2_never_evicts_frame1_valid_pregame(self) -> None:
+        batch_f1, known_f1, _, fake_espn = self._setup_rescheduled_frame1_and_espn_mock()
+        p1 = batch_f1["predictions"][0]
+        p1_prob = float(p1["predicted_away_win_prob"])
+
+        tip_dec12_ms = int(parse_iso_utc_strict("2026-12-12T23:00:00Z").timestamp() * 1000)  # type: ignore[union-attr]
+        known_dec12_ms = tip_dec12_ms - 180_000
+
+        base_f2 = {
+            **p1,
+            "poly_slug": "ncaam-duke-van-2026-12-12-501",
+            "date_iso": "2026-12-12",
+            "date_utc": "2026-12-12",
+            "clock_window": "pre_game_safe",
+            "tipoff_utc": "2026-12-12T23:00:00Z",
+            "tipoff_utc_ms": tip_dec12_ms,
+            "known_at_utc": "2026-12-12T22:57:00Z",
+            "known_at_utc_ms": known_dec12_ms,
+        }
+        malformed_none = {
+            **base_f2,
+            "predicted_away_win_prob": None,
+            "away_report": {**p1["away_report"], "fair_prob_l2": None},
+        }
+        malformed_oob = {
+            **base_f2,
+            "predicted_away_win_prob": 1.5,
+            "away_report": {**p1["away_report"], "fair_prob_l2": 1.5},
+        }
+        malformed_nan = {
+            **base_f2,
+            "predicted_away_win_prob": float("nan"),
+            "away_report": {**p1["away_report"], "fair_prob_l2": float("nan")},
+        }
+        self.assertFalse(_is_valid_pregame_forecast_row(malformed_none))
+        self.assertFalse(_is_valid_pregame_forecast_row(malformed_oob))
+        self.assertFalse(_is_valid_pregame_forecast_row(malformed_nan))
+
+        for idx, bad_row in enumerate((malformed_none, malformed_oob)):
+            with tempfile.TemporaryDirectory() as td:
+                sdir = Path(td) / f"mode4-{idx}"
+                persist_ncaa_prediction_state_dir(
+                    sdir, batch_f1, captured_utc_ms=known_f1, date_iso="2026-12-10"
+                )
+                self._append_custom_signed_frame(
+                    sdir,
+                    date_iso="2026-12-12",
+                    captured_utc_ms=known_dec12_ms,
+                    games=[bad_row],
+                )
+                meta = extract_games_meta_from_state_dir(sdir)
+                self.assertEqual(len(meta), 1)
+                self.assertEqual(meta[0]["poly_slug"], "ncaam-duke-van-2026-12-10-501")
+                outcomes, issues = resolve_live_outcomes_for_games(meta, fetch_fn=fake_espn)
+                self.assertEqual(issues, [])
+
+                settled = settle_shadow_state_dir(sdir, outcomes=outcomes, unresolved_issues=issues)
+                self.assertEqual(settled["forecast_metrics"]["settled_pregame_games"], 1)
+                self.assertEqual(
+                    settled["forecast_metrics"]["models"]["fair_prob_l2"]["n"], 1
+                )
+                self.assertAlmostEqual(
+                    settled["forecast_metrics"]["models"]["fair_prob_l2"]["brier"],
+                    round((p1_prob - 1.0) ** 2, 6),
+                    places=6,
+                )
+
+                bf = backfill_ncaa_outcomes_for_state_dir(
+                    sdir, fetch_live_outcomes=True, fetch_fn=fake_espn
+                )
+                self.assertEqual(bf["predicted_pregame_games"], 1)
+                self.assertEqual(bf["reconciled_final_games"], 1)
+                self.assertAlmostEqual(
+                    bf["ncaa_calibration"]["reconciled_games"][0]["predicted_away_win_prob"],
+                    p1_prob,
+                    places=6,
                 )
 
 
