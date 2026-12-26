@@ -33,6 +33,10 @@ from .cross_season_study import (
     fetch_cross_season_rapm_dataset,
     run_cross_season_rapm_study,
 )
+from .long_gamma_study import (
+    replay_l2_tape_long_gamma,
+    scan_live_nba_strangle_long_gamma,
+)
 from .settlement import (
     extract_games_meta_from_state_dir,
     load_outcomes_json,
@@ -232,6 +236,23 @@ def main(argv: list[str] | None = None) -> int:
     p_bt_xs.add_argument("--min-cross-season-train", type=int, default=200)
     p_bt_xs.add_argument("--l2-lambda", type=float, default=20.0)
     p_bt_xs.add_argument("--output-json", type=Path)
+
+    p_lg_rep = sub.add_parser(
+        "long-gamma-replay",
+        help="Replay a hash-chained NBA L2 tape for realized volatility & Long-Gamma Maker bracket harvesting.",
+    )
+    p_lg_rep.add_argument("--tape", required=True, type=Path)
+    p_lg_rep.add_argument("--clip-shares", type=float, default=25.0)
+    p_lg_rep.add_argument("--output-json", type=Path)
+
+    p_lg_str = sub.add_parser(
+        "long-gamma-strangle-scan",
+        help="Read-only live Polymarket NBA Moneyline + Alt-Spread Score-Margin Long-Gamma strangle scanner.",
+    )
+    p_lg_str.add_argument("--date", required=True, help="Target NBA slate date YYYY-MM-DD")
+    p_lg_str.add_argument("--clip-shares", type=float, default=25.0)
+    p_lg_str.add_argument("--max-workers", type=int, default=10)
+    p_lg_str.add_argument("--output-json", type=Path)
 
     args = parser.parse_args(argv)
     spec = NbaBacktestSpec()
@@ -435,6 +456,24 @@ def main(argv: list[str] | None = None) -> int:
             min_single_season_train=args.min_single_season_train,
             min_cross_season_train=args.min_cross_season_train,
             l2_lambda=args.l2_lambda,
+        )
+        if args.output_json is not None:
+            write_json_canonical(args.output_json, report)
+        print(json.dumps(report, indent=2, sort_keys=True))
+        return 0
+
+    if args.command == "long-gamma-replay":
+        report = replay_l2_tape_long_gamma(args.tape, clip_shares=args.clip_shares)
+        if args.output_json is not None:
+            write_json_canonical(args.output_json, report)
+        print(json.dumps(report, indent=2, sort_keys=True))
+        return 0
+
+    if args.command == "long-gamma-strangle-scan":
+        report = scan_live_nba_strangle_long_gamma(
+            args.date,
+            clip_shares=args.clip_shares,
+            max_workers=args.max_workers,
         )
         if args.output_json is not None:
             write_json_canonical(args.output_json, report)
