@@ -1134,13 +1134,22 @@ pub fn spawn_shock_foundry_pusher_task(
                     record_sha256,
                     sample,
                 } => {
-                    // Only push +30s and +180s markout updates to keep Foundry writes lean
-                    if sample.horizon_secs == 30 || sample.horizon_secs >= 180 {
-                        if let Some(parent_row) = opp_cache.get(&sample.parent_event_id) {
-                            build_markout_decay_update_batch(parent_row, &record_sha256, &sample)
-                                .map(Some)
-                        } else {
-                            Ok(None)
+                    // Always accumulate realized net peak across all horizons (+5/+15/+30/+60/+180s)
+                    // in memory, while throttling Foundry HTTP submissions to +30s and +180s.
+                    if let Some(parent_row) = opp_cache.get(&sample.parent_event_id).cloned() {
+                        match build_markout_decay_update_batch(&parent_row, &record_sha256, &sample)
+                        {
+                            Ok(built) => {
+                                if let Some((ev_id, opp_row)) = built.cached_opportunity.clone() {
+                                    opp_cache.insert(ev_id, opp_row);
+                                }
+                                if sample.horizon_secs == 30 || sample.horizon_secs >= 180 {
+                                    Ok(Some(built))
+                                } else {
+                                    Ok(None)
+                                }
+                            }
+                            Err(err) => Err(err),
                         }
                     } else {
                         Ok(None)
