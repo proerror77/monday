@@ -4358,6 +4358,20 @@ mod tests {
             opp_row.pointer("/properties/decayWindow/peakNetBps").is_none(),
             "theoretical pre-trade edge must not pollute realized decayWindow.peakNetBps"
         );
+        assert_eq!(
+            shock_built.batches[2].rows[0].pointer("/properties/marketRef"),
+            Some(&json!(format!("src:market:polymarket:{}:PHI", shock.poly_slug)))
+        );
+
+        // Stale Poly quote with fresh Kalshi gross markout must NOT write un-fee-adjusted gross bps into peakNetBps
+        let stale_mk_built = build_markout_decay_update_batch(opp_row, &rec_sha, &mk_stale)
+            .expect("stale poly markout decay update");
+        assert!(
+            stale_mk_built.batches[0].rows[0]
+                .pointer("/properties/decayWindow/peakNetBps")
+                .is_none(),
+            "stale Poly quote must not leak un-fee-adjusted Kalshi gross markout into peakNetBps"
+        );
 
         let mut closed_mk = mk_stale.clone();
         closed_mk.horizon_secs = 180;

@@ -1729,6 +1729,7 @@ pub async fn run_subsecond_shock_watcher(
                                     record_sha256: tape_rec.record_sha256,
                                     observed_utc_ms: now_ms,
                                     date_iso: g.date_iso.clone(),
+                                    poly_slug: g.poly_slug.clone(),
                                     away_team: g.away_team.clone(),
                                     home_team: g.home_team.clone(),
                                     rapm_table_sha256: rapm_table.artifact_sha256.clone(),

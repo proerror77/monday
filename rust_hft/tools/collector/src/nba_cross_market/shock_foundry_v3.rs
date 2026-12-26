@@ -85,6 +85,7 @@ pub enum ShockFoundryPushEvent {
         record_sha256: String,
         observed_utc_ms: i64,
         date_iso: String,
+        poly_slug: String,
         away_team: String,
         home_team: String,
         rapm_table_sha256: String,
@@ -313,6 +314,7 @@ pub struct InjuryProjectionInput<'a> {
     pub record_sha256: &'a str,
     pub observed_utc_ms: i64,
     pub date_iso: &'a str,
+    pub poly_slug: &'a str,
     pub away_team: &'a str,
     pub home_team: &'a str,
     pub rapm_table_sha256: &'a str,
@@ -332,8 +334,8 @@ pub fn build_breaking_injury_foundry_batch(
     let underlying_id = format!("src:underlying:nba:{}:{pair_key}", input.date_iso);
     let beneficiary = &input.decision.beneficiary_team;
     let poly_mkt_id = format!(
-        "src:market:polymarket:{}:{pair_key}:{beneficiary}",
-        input.date_iso
+        "src:market:polymarket:{}:{beneficiary}",
+        input.poly_slug
     );
     let event_hash = &sha256_jcs_value(&json!(input.event_id))[0..12];
     let opp_id = format!(
@@ -593,7 +595,7 @@ pub fn build_cross_venue_shock_foundry_batch(
     let pair_key = format!("{}-{}", signal.away_team, signal.home_team);
     let underlying_id = format!("src:underlying:nba:{date_iso}:{pair_key}");
     let rising = &signal.rising_team;
-    let poly_mkt_id = format!("src:market:polymarket:{date_iso}:{pair_key}:{rising}");
+    let poly_mkt_id = format!("src:market:polymarket:{}:{rising}", signal.poly_slug);
     let event_hash = &sha256_jcs_value(&json!(signal.event_id))[0..12];
     let opp_id = format!("src:opp:nba-shock:{date_iso}:{pair_key}:{rising}:{event_hash}");
     let leg_id = format!("{opp_id}:0");
@@ -827,18 +829,18 @@ pub fn build_markout_decay_update_batch(
     } else {
         "active"
     };
+    // Only record fee-adjusted net Polymarket markout into peakNetBps; never mix un-fee-adjusted
+    // Kalshi gross markout into peakNetBps when Polymarket quote is stale.
     let realized_bps = if sample.poly_quote_fresh {
-        sample.net_markout_bps_vs_poly_mid
-    } else if sample.kalshi_quote_fresh {
-        sample.gross_markout_bps_vs_kalshi
+        sample.net_markout_bps_vs_poly_mid.map(round2)
     } else {
         None
-    }
-    .map(round2);
+    };
 
     if let Some(props) = updated.get_mut("properties").and_then(Value::as_object_mut) {
         let prev_peak = props
-            .pointer("/decayWindow/peakNetBps")
+            .get("decayWindow")
+            .and_then(|dw| dw.get("peakNetBps"))
             .and_then(Value::as_f64);
         let peak_net_bps = match (prev_peak, realized_bps) {
             (Some(a), Some(b)) => Some(a.max(b)),
@@ -1048,8 +1050,12 @@ pub fn spawn_shock_foundry_pusher_task(
     Ok(tokio::spawn(async move {
         let mut opp_cache: HashMap<String, Value> = HashMap::new();
         let mut opp_order: VecDeque<String> = VecDeque::new();
+        let mut registered_program_ym: Option<String> = None;
+        let mut last_program_meta: Option<(String, String, String, usize, Vec<String>)> = None;
 
         while let Some(ev) = rx.recv().await {
+            let mut rollover_obs_ms: Option<i64> = None;
+            let mut explicit_program_ym: Option<String> = None;
             let built_res: Result<Option<BuiltShockFoundryBatch>> = match ev {
                 ShockFoundryPushEvent::RegisterProgram {
                     observed_utc_ms,
@@ -1058,52 +1064,72 @@ pub fn spawn_shock_foundry_pusher_task(
                     rapm_table_sha256,
                     rapm_player_count,
                     tracked_underlyings,
-                } => build_shock_program_batch(&ShockProgramBatchInput {
-                    observed_utc_ms,
-                    session_id: &session_id,
-                    rapm_as_of_date: &rapm_as_of_date,
-                    rapm_table_sha256: &rapm_table_sha256,
-                    rapm_player_count,
-                    tracked_underlyings: &tracked_underlyings,
-                    code_digest: &cfg.code_digest,
-                })
-                .map(Some),
+                } => {
+                    last_program_meta = Some((
+                        session_id.clone(),
+                        rapm_as_of_date.clone(),
+                        rapm_table_sha256.clone(),
+                        rapm_player_count,
+                        tracked_underlyings.clone(),
+                    ));
+                    explicit_program_ym = format_utc_iso(observed_utc_ms)
+                        .ok()
+                        .map(|iso| year_month_from_iso(&iso).to_owned());
+                    build_shock_program_batch(&ShockProgramBatchInput {
+                        observed_utc_ms,
+                        session_id: &session_id,
+                        rapm_as_of_date: &rapm_as_of_date,
+                        rapm_table_sha256: &rapm_table_sha256,
+                        rapm_player_count,
+                        tracked_underlyings: &tracked_underlyings,
+                        code_digest: &cfg.code_digest,
+                    })
+                    .map(Some)
+                }
                 ShockFoundryPushEvent::BreakingInjurySignal {
                     event_id,
                     record_sha256,
                     observed_utc_ms,
                     date_iso,
+                    poly_slug,
                     away_team,
                     home_team,
                     rapm_table_sha256,
                     event,
                     decision,
-                } => build_breaking_injury_foundry_batch(&InjuryProjectionInput {
-                    event_id: &event_id,
-                    record_sha256: &record_sha256,
-                    observed_utc_ms,
-                    date_iso: &date_iso,
-                    away_team: &away_team,
-                    home_team: &home_team,
-                    rapm_table_sha256: &rapm_table_sha256,
-                    event: &event,
-                    decision: &decision,
-                })
-                .map(Some),
+                } => {
+                    rollover_obs_ms = Some(observed_utc_ms);
+                    build_breaking_injury_foundry_batch(&InjuryProjectionInput {
+                        event_id: &event_id,
+                        record_sha256: &record_sha256,
+                        observed_utc_ms,
+                        date_iso: &date_iso,
+                        poly_slug: &poly_slug,
+                        away_team: &away_team,
+                        home_team: &home_team,
+                        rapm_table_sha256: &rapm_table_sha256,
+                        event: &event,
+                        decision: &decision,
+                    })
+                    .map(Some)
+                }
                 ShockFoundryPushEvent::CrossVenueShock {
                     record_sha256,
                     observed_utc_ms,
                     date_iso,
                     rapm_table_sha256,
                     signal,
-                } => build_cross_venue_shock_foundry_batch(
-                    &record_sha256,
-                    observed_utc_ms,
-                    &date_iso,
-                    &rapm_table_sha256,
-                    &signal,
-                )
-                .map(Some),
+                } => {
+                    rollover_obs_ms = Some(observed_utc_ms);
+                    build_cross_venue_shock_foundry_batch(
+                        &record_sha256,
+                        observed_utc_ms,
+                        &date_iso,
+                        &rapm_table_sha256,
+                        &signal,
+                    )
+                    .map(Some)
+                }
                 ShockFoundryPushEvent::MarkoutUpdate {
                     record_sha256,
                     sample,
@@ -1122,6 +1148,50 @@ pub fn spawn_shock_foundry_pusher_task(
                 }
             };
 
+            // If UTC month rolled over (or initial RegisterProgram failed previously), ensure
+            // target month's PlaybookProgramSource exists before submitting Opportunity rows.
+            if let (Some(obs_ms), Some((sid, as_of, rapm_sha, p_cnt, underlyings))) =
+                (rollover_obs_ms, last_program_meta.as_ref())
+            {
+                if let Ok(iso) = format_utc_iso(obs_ms) {
+                    let target_ym = year_month_from_iso(&iso).to_owned();
+                    if registered_program_ym.as_deref() != Some(target_ym.as_str()) {
+                        match build_shock_program_batch(&ShockProgramBatchInput {
+                            observed_utc_ms: obs_ms,
+                            session_id: sid,
+                            rapm_as_of_date: as_of,
+                            rapm_table_sha256: rapm_sha,
+                            rapm_player_count: *p_cnt,
+                            tracked_underlyings: underlyings,
+                            code_digest: &cfg.code_digest,
+                        }) {
+                            Ok(prog_batch) => {
+                                match submit_built_shock_batch(&http, &base_url, &cfg, &prog_batch)
+                                    .await
+                                {
+                                    Ok(()) => {
+                                        registered_program_ym = Some(target_ym);
+                                        telemetry.pushes_ok_total.fetch_add(1, Ordering::Relaxed);
+                                    }
+                                    Err(err) => {
+                                        telemetry
+                                            .pushes_failed_total
+                                            .fetch_add(1, Ordering::Relaxed);
+                                        tracing::warn!(error = %err, "Failed registering rolled-over month PlaybookProgramSource");
+                                        continue;
+                                    }
+                                }
+                            }
+                            Err(err) => {
+                                telemetry.pushes_failed_total.fetch_add(1, Ordering::Relaxed);
+                                tracing::warn!(error = %err, "Failed building rolled-over month PlaybookProgramSource");
+                                continue;
+                            }
+                        }
+                    }
+                }
+            }
+
             match built_res {
                 Ok(Some(built)) => {
                     if let Some((ev_id, opp_row)) = built.cached_opportunity.clone() {
@@ -1137,6 +1207,9 @@ pub fn spawn_shock_foundry_pusher_task(
                     }
                     match submit_built_shock_batch(&http, &base_url, &cfg, &built).await {
                         Ok(()) => {
+                            if let Some(ym) = explicit_program_ym {
+                                registered_program_ym = Some(ym);
+                            }
                             telemetry.pushes_ok_total.fetch_add(1, Ordering::Relaxed);
                         }
                         Err(err) => {
