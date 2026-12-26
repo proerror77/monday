@@ -46,6 +46,7 @@ from .cross_season_study import (
     run_cross_season_rapm_study,
 )
 from .long_gamma_study import (
+    EmpiricalMarginModel,
     LONG_GAMMA_REPLAY_SCHEMA,
     LONG_GAMMA_STRANGLE_SCHEMA,
     analytical_pin_corridor_prob,
@@ -78,6 +79,7 @@ __all__ = [
     "CROSS_SEASON_REPORT_SCHEMA",
     "CROSS_SEASON_ROW_SCHEMA",
     "EXECUTION_MODE",
+    "EmpiricalMarginModel",
     "INPLAY_DATA_FIDELITY",
     "InPlayModelSpec",
     "KALSHI_STUDY_FIDELITY",

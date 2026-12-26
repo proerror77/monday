@@ -29,6 +29,7 @@ from __future__ import annotations
 import json
 import math
 import re
+import statistics
 import urllib.parse
 from collections import defaultdict
 from concurrent.futures import ThreadPoolExecutor, as_completed
@@ -697,6 +698,114 @@ def replay_l2_tape_long_gamma(
     }
 
 
+class EmpiricalMarginModel:
+    """Empirical NBA score-margin residual model conditioned on Spread Depth & O/U Pace.
+
+    Replaces Gaussian right-tail assumptions with real season residual samples
+    `r_i = actual_fav_margin - closing_vegas_spread`, shrinking to the spread bucket or
+    pooled season distribution whenever a conditional cell has `< min_cell_n` games.
+    """
+
+    def __init__(self, games: list[dict[str, Any]], *, min_cell_n: int = 100) -> None:
+        self.min_cell_n = max(10, int(min_cell_n))
+        self.pooled: list[float] = []
+        self.by_spread: dict[str, list[float]] = defaultdict(list)
+        self.by_ou: dict[str, list[float]] = defaultdict(list)
+        self.by_cell: dict[tuple[str, str], list[float]] = defaultdict(list)
+        for g in games:
+            r = g.get("residual")
+            sp = g.get("closing_spread_abs")
+            if not (isinstance(r, (int, float)) and math.isfinite(r) and isinstance(sp, (int, float)) and math.isfinite(sp)):
+                continue
+            rf = float(r)
+            sb = self.spread_bucket(float(sp))
+            self.pooled.append(rf)
+            self.by_spread[sb].append(rf)
+            ou = g.get("closing_ou")
+            if isinstance(ou, (int, float)) and math.isfinite(ou):
+                ob = self.ou_bucket(float(ou))
+                self.by_ou[ob].append(rf)
+                self.by_cell[(sb, ob)].append(rf)
+        if not self.pooled:
+            raise ValueError("EmpiricalMarginModel requires at least 1 valid game residual")
+
+    @classmethod
+    def from_json_file(cls, path: str | Path, *, min_cell_n: int = 100) -> EmpiricalMarginModel:
+        raw = json.loads(Path(path).read_text(encoding="utf-8"))
+        games = raw if isinstance(raw, list) else (raw.get("games") or [])
+        return cls(games, min_cell_n=min_cell_n)
+
+    @staticmethod
+    def spread_bucket(spread_abs: float) -> str:
+        if spread_abs <= 4.5:
+            return "close_0_4p5"
+        if spread_abs <= 8.5:
+            return "mid_5_8p5"
+        return "heavy_9plus"
+
+    @staticmethod
+    def ou_bucket(closing_ou: float) -> str:
+        if closing_ou < 222.5:
+            return "low_ou"
+        if closing_ou <= 228.5:
+            return "mid_ou"
+        return "high_ou"
+
+    def select_pool(
+        self,
+        *,
+        main_spread_abs: float | None,
+        closing_ou: float | None,
+    ) -> tuple[str, list[float]]:
+        sb = self.spread_bucket(main_spread_abs) if main_spread_abs is not None else None
+        ob = self.ou_bucket(closing_ou) if closing_ou is not None else None
+        if sb is not None and ob is not None:
+            cell = self.by_cell.get((sb, ob), [])
+            if len(cell) >= self.min_cell_n:
+                return (f"{sb}__{ob}", cell)
+        if sb is not None:
+            sp_pool = self.by_spread.get(sb, [])
+            if len(sp_pool) >= self.min_cell_n:
+                return (sb, sp_pool)
+        if ob is not None:
+            ou_pool = self.by_ou.get(ob, [])
+            if len(ou_pool) >= self.min_cell_n:
+                return (ob, ou_pool)
+        return ("pooled_season", self.pooled)
+
+    def pin_corridor_prob(
+        self,
+        *,
+        mu: float,
+        spread_line_abs: float,
+        main_spread_abs: float | None = None,
+        closing_ou: float | None = None,
+    ) -> dict[str, Any]:
+        label, pool = self.select_pool(main_spread_abs=main_spread_abs, closing_ou=closing_ou)
+        n = len(pool)
+        mean_r = statistics.mean(pool)
+        sigma_pts = statistics.stdev(pool) if n >= 2 else 14.0
+        # Silverman Gaussian KDE smoothing eliminates integer/bin-edge quantization artifacts
+        # while preserving empirical bucket variance, skewness, kurtosis, and tail truncation.
+        # Scale centered residuals slightly by sqrt(var / (var + h^2)) so KDE variance equals empirical variance.
+        bw = max(1.0, 1.06 * sigma_pts * (n ** (-0.2)))
+        shrink = sigma_pts / math.sqrt(sigma_pts * sigma_pts + bw * bw)
+        p_sum = 0.0
+        for r in pool:
+            m_i = mu + (r - mean_r) * shrink
+            p_sum += _norm_cdf((spread_line_abs - m_i) / bw) - _norm_cdf((0.0 - m_i) / bw)
+        p_pin = max(0.0, min(1.0, p_sum / n))
+        se = math.sqrt(max(p_pin * (1.0 - p_pin), 1e-6) / n)
+        return {
+            "bucket_label": label,
+            "sample_n": n,
+            "bucket_sigma_pts": round(sigma_pts, 2),
+            "kde_bandwidth_pts": round(bw, 2),
+            "pin_prob": round(p_pin, 4),
+            "se_bps": round(se * 10_000.0, 1),
+        }
+
+
 def evaluate_nba_strangle_from_books(
     *,
     event_slug: str,
@@ -708,6 +817,9 @@ def evaluate_nba_strangle_from_books(
     fav_spread_book: dict[str, Any],
     main_spread_abs: float | None = None,
     main_spread_prob: float | None = None,
+    empirical_model: EmpiricalMarginModel | None = None,
+    closing_ou: float | None = None,
+    vegas_fav_ml_prob: float | None = None,
     clip_shares: float = 25.0,
     fee_rate: float = POLYMARKET_SPORTS_V2_FEE_RATE,
 ) -> dict[str, Any]:
@@ -778,8 +890,63 @@ def evaluate_nba_strangle_from_books(
         or maker_ev_s14_bps >= 100.0
         or maker_ev_s15p5_bps >= 100.0
     )
+
+    # Optional empirical NBA season residual calibration (conditioned on spread depth & O/U pace)
+    emp_info: dict[str, Any] | None = None
+    emp_mid_ev_bps: float | None = None
+    emp_maker_ev_bps: float | None = None
+    emp_taker_ev_bps: float | None = None
+    emp_mid_z: float | None = None
+    emp_taker_z: float | None = None
+    vegas_ml_dislocation_bps: float | None = None
+    pure_empirical_vol_edge_bps: float | None = None
+
+    if vegas_fav_ml_prob is not None and 0.01 < vegas_fav_ml_prob < 0.99:
+        vegas_dog_fair = 1.0 - float(vegas_fav_ml_prob)
+        vegas_ml_dislocation_bps = round((vegas_dog_fair - underdog_ml_book["mid"]) * 10_000.0, 2)
+
+    if empirical_model is not None:
+        mu_for_emp = calibrated_mu if calibrated_mu is not None else (_norm_ppf(favorite_ml_mid) * 14.0)
+        emp_info = empirical_model.pin_corridor_prob(
+            mu=mu_for_emp,
+            spread_line_abs=spread_line_abs,
+            main_spread_abs=main_spread_abs,
+            closing_ou=closing_ou,
+        )
+        p_emp = emp_info["pin_prob"]
+        se_bps = emp_info["se_bps"]
+        emp_mid_ev_bps = round(((1.0 - p_emp) - mid_cost) * 10_000.0, 2)
+        raw_emp_maker = ((1.0 - p_emp) - maker_cost) * 10_000.0
+        emp_maker_ev_bps = round(min(emp_mid_ev_bps, raw_emp_maker), 2)
+        emp_taker_ev_bps = round(((1.0 - p_emp) - taker_cost) * 10_000.0, 2) if taker_cost is not None else None
+        if se_bps > 0.0:
+            emp_mid_z = round(emp_mid_ev_bps / se_bps, 2)
+            emp_taker_z = round(emp_taker_ev_bps / se_bps, 2) if emp_taker_ev_bps is not None else None
+        if vegas_ml_dislocation_bps is not None:
+            pure_empirical_vol_edge_bps = round(emp_mid_ev_bps - vegas_ml_dislocation_bps, 2)
+
     if not is_long_gamma:
         verdict = "NON_LONG_GAMMA_NEGATIVE_VEGA" if has_positive_ev_and_tight_spread else "NO_TRADE_EFFICIENT_PIN"
+    elif empirical_model is not None:
+        # Strict empirical z-gated verdict (prevents slow-pace/heavy-spread Gaussian false positives)
+        if (
+            combined_spread_bps <= 300.0
+            and emp_taker_ev_bps is not None
+            and emp_taker_ev_bps >= 50.0
+            and emp_taker_z is not None
+            and emp_taker_z >= 1.5
+        ):
+            verdict = "EMPIRICAL_TAKER_LONG_GAMMA_CANDIDATE"
+        elif (
+            combined_spread_bps <= 300.0
+            and emp_maker_ev_bps is not None
+            and emp_maker_ev_bps >= 100.0
+            and emp_mid_z is not None
+            and emp_mid_z >= 2.0
+        ):
+            verdict = "EMPIRICAL_MAKER_LONG_GAMMA_CANDIDATE"
+        else:
+            verdict = "NO_TRADE_EFFICIENT_PIN"
     elif taker_ev_s14_bps is not None and taker_ev_s14_bps >= 50.0 and combined_spread_bps <= 300.0:
         verdict = "TAKER_LONG_GAMMA_CANDIDATE"
     elif maker_ev_s14_bps >= 100.0 and combined_spread_bps <= 300.0:
@@ -796,6 +963,7 @@ def evaluate_nba_strangle_from_books(
         "favorite_ml_mid": round(favorite_ml_mid, 4),
         "main_spread_abs": main_spread_abs,
         "main_spread_prob": round(ref_prob, 4) if ref_prob is not None else None,
+        "closing_ou": closing_ou,
         "calibrated_margin_mu_pts": round(calibrated_mu, 4) if calibrated_mu is not None else None,
         "market_implied_sigma_pts": market_implied_sigma,
         "is_long_gamma": is_long_gamma,
@@ -824,6 +992,14 @@ def evaluate_nba_strangle_from_books(
         "taker_ev_sigma_15p5_bps": taker_ev_s15p5_bps,
         "breakeven_sigma_mid_pts": be_sigma_mid,
         "breakeven_sigma_taker_pts": be_sigma_taker,
+        "empirical_calibration": emp_info,
+        "empirical_mid_ev_bps": emp_mid_ev_bps,
+        "empirical_maker_ev_bps": emp_maker_ev_bps,
+        "empirical_taker_ev_bps": emp_taker_ev_bps,
+        "empirical_mid_z_score": emp_mid_z,
+        "empirical_taker_z_score": emp_taker_z,
+        "vegas_ml_dislocation_bps": vegas_ml_dislocation_bps,
+        "pure_empirical_vol_edge_bps": pure_empirical_vol_edge_bps,
         "executable": False,
         "verdict": verdict,
     }
@@ -857,6 +1033,33 @@ def _fetch_clob_book(token_id: str, clob_base: str = CLOB_API_BASE) -> dict[str,
     }
 
 
+def _fetch_espn_date_ou_map(date_iso: str) -> dict[tuple[str, str], float]:
+    """Fetch today's Vegas Over/Under totals from ESPN public scoreboard (best-effort)."""
+    compact = date_iso.replace("-", "")
+    try:
+        sb = fetch_json_https(
+            f"https://site.api.espn.com/apis/site/v2/sports/basketball/nba/scoreboard?dates={compact}",
+            timeout_secs=10.0,
+        )
+    except Exception:
+        return {}
+    out: dict[tuple[str, str], float] = {}
+    for ev in sb.get("events") or []:
+        comps = (ev.get("competitions") or [{}])[0]
+        odds = (comps.get("odds") or [{}])[0]
+        ou = odds.get("overUnder")
+        if not isinstance(ou, (int, float)):
+            continue
+        teams = comps.get("competitors") or []
+        if len(teams) != 2:
+            continue
+        names = [str(t.get("team", {}).get("shortDisplayName") or "").strip().lower() for t in teams]
+        if names[0] and names[1]:
+            out[(names[0], names[1])] = float(ou)
+            out[(names[1], names[0])] = float(ou)
+    return out
+
+
 def scan_live_nba_strangle_long_gamma(
     date_iso: str,
     *,
@@ -864,8 +1067,11 @@ def scan_live_nba_strangle_long_gamma(
     max_workers: int = 10,
     gamma_base: str = GAMMA_API_BASE,
     clob_base: str = CLOB_API_BASE,
+    empirical_margins_path: str | Path | None = None,
 ) -> dict[str, Any]:
     """Scan live Polymarket NBA events for `date_iso` and price Moneyline + Alt-Spread Long-Gamma strangles."""
+    emp_model = EmpiricalMarginModel.from_json_file(empirical_margins_path) if empirical_margins_path else None
+    ou_map = _fetch_espn_date_ou_map(date_iso) if emp_model is not None else {}
     # Discover active NBA events via Gamma tag/search pagination
     events: list[dict[str, Any]] = []
     seen: set[str] = set()
@@ -973,6 +1179,7 @@ def scan_live_nba_strangle_long_gamma(
             best_main = min(eligible_refs, key=lambda pair: abs(pair[1]["mid"] - 0.5))
             main_spread_abs = best_main[0]["line_abs"]
             main_spread_prob = best_main[1]["mid"]
+        closing_ou = ou_map.get((fav_team.strip().lower(), dog_team.strip().lower()))
         for sp, sp_bk in fav_spreads:
             strangles.append(
                 evaluate_nba_strangle_from_books(
@@ -985,20 +1192,31 @@ def scan_live_nba_strangle_long_gamma(
                     fav_spread_book=sp_bk,
                     main_spread_abs=main_spread_abs,
                     main_spread_prob=main_spread_prob,
+                    empirical_model=emp_model,
+                    closing_ou=closing_ou,
                     clip_shares=clip_shares,
                 )
             )
 
-    strangles.sort(key=lambda r: (r["is_long_gamma"], r["maker_ev_sigma_14p0_bps"]), reverse=True)
+    if emp_model is not None:
+        strangles.sort(
+            key=lambda r: (r["is_long_gamma"], r["empirical_maker_ev_bps"] if r["empirical_maker_ev_bps"] is not None else -1e9),
+            reverse=True,
+        )
+    else:
+        strangles.sort(key=lambda r: (r["is_long_gamma"], r["maker_ev_sigma_14p0_bps"]), reverse=True)
     return {
         "schema_version": LONG_GAMMA_STRANGLE_SCHEMA,
         "execution_mode": EXECUTION_MODE,
         "executable": False,
         "date_iso": date_iso,
+        "empirical_calibration_enabled": emp_model is not None,
         "games_discovered": len(parsed_games),
         "l2_books_fetched": len(books),
         "strangles_evaluated": len(strangles),
         "summary": {
+            "empirical_taker_candidates": sum(1 for r in strangles if r["verdict"] == "EMPIRICAL_TAKER_LONG_GAMMA_CANDIDATE"),
+            "empirical_maker_candidates": sum(1 for r in strangles if r["verdict"] == "EMPIRICAL_MAKER_LONG_GAMMA_CANDIDATE"),
             "taker_candidates": sum(1 for r in strangles if r["verdict"] == "TAKER_LONG_GAMMA_CANDIDATE"),
             "maker_candidates": sum(1 for r in strangles if r["verdict"] == "MAKER_LONG_GAMMA_CANDIDATE"),
             "high_pace_maker_candidates": sum(1 for r in strangles if r["verdict"] == "HIGH_PACE_REGIME_MAKER_CANDIDATE"),
