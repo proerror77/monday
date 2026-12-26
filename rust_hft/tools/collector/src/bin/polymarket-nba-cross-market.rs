@@ -26,6 +26,7 @@ use hft_collector::nba_cross_market::{
     },
     market_data::NbaMarketDataClient,
     model::{evaluate_aligned_game, AlignedGameInput, GameScanReport},
+    shock_foundry_v3::ShockFoundryConfig,
     spec::{sha256_hex, ExecutionAction, NbaCrossMarketSpec},
     ws_shock_recorder::{
         run_subsecond_shock_watcher, verify_shock_tape_chain, ShockWatchConfig,
@@ -128,6 +129,27 @@ struct WatchShocksArgs {
     /// Optional bounded runtime in seconds (`0` = run until SIGINT/SIGTERM).
     #[arg(long, default_value_t = 0)]
     max_runtime_secs: u64,
+
+    /// Asynchronously push live shock PlaybookProgram, Underlying checkpoints, Opportunity
+    /// signals, and realized markout decayWindows into MDN Foundry `MondayV3` (`executable=false`).
+    #[arg(long)]
+    push_foundry: bool,
+
+    /// MDN Foundry base URL (HTTPS or loopback HTTP).
+    #[arg(long, default_value = "http://127.0.0.1:4780")]
+    foundry_url: String,
+
+    /// File containing the Foundry operator bearer token (re-read on each push; never CLI arg).
+    #[arg(long)]
+    token_file: Option<PathBuf>,
+
+    /// Foundry RLS organization ID.
+    #[arg(long, default_value = "monday")]
+    org: String,
+
+    /// Foundry Ontology ID.
+    #[arg(long, default_value = "MondayV3")]
+    ontology: String,
 }
 
 #[derive(Debug, Clone, Args)]
@@ -956,6 +978,33 @@ async fn main() {
                 },
                 None => None,
             };
+            let foundry_config = if ws_args.push_foundry {
+                let code_digest = match resolve_verified_code_digest(option_env!(
+                    "MONDAY_SOURCE_REVISION"
+                )) {
+                    Ok(d) => d,
+                    Err(err) => {
+                        eprintln!("watch-shocks --push-foundry rejected: {err:#}");
+                        std::process::exit(1);
+                    }
+                };
+                let token_file = match ws_args.token_file {
+                    Some(p) => p,
+                    None => {
+                        eprintln!("watch-shocks --push-foundry requires --token-file <path>");
+                        std::process::exit(1);
+                    }
+                };
+                Some(ShockFoundryConfig {
+                    foundry_url: ws_args.foundry_url,
+                    token_file,
+                    organization: ws_args.org,
+                    ontology: ws_args.ontology,
+                    code_digest,
+                })
+            } else {
+                None
+            };
             let cfg = ShockWatchConfig {
                 shock_dir: ws_args.shock_dir,
                 rapm_table_path: ws_args.rapm_table,
@@ -972,6 +1021,7 @@ async fn main() {
                 x_bearer_token,
                 max_runtime_secs: ws_args.max_runtime_secs,
                 source_revision: BUILD_SOURCE_REVISION.to_owned(),
+                foundry_config,
             };
             match run_subsecond_shock_watcher(&client, &cfg).await {
                 Ok(status) => {
@@ -1152,6 +1202,15 @@ mod tests {
             "2",
             "--max-runtime-secs",
             "30",
+            "--push-foundry",
+            "--foundry-url",
+            "http://127.0.0.1:4780",
+            "--token-file",
+            "/tmp/foundry.tok",
+            "--org",
+            "monday",
+            "--ontology",
+            "MondayV3",
         ])
         .expect("valid watch-shocks args");
         match ws.command {
@@ -1160,6 +1219,11 @@ mod tests {
                 assert_eq!(args.rapm_table, PathBuf::from("/tmp/rapm.json"));
                 assert_eq!(args.kalshi_poll_secs, 2);
                 assert_eq!(args.max_runtime_secs, 30);
+                assert!(args.push_foundry);
+                assert_eq!(args.foundry_url, "http://127.0.0.1:4780");
+                assert_eq!(args.token_file, Some(PathBuf::from("/tmp/foundry.tok")));
+                assert_eq!(args.org, "monday");
+                assert_eq!(args.ontology, "MondayV3");
             }
             _ => panic!("expected WatchShocks"),
         }
