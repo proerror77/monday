@@ -273,8 +273,14 @@ def format_utc_iso(utc_ms: int) -> str:
 
 
 def utc_ms_to_eastern_slate_date(utc_ms: int) -> str:
+    """Map UTC epoch ms to ESPN US basketball broadcast slate date (`04:00 America/New_York` rollover)."""
     dt_utc = dt.datetime.fromtimestamp(utc_ms / 1000.0, tz=dt.timezone.utc)
-    return dt_utc.astimezone(US_EASTERN_TZ).date().isoformat()
+    return (dt_utc.astimezone(US_EASTERN_TZ) - dt.timedelta(hours=4)).date().isoformat()
+
+
+def shift_iso_date(date_iso: str, delta_days: int) -> str:
+    """Shift an ISO `YYYY-MM-DD` date string by `delta_days` calendar days."""
+    return (dt.date.fromisoformat(date_iso) + dt.timedelta(days=delta_days)).isoformat()
 
 
 def iter_iso_dates(start_date: str, end_date: str) -> list[str]:
@@ -926,6 +932,17 @@ def update_ncaa_mov_elo(
     return away_elo + delta, home_elo - delta
 
 
+def _game_broadcast_slate_date(game: NcaaScheduleGame) -> dt.date:
+    if game.slate_date_iso and game.slate_date_iso != "0000-00-00":
+        try:
+            return dt.date.fromisoformat(game.slate_date_iso)
+        except ValueError:
+            pass
+    if game.tipoff_utc_ms is not None:
+        return dt.date.fromisoformat(utc_ms_to_eastern_slate_date(game.tipoff_utc_ms))
+    raise ValueError(f"Cannot determine broadcast slate date for game {game.canonical_game_id}")
+
+
 @dataclass
 class _LeagueRatingState:
     league: str
@@ -935,7 +952,7 @@ class _LeagueRatingState:
     sos_adj_margins: dict[str, list[float]]
     raw_margins: dict[str, list[float]]
     last5_margins: dict[str, deque[float]]
-    played_dates_utc: dict[str, list[dt.date]]
+    played_slate_dates: dict[str, list[dt.date]]
     training_samples: list[tuple[list[float], float, float]]
 
     @classmethod
@@ -961,15 +978,15 @@ class _LeagueRatingState:
             sos_adj_margins=defaultdict(list),
             raw_margins=defaultdict(list),
             last5_margins=defaultdict(lambda: deque(maxlen=5)),
-            played_dates_utc=defaultdict(list),
+            played_slate_dates=defaultdict(list),
             training_samples=[],
         )
 
-    def _rest_stats(self, team_id: str, game_date_utc: dt.date) -> tuple[int, int]:
-        dates = self.played_dates_utc[team_id]
+    def _rest_stats(self, team_id: str, game_slate_date: dt.date) -> tuple[int, int]:
+        dates = self.played_slate_dates[team_id]
         if not dates:
             return 4, 0
-        delta_days = (game_date_utc - dates[-1]).days
+        delta_days = (game_slate_date - max(dates)).days
         if delta_days <= 0:
             return 1, 1
         rest = max(1, min(delta_days, 6))
@@ -1008,11 +1025,9 @@ class _LeagueRatingState:
             else 0.0
         )
 
-        game_dt_utc = dt.datetime.fromtimestamp(
-            game.tipoff_utc_ms / 1000.0, tz=dt.timezone.utc
-        ).date()
-        a_rest, a_b2b = self._rest_stats(away_id, game_dt_utc)
-        h_rest, h_b2b = self._rest_stats(home_id, game_dt_utc)
+        game_slate_date = _game_broadcast_slate_date(game)
+        a_rest, a_b2b = self._rest_stats(away_id, game_slate_date)
+        h_rest, h_b2b = self._rest_stats(home_id, game_slate_date)
 
         elo_away_prob = compute_ncaa_elo_win_prob(
             a_elo, h_elo, neutral_site=game.neutral_site, spec=self.spec
@@ -1137,11 +1152,9 @@ class _LeagueRatingState:
         self.last5_margins[away_id].append(away_sos_perf)
         self.last5_margins[home_id].append(home_sos_perf)
 
-        game_dt_utc = dt.datetime.fromtimestamp(
-            game.tipoff_utc_ms / 1000.0, tz=dt.timezone.utc
-        ).date()
-        self.played_dates_utc[away_id].append(game_dt_utc)
-        self.played_dates_utc[home_id].append(game_dt_utc)
+        game_slate_date = _game_broadcast_slate_date(game)
+        self.played_slate_dates[away_id].append(game_slate_date)
+        self.played_slate_dates[home_id].append(game_slate_date)
 
 
 def _fit_antisymmetric_calibrator(
@@ -1965,13 +1978,23 @@ def resolve_ncaa_outcomes_from_schedule_games(
 
     resolved: dict[str, GameOutcome] = {}
     issues: list[dict[str, Any]] = []
-    seen_slugs: set[str] = set()
-
+    deduped_meta_by_slug: dict[str, dict[str, Any]] = {}
+    meta_slug_by_gid: dict[str, str] = {}
     for meta in games_meta:
         slug = str(meta.get("poly_slug") or "")
-        if not slug or slug in seen_slugs:
+        if not slug:
             continue
-        seen_slugs.add(slug)
+        gid = str(meta.get("game_id") or "").strip()
+        if gid:
+            prior_slug = meta_slug_by_gid.get(gid)
+            if prior_slug and prior_slug != slug:
+                deduped_meta_by_slug.pop(prior_slug, None)
+            meta_slug_by_gid[gid] = slug
+        elif slug in deduped_meta_by_slug:
+            continue
+        deduped_meta_by_slug[slug] = meta
+
+    for slug, meta in deduped_meta_by_slug.items():
         gid = str(meta.get("game_id") or "")
         sg = by_game_id.get(gid) or by_slug.get(slug)
         if sg is None:
@@ -2167,29 +2190,41 @@ def backfill_ncaa_outcomes_for_state_dir(
     spec = get_ncaa_league_spec(next(iter(leagues)))
 
     latest_pregame_by_slug: dict[str, dict[str, Any]] = {}
+    pregame_slug_by_game_id: dict[str, str] = {}
     all_skipped_by_id: dict[str, dict[str, Any]] = {}
-    dates: set[str] = set()
+    frame_dates: set[str] = set()
     for f in frames:
         if f.get("date_iso"):
-            dates.add(str(f["date_iso"]))
+            frame_dates.add(str(f["date_iso"]))
         for g in f.get("games") or []:
             if g.get("clock_window") == "pre_game_safe" and g.get("poly_slug"):
-                latest_pregame_by_slug[str(g["poly_slug"])] = g
-                if g.get("date_iso"):
-                    dates.add(str(g["date_iso"]))
-                if g.get("date_utc"):
-                    dates.add(str(g["date_utc"]))
+                slug_str = str(g["poly_slug"])
+                gid_str = str(g.get("game_id") or "").strip()
+                if gid_str:
+                    prior_slug = pregame_slug_by_game_id.get(gid_str)
+                    if prior_slug and prior_slug != slug_str:
+                        latest_pregame_by_slug.pop(prior_slug, None)
+                    pregame_slug_by_game_id[gid_str] = slug_str
+                latest_pregame_by_slug[slug_str] = g
         for sk in f.get("skipped_games") or []:
             if sk.get("game_id"):
                 all_skipped_by_id[str(sk["game_id"])] = sk
+
+    dates: set[str] = set(frame_dates)
+    for g in latest_pregame_by_slug.values():
+        if g.get("date_iso"):
+            dates.add(str(g["date_iso"]))
+        if g.get("date_utc"):
+            dates.add(str(g["date_utc"]))
+    valid_dates = sorted(d for d in dates if d and d != "0000-00-00")
 
     unresolved_issues: list[dict[str, Any]] = []
     if outcomes is None:
         if not fetch_live_outcomes:
             raise ValueError("Provide either `outcomes` or `fetch_live_outcomes=True`")
-        if dates:
-            min_d = min(dates)
-            max_d = max(dates)
+        if valid_dates:
+            min_d = shift_iso_date(valid_dates[0], -1)
+            max_d = shift_iso_date(valid_dates[-1], 1)
             _, sched_games = fetch_espn_ncaa_schedule_window(
                 spec.league, min_d, max_d, max_workers=max_workers, fetch_fn=fetch_fn
             )
@@ -2232,6 +2267,47 @@ def backfill_ncaa_outcomes_for_state_dir(
     return report
 
 
+def _validate_ncaa_date_windows(
+    *,
+    season_start_date: str,
+    window_start_date: str,
+    window_end_date: str,
+    window_start_label: str,
+    window_end_label: str,
+    prior_season_range: tuple[str, str] | None,
+) -> None:
+    s_dt = dt.date.fromisoformat(season_start_date)
+    ws_dt = dt.date.fromisoformat(window_start_date)
+    we_dt = dt.date.fromisoformat(window_end_date)
+    if ws_dt > we_dt:
+        raise ValueError(
+            f"{window_start_label} ({window_start_date}) must be <= {window_end_label} ({window_end_date})"
+        )
+    if s_dt > ws_dt:
+        raise ValueError(
+            f"season_start_date ({season_start_date}) must be <= {window_start_label} ({window_start_date})"
+        )
+    if prior_season_range is not None:
+        if (
+            len(prior_season_range) != 2
+            or not prior_season_range[0]
+            or not prior_season_range[1]
+        ):
+            raise ValueError(
+                "prior_season_range requires both non-empty (prior_season_start, prior_season_end)"
+            )
+        ps_dt = dt.date.fromisoformat(prior_season_range[0])
+        pe_dt = dt.date.fromisoformat(prior_season_range[1])
+        if ps_dt > pe_dt:
+            raise ValueError(
+                f"prior_season_start ({prior_season_range[0]}) must be <= prior_season_end ({prior_season_range[1]})"
+            )
+        if pe_dt >= s_dt:
+            raise ValueError(
+                f"prior_season_end ({prior_season_range[1]}) must be < season_start_date ({season_start_date})"
+            )
+
+
 def run_ncaa_live_schedule_prediction(
     league: str,
     *,
@@ -2247,6 +2323,14 @@ def run_ncaa_live_schedule_prediction(
 ) -> dict[str, Any]:
     """Ingest NCAA D1 season history + target schedule and emit pre-game predictions into `state_dir`."""
     spec = get_ncaa_league_spec(league)
+    _validate_ncaa_date_windows(
+        season_start_date=season_start_date,
+        window_start_date=target_start_date,
+        window_end_date=target_end_date,
+        window_start_label="target_start_date",
+        window_end_label="target_end_date",
+        prior_season_range=prior_season_range,
+    )
     now_ms = (
         int(known_at_utc_ms)
         if known_at_utc_ms is not None
@@ -2256,27 +2340,34 @@ def run_ncaa_live_schedule_prediction(
 
     initial_elos: dict[str, float] | None = None
     if prior_season_range is not None:
-        _, prior_games = fetch_espn_ncaa_schedule_window(
+        _, raw_prior_games = fetch_espn_ncaa_schedule_window(
             spec.league,
-            prior_season_range[0],
-            prior_season_range[1],
+            shift_iso_date(prior_season_range[0], -1),
+            shift_iso_date(prior_season_range[1], 1),
             registry=registry,
             max_workers=max_workers,
             fetch_fn=fetch_fn,
         )
+        prior_games = [
+            g
+            for g in raw_prior_games
+            if prior_season_range[0] <= g.slate_date_iso <= prior_season_range[1]
+        ]
         initial_elos = compute_prior_season_carryover_elos(
             spec.league, prior_games, spec=spec
         )
 
-    fetch_end = max(target_end_date, season_start_date)
-    _, all_games = fetch_espn_ncaa_schedule_window(
+    _, fetched_games = fetch_espn_ncaa_schedule_window(
         spec.league,
-        season_start_date,
-        fetch_end,
+        shift_iso_date(season_start_date, -1),
+        shift_iso_date(target_end_date, 1),
         registry=registry,
         max_workers=max_workers,
         fetch_fn=fetch_fn,
     )
+    all_games = [
+        g for g in fetched_games if season_start_date <= g.slate_date_iso <= target_end_date
+    ]
     target_games = [
         g for g in all_games if target_start_date <= g.slate_date_iso <= target_end_date
     ]
@@ -2333,6 +2424,14 @@ def run_ncaa_walkforward_backtest_and_backfill(
 ) -> dict[str, Any]:
     """End-to-end historical walk-forward pre-game prediction (`knownAt = tipoff - freeze`) + outcome backfill."""
     spec = get_ncaa_league_spec(league)
+    _validate_ncaa_date_windows(
+        season_start_date=season_start_date,
+        window_start_date=eval_start_date,
+        window_end_date=end_date,
+        window_start_label="eval_start_date",
+        window_end_label="end_date",
+        prior_season_range=prior_season_range,
+    )
     freeze_secs = (
         int(tipoff_freeze_seconds)
         if tipoff_freeze_seconds is not None
@@ -2342,26 +2441,34 @@ def run_ncaa_walkforward_backtest_and_backfill(
 
     initial_elos: dict[str, float] | None = None
     if prior_season_range is not None:
-        _, prior_games = fetch_espn_ncaa_schedule_window(
+        _, raw_prior_games = fetch_espn_ncaa_schedule_window(
             spec.league,
-            prior_season_range[0],
-            prior_season_range[1],
+            shift_iso_date(prior_season_range[0], -1),
+            shift_iso_date(prior_season_range[1], 1),
             registry=registry,
             max_workers=max_workers,
             fetch_fn=fetch_fn,
         )
+        prior_games = [
+            g
+            for g in raw_prior_games
+            if prior_season_range[0] <= g.slate_date_iso <= prior_season_range[1]
+        ]
         initial_elos = compute_prior_season_carryover_elos(
             spec.league, prior_games, spec=spec
         )
 
-    _, season_games = fetch_espn_ncaa_schedule_window(
+    _, fetched_season_games = fetch_espn_ncaa_schedule_window(
         spec.league,
-        season_start_date,
-        end_date,
+        shift_iso_date(season_start_date, -1),
+        shift_iso_date(end_date, 1),
         registry=registry,
         max_workers=max_workers,
         fetch_fn=fetch_fn,
     )
+    season_games = [
+        g for g in fetched_season_games if season_start_date <= g.slate_date_iso <= end_date
+    ]
     eval_targets = [
         g for g in season_games if eval_start_date <= g.slate_date_iso <= end_date
     ]

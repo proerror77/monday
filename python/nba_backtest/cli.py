@@ -1,4 +1,4 @@
-"""CLI entrypoint for NBA Shadow settlement and historical trade-only backtesting."""
+"""CLI entrypoint for multi-league basketball (NBA, NCAAM, NCAAW) pre-game prediction, JCS hash-chained snapshot settlement, MondayV3 read-only batch projection, and NBA historical backtesting."""
 
 from __future__ import annotations
 
@@ -74,8 +74,10 @@ def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(
         prog="python -m python.nba_backtest.cli",
         description=(
-            "Read-only Polymarket NBA Shadow ledger settler and strict-PIT historical "
-            "trade-only backtest evaluator (SHADOW_ONLY_ZERO_REAL_MONEY)."
+            "Read-only multi-league basketball (NBA, NCAAM, NCAAW) pre-game schedule predictor, "
+            "RFC-8785 JCS hash-chained snapshot settler, MondayV3 read-only batch projector, and "
+            "strict-PIT NBA backtest evaluator (SHADOW_ONLY_ZERO_REAL_MONEY; "
+            "rust_hft/tools/collector/src/nba_cross_market remains the NBA-scoped live Polymarket CLOB scanner)."
         ),
     )
     sub = parser.add_subparsers(dest="command", required=True)
@@ -572,12 +574,24 @@ def main(argv: list[str] | None = None) -> int:
         return 0
 
     if args.command == "predict-ncaa":
+        if args.date and (args.start_date or args.end_date):
+            raise ValueError(
+                "predict-ncaa cannot combine --date with --start-date or --end-date"
+            )
+        if bool(args.start_date) != bool(args.end_date):
+            raise ValueError(
+                "predict-ncaa requires both --start-date and --end-date when specifying a date range"
+            )
         if args.date:
             t_start = t_end = args.date
         elif args.start_date and args.end_date:
             t_start, t_end = args.start_date, args.end_date
         else:
             raise ValueError("predict-ncaa requires either --date or both --start-date and --end-date")
+        if bool(args.prior_season_start) != bool(args.prior_season_end):
+            raise ValueError(
+                "predict-ncaa requires both --prior-season-start and --prior-season-end or neither"
+            )
         known_ms: int | None = None
         if args.known_at:
             parsed_known = parse_iso_utc_strict(args.known_at)
@@ -625,6 +639,10 @@ def main(argv: list[str] | None = None) -> int:
         return 0
 
     if args.command == "backtest-ncaa":
+        if bool(args.prior_season_start) != bool(args.prior_season_end):
+            raise ValueError(
+                "backtest-ncaa requires both --prior-season-start and --prior-season-end or neither"
+            )
         prior_range = (
             (args.prior_season_start, args.prior_season_end)
             if (args.prior_season_start and args.prior_season_end)

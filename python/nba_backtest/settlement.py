@@ -348,6 +348,7 @@ def resolve_live_outcomes_for_games(
             fetch_espn_ncaa_schedule_window,
             get_ncaa_league_spec,
             resolve_ncaa_outcomes_from_schedule_games,
+            shift_iso_date,
         )
 
         for lg, lg_games in sorted(ncaa_by_league.items()):
@@ -357,7 +358,7 @@ def resolve_live_outcomes_for_games(
                     d
                     for g in lg_games
                     for d in (g.get("date_iso"), g.get("date_utc"))
-                    if d
+                    if d and d != "0000-00-00"
                 }
             )
             if not lg_dates:
@@ -365,8 +366,8 @@ def resolve_live_outcomes_for_games(
             try:
                 _, sched_games = fetch_espn_ncaa_schedule_window(
                     lg_spec.league,
-                    lg_dates[0],
-                    lg_dates[-1],
+                    shift_iso_date(lg_dates[0], -1),
+                    shift_iso_date(lg_dates[-1], 1),
                     fetch_fn=fetch_fn,
                 )
             except Exception as exc:
@@ -640,12 +641,20 @@ def settle_shadow_state_dir(
             f"snapshots.jsonl tail: ledger={ledger_frame_sha}, snapshots={latest_frame_sha}"
         )
 
-    # Collect latest `pre_game_safe` game report per slug for Brier/calibration attribution.
+    # Collect latest `pre_game_safe` game report per canonical game_id / slug for Brier attribution.
     latest_pregame_by_slug: dict[str, dict[str, Any]] = {}
+    pregame_slug_by_game_id: dict[str, str] = {}
     for frame in frames:
         for g in frame.get("games") or []:
             if g.get("clock_window") == "pre_game_safe" and g.get("poly_slug"):
-                latest_pregame_by_slug[str(g["poly_slug"])] = g
+                slug_str = str(g["poly_slug"])
+                gid_str = str(g.get("game_id") or "").strip()
+                if gid_str:
+                    prior_slug = pregame_slug_by_game_id.get(gid_str)
+                    if prior_slug and prior_slug != slug_str:
+                        latest_pregame_by_slug.pop(prior_slug, None)
+                    pregame_slug_by_game_id[gid_str] = slug_str
+                latest_pregame_by_slug[slug_str] = g
 
     filled_positions = list(ledger.get("filled_positions") or [])
     filled_positions.sort(key=lambda p: (int(p.get("filled_utc_ms", 0)), str(p.get("quote_key", ""))))
@@ -806,27 +815,38 @@ def settle_shadow_state_dir(
 def extract_games_meta_from_state_dir(state_dir: Path) -> list[dict[str, str]]:
     frames = verify_and_load_snapshots(state_dir / "snapshots.jsonl")
     by_slug: dict[str, dict[str, str]] = {}
+    slug_by_game_id: dict[str, str] = {}
     for frame in frames:
         frame_league = str(frame.get("league") or "").strip()
         for g in frame.get("games") or []:
             slug = g.get("poly_slug")
-            if slug and slug not in by_slug:
-                meta = {
-                    "poly_slug": str(slug),
-                    "date_iso": str(g.get("date_iso", frame.get("date_iso", ""))),
-                    "away_team": str(g.get("away_team", "")),
-                    "home_team": str(g.get("home_team", "")),
-                }
-                league = str(g.get("league") or frame_league).strip()
-                if league:
-                    meta["league"] = league
-                if g.get("game_id"):
-                    meta["game_id"] = str(g["game_id"])
-                if g.get("espn_event_id"):
-                    meta["espn_event_id"] = str(g["espn_event_id"])
-                if g.get("date_utc"):
-                    meta["date_utc"] = str(g["date_utc"])
-                by_slug[str(slug)] = meta
+            if not slug:
+                continue
+            slug_str = str(slug)
+            gid_str = str(g.get("game_id") or "").strip()
+            if gid_str:
+                prior_slug = slug_by_game_id.get(gid_str)
+                if prior_slug and prior_slug != slug_str:
+                    by_slug.pop(prior_slug, None)
+                slug_by_game_id[gid_str] = slug_str
+            elif slug_str in by_slug:
+                continue
+            meta = {
+                "poly_slug": slug_str,
+                "date_iso": str(g.get("date_iso", frame.get("date_iso", ""))),
+                "away_team": str(g.get("away_team", "")),
+                "home_team": str(g.get("home_team", "")),
+            }
+            league = str(g.get("league") or frame_league).strip()
+            if league:
+                meta["league"] = league
+            if gid_str:
+                meta["game_id"] = gid_str
+            if g.get("espn_event_id"):
+                meta["espn_event_id"] = str(g["espn_event_id"])
+            if g.get("date_utc"):
+                meta["date_utc"] = str(g["date_utc"])
+            by_slug[slug_str] = meta
     return list(by_slug.values())
 
 

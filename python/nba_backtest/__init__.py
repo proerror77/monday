@@ -1,4 +1,4 @@
-"""Read-only Polymarket NBA Shadow settlement, replay, and historical backtest engine."""
+"""Read-only multi-league basketball (NBA, NCAAM, NCAAW) pre-game prediction, JCS hash-chained snapshot settlement, MondayV3 batch projection, and NBA historical backtest engine (rust_hft/tools/collector/src/nba_cross_market remains the NBA-scoped live Polymarket CLOB scanner)."""
 
 from .alpha_study import (
     ALPHA_DATASET_SCHEMA,

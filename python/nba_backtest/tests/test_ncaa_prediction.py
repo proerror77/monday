@@ -33,7 +33,11 @@ from python.nba_backtest.ncaa import (
     parse_espn_ncaa_teams_payload,
     parse_iso_utc_strict,
     persist_ncaa_prediction_state_dir,
+    resolve_ncaa_outcomes_from_schedule_games,
+    run_ncaa_live_schedule_prediction,
+    run_ncaa_walkforward_backtest_and_backfill,
     update_ncaa_mov_elo,
+    utc_ms_to_eastern_slate_date,
 )
 from python.nba_backtest.settlement import (
     extract_games_meta_from_state_dir,
@@ -722,6 +726,493 @@ class TestPersistenceBackfillSettlementAndMondayV3Projection(unittest.TestCase):
         fm = compute_forecast_metrics(latest, outcomes)
         self.assertEqual(fm["models"]["fair_prob_l2"]["n"], 1)
         self.assertEqual(fm["models"]["zero_fit_elo_prob"]["n"], 1)
+
+
+class TestRound1AdversarialRemediations(unittest.TestCase):
+    def test_post_midnight_et_broadcast_day_rollover_and_padded_outcome_resolution(self) -> None:
+        # P1-1: Real Maui/Players Era late tipoff at 2026-11-25T05:49:00Z (00:49 AM EST on Nov 25,
+        # 9:49 PM PST on Nov 24) lives on ESPN's `?dates=20261124` scoreboard and NOT `?dates=20261125`.
+        tip_dt = parse_iso_utc_strict("2026-11-25T05:49:00Z")
+        assert tip_dt is not None
+        tip_ms = int(round(tip_dt.timestamp() * 1000))
+        self.assertEqual(utc_ms_to_eastern_slate_date(tip_ms), "2026-11-24")
+
+        teams_payload = {
+            "sports": [
+                {
+                    "leagues": [
+                        {
+                            "teams": [
+                                {"team": {"id": "2250", "abbreviation": "GONZ", "displayName": "Gonzaga Bulldogs"}},
+                                {"team": {"id": "2306", "abbreviation": "KSU", "displayName": "Kansas State Wildcats"}},
+                            ]
+                        }
+                    ]
+                }
+            ]
+        }
+
+        def _mk_sb_ev(
+            eid: str,
+            iso_utc: str,
+            *,
+            final: bool,
+            away_sc: int = 88,
+            home_sc: int = 77,
+            neutral: bool = True,
+        ) -> dict[str, Any]:
+            return {
+                "id": eid,
+                "date": iso_utc,
+                "season": {"year": 2027, "type": 2},
+                "competitions": [
+                    {
+                        "date": iso_utc,
+                        "timeValid": True,
+                        "neutralSite": neutral,
+                        "status": {
+                            "period": 2 if final else 0,
+                            "type": {
+                                "name": "STATUS_FINAL" if final else "STATUS_SCHEDULED",
+                                "state": "post" if final else "pre",
+                                "completed": final,
+                                "detail": "Final" if final else "Scheduled",
+                            },
+                        },
+                        "competitors": [
+                            {"homeAway": "away", "score": str(away_sc if final else 0), "team": {"id": "2250", "abbreviation": "GONZ"}},
+                            {"homeAway": "home", "score": str(home_sc if final else 0), "team": {"id": "2306", "abbreviation": "KSU"}},
+                        ],
+                    }
+                ],
+            }
+
+        prior_by_date = {
+            "20261110": [_mk_sb_ev("401900001", "2026-11-10T23:00:00Z", final=True, away_sc=85, home_sc=72)],
+            "20261114": [_mk_sb_ev("401900002", "2026-11-14T23:00:00Z", final=True, away_sc=79, home_sc=74)],
+            "20261118": [_mk_sb_ev("401900003", "2026-11-18T23:00:00Z", final=True, away_sc=81, home_sc=76)],
+        }
+
+        def make_espn_router(*, target_final: bool) -> Any:
+            def _fetch(url: str) -> dict[str, Any]:
+                if "/teams?" in url:
+                    return teams_payload
+                # Late 05:49Z game is ONLY served on `?dates=20261124` (absent on `?dates=20261125`!)
+                if "dates=20261124" in url:
+                    return {
+                        "events": [
+                            _mk_sb_ev(
+                                "401909800",
+                                "2026-11-25T05:49:00Z",
+                                final=target_final,
+                                away_sc=90,
+                                home_sc=78,
+                                neutral=True,
+                            )
+                        ]
+                    }
+                for d_compact, evs in prior_by_date.items():
+                    if f"dates={d_compact}" in url:
+                        return {"events": evs}
+                return {"events": []}
+
+            return _fetch
+
+        with tempfile.TemporaryDirectory() as td:
+            pred_dir = Path(td) / "live-nov24"
+            known_dt = parse_iso_utc_strict("2026-11-24T18:00:00Z")
+            assert known_dt is not None
+            known_ms = int(round(known_dt.timestamp() * 1000))
+
+            # 1) `predict-ncaa` for 2026-11-24 retains the 00:49 AM EST (05:49Z) game on slate 2026-11-24
+            live_rep = run_ncaa_live_schedule_prediction(
+                "NCAAM",
+                target_start_date="2026-11-24",
+                target_end_date="2026-11-24",
+                season_start_date="2026-11-08",
+                state_dir=pred_dir,
+                known_at_utc_ms=known_ms,
+                fetch_fn=make_espn_router(target_final=False),
+            )
+            self.assertEqual(live_rep["predicted_game_count"], 1)
+            pred0 = live_rep["predictions"][0]
+            self.assertEqual(pred0["game_id"], "ncaam:espn:401909800")
+            self.assertEqual(pred0["date_iso"], "2026-11-24")
+            self.assertEqual(pred0["date_utc"], "2026-11-25")
+
+            # 2) `settle` live outcome resolution resolves via ±1d padding with 0 `game_not_found_on_espn`
+            # even if a caller only supplies `date_utc=2026-11-25`!
+            games_meta = extract_games_meta_from_state_dir(pred_dir)
+            utc_only_meta = [{**games_meta[0], "date_iso": "2026-11-25"}]
+            outcomes_utc_only, issues_utc_only = resolve_live_outcomes_for_games(
+                utc_only_meta, fetch_fn=make_espn_router(target_final=True)
+            )
+            self.assertEqual(issues_utc_only, [])
+            self.assertEqual(len(outcomes_utc_only), 1)
+
+            outcomes, issues = resolve_live_outcomes_for_games(
+                games_meta, fetch_fn=make_espn_router(target_final=True)
+            )
+            self.assertEqual(issues, [])
+            settled = settle_shadow_state_dir(pred_dir, outcomes=outcomes, unresolved_issues=issues)
+            self.assertEqual(settled["forecast_metrics"]["settled_pregame_games"], 1)
+
+            # 3) `backfill-ncaa` resolves via ±1d padding with 0 `game_not_found_on_espn`
+            bf_rep = backfill_ncaa_outcomes_for_state_dir(
+                pred_dir,
+                fetch_live_outcomes=True,
+                fetch_fn=make_espn_router(target_final=True),
+            )
+            self.assertEqual(bf_rep["predicted_pregame_games"], 1)
+            self.assertEqual(bf_rep["reconciled_final_games"], 1)
+            self.assertEqual(bf_rep["unresolved_outcome_issues"], [])
+
+            # 4) `backtest-ncaa` ending on `end_date=2026-11-24` includes & reconciles the 05:49Z game
+            bt_dir = Path(td) / "bt-nov24"
+            bt_rep = run_ncaa_walkforward_backtest_and_backfill(
+                "NCAAM",
+                season_start_date="2026-11-08",
+                eval_start_date="2026-11-24",
+                end_date="2026-11-24",
+                state_dir=bt_dir,
+                fetch_fn=make_espn_router(target_final=True),
+            )
+            self.assertEqual(bt_rep["predicted_game_count"], 1)
+            self.assertEqual(bt_rep["total_games"], 1)
+            self.assertEqual(bt_rep["unresolved_outcome_issues"], [])
+
+    def test_multiframe_rescheduled_game_deduplicated_by_canonical_game_id(self) -> None:
+        # P1-2: Same `espn_event_id` ("501") predicted in Frame 1 on Dec 10, then postponed and
+        # predicted again in Frame 2 on Dec 12 under a new `poly_slug` MUST score ONCE (latest frame).
+        hist = [
+            _make_game(
+                "NCAAM", f"10{i}", f"2026-11-{10+i:02d}", f"2026-11-{10+i:02d}T23:00:00Z",
+                "150", "DUKE", "238", "VAN", status="final", away_score=82, home_score=71,
+            )
+            for i in range(4)
+        ]
+        g_dec10 = _make_game(
+            "NCAAM", "501", "2026-12-10", "2026-12-10T23:00:00Z",
+            "150", "DUKE", "238", "VAN", status="scheduled", neutral_site=False,
+        )
+        # Before Dec 12 reschedule, add one extra game on Dec 11 so Frame 2's probability differs
+        extra_dec11 = _make_game(
+            "NCAAM", "199", "2026-12-11", "2026-12-11T18:00:00Z",
+            "150", "DUKE", "238", "VAN", status="final", away_score=65, home_score=88,
+        )
+        g_dec12_rescheduled = _make_game(
+            "NCAAM", "501", "2026-12-12", "2026-12-12T23:00:00Z",
+            "150", "DUKE", "238", "VAN", status="scheduled", neutral_site=True,
+        )
+        g_dec12_final = _make_game(
+            "NCAAM", "501", "2026-12-12", "2026-12-12T23:00:00Z",
+            "150", "DUKE", "238", "VAN", status="final", neutral_site=True,
+            away_score=79, home_score=73,
+        )
+
+        known_f1 = int(parse_iso_utc_strict("2026-12-10T18:00:00Z").timestamp() * 1000)  # type: ignore[union-attr]
+        known_f2 = int(parse_iso_utc_strict("2026-12-12T18:00:00Z").timestamp() * 1000)  # type: ignore[union-attr]
+        batch_f1 = evaluate_ncaa_pregame_predictions(
+            "NCAAM", season_games=hist, target_games=[g_dec10], known_at_utc_ms=known_f1
+        )
+        batch_f2 = evaluate_ncaa_pregame_predictions(
+            "NCAAM",
+            season_games=hist + [extra_dec11],
+            target_games=[g_dec12_rescheduled],
+            known_at_utc_ms=known_f2,
+        )
+        self.assertNotEqual(
+            batch_f1["predictions"][0]["poly_slug"],
+            batch_f2["predictions"][0]["poly_slug"],
+        )
+        self.assertEqual(
+            batch_f1["predictions"][0]["game_id"],
+            batch_f2["predictions"][0]["game_id"],
+        )
+
+        with tempfile.TemporaryDirectory() as td:
+            sdir = Path(td) / "resched-state"
+            persist_ncaa_prediction_state_dir(
+                sdir, batch_f1, captured_utc_ms=known_f1, date_iso="2026-12-10"
+            )
+            persist_ncaa_prediction_state_dir(
+                sdir, batch_f2, captured_utc_ms=known_f2, date_iso="2026-12-12"
+            )
+            frames = verify_and_load_snapshots(sdir / "snapshots.jsonl")
+            self.assertEqual(len(frames), 2)
+
+            # `extract_games_meta_from_state_dir` retains only the latest frame's poly_slug for game 501
+            meta = extract_games_meta_from_state_dir(sdir)
+            self.assertEqual(len(meta), 1)
+            self.assertEqual(meta[0]["poly_slug"], "ncaam-duke-van-2026-12-12-501")
+            self.assertEqual(meta[0]["date_iso"], "2026-12-12")
+
+            # Direct `resolve_ncaa_outcomes_from_schedule_games` also deduplicates raw multi-frame rows
+            raw_two_rows = [batch_f1["predictions"][0], batch_f2["predictions"][0]]
+            direct_out, direct_issues = resolve_ncaa_outcomes_from_schedule_games(
+                raw_two_rows, [g_dec12_final], spec=NCAAM_SPEC
+            )
+            self.assertEqual(direct_issues, [])
+            self.assertEqual(list(direct_out.keys()), ["ncaam-duke-van-2026-12-12-501"])
+
+            def fake_espn_dec12(url: str) -> dict[str, Any]:
+                if "/teams?" in url:
+                    return {
+                        "sports": [
+                            {
+                                "leagues": [
+                                    {
+                                        "teams": [
+                                            {"team": {"id": "150", "abbreviation": "DUKE", "displayName": "Duke Blue Devils"}},
+                                            {"team": {"id": "238", "abbreviation": "VAN", "displayName": "Vanderbilt Commodores"}},
+                                        ]
+                                    }
+                                ]
+                            }
+                        ]
+                    }
+                if "dates=20261212" in url:
+                    return {
+                        "events": [
+                            {
+                                "id": "501",
+                                "date": "2026-12-12T23:00:00Z",
+                                "season": {"year": 2027, "type": 2},
+                                "competitions": [
+                                    {
+                                        "date": "2026-12-12T23:00:00Z",
+                                        "timeValid": True,
+                                        "neutralSite": True,
+                                        "status": {
+                                            "period": 2,
+                                            "type": {"name": "STATUS_FINAL", "state": "post", "completed": True, "detail": "Final"},
+                                        },
+                                        "competitors": [
+                                            {"homeAway": "away", "score": "79", "team": {"id": "150", "abbreviation": "DUKE"}},
+                                            {"homeAway": "home", "score": "73", "team": {"id": "238", "abbreviation": "VAN"}},
+                                        ],
+                                    }
+                                ],
+                            }
+                        ]
+                    }
+                return {"events": []}
+
+            # Verify `settle` scores game 501 EXACTLY ONCE using Frame 2's probability
+            live_outcomes, live_issues = resolve_live_outcomes_for_games(meta, fetch_fn=fake_espn_dec12)
+            self.assertEqual(live_issues, [])
+            settled = settle_shadow_state_dir(sdir, outcomes=live_outcomes, unresolved_issues=live_issues)
+            self.assertEqual(settled["forecast_metrics"]["settled_pregame_games"], 1)
+            self.assertEqual(settled["forecast_metrics"]["models"]["fair_prob_l2"]["n"], 1)
+
+            # Verify `backfill-ncaa` scores game 501 EXACTLY ONCE using Frame 2's probability
+            bf = backfill_ncaa_outcomes_for_state_dir(
+                sdir, fetch_live_outcomes=True, fetch_fn=fake_espn_dec12
+            )
+            self.assertEqual(bf["predicted_pregame_games"], 1)
+            self.assertEqual(bf["reconciled_final_games"], 1)
+            self.assertEqual(bf["unresolved_or_nonfinal_games"], 0)
+            expected_p2 = batch_f2["predictions"][0]["predicted_away_win_prob"]
+            self.assertAlmostEqual(
+                bf["ncaa_calibration"]["reconciled_games"][0]["predicted_away_win_prob"],
+                expected_p2,
+                places=6,
+            )
+
+    def test_rest_days_and_b2b_use_broadcast_slate_dates_and_max_date_tiebreak(self) -> None:
+        # P1-3:
+        # Case A: 5:00 PM EST Dec 10 (2026-12-10T22:00:00Z, slate 2026-12-10) ->
+        #         8:00 PM EST Dec 11 (2026-12-12T01:00:00Z, slate 2026-12-11) = 27h, consecutive US days -> rest_days=1, is_b2b=1
+        # Case B: 9:00 PM EST Dec 10 (2026-12-11T02:00:00Z, slate 2026-12-10) ->
+        #         full off-day Dec 11 ->
+        #         2:00 PM EST Dec 12 (2026-12-12T19:00:00Z, slate 2026-12-12) = 41h -> rest_days=2, is_b2b=0
+        def _mk_real_slate_game(
+            ev_id: str,
+            tip_utc: str,
+            away_tid: str,
+            away_ab: str,
+            home_tid: str,
+            home_ab: str,
+            *,
+            status: str = "final",
+            away_score: int | None = 78,
+            home_score: int | None = 72,
+            neutral_site: bool = False,
+            settled_utc_ms: int | None = None,
+        ) -> NcaaScheduleGame:
+            dt_parsed = parse_iso_utc_strict(tip_utc)
+            assert dt_parsed is not None
+            slate_iso = utc_ms_to_eastern_slate_date(int(round(dt_parsed.timestamp() * 1000)))
+            return _make_game(
+                "NCAAM",
+                ev_id,
+                slate_iso,
+                tip_utc,
+                away_tid,
+                away_ab,
+                home_tid,
+                home_ab,
+                status=status,
+                neutral_site=neutral_site,
+                away_score=away_score if status == "final" else None,
+                home_score=home_score if status == "final" else None,
+                settled_utc_ms=settled_utc_ms,
+            )
+
+        warmup = [
+            _mk_real_slate_game("101", "2026-11-10T23:00:00Z", "150", "DUKE", "238", "VAN"),
+            _mk_real_slate_game("102", "2026-11-15T23:00:00Z", "150", "DUKE", "238", "VAN"),
+            _mk_real_slate_game("103", "2026-11-20T23:00:00Z", "153", "UNC", "2641", "TTU"),
+            _mk_real_slate_game("104", "2026-11-25T23:00:00Z", "153", "UNC", "2641", "TTU"),
+            _mk_real_slate_game("105", "2026-11-30T23:00:00Z", "153", "UNC", "2641", "TTU"),
+        ]
+
+        # Case A: DUKE & VAN play at 5:00 PM EST on Dec 10 (22:00Z); DUKE plays UNC at 8:00 PM EST on Dec 11 (Dec 12 01:00Z)
+        g_5pm_dec10 = _mk_real_slate_game("201", "2026-12-10T22:00:00Z", "150", "DUKE", "238", "VAN")
+        target_8pm_dec11 = _mk_real_slate_game(
+            "202", "2026-12-12T01:00:00Z", "150", "DUKE", "153", "UNC", status="scheduled"
+        )
+        known_dec11 = int(parse_iso_utc_strict("2026-12-12T00:30:00Z").timestamp() * 1000)  # type: ignore[union-attr]
+        res_a = evaluate_ncaa_pregame_predictions(
+            "NCAAM",
+            season_games=warmup + [g_5pm_dec10],
+            target_games=[target_8pm_dec11],
+            known_at_utc_ms=known_dec11,
+        )
+        feats_a = res_a["predictions"][0]["features"]
+        self.assertEqual(feats_a["away_rest_days"], 1)
+        self.assertEqual(feats_a["away_is_b2b"], 1)
+
+        # Case B: DUKE & VAN play at 9:00 PM EST on Dec 10 (Dec 11 02:00Z, slate 2026-12-10);
+        # DUKE has full off-day Dec 11, then plays at 2:00 PM EST on Dec 12 (Dec 12 19:00Z, slate 2026-12-12)
+        g_9pm_dec10 = _mk_real_slate_game("301", "2026-12-11T02:00:00Z", "150", "DUKE", "238", "VAN")
+        target_2pm_dec12 = _mk_real_slate_game(
+            "302", "2026-12-12T19:00:00Z", "150", "DUKE", "153", "UNC", status="scheduled"
+        )
+        known_dec12 = int(parse_iso_utc_strict("2026-12-12T18:00:00Z").timestamp() * 1000)  # type: ignore[union-attr]
+        res_b = evaluate_ncaa_pregame_predictions(
+            "NCAAM",
+            season_games=warmup + [g_9pm_dec10],
+            target_games=[target_2pm_dec12],
+            known_at_utc_ms=known_dec12,
+        )
+        feats_b = res_b["predictions"][0]["features"]
+        self.assertEqual(feats_b["away_rest_days"], 2)
+        self.assertEqual(feats_b["away_is_b2b"], 0)
+
+        # Case C: Out-of-order `available_at_utc_ms` tie-break (`max(dates)` invariance) + neutral antisymmetry < 1e-12
+        late_settled_ms = int(parse_iso_utc_strict("2026-12-12T05:00:00Z").timestamp() * 1000)  # type: ignore[union-attr]
+        early_settled_ms = int(parse_iso_utc_strict("2026-12-12T03:00:00Z").timestamp() * 1000)  # type: ignore[union-attr]
+        g_dec10_late_settle = _mk_real_slate_game(
+            "401", "2026-12-10T23:00:00Z", "150", "DUKE", "238", "VAN", settled_utc_ms=late_settled_ms
+        )
+        g_dec11_early_settle = _mk_real_slate_game(
+            "402", "2026-12-11T23:00:00Z", "150", "DUKE", "238", "VAN", settled_utc_ms=early_settled_ms
+        )
+        t_neutral_ab = _mk_real_slate_game(
+            "403", "2026-12-12T20:00:00Z", "150", "DUKE", "153", "UNC", status="scheduled", neutral_site=True
+        )
+        t_neutral_ba = _mk_real_slate_game(
+            "404", "2026-12-12T20:00:00Z", "153", "UNC", "150", "DUKE", status="scheduled", neutral_site=True
+        )
+        res_c = evaluate_ncaa_pregame_predictions(
+            "NCAAM",
+            season_games=warmup + [g_dec10_late_settle, g_dec11_early_settle],
+            target_games=[t_neutral_ab, t_neutral_ba],
+            known_at_utc_ms=known_dec12,
+        )
+        by_eid = {p["espn_event_id"]: p for p in res_c["predictions"]}
+        self.assertEqual(by_eid["403"]["features"]["away_rest_days"], 1)
+        self.assertEqual(by_eid["403"]["features"]["away_is_b2b"], 1)
+        self.assertLess(
+            abs(
+                by_eid["403"]["predicted_away_win_prob"]
+                + by_eid["404"]["predicted_away_win_prob"]
+                - 1.0
+            ),
+            1e-12,
+        )
+
+    def test_cli_and_runner_date_season_validation_fails_closed(self) -> None:
+        # P2-1: Invalid date ranges and partial prior-season/target flags MUST raise ValueError
+        def never_fetch(url: str) -> dict[str, Any]:
+            raise AssertionError(f"Network fetch should not run on invalid date flags: {url}")
+
+        with tempfile.TemporaryDirectory() as td:
+            sdir = Path(td) / "bad-state"
+            # 1) season_start_date > target_start_date / eval_start_date
+            with self.assertRaises(ValueError):
+                run_ncaa_live_schedule_prediction(
+                    "NCAAM",
+                    target_start_date="2026-10-25",
+                    target_end_date="2026-10-26",
+                    season_start_date="2026-11-02",
+                    state_dir=sdir,
+                    fetch_fn=never_fetch,
+                )
+            with self.assertRaises(ValueError):
+                run_ncaa_walkforward_backtest_and_backfill(
+                    "NCAAW",
+                    season_start_date="2026-12-10",
+                    eval_start_date="2026-12-01",
+                    end_date="2026-12-20",
+                    fetch_fn=never_fetch,
+                )
+            # 2) prior_season_end >= season_start_date
+            with self.assertRaises(ValueError):
+                run_ncaa_live_schedule_prediction(
+                    "NCAAM",
+                    target_start_date="2026-12-01",
+                    target_end_date="2026-12-01",
+                    season_start_date="2026-11-02",
+                    prior_season_range=("2025-11-03", "2026-11-02"),
+                    state_dir=sdir,
+                    fetch_fn=never_fetch,
+                )
+            # 3) CLI: --date combined with --start-date / --end-date
+            with self.assertRaises(ValueError):
+                cli_main(
+                    [
+                        "predict-ncaa",
+                        "--league",
+                        "NCAAM",
+                        "--date",
+                        "2026-12-27",
+                        "--start-date",
+                        "2026-12-27",
+                        "--state-dir",
+                        str(sdir),
+                    ]
+                )
+            # 4) CLI: --prior-season-start without --prior-season-end (and vice versa)
+            with self.assertRaises(ValueError):
+                cli_main(
+                    [
+                        "predict-ncaa",
+                        "--league",
+                        "NCAAM",
+                        "--date",
+                        "2026-12-27",
+                        "--prior-season-start",
+                        "2025-11-03",
+                        "--state-dir",
+                        str(sdir),
+                    ]
+                )
+            with self.assertRaises(ValueError):
+                cli_main(
+                    [
+                        "backtest-ncaa",
+                        "--league",
+                        "NCAAW",
+                        "--eval-start-date",
+                        "2026-12-01",
+                        "--end-date",
+                        "2026-12-25",
+                        "--prior-season-end",
+                        "2026-04-08",
+                    ]
+                )
 
 
 if __name__ == "__main__":

@@ -1,8 +1,11 @@
-# Polymarket NBA Shadow Settlement And Backtest Engine (`nba_backtest`)
+# Multi-League Basketball Prediction, Shadow Settlement & Backtest Engine (`nba_backtest`)
 
-Pure-stdlib ADR-0006 Python package for read-only NBA Shadow ledger settlement,
-deterministic RFC-8785 JCS hash-chain verification, and strict-PIT historical
-trade-only backtesting (`SHADOW_ONLY_ZERO_REAL_MONEY`).
+Pure-stdlib ADR-0006 Python package owning multi-league basketball (`NBA`,
+`NCAAM`, `NCAAW`) pre-game schedule prediction, RFC-8785 JCS hash-chained
+snapshot settlement, `MondayV3` read-only batch projection, and strict-PIT NBA
+historical backtesting (`SHADOW_ONLY_ZERO_REAL_MONEY`). Note:
+`rust_hft/tools/collector/src/nba_cross_market` remains the NBA-scoped live
+Polymarket CLOB scanner.
 
 ## Modes
 
