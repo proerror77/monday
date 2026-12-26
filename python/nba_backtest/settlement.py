@@ -197,6 +197,13 @@ def verify_and_load_snapshots(snapshots_path: Path) -> list[dict[str, Any]]:
     return frames
 
 
+def _normalize_sport_team_id(raw: str) -> str:
+    text = str(raw or "").strip().upper()
+    if text.startswith(("NCAAM:", "NCAAW:")):
+        return text
+    return normalize_espn_team_abbr(text)
+
+
 def load_outcomes_json(outcomes_path: Path) -> dict[str, GameOutcome]:
     raw = json.loads(outcomes_path.read_text(encoding="utf-8"))
     items = raw.get("outcomes", raw) if isinstance(raw, dict) else raw
@@ -207,9 +214,9 @@ def load_outcomes_json(outcomes_path: Path) -> dict[str, GameOutcome]:
         outcome = GameOutcome(
             poly_slug=str(row["poly_slug"]),
             date_iso=str(row["date_iso"]),
-            away_team=normalize_espn_team_abbr(str(row["away_team"])),
-            home_team=normalize_espn_team_abbr(str(row["home_team"])),
-            winner_team=normalize_espn_team_abbr(str(row["winner_team"])),
+            away_team=_normalize_sport_team_id(str(row["away_team"])),
+            home_team=_normalize_sport_team_id(str(row["home_team"])),
+            winner_team=_normalize_sport_team_id(str(row["winner_team"])),
             away_score=row.get("away_score"),
             home_score=row.get("home_score"),
             settled_utc_ms=(
@@ -318,14 +325,64 @@ def resolve_live_outcomes_for_games(
     *,
     fetch_fn: Any = fetch_json_https,
 ) -> tuple[dict[str, GameOutcome], list[dict[str, Any]]]:
-    """Fetch finalized NBA winners from ESPN and cross-verify against Polymarket Gamma.
+    """Fetch finalized NBA or NCAA D1 (`NCAAM` / `NCAAW`) winners and verify outcomes fail-closed.
 
-    Fails closed on venue disagreement or unfinalized games by recording explicit issues
-    and omitting disputed games from the settled map.
+    - NBA games cross-verify ESPN Scoreboard against Polymarket Gamma Moneyline resolution.
+    - NCAA D1 Men's (`NCAAM`) and Women's (`NCAAW`) games resolve official finalized Division I
+      outcomes from ESPN (`groups=50`), failing closed on postponed/cancelled/forfeited/unsettled games.
     """
-    dates = sorted({g["date_iso"] for g in games_meta if g.get("date_iso")})
-    espn_by_date_pair: dict[tuple[str, str, str], dict[str, Any]] = {}
+    ncaa_by_league: dict[str, list[dict[str, str]]] = {}
+    nba_games_meta: list[dict[str, str]] = []
+    for g in games_meta:
+        lg = str(g.get("league") or "NBA").strip().upper()
+        if lg in ("NCAAM", "NCAAW"):
+            ncaa_by_league.setdefault(lg, []).append(g)
+        else:
+            nba_games_meta.append(g)
+
+    resolved: dict[str, GameOutcome] = {}
     issues: list[dict[str, Any]] = []
+
+    if ncaa_by_league:
+        from .ncaa import (
+            fetch_espn_ncaa_schedule_window,
+            get_ncaa_league_spec,
+            resolve_ncaa_outcomes_from_schedule_games,
+        )
+
+        for lg, lg_games in sorted(ncaa_by_league.items()):
+            lg_spec = get_ncaa_league_spec(lg)
+            lg_dates = sorted(
+                {
+                    d
+                    for g in lg_games
+                    for d in (g.get("date_iso"), g.get("date_utc"))
+                    if d
+                }
+            )
+            if not lg_dates:
+                continue
+            try:
+                _, sched_games = fetch_espn_ncaa_schedule_window(
+                    lg_spec.league,
+                    lg_dates[0],
+                    lg_dates[-1],
+                    fetch_fn=fetch_fn,
+                )
+            except Exception as exc:
+                issues.append({"league": lg_spec.league, "reason": f"espn_fetch_failed:{exc}"})
+                continue
+            lg_res, lg_issues = resolve_ncaa_outcomes_from_schedule_games(
+                lg_games, sched_games, spec=lg_spec
+            )
+            resolved.update(lg_res)
+            issues.extend(lg_issues)
+
+    if not nba_games_meta:
+        return resolved, issues
+
+    dates = sorted({g["date_iso"] for g in nba_games_meta if g.get("date_iso")})
+    espn_by_date_pair: dict[tuple[str, str, str], dict[str, Any]] = {}
 
     for date_iso in dates:
         compact = date_iso.replace("-", "")
@@ -375,9 +432,8 @@ def resolve_live_outcomes_for_games(
                 "home_score": home_score,
             }
 
-    resolved: dict[str, GameOutcome] = {}
     seen_slugs: set[str] = set()
-    for g in games_meta:
+    for g in nba_games_meta:
         slug = g["poly_slug"]
         if slug in seen_slugs:
             continue
@@ -451,7 +507,7 @@ def settle_single_position(
     shares = notional_usd / entry_price
     fee_usd = shares * fee_per_share
     total_cost_usd = notional_usd + fee_usd
-    team = normalize_espn_team_abbr(str(position["team"]))
+    team = _normalize_sport_team_id(str(position["team"]))
     won = team == outcome.winner_team
     payout_usd = shares if won else 0.0
     realized_pnl_usd = round(payout_usd - total_cost_usd, 4)
@@ -488,6 +544,7 @@ def compute_forecast_metrics(
     """Evaluate Brier score and log-loss on the latest pre-game snapshot per settled game."""
     series: dict[str, list[tuple[float, float]]] = {
         "fair_prob_l2": [],
+        "zero_fit_elo_prob": [],
         "poly_mid": [],
         "kalshi_mid": [],
         "sportsbook_prob": [],
@@ -501,15 +558,23 @@ def compute_forecast_metrics(
         if outcome is None or outcome.status != "final":
             continue
         away_rep = game_report.get("away_report") or {}
-        away_team = normalize_espn_team_abbr(str(game_report.get("away_team", "")))
+        away_team = _normalize_sport_team_id(str(game_report.get("away_team", "")))
         if not away_team:
             continue
         y_away = 1.0 if outcome.winner_team == away_team else 0.0
         matched_games += 1
+        is_ncaa = str(game_report.get("league") or "").upper() in ("NCAAM", "NCAAW")
         for key in series:
             val = away_rep.get(key)
-            if isinstance(val, (int, float)) and is_valid_prob(float(val)):
-                series[key].append((float(val), y_away))
+            if isinstance(val, (int, float)) and not isinstance(val, bool):
+                fval = float(val)
+                valid_entry = (
+                    (math.isfinite(fval) and 0.0 < fval < 1.0)
+                    if is_ncaa
+                    else is_valid_prob(fval)
+                )
+                if valid_entry:
+                    series[key].append((fval, y_away))
         l2_raw = away_rep.get("fair_prob_l2")
         poly_raw = away_rep.get("poly_mid")
         if (
@@ -742,15 +807,26 @@ def extract_games_meta_from_state_dir(state_dir: Path) -> list[dict[str, str]]:
     frames = verify_and_load_snapshots(state_dir / "snapshots.jsonl")
     by_slug: dict[str, dict[str, str]] = {}
     for frame in frames:
+        frame_league = str(frame.get("league") or "").strip()
         for g in frame.get("games") or []:
             slug = g.get("poly_slug")
             if slug and slug not in by_slug:
-                by_slug[str(slug)] = {
+                meta = {
                     "poly_slug": str(slug),
                     "date_iso": str(g.get("date_iso", frame.get("date_iso", ""))),
                     "away_team": str(g.get("away_team", "")),
                     "home_team": str(g.get("home_team", "")),
                 }
+                league = str(g.get("league") or frame_league).strip()
+                if league:
+                    meta["league"] = league
+                if g.get("game_id"):
+                    meta["game_id"] = str(g["game_id"])
+                if g.get("espn_event_id"):
+                    meta["espn_event_id"] = str(g["espn_event_id"])
+                if g.get("date_utc"):
+                    meta["date_utc"] = str(g["date_utc"])
+                by_slug[str(slug)] = meta
     return list(by_slug.values())
 
 
