@@ -323,6 +323,43 @@ class CryptoVolSurfaceTests(unittest.TestCase):
             self.assertFalse(st["ok"])
             self.assertIn("tape_integrity_failed", st["last_error"])
 
+            # Non-monotonic scan timestamp MUST be rejected without corrupting existing valid tape
+            sdir2 = Path(tmp) / "mono"
+            sdir2.mkdir()
+            tape2 = sdir2 / "surface_tape.jsonl"
+            body1 = {
+                "schema_version": "monday.polymarket_crypto_vol_surface.v1",
+                "execution_mode": EXECUTION_MODE,
+                "executable": False,
+                "captured_utc_ms": 2000,
+                "prev_frame_sha256": "0" * 64,
+                "cadence_regime": "calm",
+                "max_spot_move_bps": 0.0,
+                "top_maker_edge_bps": 0.0,
+                "summary": {"assets": {}},
+                "parity_violations": [],
+                "top_opportunities": [],
+            }
+            frame1 = {**body1, "frame_sha256": sha256_jcs_value(body1)}
+            tape2.write_text(json.dumps(frame1, separators=(",", ":"), sort_keys=True) + "\n", encoding="utf-8")
+            from unittest.mock import patch
+            with patch(
+                "python.polymarket_strategies.crypto_vol_surface.scan_live_crypto_vol_surface",
+                return_value={
+                    "captured_utc_ms": 1000,
+                    "captured_iso": "2026-12-26T00:00:01+00:00",
+                    "summary": {"assets": {}},
+                    "parity_violations": [],
+                    "top_opportunities": [],
+                },
+            ):
+                st2 = run_crypto_vol_surface_daemon(state_dir=sdir2, max_cycles=1)
+            self.assertFalse(st2["ok"])
+            self.assertIn("non_monotonic_timestamp", st2["last_error"])
+            cnt, _, last_ts = verify_crypto_vol_tape(tape2)
+            self.assertEqual(cnt, 1)
+            self.assertEqual(last_ts, 2000)
+
 
 class ShockGatedMarketMakingTests(unittest.TestCase):
     def test_shock_gated_mm_captures_round_trip_spread_and_saves_adverse_selection(self) -> None:

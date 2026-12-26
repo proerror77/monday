@@ -1043,7 +1043,7 @@ def run_crypto_vol_surface_daemon(
 
     # Fail-closed integrity verification of any existing tape before appending new frames
     try:
-        _, prev_hash, _ = verify_crypto_vol_tape(tape_path)
+        _, prev_hash, prev_ts = verify_crypto_vol_tape(tape_path)
     except Exception as exc:
         err_status = {
             "ok": False,
@@ -1091,12 +1091,17 @@ def run_crypto_vol_surface_daemon(
                 rot = sdir / f"surface_tape.{int(time.time())}.jsonl"
                 tape_path.rename(rot)
                 prev_hash = "0" * 64
+                prev_ts = -1
+
+            cap_ms = int(scan["captured_utc_ms"])
+            if cap_ms < prev_ts:
+                raise ValueError(f"non_monotonic_timestamp:{cap_ms}<{prev_ts}")
 
             frame_body = {
                 "schema_version": CRYPTO_VOL_SURFACE_SCHEMA,
                 "execution_mode": EXECUTION_MODE,
                 "executable": False,
-                "captured_utc_ms": scan["captured_utc_ms"],
+                "captured_utc_ms": cap_ms,
                 "prev_frame_sha256": prev_hash,
                 "cadence_regime": "shock_fast" if in_shock else "calm",
                 "max_spot_move_bps": round(max_spot_move_bps, 2),
@@ -1110,6 +1115,7 @@ def run_crypto_vol_surface_daemon(
             with tape_path.open("a", encoding="utf-8") as fh:
                 fh.write(json.dumps(frame, separators=(",", ":"), sort_keys=True) + "\n")
             prev_hash = frame_hash
+            prev_ts = cap_ms
 
             status = {
                 "ok": True,
