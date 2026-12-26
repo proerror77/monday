@@ -8,6 +8,7 @@ import unittest
 from pathlib import Path
 
 from python.nba_backtest.long_gamma_study import (
+    EmpiricalMarginModel,
     NBA_L2_TAPE_SCHEMA,
     analytical_pin_corridor_prob,
     evaluate_nba_strangle_from_books,
@@ -294,6 +295,83 @@ class LongGammaStudyTests(unittest.TestCase):
             self.assertEqual(row_ctrl["illiquid_hold_baselines"], 15)
             self.assertIsNone(row_ctrl["buy_and_hold_control_mean_bps"])
             self.assertEqual(row_ctrl["verdict"], "UNEVALUABLE_CONTROL_BASELINE")
+
+    def test_empirical_margin_model_conditions_on_ou_and_decomposes_vegas_ml_vs_vol(self) -> None:
+        # Build synthetic 100-game empirical dataset:
+        # - low_ou + heavy_9plus has tight residuals (sigma ~ 6 pts -> high pin probability)
+        # - mid_5_8p5 + high_ou has wide residuals (sigma ~ 20 pts -> low pin probability)
+        games = []
+        for i in range(50):
+            r = -10.0 + (20.0 * i / 49.0)  # tight [-10, +10]
+            games.append({"closing_spread_abs": 10.5, "closing_ou": 212.0, "residual": r})
+        for i in range(50):
+            r = -35.0 + (70.0 * i / 49.0)  # wide [-35, +35]
+            games.append({"closing_spread_abs": 5.5, "closing_ou": 236.0, "residual": r})
+        model = EmpiricalMarginModel(games, min_cell_n=40)
+
+        # Heavy slow-pace game: empirical pin probability is high -> rejects Gaussian-looking edge
+        slow_rep = evaluate_nba_strangle_from_books(
+            event_slug="nba-slow-2026-12-26",
+            underdog_team="Dog",
+            favorite_team="Fav",
+            underdog_ml_book={"best_bid": 0.24, "best_ask": 0.25, "mid": 0.245, "asks": [(0.25, 100.0)]},
+            favorite_ml_mid=0.755,
+            spread_line_abs=11.5,
+            fav_spread_book={"best_bid": 0.44, "best_ask": 0.46, "mid": 0.45, "asks": [(0.46, 100.0)]},
+            main_spread_abs=10.5,
+            main_spread_prob=0.50,
+            empirical_model=model,
+            closing_ou=212.0,
+            clip_shares=25.0,
+        )
+        self.assertEqual(slow_rep["empirical_calibration"]["bucket_label"], "heavy_9plus__low_ou")
+        self.assertLess(slow_rep["empirical_mid_ev_bps"], 0.0)
+        self.assertEqual(slow_rep["verdict"], "NO_TRADE_EFFICIENT_PIN")
+
+        # Mid-spread fast-pace game with Vegas ML dislocation: decomposes ML edge + pure empirical vol edge
+        fast_rep = evaluate_nba_strangle_from_books(
+            event_slug="nba-fast-2026-12-26",
+            underdog_team="Wizards",
+            favorite_team="Blazers",
+            underdog_ml_book={"best_bid": 0.32, "best_ask": 0.33, "mid": 0.325, "asks": [(0.33, 100.0)]},
+            favorite_ml_mid=0.675,
+            spread_line_abs=7.5,
+            fav_spread_book={"best_bid": 0.42, "best_ask": 0.44, "mid": 0.43, "asks": [(0.44, 100.0)]},
+            main_spread_abs=5.5,
+            main_spread_prob=0.505,
+            empirical_model=model,
+            closing_ou=236.0,
+            vegas_fav_ml_prob=0.6641,
+            clip_shares=25.0,
+        )
+        self.assertEqual(fast_rep["empirical_calibration"]["bucket_label"], "mid_5_8p5__high_ou")
+        self.assertAlmostEqual(fast_rep["vegas_ml_dislocation_bps"], 109.0, places=0)
+        self.assertIsNotNone(fast_rep["pure_empirical_vol_edge_bps"])
+        self.assertGreater(fast_rep["empirical_mid_ev_bps"], 100.0)
+        self.assertIn(fast_rep["verdict"], ("EMPIRICAL_TAKER_LONG_GAMMA_CANDIDATE", "EMPIRICAL_MAKER_LONG_GAMMA_CANDIDATE"))
+
+        # Skewed empirical negative-vega pool (900x -2 and 100x +18, mu=10, K=7.5): MUST NOT promote as Long-Gamma
+        skewed_games = [{"closing_spread_abs": 10.0, "closing_ou": 225.0, "residual": -2.0}] * 900 + [
+            {"closing_spread_abs": 10.0, "closing_ou": 225.0, "residual": 18.0}
+        ] * 100
+        skewed_model = EmpiricalMarginModel(skewed_games, min_cell_n=100)
+        skewed_rep = evaluate_nba_strangle_from_books(
+            event_slug="nba-skewed-2026-12-26",
+            underdog_team="Dog",
+            favorite_team="Fav",
+            underdog_ml_book={"best_bid": 0.23, "best_ask": 0.24, "mid": 0.235, "asks": [(0.24, 100.0)]},
+            favorite_ml_mid=0.765,
+            spread_line_abs=7.5,
+            fav_spread_book={"best_bid": 0.36, "best_ask": 0.37, "mid": 0.365, "asks": [(0.37, 100.0)]},
+            main_spread_abs=10.0,
+            main_spread_prob=0.50,
+            empirical_model=skewed_model,
+            closing_ou=225.0,
+            clip_shares=25.0,
+        )
+        self.assertFalse(skewed_rep["empirical_calibration"]["empirical_is_long_gamma"])
+        self.assertFalse(skewed_rep["is_long_gamma"])
+        self.assertEqual(skewed_rep["verdict"], "NON_LONG_GAMMA_NEGATIVE_VEGA")
 
 
 if __name__ == "__main__":
