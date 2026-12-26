@@ -47,6 +47,7 @@ from python.nba_backtest.settlement import (
     _is_valid_pregame_forecast_row,
     compute_forecast_metrics,
     extract_games_meta_from_state_dir,
+    load_outcomes_json,
     resolve_live_outcomes_for_games,
     settle_shadow_state_dir,
     verify_and_load_snapshots,
@@ -727,6 +728,7 @@ class TestPersistenceBackfillSettlementAndMondayV3Projection(unittest.TestCase):
                 home_score=96,
                 status="final",
                 authoritative_tipoff_utc_ms=1_798_315_200_000,
+                game_id="ncaaw:espn:401912976",
             )
         }
         cal = compute_ncaa_calibration_summary(latest, outcomes)
@@ -1583,6 +1585,7 @@ class TestRound2SurgicalRemediations(unittest.TestCase):
                     home_score=77,
                     status="final",
                     authoritative_tipoff_utc_ms=tip_dec12_ms,
+                    game_id="ncaam:espn:501",
                 )
             }
             standalone_settled = settle_shadow_state_dir(standalone_dir, outcomes=leaked_out)
@@ -2428,6 +2431,539 @@ class TestRound3CoordinatorReviewRemediations(unittest.TestCase):
                     )
                     self.assertEqual(bt_rep["clock_mode"], CLOCK_MODE_WALKFORWARD_REPLAY)
                     self.assertTrue(bt_rep["is_replay"])
+
+
+class TestRound4OfflineOutcomesIdentityRemediations(unittest.TestCase):
+    """Covers offline --outcomes-json strict game_id, duplicate-slug anti-overwrite, unified team/league validation, and NBA backward compatibility."""
+
+    def test_offline_outcomes_missing_blank_or_null_game_id_rejected_across_ncaam_and_ncaaw(
+        self,
+    ) -> None:
+        from python.nba_backtest.ncaa import compute_ncaa_calibration_summary
+
+        for league in ("NCAAM", "NCAAW"):
+            for variant_label, gid_payload in (
+                ("omitted", {}),
+                ("empty_str", {"game_id": ""}),
+                ("whitespace", {"game_id": "   \t  "}),
+                ("null", {"game_id": None}),
+            ):
+                with self.subTest(league=league, variant=variant_label):
+                    with tempfile.TemporaryDirectory() as td_raw:
+                        td = Path(td_raw)
+                        sdir, pred = TestRound3CoordinatorReviewRemediations._build_state_dir_for_league(
+                            td,
+                            league,
+                            ev_id="7401",
+                            sched_tipoff_utc="2026-12-10T20:00:00Z",
+                            known_at_utc="2026-12-10T19:00:00Z",
+                        )
+                        slug = str(pred["poly_slug"])
+                        tip_ms = int(pred["tipoff_utc_ms"])
+
+                        row_dict: dict[str, Any] = {
+                            "poly_slug": slug,
+                            "date_iso": "2026-12-10",
+                            "away_team": f"{league}:150",
+                            "home_team": f"{league}:238",
+                            "winner_team": f"{league}:150",
+                            "away_score": 84,
+                            "home_score": 76,
+                            "espn_verified": True,
+                            "status": "final",
+                            "authoritative_tipoff_utc_ms": tip_ms,
+                            **gid_payload,
+                        }
+                        outcomes_path = td / f"outcomes-{variant_label}.json"
+                        outcomes_path.write_text(json.dumps([row_dict]), encoding="utf-8")
+
+                        loaded = load_outcomes_json(outcomes_path)
+                        self.assertIsNone(loaded[slug].game_id)
+
+                        # 1) `cli.py settle --outcomes-json` rejects with `missing_outcome_game_id` & 0 scored
+                        settle_out = td / "settle.json"
+                        self.assertEqual(
+                            cli_main(
+                                [
+                                    "settle",
+                                    "--state-dir",
+                                    str(sdir),
+                                    "--outcomes-json",
+                                    str(outcomes_path),
+                                    "--output-json",
+                                    str(settle_out),
+                                ]
+                            ),
+                            0,
+                        )
+                        settled = json.loads(settle_out.read_text(encoding="utf-8"))
+                        self.assertEqual(settled["forecast_metrics"]["settled_pregame_games"], 0)
+                        self.assertEqual(
+                            settled["forecast_metrics"]["models"]["fair_prob_l2"]["n"], 0
+                        )
+                        self.assertEqual(
+                            settled["forecast_metrics"]["models"]["zero_fit_elo_prob"]["n"], 0
+                        )
+                        self.assertEqual(len(settled["unresolved_outcome_issues"]), 1)
+                        self.assertEqual(
+                            settled["unresolved_outcome_issues"][0]["reason"],
+                            "missing_outcome_game_id",
+                        )
+
+                        # 2) `cli.py backfill-ncaa --outcomes-json` rejects with `missing_outcome_game_id` & 0 scored
+                        bf_out = td / "backfill.json"
+                        self.assertEqual(
+                            cli_main(
+                                [
+                                    "backfill-ncaa",
+                                    "--state-dir",
+                                    str(sdir),
+                                    "--outcomes-json",
+                                    str(outcomes_path),
+                                    "--output-json",
+                                    str(bf_out),
+                                ]
+                            ),
+                            0,
+                        )
+                        bf = json.loads(bf_out.read_text(encoding="utf-8"))
+                        self.assertEqual(bf["reconciled_final_games"], 0)
+                        self.assertEqual(
+                            bf["settlement_forecast_metrics"]["settled_pregame_games"], 0
+                        )
+                        self.assertEqual(len(bf["unresolved_outcome_issues"]), 1)
+                        self.assertEqual(
+                            bf["unresolved_outcome_issues"][0]["reason"],
+                            "missing_outcome_game_id",
+                        )
+
+                        # 3) Direct `compute_forecast_metrics` & `compute_ncaa_calibration_summary` also score 0
+                        fm = compute_forecast_metrics({slug: pred}, loaded)
+                        cal = compute_ncaa_calibration_summary({slug: pred}, loaded)
+                        self.assertEqual(fm["settled_pregame_games"], 0)
+                        self.assertEqual(fm["models"]["fair_prob_l2"]["n"], 0)
+                        self.assertEqual(fm["models"]["zero_fit_elo_prob"]["n"], 0)
+                        self.assertEqual(cal["reconciled_game_count"], 0)
+                        self.assertEqual(cal["calibrated_model"]["n"], 0)
+                        self.assertEqual(cal["zero_fit_elo_control"]["n"], 0)
+
+    def test_offline_outcomes_team_league_and_game_id_mismatches_rejected_across_ncaam_and_ncaaw(
+        self,
+    ) -> None:
+        from python.nba_backtest.ncaa import compute_ncaa_calibration_summary
+
+        for league in ("NCAAM", "NCAAW"):
+            other_league = "NCAAW" if league == "NCAAM" else "NCAAM"
+            with tempfile.TemporaryDirectory() as td_raw:
+                td = Path(td_raw)
+                sdir, pred = TestRound3CoordinatorReviewRemediations._build_state_dir_for_league(
+                    td,
+                    league,
+                    ev_id="7402",
+                    sched_tipoff_utc="2026-12-10T20:00:00Z",
+                    known_at_utc="2026-12-10T19:00:00Z",
+                )
+                slug = str(pred["poly_slug"])
+                tip_ms = int(pred["tipoff_utc_ms"])
+
+                cases = [
+                    (
+                        "wrong_event_gid",
+                        {
+                            "game_id": f"{league.lower()}:espn:9999",
+                            "away_team": f"{league}:150",
+                            "home_team": f"{league}:238",
+                            "winner_team": f"{league}:150",
+                        },
+                        "outcome_game_id_mismatch",
+                    ),
+                    (
+                        "cross_league_gid",
+                        {
+                            "game_id": f"{other_league.lower()}:espn:7402",
+                            "away_team": f"{league}:150",
+                            "home_team": f"{league}:238",
+                            "winner_team": f"{league}:150",
+                        },
+                        "league_identity_mismatch",
+                    ),
+                    (
+                        "cross_league_teams",
+                        {
+                            "game_id": f"{league.lower()}:espn:7402",
+                            "away_team": f"{other_league}:150",
+                            "home_team": f"{other_league}:238",
+                            "winner_team": f"{other_league}:150",
+                        },
+                        "league_identity_mismatch",
+                    ),
+                    (
+                        "mismatched_teams",
+                        {
+                            "game_id": f"{league.lower()}:espn:7402",
+                            "away_team": f"{league}:999",
+                            "home_team": f"{league}:238",
+                            "winner_team": f"{league}:999",
+                        },
+                        "team_identity_mismatch",
+                    ),
+                ]
+
+                for label, overrides, expected_reason in cases:
+                    with self.subTest(league=league, case=label):
+                        outcomes_path = td / f"outcomes-{label}.json"
+                        outcomes_path.write_text(
+                            json.dumps(
+                                [
+                                    {
+                                        "poly_slug": slug,
+                                        "date_iso": "2026-12-10",
+                                        "away_score": 84,
+                                        "home_score": 76,
+                                        "espn_verified": True,
+                                        "status": "final",
+                                        "authoritative_tipoff_utc_ms": tip_ms,
+                                        **overrides,
+                                    }
+                                ]
+                            ),
+                            encoding="utf-8",
+                        )
+                        loaded = load_outcomes_json(outcomes_path)
+                        settle_out = td / f"settle-{label}.json"
+                        bf_out = td / f"bf-{label}.json"
+                        self.assertEqual(
+                            cli_main(
+                                [
+                                    "settle",
+                                    "--state-dir",
+                                    str(sdir),
+                                    "--outcomes-json",
+                                    str(outcomes_path),
+                                    "--output-json",
+                                    str(settle_out),
+                                ]
+                            ),
+                            0,
+                        )
+                        self.assertEqual(
+                            cli_main(
+                                [
+                                    "backfill-ncaa",
+                                    "--state-dir",
+                                    str(sdir),
+                                    "--outcomes-json",
+                                    str(outcomes_path),
+                                    "--output-json",
+                                    str(bf_out),
+                                ]
+                            ),
+                            0,
+                        )
+                        settled = json.loads(settle_out.read_text(encoding="utf-8"))
+                        bf = json.loads(bf_out.read_text(encoding="utf-8"))
+                        self.assertEqual(settled["forecast_metrics"]["settled_pregame_games"], 0)
+                        self.assertEqual(
+                            settled["forecast_metrics"]["models"]["fair_prob_l2"]["n"], 0
+                        )
+                        self.assertEqual(bf["reconciled_final_games"], 0)
+                        self.assertEqual(
+                            settled["unresolved_outcome_issues"][0]["reason"], expected_reason
+                        )
+                        self.assertEqual(
+                            bf["unresolved_outcome_issues"][0]["reason"], expected_reason
+                        )
+
+                        fm = compute_forecast_metrics({slug: pred}, loaded)
+                        cal = compute_ncaa_calibration_summary({slug: pred}, loaded)
+                        self.assertEqual(fm["settled_pregame_games"], 0)
+                        self.assertEqual(cal["reconciled_game_count"], 0)
+
+    def test_load_outcomes_json_rejects_duplicate_slug_conflicts_and_non_string_game_id(
+        self,
+    ) -> None:
+        with tempfile.TemporaryDirectory() as td_raw:
+            td = Path(td_raw)
+
+            # 1) Duplicate `poly_slug` in list with two different `game_id`s
+            dup_diff_gid = td / "dup-diff-gid.json"
+            dup_diff_gid.write_text(
+                json.dumps(
+                    [
+                        {
+                            "poly_slug": "ncaam-duke-van-2026-12-10-9001",
+                            "date_iso": "2026-12-10",
+                            "away_team": "NCAAM:150",
+                            "home_team": "NCAAM:238",
+                            "winner_team": "NCAAM:150",
+                            "status": "final",
+                            "authoritative_tipoff_utc_ms": 1_796_932_800_000,
+                            "game_id": "ncaam:espn:9001",
+                        },
+                        {
+                            "poly_slug": "ncaam-duke-van-2026-12-10-9001",
+                            "date_iso": "2026-12-10",
+                            "away_team": "NCAAM:150",
+                            "home_team": "NCAAM:238",
+                            "winner_team": "NCAAM:238",
+                            "status": "final",
+                            "authoritative_tipoff_utc_ms": 1_796_932_800_000,
+                            "game_id": "ncaam:espn:9002",
+                        },
+                    ]
+                ),
+                encoding="utf-8",
+            )
+            with self.assertRaisesRegex(ValueError, "duplicate_outcome_slug_conflict"):
+                load_outcomes_json(dup_diff_gid)
+
+            # 2) Duplicate `poly_slug` where one entry has `game_id` and the other omits `game_id`
+            dup_one_missing = td / "dup-one-missing.json"
+            dup_one_missing.write_text(
+                json.dumps(
+                    [
+                        {
+                            "poly_slug": "ncaaw-duke-van-2026-12-10-9001",
+                            "date_iso": "2026-12-10",
+                            "away_team": "NCAAW:150",
+                            "home_team": "NCAAW:238",
+                            "winner_team": "NCAAW:150",
+                            "status": "final",
+                            "authoritative_tipoff_utc_ms": 1_796_932_800_000,
+                            "game_id": "ncaaw:espn:9001",
+                        },
+                        {
+                            "poly_slug": "ncaaw-duke-van-2026-12-10-9001",
+                            "date_iso": "2026-12-10",
+                            "away_team": "NCAAW:150",
+                            "home_team": "NCAAW:238",
+                            "winner_team": "NCAAW:150",
+                            "status": "final",
+                            "authoritative_tipoff_utc_ms": 1_796_932_800_000,
+                        },
+                    ]
+                ),
+                encoding="utf-8",
+            )
+            with self.assertRaisesRegex(ValueError, "duplicate_outcome_slug_conflict"):
+                load_outcomes_json(dup_one_missing)
+
+            # 3) Raw JSON object payload with duplicate object keys -> fail closed without silent overwrite!
+            dup_json_obj = td / "dup-json-obj.json"
+            dup_json_obj.write_text(
+                '{"ncaam-duke-van-2026-12-10-9001": {"date_iso": "2026-12-10", "away_team": "NCAAM:150", "home_team": "NCAAM:238", "winner_team": "NCAAM:150", "game_id": "ncaam:espn:9001"}, '
+                '"ncaam-duke-van-2026-12-10-9001": {"date_iso": "2026-12-10", "away_team": "NCAAM:150", "home_team": "NCAAM:238", "winner_team": "NCAAM:238", "game_id": "ncaam:espn:9002"}}',
+                encoding="utf-8",
+            )
+            with self.assertRaisesRegex(ValueError, "duplicate_outcome_slug_conflict"):
+                load_outcomes_json(dup_json_obj)
+
+            # 4) Non-string `game_id` (int or bool) -> fail closed with ValueError
+            bad_gid_type = td / "bad-gid-type.json"
+            bad_gid_type.write_text(
+                json.dumps(
+                    [
+                        {
+                            "poly_slug": "ncaam-duke-van-2026-12-10-9001",
+                            "date_iso": "2026-12-10",
+                            "away_team": "NCAAM:150",
+                            "home_team": "NCAAM:238",
+                            "winner_team": "NCAAM:150",
+                            "game_id": 9001,
+                        }
+                    ]
+                ),
+                encoding="utf-8",
+            )
+            with self.assertRaises(ValueError):
+                load_outcomes_json(bad_gid_type)
+
+    def test_valid_offline_ncaa_outcomes_and_legacy_nba_outcomes_json_succeed_cleanly(
+        self,
+    ) -> None:
+        from python.nba_backtest.spec import NbaBacktestSpec
+
+        # 1) Positive offline `--outcomes-json` for BOTH NCAAM and NCAAW (`1/1` settled & reconciled)
+        for league in ("NCAAM", "NCAAW"):
+            with self.subTest(league=league):
+                with tempfile.TemporaryDirectory() as td_raw:
+                    td = Path(td_raw)
+                    sdir, pred = TestRound3CoordinatorReviewRemediations._build_state_dir_for_league(
+                        td,
+                        league,
+                        ev_id="7409",
+                        sched_tipoff_utc="2026-12-10T20:00:00Z",
+                        known_at_utc="2026-12-10T19:00:00Z",
+                    )
+                    slug = str(pred["poly_slug"])
+                    tip_ms = int(pred["tipoff_utc_ms"])
+                    outcomes_path = td / "valid-ncaa-outcomes.json"
+                    outcomes_path.write_text(
+                        json.dumps(
+                            [
+                                {
+                                    "poly_slug": slug,
+                                    "date_iso": "2026-12-10",
+                                    "away_team": f"{league}:150",
+                                    "home_team": f"{league}:238",
+                                    "winner_team": f"{league}:150",
+                                    "away_score": 84,
+                                    "home_score": 76,
+                                    "espn_verified": True,
+                                    "status": "final",
+                                    "authoritative_tipoff_utc_ms": tip_ms,
+                                    "game_id": f"{league.lower()}:espn:7409",
+                                }
+                            ]
+                        ),
+                        encoding="utf-8",
+                    )
+                    settle_out = td / "settle-valid.json"
+                    bf_out = td / "bf-valid.json"
+                    self.assertEqual(
+                        cli_main(
+                            [
+                                "settle",
+                                "--state-dir",
+                                str(sdir),
+                                "--outcomes-json",
+                                str(outcomes_path),
+                                "--output-json",
+                                str(settle_out),
+                            ]
+                        ),
+                        0,
+                    )
+                    self.assertEqual(
+                        cli_main(
+                            [
+                                "backfill-ncaa",
+                                "--state-dir",
+                                str(sdir),
+                                "--outcomes-json",
+                                str(outcomes_path),
+                                "--output-json",
+                                str(bf_out),
+                            ]
+                        ),
+                        0,
+                    )
+                    settled = json.loads(settle_out.read_text(encoding="utf-8"))
+                    bf = json.loads(bf_out.read_text(encoding="utf-8"))
+                    self.assertEqual(settled["forecast_metrics"]["settled_pregame_games"], 1)
+                    self.assertEqual(bf["reconciled_final_games"], 1)
+                    self.assertEqual(settled["unresolved_outcome_issues"], [])
+                    self.assertEqual(bf["unresolved_outcome_issues"], [])
+                    self.assertEqual(
+                        settled["forecast_metrics"]["models"]["fair_prob_l2"]["brier"],
+                        bf["ncaa_calibration"]["calibrated_model"]["brier"],
+                    )
+
+        # 2) Legacy NBA `--outcomes-json` omitting `game_id` and `authoritative_tipoff_utc_ms`
+        spec = NbaBacktestSpec()
+        with tempfile.TemporaryDirectory() as td_raw:
+            td = Path(td_raw)
+            nba_dir = td / "nba-state"
+            nba_dir.mkdir(parents=True, exist_ok=True)
+            frame_body = {
+                "captured_utc_ms": 1_797_800_000_000,
+                "date_iso": "2026-12-20",
+                "prev_frame_sha256": "0" * 64,
+                "spec_sha256": spec.sha256(),
+                "spec_version": spec.spec_version,
+                "games": [
+                    {
+                        "date_iso": "2026-12-20",
+                        "away_team": "LAL",
+                        "home_team": "BOS",
+                        "poly_slug": "nba-lal-bos-2026-12-20",
+                        "clock_window": "pre_game_safe",
+                        "away_report": {
+                            "team": "LAL",
+                            "poly_mid": 0.50,
+                            "fair_prob_l2": 0.60,
+                        },
+                        "home_report": {
+                            "team": "BOS",
+                            "poly_mid": 0.50,
+                            "fair_prob_l2": 0.40,
+                        },
+                    }
+                ],
+            }
+            frame_sha = sha256_jcs_value(frame_body)
+            (nba_dir / "snapshots.jsonl").write_text(
+                canonical_jcs_string({**frame_body, "frame_sha256": frame_sha}) + "\n",
+                encoding="utf-8",
+            )
+            write_json_canonical(
+                nba_dir / "shadow_ledger.json",
+                {
+                    "last_applied_frame_sha256": frame_sha,
+                    "open_maker_quotes": {},
+                    "filled_positions": [
+                        {
+                            "quote_key": "nba-lal-bos-2026-12-20:LAL",
+                            "poly_slug": "nba-lal-bos-2026-12-20",
+                            "team": "LAL",
+                            "token_id": "tok-lal",
+                            "fill_mode": "maker_zero_fee_bid",
+                            "entry_price": 0.50,
+                            "fee_per_share": 0.0,
+                            "notional_usd": 50.0,
+                            "fair_prob_l2": 0.60,
+                            "filled_utc_ms": 1_797_800_000_000,
+                            "realized_pnl_usd": None,
+                        }
+                    ],
+                    "canceled_quotes": [],
+                },
+            )
+            nba_outcomes_path = td / "nba-outcomes.json"
+            nba_outcomes_path.write_text(
+                json.dumps(
+                    [
+                        {
+                            "poly_slug": "nba-lal-bos-2026-12-20",
+                            "date_iso": "2026-12-20",
+                            "away_team": "LAL",
+                            "home_team": "BOS",
+                            "winner_team": "LAL",
+                            "away_score": 112,
+                            "home_score": 108,
+                            "settled_utc_ms": 1_797_812_000_000,
+                            "espn_verified": True,
+                            "poly_verified": True,
+                        }
+                    ]
+                ),
+                encoding="utf-8",
+            )
+            nba_settle_out = td / "nba-settle.json"
+            self.assertEqual(
+                cli_main(
+                    [
+                        "settle",
+                        "--state-dir",
+                        str(nba_dir),
+                        "--outcomes-json",
+                        str(nba_outcomes_path),
+                        "--output-json",
+                        str(nba_settle_out),
+                    ]
+                ),
+                0,
+            )
+            nba_rep = json.loads(nba_settle_out.read_text(encoding="utf-8"))
+            self.assertEqual(nba_rep["settled_trade_count"], 1)
+            self.assertAlmostEqual(nba_rep["total_realized_pnl_usd"], 50.0, places=4)
+            self.assertEqual(nba_rep["forecast_metrics"]["settled_pregame_games"], 1)
+            self.assertAlmostEqual(
+                nba_rep["forecast_metrics"]["models"]["fair_prob_l2"]["brier"],
+                0.16,
+                places=6,
+            )
+            self.assertEqual(nba_rep["unresolved_outcome_issues"], [])
 
 
 if __name__ == "__main__":

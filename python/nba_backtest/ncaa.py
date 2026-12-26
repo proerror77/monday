@@ -48,7 +48,7 @@ from .alpha_study import _fit_l2_logistic_residual
 from .settlement import (
     GameOutcome,
     _is_valid_pregame_forecast_row,
-    _validate_authoritative_tipoff_for_row,
+    _validate_outcome_for_prediction_row,
     fetch_json_https,
     settle_shadow_state_dir,
     verify_and_load_snapshots,
@@ -2148,7 +2148,9 @@ def resolve_ncaa_outcomes_from_schedule_games(
                 {
                     "poly_slug": slug,
                     "game_id": gid,
-                    "reason": f"league_identity_mismatch:expected={spec.league}!=meta={meta_lg}",
+                    "expected_league": spec.league,
+                    "meta_league": meta_lg,
+                    "reason": "league_identity_mismatch",
                 }
             )
             continue
@@ -2160,7 +2162,8 @@ def resolve_ncaa_outcomes_from_schedule_games(
                     {
                         "poly_slug": slug,
                         "game_id": gid,
-                        "reason": f"league_identity_mismatch:expected_prefix={expected_gid_prefix}",
+                        "expected_prefix": expected_gid_prefix,
+                        "reason": "league_identity_mismatch",
                     }
                 )
                 continue
@@ -2216,10 +2219,9 @@ def resolve_ncaa_outcomes_from_schedule_games(
                 {
                     "poly_slug": slug,
                     "game_id": sg.canonical_game_id,
-                    "reason": (
-                        f"team_identity_mismatch:expected={expected_away}@{expected_home}"
-                        f"!=actual={sg.away_team_id}@{sg.home_team_id}"
-                    ),
+                    "expected_teams": [expected_away, expected_home],
+                    "actual_teams": [sg.away_team_id, sg.home_team_id],
+                    "reason": "team_identity_mismatch",
                 }
             )
             continue
@@ -2258,8 +2260,11 @@ def resolve_ncaa_outcomes_from_schedule_games(
         )
 
         if "known_at_utc_ms" in meta or "tipoff_utc_ms" in meta:
-            tip_err = _validate_authoritative_tipoff_for_row(
-                meta, candidate_outcome, default_league=spec.league
+            val_meta = dict(meta)
+            if not val_meta.get("game_id"):
+                val_meta["game_id"] = sg.canonical_game_id
+            tip_err = _validate_outcome_for_prediction_row(
+                val_meta, candidate_outcome, default_league=spec.league
             )
             if tip_err is not None:
                 issues.append(
@@ -2309,7 +2314,7 @@ def compute_ncaa_calibration_summary(
         out = outcomes.get(slug)
         if out is None or out.status != "final":
             continue
-        if _validate_authoritative_tipoff_for_row(candidate_row, out) is not None:
+        if _validate_outcome_for_prediction_row(candidate_row, out) is not None:
             continue
         away_id = str(g.get("away_team") or "")
         home_id = str(g.get("home_team") or "")
