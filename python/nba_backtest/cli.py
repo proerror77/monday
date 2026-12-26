@@ -55,6 +55,31 @@ from .settlement import (
 from .spec import NbaBacktestSpec
 
 
+def _write_ncaa_report_no_clock_mix(path: Path, report: dict) -> None:
+    if path.is_file() and path.stat().st_size > 0:
+        existing = json.loads(path.read_text(encoding="utf-8"))
+        if isinstance(existing, dict):
+            prev_replay = existing.get("is_replay")
+            prev_mode = existing.get("clock_mode")
+            new_replay = report.get("is_replay")
+            new_mode = report.get("clock_mode")
+            if (
+                prev_replay is not None
+                and new_replay is not None
+                and bool(prev_replay) != bool(new_replay)
+            ):
+                raise ValueError(
+                    f"Clock-mode mixing blocked on output_json {path}: "
+                    f"existing is_replay={prev_replay} ({prev_mode!r}), new is_replay={new_replay} ({new_mode!r})"
+                )
+            if prev_mode and new_mode and prev_mode != new_mode:
+                raise ValueError(
+                    f"Clock-mode mixing blocked on output_json {path}: "
+                    f"existing clock_mode={prev_mode!r}, new clock_mode={new_mode!r}"
+                )
+    write_json_canonical(path, report)
+
+
 def _parse_slippage_bps(raw: str) -> tuple[int, ...]:
     vals = []
     for part in raw.split(","):
@@ -617,7 +642,7 @@ def main(argv: list[str] | None = None) -> int:
             max_workers=args.max_workers,
         )
         if args.output_json is not None:
-            write_json_canonical(args.output_json, report)
+            _write_ncaa_report_no_clock_mix(args.output_json, report)
         if args.print_table:
             print(format_ncaa_prediction_table(report), file=sys.stderr)
         print(json.dumps(report, indent=2, sort_keys=True))
@@ -634,7 +659,7 @@ def main(argv: list[str] | None = None) -> int:
             max_workers=args.max_workers,
         )
         if args.output_json is not None:
-            write_json_canonical(args.output_json, report)
+            _write_ncaa_report_no_clock_mix(args.output_json, report)
         print(json.dumps(report, indent=2, sort_keys=True))
         return 0
 
@@ -659,7 +684,7 @@ def main(argv: list[str] | None = None) -> int:
             max_workers=args.max_workers,
         )
         if args.output_json is not None:
-            write_json_canonical(args.output_json, report)
+            _write_ncaa_report_no_clock_mix(args.output_json, report)
         print(json.dumps(report, indent=2, sort_keys=True))
         return 0
 

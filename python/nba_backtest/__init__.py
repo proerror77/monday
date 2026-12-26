@@ -56,6 +56,9 @@ from .long_gamma_study import (
     solve_breakeven_sigma_pts,
 )
 from .ncaa import (
+    CLOCK_MODE_EXPLICIT_REPLAY,
+    CLOCK_MODE_LIVE_WALL,
+    CLOCK_MODE_WALKFORWARD_REPLAY,
     NCAAM_SPEC,
     NCAAW_SPEC,
     NCAA_BACKFILL_REPORT_SCHEMA,
@@ -108,6 +111,9 @@ from .spec import (
 __all__ = [
     "ALPHA_DATASET_SCHEMA",
     "ALPHA_REPORT_SCHEMA",
+    "CLOCK_MODE_EXPLICIT_REPLAY",
+    "CLOCK_MODE_LIVE_WALL",
+    "CLOCK_MODE_WALKFORWARD_REPLAY",
     "CROSS_SEASON_FIDELITY",
     "CROSS_SEASON_REPORT_SCHEMA",
     "CROSS_SEASON_ROW_SCHEMA",

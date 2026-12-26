@@ -37,6 +37,7 @@ import datetime as dt
 import json
 import math
 import re
+import time
 from collections import Counter, defaultdict, deque
 from dataclasses import asdict, dataclass
 from pathlib import Path
@@ -47,6 +48,7 @@ from .alpha_study import _fit_l2_logistic_residual
 from .settlement import (
     GameOutcome,
     _is_valid_pregame_forecast_row,
+    _validate_authoritative_tipoff_for_row,
     fetch_json_https,
     settle_shadow_state_dir,
     verify_and_load_snapshots,
@@ -1228,6 +1230,20 @@ def compute_prior_season_carryover_elos(
     }
 
 
+CLOCK_MODE_LIVE_WALL = "live_wall_clock"
+CLOCK_MODE_EXPLICIT_REPLAY = "explicit_replay_clock"
+CLOCK_MODE_WALKFORWARD_REPLAY = "historical_walkforward_replay"
+VALID_NCAA_CLOCK_MODES = (
+    CLOCK_MODE_LIVE_WALL,
+    CLOCK_MODE_EXPLICIT_REPLAY,
+    CLOCK_MODE_WALKFORWARD_REPLAY,
+)
+
+
+def _default_wall_clock_utc_ms() -> int:
+    return int(time.time() * 1000)
+
+
 def evaluate_ncaa_pregame_predictions(
     league: str,
     *,
@@ -1238,6 +1254,8 @@ def evaluate_ncaa_pregame_predictions(
     allow_historical_final_pregame_replay: bool = False,
     initial_elos: dict[str, float] | None = None,
     spec: NcaaLeagueSpec | None = None,
+    clock_mode: str | None = None,
+    fetch_completed_at_utc_ms: int | None = None,
 ) -> dict[str, Any]:
     """Generate strict-PIT pre-game NCAA D1 predictions and explicit skip records.
 
@@ -1258,6 +1276,35 @@ def evaluate_ncaa_pregame_predictions(
         )
     if per_game_known_at_freeze_secs is not None and per_game_known_at_freeze_secs <= 0:
         raise ValueError("per_game_known_at_freeze_secs must be > 0 so knownAt < tipoff_utc")
+
+    if clock_mode is None:
+        resolved_clock_mode = (
+            CLOCK_MODE_WALKFORWARD_REPLAY
+            if per_game_known_at_freeze_secs is not None
+            else CLOCK_MODE_EXPLICIT_REPLAY
+        )
+    else:
+        if clock_mode not in VALID_NCAA_CLOCK_MODES:
+            raise ValueError(
+                f"Invalid NCAA clock_mode '{clock_mode}': expected one of {VALID_NCAA_CLOCK_MODES}"
+            )
+        resolved_clock_mode = clock_mode
+
+    is_replay = resolved_clock_mode != CLOCK_MODE_LIVE_WALL
+    if not is_replay:
+        if allow_historical_final_pregame_replay or per_game_known_at_freeze_secs is not None:
+            raise ValueError("live_wall_clock mode cannot enable historical final replay")
+        if (
+            fetch_completed_at_utc_ms is not None
+            and known_at_utc_ms is not None
+            and int(known_at_utc_ms) != int(fetch_completed_at_utc_ms)
+        ):
+            raise ValueError(
+                "live_wall_clock mode requires known_at_utc_ms == fetch_completed_at_utc_ms"
+            )
+    norm_fetch_completed_ms = (
+        int(fetch_completed_at_utc_ms) if fetch_completed_at_utc_ms is not None else None
+    )
 
     for g in season_games:
         if g.league != cfg.league:
@@ -1317,6 +1364,8 @@ def evaluate_ncaa_pregame_predictions(
             "tipoff_utc_ms": g.tipoff_utc_ms,
             "known_at_utc": format_utc_iso(g_known_ms) if g_known_ms > 0 else None,
             "known_at_utc_ms": g_known_ms if g_known_ms > 0 else None,
+            "clock_mode": resolved_clock_mode,
+            "is_replay": is_replay,
             "status": g.status,
             "raw_espn_status_name": g.raw_espn_status_name,
             "neutral_site": g.neutral_site,
@@ -1461,6 +1510,8 @@ def evaluate_ncaa_pregame_predictions(
                 "known_at_utc_ms": g_known_ms,
                 "lead_time_seconds": round((g.tipoff_utc_ms - g_known_ms) / 1000.0, 3),
                 "clock_window": "pre_game_safe",
+                "clock_mode": resolved_clock_mode,
+                "is_replay": is_replay,
                 "neutral_site": g.neutral_site,
                 "conference_competition": g.conference_competition,
                 "venue": g.venue.to_dict(),
@@ -1539,6 +1590,14 @@ def evaluate_ncaa_pregame_predictions(
     return {
         "schema_version": NCAA_PREDICTION_REPORT_SCHEMA,
         "execution_mode": EXECUTION_MODE,
+        "clock_mode": resolved_clock_mode,
+        "is_replay": is_replay,
+        "fetch_completed_at_utc_ms": norm_fetch_completed_ms,
+        "fetch_completed_at_utc": (
+            format_utc_iso(norm_fetch_completed_ms)
+            if norm_fetch_completed_ms is not None
+            else None
+        ),
         "league": cfg.league,
         "division": cfg.division,
         "model_id": cfg.model_id,
@@ -1578,6 +1637,25 @@ def persist_ncaa_prediction_state_dir(
     ledger_path = state_dir / "shadow_ledger.json"
     predictions_path = state_dir / "predictions.json"
 
+    batch_clock_mode = str(
+        prediction_batch.get("clock_mode") or CLOCK_MODE_EXPLICIT_REPLAY
+    )
+    if batch_clock_mode not in VALID_NCAA_CLOCK_MODES:
+        raise ValueError(f"Invalid prediction_batch clock_mode '{batch_clock_mode}'")
+    batch_is_replay = bool(
+        prediction_batch.get("is_replay", batch_clock_mode != CLOCK_MODE_LIVE_WALL)
+    )
+    if batch_is_replay != (batch_clock_mode != CLOCK_MODE_LIVE_WALL):
+        raise ValueError(
+            f"Inconsistent clock_mode={batch_clock_mode!r} vs is_replay={batch_is_replay!r}"
+        )
+    fetch_completed_ms = prediction_batch.get("fetch_completed_at_utc_ms")
+    fetch_completed_iso = (
+        format_utc_iso(int(fetch_completed_ms))
+        if isinstance(fetch_completed_ms, int) and not isinstance(fetch_completed_ms, bool)
+        else None
+    )
+
     existing_frames: list[dict[str, Any]] = []
     if snapshots_path.is_file() and snapshots_path.stat().st_size > 0:
         existing_frames = verify_and_load_snapshots(snapshots_path)
@@ -1588,10 +1666,25 @@ def persist_ncaa_prediction_state_dir(
                     f"Cross-league state_dir collision blocked: existing snapshots belong to "
                     f"{prior_league}, refusing to write {cfg.league}"
                 )
+            prior_clock_mode = prior.get("clock_mode")
+            prior_is_replay = prior.get("is_replay")
+            if prior_is_replay is not None and bool(prior_is_replay) != batch_is_replay:
+                raise ValueError(
+                    f"Clock-mode mixing blocked in {state_dir}: existing snapshots have "
+                    f"clock_mode={prior_clock_mode!r} (is_replay={prior_is_replay}), "
+                    f"refusing to mix with clock_mode={batch_clock_mode!r} (is_replay={batch_is_replay})"
+                )
+            if prior_clock_mode and prior_clock_mode != batch_clock_mode:
+                raise ValueError(
+                    f"Clock-mode mixing blocked in {state_dir}: existing snapshots have "
+                    f"clock_mode={prior_clock_mode!r}, refusing to mix with {batch_clock_mode!r}"
+                )
 
     content_fingerprint = sha256_jcs_value(
         {
+            "clock_mode": batch_clock_mode,
             "date_iso": date_iso,
+            "is_replay": batch_is_replay,
             "league": cfg.league,
             "predictions": prediction_batch["predictions"],
             "skipped_games": prediction_batch["skipped_games"],
@@ -1605,6 +1698,8 @@ def persist_ncaa_prediction_state_dir(
             write_json_canonical(
                 ledger_path,
                 {
+                    "clock_mode": batch_clock_mode,
+                    "is_replay": batch_is_replay,
                     "last_applied_frame_sha256": tail["frame_sha256"],
                     "open_maker_quotes": {},
                     "filled_positions": [],
@@ -1616,6 +1711,8 @@ def persist_ncaa_prediction_state_dir(
             "frame_count": len(existing_frames),
             "frame_sha256": tail["frame_sha256"],
             "content_sha256": content_fingerprint,
+            "clock_mode": batch_clock_mode,
+            "is_replay": batch_is_replay,
             "snapshots_path": snapshots_path.name,
             "ledger_path": ledger_path.name,
             "predictions_path": predictions_path.name,
@@ -1624,11 +1721,19 @@ def persist_ncaa_prediction_state_dir(
     prev_sha = existing_frames[-1]["frame_sha256"] if existing_frames else ("0" * 64)
     frame_body = {
         "captured_utc_ms": int(captured_utc_ms),
+        "clock_mode": batch_clock_mode,
         "content_sha256": content_fingerprint,
         "date_iso": date_iso,
         "division": cfg.division,
         "execution_mode": EXECUTION_MODE,
+        "fetch_completed_at_utc": fetch_completed_iso,
+        "fetch_completed_at_utc_ms": (
+            int(fetch_completed_ms)
+            if isinstance(fetch_completed_ms, int) and not isinstance(fetch_completed_ms, bool)
+            else None
+        ),
         "games": prediction_batch["predictions"],
+        "is_replay": batch_is_replay,
         "league": cfg.league,
         "model_id": cfg.model_id,
         "model_version": cfg.model_version,
@@ -1646,7 +1751,9 @@ def persist_ncaa_prediction_state_dir(
         fh.write(canonical_jcs_string(signed_frame) + "\n")
 
     ledger_payload = {
+        "clock_mode": batch_clock_mode,
         "execution_mode": EXECUTION_MODE,
+        "is_replay": batch_is_replay,
         "league": cfg.league,
         "last_applied_frame_sha256": frame_sha,
         "open_maker_quotes": {},
@@ -1656,6 +1763,8 @@ def persist_ncaa_prediction_state_dir(
     write_json_canonical(ledger_path, ledger_payload)
 
     report_to_write = dict(prediction_batch)
+    report_to_write["clock_mode"] = batch_clock_mode
+    report_to_write["is_replay"] = batch_is_replay
     report_to_write["captured_utc_ms"] = int(captured_utc_ms)
     report_to_write["captured_utc"] = format_utc_iso(int(captured_utc_ms))
     report_to_write["frame_sha256"] = frame_sha
@@ -1667,6 +1776,8 @@ def persist_ncaa_prediction_state_dir(
         "frame_count": len(existing_frames) + 1,
         "frame_sha256": frame_sha,
         "content_sha256": content_fingerprint,
+        "clock_mode": batch_clock_mode,
+        "is_replay": batch_is_replay,
         "snapshots_path": snapshots_path.name,
         "ledger_path": ledger_path.name,
         "predictions_path": predictions_path.name,
@@ -1697,6 +1808,15 @@ def build_ncaa_monday_v3_projection(
     date_iso = str(frame["date_iso"])
     year_month = date_iso[:7]
     lg_low = cfg.league.lower()
+    frame_clock_mode = str(frame.get("clock_mode") or CLOCK_MODE_EXPLICIT_REPLAY)
+    frame_is_replay = bool(
+        frame.get("is_replay", frame_clock_mode != CLOCK_MODE_LIVE_WALL)
+    )
+    source_system = (
+        f"monday:python-{lg_low}-pit-predictor:replay"
+        if frame_is_replay
+        else f"monday:python-{lg_low}-pit-predictor:live"
+    )
 
     program_id = f"src:program:{lg_low}-d1-pregame-pit-l2-v1:{year_month}"
     venues = [
@@ -1770,6 +1890,8 @@ def build_ncaa_monday_v3_projection(
                             {
                                 "league": cfg.league,
                                 "division": cfg.division,
+                                "clockMode": frame_clock_mode,
+                                "isReplay": frame_is_replay,
                                 "neutralSite": neutral,
                                 "awayTeamId": away_id,
                                 "homeTeamId": home_id,
@@ -1852,7 +1974,7 @@ def build_ncaa_monday_v3_projection(
                         "pricingSurface": {"markPrice": prob_str, "probabilitySum": 1.0},
                         "eventAt": known_iso,
                         "knownAt": known_iso,
-                        "sourceSystem": f"monday:python-{lg_low}-pit-predictor",
+                        "sourceSystem": source_system,
                         "evidenceDigest": frame_sha,
                     },
                 }
@@ -1887,6 +2009,7 @@ def build_ncaa_monday_v3_projection(
                             "cancelBeforeLiveResume": True,
                             "causalSummary": (
                                 f"{cfg.league} strict-PIT pre-game forecast ({g.get('calibration_mode')}, "
+                                f"clockMode={frame_clock_mode}, isReplay={frame_is_replay}, "
                                 f"neutralSite={neutral}, knownAt={known_iso} < tipoff={tipoff_iso})"
                             ),
                             "assessedAt": known_iso,
@@ -1898,7 +2021,7 @@ def build_ncaa_monday_v3_projection(
                         "executable": False,
                         "detectedAt": known_iso,
                         "knownAt": known_iso,
-                        "sourceSystem": f"monday:python-{lg_low}-pit-predictor",
+                        "sourceSystem": source_system,
                         "evidenceDigest": frame_sha,
                     },
                 }
@@ -1942,6 +2065,10 @@ def build_ncaa_monday_v3_projection(
         "schema_version": NCAA_MONDAY_V3_PROJECTION_SCHEMA,
         "ontology_version": NCAA_ONTOLOGY_VERSION,
         "execution_mode": EXECUTION_MODE,
+        "clock_mode": frame_clock_mode,
+        "is_replay": frame_is_replay,
+        "fetch_completed_at_utc_ms": frame.get("fetch_completed_at_utc_ms"),
+        "fetch_completed_at_utc": frame.get("fetch_completed_at_utc"),
         "executable": False,
         "league": cfg.league,
         "division": cfg.division,
@@ -1966,41 +2093,103 @@ def resolve_ncaa_outcomes_from_schedule_games(
     *,
     spec: NcaaLeagueSpec,
 ) -> tuple[dict[str, GameOutcome], list[dict[str, Any]]]:
-    """Match predicted NCAA games against verified schedule outcomes fail-closed."""
+    """Match predicted NCAA games against verified schedule outcomes fail-closed.
+
+    Invariants:
+      1. When `meta` carries a non-empty authoritative `game_id`, matches STRICTLY by
+         `by_game_id.get(gid)` ONLY (never falling back to `by_slug`), preventing same-day
+         same-team cross-ID collisions.
+      2. When `game_id` is absent (`None` / `""`, legacy compatibility path only), matches
+         by `poly_slug` ONLY if it maps to a single unique schedule game (`len > 1` fails
+         closed with `ambiguous_slug_match`).
+      3. Requires a positive integer `authoritative_tipoff_utc_ms` on every finalized game
+         (`missing_authoritative_tipoff` otherwise) and rejects any prediction whose
+         `known_at_utc_ms >= authoritative_tipoff_utc_ms` (`prediction_not_before_authoritative_tipoff`).
+    """
+    deduped_sched = deduplicate_ncaa_games(schedule_games)
     by_game_id: dict[str, NcaaScheduleGame] = {}
-    by_slug: dict[str, NcaaScheduleGame] = {}
-    for sg in deduplicate_ncaa_games(schedule_games):
+    by_slug_list: dict[str, list[NcaaScheduleGame]] = defaultdict(list)
+    for sg in deduped_sched:
         if sg.league != spec.league:
             raise ValueError(
                 f"Cross-league schedule outcome contamination: {sg.league} != {spec.league}"
             )
         by_game_id[sg.canonical_game_id] = sg
-        by_slug[sg.poly_slug] = sg
+        by_slug_list[sg.poly_slug].append(sg)
 
     resolved: dict[str, GameOutcome] = {}
     issues: list[dict[str, Any]] = []
     deduped_meta_by_slug: dict[str, dict[str, Any]] = {}
     meta_slug_by_gid: dict[str, str] = {}
     for meta in games_meta:
-        slug = str(meta.get("poly_slug") or "")
+        slug = str(meta.get("poly_slug") or "").strip()
         if not slug:
             continue
-        gid = str(meta.get("game_id") or "").strip()
+        raw_gid = meta.get("game_id")
+        gid = str(raw_gid).strip() if raw_gid is not None else ""
         if gid:
             prior_slug = meta_slug_by_gid.get(gid)
             if prior_slug and prior_slug != slug:
-                deduped_meta_by_slug.pop(prior_slug, None)
+                prior_meta = deduped_meta_by_slug.get(prior_slug)
+                if prior_meta is not None and str(prior_meta.get("game_id") or "").strip() == gid:
+                    deduped_meta_by_slug.pop(prior_slug, None)
             meta_slug_by_gid[gid] = slug
         elif slug in deduped_meta_by_slug:
             continue
         deduped_meta_by_slug[slug] = meta
 
+    expected_gid_prefix = f"{spec.league.lower()}:espn:"
     for slug, meta in deduped_meta_by_slug.items():
-        gid = str(meta.get("game_id") or "")
-        sg = by_game_id.get(gid) or by_slug.get(slug)
-        if sg is None:
-            issues.append({"poly_slug": slug, "game_id": gid, "reason": "game_not_found_on_espn"})
+        raw_gid = meta.get("game_id")
+        gid = str(raw_gid).strip() if raw_gid is not None else ""
+        meta_lg = str(meta.get("league") or spec.league).strip().upper()
+        if meta_lg != spec.league:
+            issues.append(
+                {
+                    "poly_slug": slug,
+                    "game_id": gid,
+                    "reason": f"league_identity_mismatch:expected={spec.league}!=meta={meta_lg}",
+                }
+            )
             continue
+
+        sg: NcaaScheduleGame | None = None
+        if gid:
+            if not gid.lower().startswith(expected_gid_prefix):
+                issues.append(
+                    {
+                        "poly_slug": slug,
+                        "game_id": gid,
+                        "reason": f"league_identity_mismatch:expected_prefix={expected_gid_prefix}",
+                    }
+                )
+                continue
+            sg = by_game_id.get(gid)
+            if sg is None:
+                issues.append({"poly_slug": slug, "game_id": gid, "reason": "game_not_found_on_espn"})
+                continue
+        else:
+            exact_matches = by_slug_list.get(slug, [])
+            if len(exact_matches) > 1:
+                issues.append({"poly_slug": slug, "game_id": "", "reason": "ambiguous_slug_match"})
+                continue
+            if len(exact_matches) == 1:
+                sg = exact_matches[0]
+            else:
+                prefix_matches = [
+                    cand for cand in deduped_sched if cand.poly_slug.startswith(f"{slug}-")
+                ]
+                if len(prefix_matches) > 1:
+                    issues.append(
+                        {"poly_slug": slug, "game_id": "", "reason": "ambiguous_slug_match"}
+                    )
+                    continue
+                if len(prefix_matches) == 1:
+                    sg = prefix_matches[0]
+            if sg is None:
+                issues.append({"poly_slug": slug, "game_id": "", "reason": "game_not_found_on_espn"})
+                continue
+
         if sg.status == "postponed":
             issues.append({"poly_slug": slug, "game_id": sg.canonical_game_id, "reason": "game_postponed"})
             continue
@@ -2035,7 +2224,23 @@ def resolve_ncaa_outcomes_from_schedule_games(
             )
             continue
 
-        resolved[slug] = GameOutcome(
+        auth_tip_ms = sg.tipoff_utc_ms if sg.time_valid else None
+        if (
+            not isinstance(auth_tip_ms, int)
+            or isinstance(auth_tip_ms, bool)
+            or auth_tip_ms <= 0
+        ):
+            issues.append(
+                {
+                    "poly_slug": slug,
+                    "game_id": sg.canonical_game_id,
+                    "authoritative_tipoff_utc_ms": auth_tip_ms,
+                    "reason": "missing_authoritative_tipoff",
+                }
+            )
+            continue
+
+        candidate_outcome = GameOutcome(
             poly_slug=slug,
             date_iso=sg.slate_date_iso,
             away_team=sg.away_team_id,
@@ -2048,7 +2253,28 @@ def resolve_ncaa_outcomes_from_schedule_games(
             poly_verified=False,
             kalshi_verified=False,
             status="final",
+            authoritative_tipoff_utc_ms=auth_tip_ms,
+            game_id=sg.canonical_game_id,
         )
+
+        if "known_at_utc_ms" in meta or "tipoff_utc_ms" in meta:
+            tip_err = _validate_authoritative_tipoff_for_row(
+                meta, candidate_outcome, default_league=spec.league
+            )
+            if tip_err is not None:
+                issues.append(
+                    {
+                        "poly_slug": slug,
+                        "game_id": sg.canonical_game_id,
+                        "known_at_utc_ms": meta.get("known_at_utc_ms"),
+                        "scheduled_tipoff_utc_ms": meta.get("tipoff_utc_ms"),
+                        "authoritative_tipoff_utc_ms": auth_tip_ms,
+                        "reason": tip_err,
+                    }
+                )
+                continue
+
+        resolved[slug] = candidate_outcome
     return resolved, issues
 
 
@@ -2067,20 +2293,28 @@ def compute_ncaa_calibration_summary(
 
     for slug in sorted(latest_pregame_by_slug):
         g = latest_pregame_by_slug[slug]
+        if not isinstance(g, dict):
+            continue
+        candidate_row = (
+            g
+            if ("clock_window" in g and "poly_slug" in g)
+            else {
+                **g,
+                "clock_window": g.get("clock_window", "pre_game_safe"),
+                "poly_slug": g.get("poly_slug", slug),
+            }
+        )
+        if not _is_valid_pregame_forecast_row(candidate_row):
+            continue
         out = outcomes.get(slug)
         if out is None or out.status != "final":
+            continue
+        if _validate_authoritative_tipoff_for_row(candidate_row, out) is not None:
             continue
         away_id = str(g.get("away_team") or "")
         home_id = str(g.get("home_team") or "")
         if out.winner_team not in (away_id, home_id):
             continue
-        known_ms = g.get("known_at_utc_ms")
-        tip_ms = g.get("tipoff_utc_ms")
-        if isinstance(known_ms, int) and isinstance(tip_ms, int) and known_ms >= tip_ms:
-            raise ValueError(
-                f"Anti-leakage violation detected during reconciliation on {slug}: "
-                f"known_at_utc_ms={known_ms} >= tipoff_utc_ms={tip_ms}"
-            )
 
         y_away = 1.0 if out.winner_team == away_id else 0.0
         neutral = bool(g.get("neutral_site", False))
@@ -2099,6 +2333,12 @@ def compute_ncaa_calibration_summary(
                     "league": g.get("league"),
                     "date_iso": g.get("date_iso"),
                     "tipoff_utc": g.get("tipoff_utc"),
+                    "authoritative_tipoff_utc": (
+                        format_utc_iso(int(out.authoritative_tipoff_utc_ms))
+                        if isinstance(out.authoritative_tipoff_utc_ms, int)
+                        else None
+                    ),
+                    "authoritative_tipoff_utc_ms": out.authoritative_tipoff_utc_ms,
                     "known_at_utc": g.get("known_at_utc"),
                     "neutral_site": neutral,
                     "away_team": away_id,
@@ -2255,11 +2495,23 @@ def backfill_ncaa_outcomes_for_state_dir(
         spec=NbaBacktestSpec(),
         unresolved_issues=unresolved_issues,
     )
+    merged_issues = list(base_settlement["unresolved_outcome_issues"])
     ncaa_calibration = compute_ncaa_calibration_summary(latest_pregame_by_slug, outcomes)
+    clock_modes = sorted({str(f["clock_mode"]) for f in frames if f.get("clock_mode")})
+    replay_flags = sorted(
+        {bool(f["is_replay"]) for f in frames if f.get("is_replay") is not None}
+    )
+    if len(clock_modes) > 1 or len(replay_flags) > 1:
+        raise ValueError(
+            f"Mixed live/replay clock modes detected in {state_dir / 'snapshots.jsonl'}: "
+            f"clock_modes={clock_modes}, is_replay={replay_flags}"
+        )
 
     report = {
         "schema_version": NCAA_BACKFILL_REPORT_SCHEMA,
         "execution_mode": EXECUTION_MODE,
+        "clock_mode": clock_modes[0] if len(clock_modes) == 1 else (clock_modes or None),
+        "is_replay": replay_flags[0] if len(replay_flags) == 1 else None,
         "league": spec.league,
         "division": spec.division,
         "model_id": spec.model_id,
@@ -2272,8 +2524,8 @@ def backfill_ncaa_outcomes_for_state_dir(
             sorted(Counter(str(s.get("skip_reason", "unknown")) for s in all_skipped_by_id.values()).items())
         ),
         "reconciled_final_games": ncaa_calibration["reconciled_game_count"],
-        "unresolved_or_nonfinal_games": len(unresolved_issues),
-        "unresolved_outcome_issues": unresolved_issues,
+        "unresolved_or_nonfinal_games": len(merged_issues),
+        "unresolved_outcome_issues": merged_issues,
         "settlement_report_sha256": base_settlement["report_sha256"],
         "settlement_forecast_metrics": base_settlement["forecast_metrics"],
         "ncaa_calibration": ncaa_calibration,
@@ -2335,8 +2587,21 @@ def run_ncaa_live_schedule_prediction(
     monday_v3_out: Path | None = None,
     max_workers: int = 8,
     fetch_fn: Any = fetch_json_https,
+    clock_fn: Any = _default_wall_clock_utc_ms,
 ) -> dict[str, Any]:
-    """Ingest NCAA D1 season history + target schedule and emit pre-game predictions into `state_dir`."""
+    """Ingest NCAA D1 season history + target schedule and emit pre-game predictions into `state_dir`.
+
+    Post-fetch wall-clock causality invariant:
+      - `fetch_completed_at_utc_ms = int(clock_fn())` is captured strictly AFTER all ESPN team
+        registry and schedule HTTP fetches complete.
+      - In live wall-clock mode (`known_at_utc_ms is None`), `effective_known_at_utc_ms` is set
+        to `fetch_completed_at_utc_ms` (`clock_mode = "live_wall_clock"`, `is_replay = False`),
+        so any game that tipped off before or during the network fetch is skipped with
+        `known_at_not_before_tipoff`.
+      - When `known_at_utc_ms` is explicitly supplied, outputs are stamped with
+        `clock_mode = "explicit_replay_clock"`, `is_replay = True`, preventing silent mixing
+        with live wall-clock frames or `MondayV3` projections.
+    """
     spec = get_ncaa_league_spec(league)
     _validate_ncaa_date_windows(
         season_start_date=season_start_date,
@@ -2346,11 +2611,11 @@ def run_ncaa_live_schedule_prediction(
         window_end_label="target_end_date",
         prior_season_range=prior_season_range,
     )
-    now_ms = (
-        int(known_at_utc_ms)
-        if known_at_utc_ms is not None
-        else int(round(dt.datetime.now(dt.timezone.utc).timestamp() * 1000))
-    )
+    if known_at_utc_ms is not None and (
+        isinstance(known_at_utc_ms, bool) or int(known_at_utc_ms) <= 0
+    ):
+        raise ValueError(f"known_at_utc_ms must be a positive int, got {known_at_utc_ms!r}")
+
     registry = fetch_espn_ncaa_d1_team_registry(spec.league, fetch_fn=fetch_fn)
 
     initial_elos: dict[str, float] | None = None
@@ -2380,6 +2645,25 @@ def run_ncaa_live_schedule_prediction(
         max_workers=max_workers,
         fetch_fn=fetch_fn,
     )
+    fetch_completed_at_utc_ms = int(clock_fn())
+    if fetch_completed_at_utc_ms <= 0:
+        raise ValueError(
+            f"clock_fn returned non-positive fetch_completed_at_utc_ms={fetch_completed_at_utc_ms}"
+        )
+
+    if known_at_utc_ms is None:
+        clock_mode = CLOCK_MODE_LIVE_WALL
+        is_replay = False
+        now_ms = fetch_completed_at_utc_ms
+        recorded_fetch_ms: int | None = fetch_completed_at_utc_ms
+        recorded_fetch_iso: str | None = format_utc_iso(fetch_completed_at_utc_ms)
+    else:
+        clock_mode = CLOCK_MODE_EXPLICIT_REPLAY
+        is_replay = True
+        now_ms = int(known_at_utc_ms)
+        recorded_fetch_ms = None
+        recorded_fetch_iso = None
+
     all_games = [
         g for g in fetched_games if season_start_date <= g.slate_date_iso <= target_end_date
     ]
@@ -2395,6 +2679,8 @@ def run_ncaa_live_schedule_prediction(
         allow_historical_final_pregame_replay=False,
         initial_elos=initial_elos,
         spec=spec,
+        clock_mode=clock_mode,
+        fetch_completed_at_utc_ms=recorded_fetch_ms,
     )
     persist_receipt = persist_ncaa_prediction_state_dir(
         state_dir,
@@ -2406,6 +2692,21 @@ def run_ncaa_live_schedule_prediction(
 
     v3_projection_sha: str | None = None
     if monday_v3_out is not None:
+        if monday_v3_out.is_file() and monday_v3_out.stat().st_size > 0:
+            existing_v3 = json.loads(monday_v3_out.read_text(encoding="utf-8"))
+            if isinstance(existing_v3, dict):
+                prev_v3_replay = existing_v3.get("is_replay")
+                prev_v3_mode = existing_v3.get("clock_mode")
+                if prev_v3_replay is not None and bool(prev_v3_replay) != is_replay:
+                    raise ValueError(
+                        f"Clock-mode mixing blocked on monday_v3_out {monday_v3_out}: "
+                        f"existing is_replay={prev_v3_replay} ({prev_v3_mode!r}), new is_replay={is_replay} ({clock_mode!r})"
+                    )
+                if prev_v3_mode and prev_v3_mode != clock_mode:
+                    raise ValueError(
+                        f"Clock-mode mixing blocked on monday_v3_out {monday_v3_out}: "
+                        f"existing clock_mode={prev_v3_mode!r}, new clock_mode={clock_mode!r}"
+                    )
         frames = verify_and_load_snapshots(state_dir / "snapshots.jsonl")
         proj = build_ncaa_monday_v3_projection(frames[-1], now_utc_ms=now_ms)
         write_json_canonical(monday_v3_out, proj)
@@ -2413,6 +2714,10 @@ def run_ncaa_live_schedule_prediction(
 
     summary = {
         **pred_batch,
+        "clock_mode": clock_mode,
+        "is_replay": is_replay,
+        "fetch_completed_at_utc": recorded_fetch_iso,
+        "fetch_completed_at_utc_ms": recorded_fetch_ms,
         "d1_team_registry_count": len(registry),
         "season_start_date": season_start_date,
         "target_date_range": [target_start_date, target_end_date],
@@ -2436,6 +2741,7 @@ def run_ncaa_walkforward_backtest_and_backfill(
     prior_season_range: tuple[str, str] | None = None,
     max_workers: int = 8,
     fetch_fn: Any = fetch_json_https,
+    clock_fn: Any = _default_wall_clock_utc_ms,
 ) -> dict[str, Any]:
     """End-to-end historical walk-forward pre-game prediction (`knownAt = tipoff - freeze`) + outcome backfill."""
     spec = get_ncaa_league_spec(league)
@@ -2496,6 +2802,8 @@ def run_ncaa_walkforward_backtest_and_backfill(
         allow_historical_final_pregame_replay=True,
         initial_elos=initial_elos,
         spec=spec,
+        clock_mode=CLOCK_MODE_WALKFORWARD_REPLAY,
+        fetch_completed_at_utc_ms=None,
     )
 
     outcomes, unresolved_issues = resolve_ncaa_outcomes_from_schedule_games(
@@ -2505,9 +2813,14 @@ def run_ncaa_walkforward_backtest_and_backfill(
     persist_receipt: dict[str, Any] | None = None
     settlement_sha: str | None = None
     if state_dir is not None:
+        fallback_end_ms = int(
+            round(
+                dt.datetime.fromisoformat(f"{end_date}T23:59:59+00:00").timestamp() * 1000
+            )
+        )
         max_known_ms = max(
             (int(p["known_at_utc_ms"]) for p in pred_batch["predictions"]),
-            default=int(round(dt.datetime.now(dt.timezone.utc).timestamp() * 1000)),
+            default=fallback_end_ms,
         )
         persist_receipt = persist_ncaa_prediction_state_dir(
             state_dir,
@@ -2530,6 +2843,10 @@ def run_ncaa_walkforward_backtest_and_backfill(
     report = {
         "schema_version": NCAA_BACKTEST_REPORT_SCHEMA,
         "execution_mode": EXECUTION_MODE,
+        "clock_mode": CLOCK_MODE_WALKFORWARD_REPLAY,
+        "is_replay": True,
+        "fetch_completed_at_utc": None,
+        "fetch_completed_at_utc_ms": None,
         "paradigm": "prediction_parity",
         "datasetFamily": f"monday.{spec.league.lower()}_d1_pregame_pit.v1",
         "league": spec.league,
