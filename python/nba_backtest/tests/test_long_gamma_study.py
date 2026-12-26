@@ -21,19 +21,20 @@ def _mk_nba_frame(
     ts: int,
     prev_hash: str,
     *,
-    phase: str,
-    bb: float,
-    ba: float,
+    phase: str = "in_play_dead_ball_intermission",
+    bb: float = 0.49,
+    ba: float = 0.51,
     bid_sz: float = 100.0,
     ask_sz: float = 100.0,
+    bid_sz_lvl2: float = 200.0,
+    acquisition_error: str | None = None,
 ) -> dict:
-    body = {
-        "schema_version": NBA_L2_TAPE_SCHEMA,
-        "execution_mode": EXECUTION_MODE,
-        "date_iso": "2026-12-25",
-        "captured_utc_ms": ts,
-        "prev_frame_sha256": prev_hash,
-        "games": [{
+    games = []
+    if acquisition_error is None:
+        bids = [{"price": bb, "size_shares": bid_sz}]
+        if bid_sz_lvl2 > 0:
+            bids.append({"price": round(bb - 0.01, 2), "size_shares": bid_sz_lvl2})
+        games.append({
             "poly_slug": "nba-sas-nyk-2026-12-25",
             "away_team": "SAS",
             "home_team": "NYK",
@@ -44,10 +45,18 @@ def _mk_nba_frame(
                 "mid_price": round(0.5 * (bb + ba), 4),
                 "spread_bps": round((ba - bb) * 10_000.0, 2),
                 "crossed": False,
-                "bids": [{"price": bb, "size_shares": bid_sz}, {"price": round(bb - 0.01, 2), "size_shares": 200.0}],
+                "bids": bids,
                 "asks": [{"price": ba, "size_shares": ask_sz}, {"price": round(ba + 0.01, 2), "size_shares": 200.0}],
             },
-        }],
+        })
+    body = {
+        "schema_version": NBA_L2_TAPE_SCHEMA,
+        "execution_mode": EXECUTION_MODE,
+        "date_iso": "2026-12-25",
+        "captured_utc_ms": ts,
+        "prev_frame_sha256": prev_hash,
+        "acquisition_error": acquisition_error,
+        "games": games,
     }
     return {**body, "frame_sha256": sha256_jcs_value(body)}
 
@@ -70,8 +79,10 @@ class LongGammaStudyTests(unittest.TestCase):
             spread_line_abs=4.5,
             fav_spread_book={"best_bid": 0.44, "best_ask": 0.45, "mid": 0.445, "asks": [(0.45, 100.0)]},
             main_spread_abs=3.5,
+            main_spread_prob=0.50,
             clip_shares=25.0,
         )
+        self.assertTrue(rep["is_long_gamma"])
         self.assertGreater(rep["vega_bps_per_pt_sigma"], 0.0)
         self.assertEqual(rep["maker_strangle_cost"], 0.85)
         self.assertLessEqual(rep["maker_ev_sigma_14p0_bps"], rep["mid_ev_sigma_14p0_bps"])
@@ -82,18 +93,62 @@ class LongGammaStudyTests(unittest.TestCase):
         self.assertIsNotNone(be)
         self.assertAlmostEqual(1.0 - analytical_pin_corridor_prob(0.585, 4.5, be, main_spread_mu=3.5), 0.86, places=3)
 
-    def test_l2_long_gamma_bracket_harvests_oscillation_and_outperforms_flat_hold(self) -> None:
+    def test_strangle_rejects_negative_vega_and_jointly_calibrates_off_50pct_spread(self) -> None:
+        # 1. Negative-vega structure: main_spread_abs (25.5) outside pin corridor (4.5) must NOT be tagged Long-Gamma
+        neg_vega = evaluate_nba_strangle_from_books(
+            event_slug="nba-blowout-2026-12-26",
+            underdog_team="Dog",
+            favorite_team="Fav",
+            underdog_ml_book={"best_bid": 0.045, "best_ask": 0.055, "mid": 0.05, "asks": [(0.055, 100.0)]},
+            favorite_ml_mid=0.95,
+            spread_line_abs=4.5,
+            fav_spread_book={"best_bid": 0.885, "best_ask": 0.895, "mid": 0.89, "asks": [(0.895, 100.0)]},
+            main_spread_abs=25.5,
+            main_spread_prob=0.50,
+            clip_shares=25.0,
+        )
+        self.assertFalse(neg_vega["is_long_gamma"])
+        self.assertLess(neg_vega["vega_bps_per_pt_sigma"], 0.0)
+        self.assertIsNone(neg_vega["breakeven_sigma_mid_pts"])
+        self.assertEqual(neg_vega["verdict"], "NON_LONG_GAMMA_NEGATIVE_VEGA")
+
+        # 2. Consistent Normal(mu=7.3416, sigma=14.0) quotes with off-50% spread (-11.5 @ 0.383223):
+        #    joint calibration must recover mu≈7.3416, sigma=14.0, and ~0bp EV (zero phantom edge).
+        fair_rep = evaluate_nba_strangle_from_books(
+            event_slug="nba-fair-2026-12-26",
+            underdog_team="Dog",
+            favorite_team="Fav",
+            underdog_ml_book={"best_bid": 0.295, "best_ask": 0.305, "mid": 0.30, "asks": [(0.305, 100.0)]},
+            favorite_ml_mid=0.70,
+            spread_line_abs=11.5,
+            fav_spread_book={"best_bid": 0.378223, "best_ask": 0.388223, "mid": 0.383223, "asks": [(0.388223, 100.0)]},
+            main_spread_abs=11.5,
+            main_spread_prob=0.383223,
+            clip_shares=25.0,
+        )
+        self.assertAlmostEqual(fair_rep["calibrated_margin_mu_pts"], 7.3416, places=2)
+        self.assertAlmostEqual(fair_rep["market_implied_sigma_pts"], 14.0, places=1)
+        self.assertAlmostEqual(fair_rep["mid_ev_sigma_14p0_bps"], 0.0, places=0)
+        self.assertAlmostEqual(fair_rep["maker_ev_sigma_14p0_bps"], 0.0, places=0)
+        self.assertNotIn(fair_rep["verdict"], ("TAKER_LONG_GAMMA_CANDIDATE", "MAKER_LONG_GAMMA_CANDIDATE"))
+
+    def test_l2_long_gamma_bracket_enforces_strict_1c_trade_through_and_harvests_oscillation(self) -> None:
         t0 = 1_798_200_000_000
-        # Simulate oscillating close NBA game:
-        # deadball @ 0.49/0.51 -> fills Maker buy @ 0.49 -> rallies to 0.58/0.60 (harvests +800bp TP @ 0.57!)
-        # -> then drops back to 0.48/0.50 by end of tape (hold loses, Long-Gamma bracket wins +800bp!)
+        # 0s: deadball @ 0.49/0.51 -> posts Maker buy @ 0.49
+        # 10s: ask touches 0.49 (NOT 1c trade-through!) -> MUST NOT fill
+        # 20s: ask trades through to 0.48 (<= 0.49 - 0.01) with sz=50 >= 25 -> FILLS @ 0.49, TP @ 0.57
+        # 30s: bid touches 0.57 (NOT 1c trade-through!) -> MUST NOT harvest TP
+        # 40s: bid trades through to 0.58 (>= 0.57 + 0.01) with sz=80 >= 25 -> HARVESTS +800bp @ 0.57!
+        # 90s: mean-reverts back down to 0.48/0.50 (hold loses, Long-Gamma bracket wins +800bp!)
         frames = []
         prev = "0" * 64
         seq = [
             (0, "in_play_dead_ball_intermission", 0.49, 0.51, 100.0, 100.0),
-            (10_000, "in_play_dead_ball_intermission", 0.48, 0.49, 100.0, 50.0),  # fills @ 0.49 (ask=0.49, sz=50>=25)
-            (40_000, "in_play_live_active", 0.58, 0.60, 80.0, 100.0),  # harvests TP @ 0.57 (bid=0.58>=0.57, sz=80>=25)
-            (90_000, "in_play_live_active", 0.48, 0.50, 100.0, 100.0),  # mean-reverts back down
+            (10_000, "in_play_dead_ball_intermission", 0.48, 0.49, 100.0, 50.0),
+            (20_000, "in_play_dead_ball_intermission", 0.47, 0.48, 100.0, 50.0),
+            (30_000, "in_play_live_active", 0.57, 0.59, 80.0, 100.0),
+            (40_000, "in_play_live_active", 0.58, 0.60, 80.0, 100.0),
+            (90_000, "in_play_live_active", 0.48, 0.50, 100.0, 100.0),
         ]
         for dt_ms, ph, bb, ba, bsz, asz in seq:
             f = _mk_nba_frame(t0 + dt_ms, prev, phase=ph, bb=bb, ba=ba, bid_sz=bsz, ask_sz=asz)
@@ -104,7 +159,7 @@ class LongGammaStudyTests(unittest.TestCase):
             tape = Path(tmp) / "l2_tape.jsonl"
             tape.write_text("\n".join(json.dumps(r) for r in frames) + "\n", encoding="utf-8")
             rep = replay_l2_tape_long_gamma(tape, clip_shares=25.0, tp_grid_bps=(800,), sl_grid_bps=(1200,))
-            self.assertEqual(rep["verified_frame_count"], 4)
+            self.assertEqual(rep["verified_frame_count"], 6)
             self.assertEqual(rep["inplay_games_count"], 1)
             prof = rep["game_volatility_profiles"][0]
             self.assertGreater(prof["path_len_pp"], 15.0)
@@ -114,9 +169,56 @@ class LongGammaStudyTests(unittest.TestCase):
             self.assertEqual(db_row["entries_filled"], 1)
             self.assertEqual(db_row["tp_harvests"], 1)
             self.assertEqual(db_row["mean_pnl_bps_per_fill"], 800.0)
+            self.assertEqual(db_row["sample_trades"][0]["hold_secs"], 20.0)
             self.assertLess(db_row["buy_and_hold_control_mean_bps"], 0.0)
             self.assertGreater(db_row["gamma_alpha_vs_hold_bps"], 800.0)
             self.assertEqual(db_row["verdict"], "INSUFFICIENT_SAMPLES")
+
+    def test_l2_replay_cancels_on_fail_closed_and_refuses_illiquid_exit_fabrication(self) -> None:
+        t0 = 1_798_200_000_000
+        # Scenario A: resting quote posted @ 0.49 -> acquisition_error cancels it -> subsequent 0.47/0.48 MUST NOT fill
+        frames_a = []
+        prev = "0" * 64
+        for f_args in [
+            {"ts": t0, "phase": "in_play_dead_ball_intermission", "bb": 0.49, "ba": 0.51},
+            {"ts": t0 + 10_000, "acquisition_error": "http_503"},
+            {"ts": t0 + 20_000, "phase": "in_play_live_active", "bb": 0.47, "ba": 0.48},
+        ]:
+            f = _mk_nba_frame(prev_hash=prev, **f_args)
+            prev = f["frame_sha256"]
+            frames_a.append(f)
+
+        # Scenario B: fills @ 0.49 -> drops to 0.35 with only 1 share bid depth (illiquid) -> MUST NOT synthesize exit
+        frames_b = []
+        prev = "0" * 64
+        for f_args in [
+            {"ts": t0, "phase": "in_play_dead_ball_intermission", "bb": 0.49, "ba": 0.51, "bid_sz": 100.0, "ask_sz": 100.0, "bid_sz_lvl2": 200.0},
+            {"ts": t0 + 10_000, "phase": "in_play_dead_ball_intermission", "bb": 0.47, "ba": 0.48, "bid_sz": 100.0, "ask_sz": 100.0, "bid_sz_lvl2": 200.0},
+            {"ts": t0 + 20_000, "phase": "in_play_live_active", "bb": 0.35, "ba": 0.37, "bid_sz": 1.0, "ask_sz": 100.0, "bid_sz_lvl2": 0.0},
+        ]:
+            f = _mk_nba_frame(prev_hash=prev, **f_args)
+            prev = f["frame_sha256"]
+            frames_b.append(f)
+
+        with tempfile.TemporaryDirectory() as tmp:
+            tape_a = Path(tmp) / "tape_a.jsonl"
+            tape_a.write_text("\n".join(json.dumps(r) for r in frames_a) + "\n", encoding="utf-8")
+            rep_a = replay_l2_tape_long_gamma(tape_a, clip_shares=25.0, tp_grid_bps=(800,), sl_grid_bps=(1200,))
+            row_a = next(r for r in rep_a["bracket_grid"] if r["entry_mode"] == "deadball_at_bid")
+            self.assertEqual(row_a["quotes_canceled_fail_closed"], 1)
+            self.assertEqual(row_a["entries_filled"], 0)
+
+            tape_b = Path(tmp) / "tape_b.jsonl"
+            tape_b.write_text("\n".join(json.dumps(r) for r in frames_b) + "\n", encoding="utf-8")
+            rep_b = replay_l2_tape_long_gamma(tape_b, clip_shares=25.0, tp_grid_bps=(800,), sl_grid_bps=(1200,))
+            row_b = next(r for r in rep_b["bracket_grid"] if r["entry_mode"] == "deadball_at_bid")
+            self.assertEqual(row_b["entries_filled"], 1)
+            self.assertEqual(row_b["sl_exits"], 0)
+            self.assertGreaterEqual(row_b["illiquid_sl_blocks"], 1)
+            self.assertEqual(row_b["unclosed_illiquid_positions"], 1)
+            self.assertIsNone(row_b["mean_pnl_bps_per_fill"])
+            self.assertIsNone(row_b["buy_and_hold_control_mean_bps"])
+            self.assertEqual(row_b["verdict"], "UNEVALUABLE_ILLIQUID_EXIT")
 
 
 if __name__ == "__main__":

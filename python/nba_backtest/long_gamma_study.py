@@ -49,6 +49,7 @@ NBA_L2_TAPE_SCHEMA = "monday.nba_l2_inplay_tape.v1"
 GAMMA_API_BASE = "https://gamma-api.polymarket.com"
 CLOB_API_BASE = "https://clob.polymarket.com"
 POLYMARKET_SPORTS_V2_FEE_RATE = 0.030
+STRICT_THROUGH_TICK = 0.01
 
 SPREAD_LINE_RE = re.compile(r"Spread:\s*(.+?)\s*\(\s*([-+]?[0-9]+(?:\.[0-9]+)?)\s*\)", re.IGNORECASE)
 
@@ -90,17 +91,46 @@ def analytical_pin_corridor_prob(
     return max(0.0, min(1.0, p_below_spread - p_below_zero))
 
 
+def calibrate_normal_margin_from_quotes(
+    fav_win_prob: float,
+    ref_spread_abs: float | None,
+    ref_spread_prob: float | None = 0.5,
+) -> tuple[float, float] | None:
+    """Jointly solve `(mu, sigma_pts)` of `M ~ N(mu, sigma^2)` from `(P(M>0), K, P(M>K))`.
+
+    Uses exact two-point inversion:
+      z_ml = Phi^{-1}(P(M > 0)) = mu / sigma
+      z_k  = Phi^{-1}(P(M > K)) = (mu - K) / sigma
+      => sigma = K / (z_ml - z_k),  mu = z_ml * sigma.
+    """
+    if (
+        ref_spread_abs is None
+        or ref_spread_prob is None
+        or not (0.01 < fav_win_prob < 0.99 and 0.01 < ref_spread_prob < 0.99 and ref_spread_abs > 0.0)
+    ):
+        return None
+    z_ml = _norm_ppf(fav_win_prob)
+    z_k = _norm_ppf(ref_spread_prob)
+    dz = z_ml - z_k
+    if dz <= 1e-4:
+        return None
+    sigma = float(ref_spread_abs) / dz
+    mu = z_ml * sigma
+    if not (math.isfinite(sigma) and math.isfinite(mu) and sigma > 0.0):
+        return None
+    return (mu, sigma)
+
+
 def estimate_market_implied_sigma_pts(
     fav_win_prob: float,
     main_spread_abs: float | None,
+    main_spread_prob: float | None = 0.5,
 ) -> float | None:
-    """Invert NBA market-implied scoring dispersion (Black-Scholes-style IV): `sigma = mu / Phi^{-1}(p)`."""
-    if main_spread_abs is None or not (0.505 < fav_win_prob < 0.99 and main_spread_abs > 0.0):
+    """Invert NBA market-implied scoring dispersion (Black-Scholes-style IV) from ML + spread."""
+    cal = calibrate_normal_margin_from_quotes(fav_win_prob, main_spread_abs, main_spread_prob)
+    if cal is None:
         return None
-    z0 = _norm_ppf(fav_win_prob)
-    if z0 <= 1e-4:
-        return None
-    return round(float(main_spread_abs) / z0, 2)
+    return round(cal[1], 2)
 
 
 def solve_breakeven_sigma_pts(
@@ -109,13 +139,19 @@ def solve_breakeven_sigma_pts(
     strangle_cost: float,
     main_spread_mu: float | None = None,
 ) -> float | None:
-    """Solve minimum `sigma_pts` where `1 - P_pin(sigma) >= strangle_cost` (positive Long-Gamma EV)."""
+    """Solve minimum `sigma_pts` where `1 - P_pin(sigma) >= strangle_cost` (positive Long-Gamma EV).
+
+    Returns `None` when `main_spread_mu > spread_line_abs` because `P_pin(sigma)` is not
+    monotonically decreasing in `sigma` outside the pin corridor (not a Long-Gamma structure).
+    """
     target_pin = 1.0 - float(strangle_cost)
     if target_pin <= 0.0:
         return None
     if target_pin >= 1.0:
         return 0.0
-    # P_pin(sigma) is strictly decreasing in sigma_pts for fixed mu and spread_line_abs > 0
+    if main_spread_mu is not None and math.isfinite(main_spread_mu) and main_spread_mu > spread_line_abs:
+        return None
+    # P_pin(sigma) is strictly decreasing in sigma_pts when 0 <= mu <= spread_line_abs
     if analytical_pin_corridor_prob(fav_win_prob, spread_line_abs, 4.0, main_spread_mu=main_spread_mu) <= target_pin:
         return 4.0
     if analytical_pin_corridor_prob(fav_win_prob, spread_line_abs, 60.0, main_spread_mu=main_spread_mu) > target_pin:
@@ -268,47 +304,90 @@ def _simulate_gamma_bracket_on_series(
     game_series: dict[str, list[dict[str, Any]]],
     spec: GammaBracketSpec,
 ) -> dict[str, Any]:
-    """Strictly causal L2 Long-Gamma volatility-harvesting bracket replay across recorded NBA games."""
+    """Strictly causal L2 Long-Gamma volatility-harvesting bracket replay across recorded NBA games.
+
+    Mirrors `L2TapeShadowStateMachine::reconcile_frame` fail-closed semantics:
+    - Cancels resting Maker quotes on acquisition errors, vanished-game frames,
+      `fail_closed_blocked` / `post_game_settled`, or invalid/crossed/one-sided L2 books.
+    - Enforces strict 1-cent trade-through (`STRICT_THROUGH_TICK = 0.01`) plus visible opposing
+      depth >= `clip_shares` at or beyond the trade-through price for BOTH passive Maker entry
+      and passive Maker take-profit exits.
+    - Never fabricates full-size exits when bid depth < `clip_shares`: keeps positions open on
+      illiquid stop-loss frames and marks illiquid terminal exits as `unclosed_illiquid`.
+    """
     tp_prob = spec.tp_bps / 10_000.0
     sl_prob = (spec.sl_bps / 10_000.0) if spec.sl_bps is not None else None
     dip_offset = spec.dip_entry_offset_bps / 10_000.0
     ttl_ms = int(round(spec.quote_ttl_secs * 1000.0))
 
     quotes_posted = 0
+    quotes_canceled_fail_closed = 0
     entries_filled = 0
+    closed_entries = 0
     tp_harvests = 0
     sl_exits = 0
     terminal_exits = 0
+    illiquid_sl_blocks = 0
+    unclosed_illiquid_positions = 0
+    illiquid_hold_baselines = 0
     total_pnl_bps = 0.0
     hold_control_pnl_bps = 0.0
+    hold_control_count = 0
     trades: list[dict[str, Any]] = []
 
     for slug, pts in sorted(game_series.items()):
-        inplay_pts = [
+        # Last valid in-play L2 observation for terminal exit & buy-and-hold benchmark
+        valid_inplay = [
             p for p in pts
-            if p["phase"] in ("in_play_live_active", "in_play_dead_ball_intermission")
+            if not p.get("control_cancel_only")
+            and p.get("book_valid")
+            and p["phase"] in ("in_play_live_active", "in_play_dead_ball_intermission")
         ]
-        if len(inplay_pts) < 2:
+        if len(valid_inplay) < 2:
             continue
 
+        last_valid_inplay = valid_inplay[-1]
         resting_entry: dict[str, Any] | None = None
         open_pos: dict[str, Any] | None = None
 
-        for p in inplay_pts:
+        for p in pts:
             ts = p["ts"]
+            phase = p["phase"]
+            is_control_cancel = bool(p.get("control_cancel_only")) or not bool(p.get("book_valid"))
+            is_inplay = phase in ("in_play_live_active", "in_play_dead_ball_intermission")
+
+            # Fail-closed cancel of resting Maker quotes on acquisition error, vanished game,
+            # fail_closed_blocked, post_game_settled, or missing/crossed two-sided book.
+            if is_control_cancel or phase in ("fail_closed_blocked", "post_game_settled"):
+                if resting_entry is not None:
+                    resting_entry = None
+                    quotes_canceled_fail_closed += 1
+                continue
+
+            if not is_inplay:
+                if resting_entry is not None and phase == "tipoff_freeze_cancel":
+                    resting_entry = None
+                    quotes_canceled_fail_closed += 1
+                continue
+
             bb = p["best_bid"]
             ba = p["best_ask"]
             mid = p["mid"]
             bids = p["bids"]
             asks = p["asks"]
-            phase = p["phase"]
 
-            # 1. Manage open position: check 0-fee Maker TP harvest first, then SL taker exit
+            # 1. Manage open position: check strict-through 0-fee Maker TP harvest, then fillable SL
             if open_pos is not None:
                 tp_px = open_pos["tp_px"]
-                if bb >= tp_px - 1e-9 and _opposing_depth(bids, "sell", tp_px) >= spec.clip_shares - 1e-9:
+                tp_through_px = round(tp_px + STRICT_THROUGH_TICK, 4)
+                if (
+                    tp_through_px < 1.0
+                    and bb >= tp_through_px - 1e-9
+                    and _opposing_depth(bids, "sell", tp_through_px) >= spec.clip_shares - 1e-9
+                ):
                     pnl_bps = (tp_px - open_pos["entry_px"]) * 10_000.0
                     total_pnl_bps += pnl_bps
+                    closed_entries += 1
                     tp_harvests += 1
                     trades.append({
                         "slug": slug,
@@ -322,10 +401,15 @@ def _simulate_gamma_bracket_on_series(
                     continue
                 if sl_prob is not None and bb <= (open_pos["entry_px"] - sl_prob + 1e-9):
                     exit_walk = _walk_l2_for_shares(bids, spec.clip_shares)
-                    exit_px = exit_walk["vwap"] if exit_walk["fillable"] and exit_walk["vwap"] is not None else bb
+                    if not exit_walk["fillable"] or exit_walk["vwap"] is None:
+                        # Fail-closed: do NOT synthesize full exit fill when bid depth < clip_shares
+                        illiquid_sl_blocks += 1
+                        continue
+                    exit_px = exit_walk["vwap"]
                     fee_prob = polymarket_v2_taker_fee_per_share(exit_px, spec.fee_rate, 1.0)
                     pnl_bps = (exit_px - open_pos["entry_px"] - fee_prob) * 10_000.0
                     total_pnl_bps += pnl_bps
+                    closed_entries += 1
                     sl_exits += 1
                     trades.append({
                         "slug": slug,
@@ -339,25 +423,33 @@ def _simulate_gamma_bracket_on_series(
                     continue
                 continue
 
-            # 2. Check resting entry quote for strict-through fill (>= clip_shares opposing ask depth)
+            # 2. Check resting entry quote for strict 1c trade-through fill (>= clip_shares ask depth)
             if resting_entry is not None:
                 if ts > resting_entry["posted_ts"] + ttl_ms:
                     resting_entry = None
                 elif ts > resting_entry["posted_ts"]:
                     q_px = resting_entry["quote_px"]
-                    if ba <= q_px + 1e-9 and _opposing_depth(asks, "buy", q_px) >= spec.clip_shares - 1e-9:
+                    entry_through_px = round(q_px - STRICT_THROUGH_TICK, 4)
+                    if (
+                        entry_through_px > 0.0
+                        and ba <= entry_through_px + 1e-9
+                        and _opposing_depth(asks, "buy", entry_through_px) >= spec.clip_shares - 1e-9
+                    ):
                         entries_filled += 1
                         open_pos = {
                             "entry_px": q_px,
                             "entry_ts": ts,
-                            "tp_px": min(0.99, round(q_px + tp_prob, 4)),
+                            "tp_px": min(0.98, round(q_px + tp_prob, 4)),
                         }
-                        # Also record buy-and-hold control baseline from same fill price to last observed frame
-                        last_p = inplay_pts[-1]
-                        last_walk = _walk_l2_for_shares(last_p["bids"], spec.clip_shares)
-                        last_exit_px = last_walk["vwap"] if last_walk["fillable"] and last_walk["vwap"] is not None else last_p["best_bid"]
-                        last_fee = polymarket_v2_taker_fee_per_share(last_exit_px, spec.fee_rate, 1.0)
-                        hold_control_pnl_bps += (last_exit_px - q_px - last_fee) * 10_000.0
+                        # Buy-and-hold control baseline: fail-closed if terminal bid depth < clip_shares
+                        last_walk = _walk_l2_for_shares(last_valid_inplay["bids"], spec.clip_shares)
+                        if last_walk["fillable"] and last_walk["vwap"] is not None:
+                            last_exit_px = last_walk["vwap"]
+                            last_fee = polymarket_v2_taker_fee_per_share(last_exit_px, spec.fee_rate, 1.0)
+                            hold_control_pnl_bps += (last_exit_px - q_px - last_fee) * 10_000.0
+                            hold_control_count += 1
+                        else:
+                            illiquid_hold_baselines += 1
                         resting_entry = None
                         continue
 
@@ -369,27 +461,46 @@ def _simulate_gamma_bracket_on_series(
                         resting_entry = {"quote_px": target_px, "posted_ts": ts}
                         quotes_posted += 1
 
-        # Terminal liquidation of any still-open position at end of game tape
+        # Terminal liquidation of any still-open position at end of game tape (no synthetic fill)
         if open_pos is not None:
-            last_p = inplay_pts[-1]
-            exit_walk = _walk_l2_for_shares(last_p["bids"], spec.clip_shares)
-            exit_px = exit_walk["vwap"] if exit_walk["fillable"] and exit_walk["vwap"] is not None else last_p["best_bid"]
-            fee_prob = polymarket_v2_taker_fee_per_share(exit_px, spec.fee_rate, 1.0)
-            pnl_bps = (exit_px - open_pos["entry_px"] - fee_prob) * 10_000.0
-            total_pnl_bps += pnl_bps
-            terminal_exits += 1
-            trades.append({
-                "slug": slug,
-                "entry_px": open_pos["entry_px"],
-                "exit_px": exit_px,
-                "exit_reason": "terminal_mark_to_bid_net_fee",
-                "pnl_bps": round(pnl_bps, 2),
-                "hold_secs": round((last_p["ts"] - open_pos["entry_ts"]) / 1000.0, 1),
-            })
+            exit_walk = _walk_l2_for_shares(last_valid_inplay["bids"], spec.clip_shares)
+            if exit_walk["fillable"] and exit_walk["vwap"] is not None:
+                exit_px = exit_walk["vwap"]
+                fee_prob = polymarket_v2_taker_fee_per_share(exit_px, spec.fee_rate, 1.0)
+                pnl_bps = (exit_px - open_pos["entry_px"] - fee_prob) * 10_000.0
+                total_pnl_bps += pnl_bps
+                closed_entries += 1
+                terminal_exits += 1
+                trades.append({
+                    "slug": slug,
+                    "entry_px": open_pos["entry_px"],
+                    "exit_px": exit_px,
+                    "exit_reason": "terminal_mark_to_bid_net_fee",
+                    "pnl_bps": round(pnl_bps, 2),
+                    "hold_secs": round((last_valid_inplay["ts"] - open_pos["entry_ts"]) / 1000.0, 1),
+                })
+            else:
+                unclosed_illiquid_positions += 1
+                trades.append({
+                    "slug": slug,
+                    "entry_px": open_pos["entry_px"],
+                    "exit_px": None,
+                    "exit_reason": "unclosed_illiquid_terminal",
+                    "fillable_shares_at_terminal": exit_walk["filled_shares"],
+                    "pnl_bps": None,
+                    "hold_secs": round((last_valid_inplay["ts"] - open_pos["entry_ts"]) / 1000.0, 1),
+                })
 
-    mean_pnl_bps = round(total_pnl_bps / entries_filled, 2) if entries_filled > 0 else None
-    mean_hold_bps = round(hold_control_pnl_bps / entries_filled, 2) if entries_filled > 0 else None
-    if entries_filled < 15:
+    fully_evaluable = unclosed_illiquid_positions == 0
+    mean_pnl_bps = round(total_pnl_bps / closed_entries, 2) if (fully_evaluable and closed_entries > 0) else None
+    mean_hold_bps = (
+        round(hold_control_pnl_bps / hold_control_count, 2)
+        if (illiquid_hold_baselines == 0 and hold_control_count > 0)
+        else None
+    )
+    if not fully_evaluable:
+        verdict = "UNEVALUABLE_ILLIQUID_EXIT"
+    elif entries_filled < 15:
         verdict = "INSUFFICIENT_SAMPLES"
     elif mean_pnl_bps is not None and mean_pnl_bps > 0.0 and (mean_hold_bps is None or mean_pnl_bps > mean_hold_bps):
         verdict = "SHADOW_CANDIDATE_POSITIVE_GAMMA_HARVEST"
@@ -404,12 +515,17 @@ def _simulate_gamma_bracket_on_series(
         "executable": False,
         "verdict": verdict,
         "quotes_posted": quotes_posted,
+        "quotes_canceled_fail_closed": quotes_canceled_fail_closed,
         "entries_filled": entries_filled,
+        "closed_entries": closed_entries,
         "fill_rate": round(entries_filled / quotes_posted, 4) if quotes_posted > 0 else 0.0,
         "tp_harvests": tp_harvests,
         "sl_exits": sl_exits,
         "terminal_exits": terminal_exits,
-        "total_pnl_bps": round(total_pnl_bps, 2),
+        "illiquid_sl_blocks": illiquid_sl_blocks,
+        "unclosed_illiquid_positions": unclosed_illiquid_positions,
+        "illiquid_hold_baselines": illiquid_hold_baselines,
+        "total_pnl_bps": round(total_pnl_bps, 2) if fully_evaluable else None,
         "mean_pnl_bps_per_fill": mean_pnl_bps,
         "buy_and_hold_control_mean_bps": mean_hold_bps,
         "gamma_alpha_vs_hold_bps": round(mean_pnl_bps - mean_hold_bps, 2) if (mean_pnl_bps is not None and mean_hold_bps is not None) else None,
@@ -430,19 +546,52 @@ def replay_l2_tape_long_gamma(
 
     for rec in frames:
         ts = int(rec["captured_utc_ms"])
+        acq_err = rec.get("acquisition_error")
+        if acq_err:
+            # Broadcast acquisition-error cancel control event to every previously seen game
+            for slug in list(game_series.keys()):
+                game_series[slug].append({
+                    "ts": ts,
+                    "phase": "fail_closed_blocked",
+                    "control_cancel_only": True,
+                    "book_valid": False,
+                    "cancel_reason": f"acquisition_failure:{acq_err}",
+                })
+            continue
+
+        seen_slugs: set[str] = set()
         for g in rec.get("games") or []:
             slug = str(g.get("poly_slug") or "")
-            aw = g.get("away_l2")
-            if not slug or not isinstance(aw, dict) or aw.get("crossed"):
+            if not slug:
                 continue
-            bb = aw.get("best_bid")
-            ba = aw.get("best_ask")
-            mid = aw.get("mid_price")
-            if not (isinstance(bb, (int, float)) and isinstance(ba, (int, float)) and isinstance(mid, (int, float)) and 0.0 < bb < ba < 1.0):
+            seen_slugs.add(slug)
+            phase = str(g.get("phase") or "unknown")
+            aw = g.get("away_l2")
+            bb = aw.get("best_bid") if isinstance(aw, dict) else None
+            ba = aw.get("best_ask") if isinstance(aw, dict) else None
+            mid = aw.get("mid_price") if isinstance(aw, dict) else None
+            book_valid = (
+                isinstance(aw, dict)
+                and not aw.get("crossed")
+                and isinstance(bb, (int, float))
+                and isinstance(ba, (int, float))
+                and isinstance(mid, (int, float))
+                and 0.0 < bb < ba < 1.0
+            )
+            if not book_valid or phase == "fail_closed_blocked":
+                game_series[slug].append({
+                    "ts": ts,
+                    "phase": phase,
+                    "control_cancel_only": True,
+                    "book_valid": False,
+                    "cancel_reason": "fail_closed_or_invalid_book",
+                })
                 continue
             game_series[slug].append({
                 "ts": ts,
-                "phase": str(g.get("phase") or "unknown"),
+                "phase": phase,
+                "control_cancel_only": False,
+                "book_valid": True,
                 "best_bid": float(bb),
                 "best_ask": float(ba),
                 "mid": float(mid),
@@ -451,9 +600,25 @@ def replay_l2_tape_long_gamma(
                 "asks": _parse_book_levels(aw.get("asks"), reverse=False),
             })
 
+        # Any previously tracked game that disappeared from a live frame receives a cancel event
+        for slug in list(game_series.keys()):
+            if slug not in seen_slugs:
+                game_series[slug].append({
+                    "ts": ts,
+                    "phase": "fail_closed_blocked",
+                    "control_cancel_only": True,
+                    "book_valid": False,
+                    "cancel_reason": "vanished_from_feed",
+                })
+
     volatility_profiles = []
     for slug, pts in sorted(game_series.items()):
-        inplay = [p for p in pts if p["phase"] in ("in_play_live_active", "in_play_dead_ball_intermission")]
+        inplay = [
+            p for p in pts
+            if not p.get("control_cancel_only")
+            and p.get("book_valid")
+            and p["phase"] in ("in_play_live_active", "in_play_dead_ball_intermission")
+        ]
         if len(inplay) < 2:
             continue
         mids = [p["mid"] for p in inplay]
@@ -519,14 +684,17 @@ def evaluate_nba_strangle_from_books(
     spread_line_abs: float,
     fav_spread_book: dict[str, Any],
     main_spread_abs: float | None = None,
+    main_spread_prob: float | None = None,
     clip_shares: float = 25.0,
     fee_rate: float = POLYMARKET_SPORTS_V2_FEE_RATE,
 ) -> dict[str, Any]:
     """Evaluate one Moneyline + Alt-Spread Score-Margin Long-Gamma Strangle on real L2 books.
 
-    Applies strict anti-spread-mirage capping (`maker_ev <= mid_ev`) so wide bid-ask spreads on
-    illiquid extreme alt-spreads never fabricate fake Maker edge when midpoint EV is negative,
-    and anchors `mu` to `main_spread_abs` when available to expose true market-implied volatility.
+    - Jointly calibrates `(mu, sigma_implied)` from `(favorite_ml_mid, main_spread_abs, main_spread_prob)`
+      so an off-50% reference spread never biases `mu` or manufactures phantom EV.
+    - Applies strict anti-spread-mirage capping (`maker_ev <= mid_ev`).
+    - Gates Long-Gamma candidacy on strictly positive volatility sensitivity (`vega > 0` and
+      monotonically decreasing pin probability across `sigma in {12.5, 14.0, 15.5}`).
     """
     w_dog = _walk_l2_for_shares(underdog_ml_book["asks"], clip_shares)
     w_fav = _walk_l2_for_shares(fav_spread_book["asks"], clip_shares)
@@ -549,11 +717,16 @@ def evaluate_nba_strangle_from_books(
     mid_cost = round(underdog_ml_book["mid"] + fav_spread_book["mid"], 6)
     mid_implied_pin = round(max(0.0, 1.0 - mid_cost), 6)
 
-    pin_s12p5 = analytical_pin_corridor_prob(favorite_ml_mid, spread_line_abs, 12.5, main_spread_mu=main_spread_abs)
-    pin_s14 = analytical_pin_corridor_prob(favorite_ml_mid, spread_line_abs, 14.0, main_spread_mu=main_spread_abs)
-    pin_s15p5 = analytical_pin_corridor_prob(favorite_ml_mid, spread_line_abs, 15.5, main_spread_mu=main_spread_abs)
+    ref_prob = main_spread_prob if main_spread_prob is not None else (0.5 if main_spread_abs is not None else None)
+    cal = calibrate_normal_margin_from_quotes(favorite_ml_mid, main_spread_abs, ref_prob)
+    calibrated_mu = cal[0] if cal is not None else None
+    market_implied_sigma = round(cal[1], 2) if cal is not None else None
+
+    pin_s12p5 = analytical_pin_corridor_prob(favorite_ml_mid, spread_line_abs, 12.5, main_spread_mu=calibrated_mu)
+    pin_s14 = analytical_pin_corridor_prob(favorite_ml_mid, spread_line_abs, 14.0, main_spread_mu=calibrated_mu)
+    pin_s15p5 = analytical_pin_corridor_prob(favorite_ml_mid, spread_line_abs, 15.5, main_spread_mu=calibrated_mu)
     vega_per_pt_bps = round(((1.0 - pin_s15p5) - (1.0 - pin_s14)) / 1.5 * 10_000.0, 2)
-    market_implied_sigma = estimate_market_implied_sigma_pts(favorite_ml_mid, main_spread_abs)
+    is_long_gamma = bool(pin_s12p5 > pin_s14 > pin_s15p5 and vega_per_pt_bps > 0.0)
 
     mid_ev_s14_bps = round(((1.0 - pin_s14) - mid_cost) * 10_000.0, 2)
     mid_ev_s15p5_bps = round(((1.0 - pin_s15p5) - mid_cost) * 10_000.0, 2)
@@ -565,11 +738,26 @@ def evaluate_nba_strangle_from_books(
     taker_ev_s14_bps = round(((1.0 - pin_s14) - taker_cost) * 10_000.0, 2) if taker_cost is not None else None
     taker_ev_s15p5_bps = round(((1.0 - pin_s15p5) - taker_cost) * 10_000.0, 2) if taker_cost is not None else None
 
-    be_sigma_mid = solve_breakeven_sigma_pts(favorite_ml_mid, spread_line_abs, mid_cost, main_spread_mu=main_spread_abs)
-    be_sigma_taker = solve_breakeven_sigma_pts(favorite_ml_mid, spread_line_abs, taker_cost, main_spread_mu=main_spread_abs) if taker_cost is not None else None
+    be_sigma_mid = (
+        solve_breakeven_sigma_pts(favorite_ml_mid, spread_line_abs, mid_cost, main_spread_mu=calibrated_mu)
+        if is_long_gamma
+        else None
+    )
+    be_sigma_taker = (
+        solve_breakeven_sigma_pts(favorite_ml_mid, spread_line_abs, taker_cost, main_spread_mu=calibrated_mu)
+        if (is_long_gamma and taker_cost is not None)
+        else None
+    )
     combined_spread_bps = round(((underdog_ml_book["best_ask"] - underdog_ml_book["best_bid"]) + (fav_spread_book["best_ask"] - fav_spread_book["best_bid"])) * 10_000.0, 1)
 
-    if taker_ev_s14_bps is not None and taker_ev_s14_bps >= 50.0 and combined_spread_bps <= 300.0:
+    has_positive_ev_and_tight_spread = combined_spread_bps <= 300.0 and (
+        (taker_ev_s14_bps is not None and taker_ev_s14_bps >= 50.0)
+        or maker_ev_s14_bps >= 100.0
+        or maker_ev_s15p5_bps >= 100.0
+    )
+    if not is_long_gamma:
+        verdict = "NON_LONG_GAMMA_NEGATIVE_VEGA" if has_positive_ev_and_tight_spread else "NO_TRADE_EFFICIENT_PIN"
+    elif taker_ev_s14_bps is not None and taker_ev_s14_bps >= 50.0 and combined_spread_bps <= 300.0:
         verdict = "TAKER_LONG_GAMMA_CANDIDATE"
     elif maker_ev_s14_bps >= 100.0 and combined_spread_bps <= 300.0:
         verdict = "MAKER_LONG_GAMMA_CANDIDATE"
@@ -584,7 +772,10 @@ def evaluate_nba_strangle_from_books(
         "favorite_team": favorite_team,
         "favorite_ml_mid": round(favorite_ml_mid, 4),
         "main_spread_abs": main_spread_abs,
+        "main_spread_prob": round(ref_prob, 4) if ref_prob is not None else None,
+        "calibrated_margin_mu_pts": round(calibrated_mu, 4) if calibrated_mu is not None else None,
         "market_implied_sigma_pts": market_implied_sigma,
+        "is_long_gamma": is_long_gamma,
         "spread_line_abs": spread_line_abs,
         "pin_corridor": f"{favorite_team} wins by 1..{int(math.floor(spread_line_abs))} pts",
         "clip_shares": clip_shares,
@@ -747,12 +938,18 @@ def scan_live_nba_strangle_long_gamma(
             for sp in g["spreads"]
             if sp["team"].lower() == fav_team.lower() and sp["token_id"] in books
         ]
-        # Identify main 50% median spread line for Black-Scholes-style market-implied sigma calibration
+        # Identify reference favorite spread closest to 50% and pass its actual observed mid
+        # probability so `(mu, sigma_implied)` are solved jointly without median bias.
         main_spread_abs = None
-        if fav_spreads:
-            best_main = min(fav_spreads, key=lambda pair: abs(pair[1]["mid"] - 0.5))
-            if abs(best_main[1]["mid"] - 0.5) <= 0.12:
-                main_spread_abs = best_main[0]["line_abs"]
+        main_spread_prob = None
+        eligible_refs = [
+            pair for pair in fav_spreads
+            if 0.15 <= pair[1]["mid"] <= 0.85 and fav_mid > pair[1]["mid"] + 0.01
+        ]
+        if eligible_refs:
+            best_main = min(eligible_refs, key=lambda pair: abs(pair[1]["mid"] - 0.5))
+            main_spread_abs = best_main[0]["line_abs"]
+            main_spread_prob = best_main[1]["mid"]
         for sp, sp_bk in fav_spreads:
             strangles.append(
                 evaluate_nba_strangle_from_books(
@@ -764,11 +961,12 @@ def scan_live_nba_strangle_long_gamma(
                     spread_line_abs=sp["line_abs"],
                     fav_spread_book=sp_bk,
                     main_spread_abs=main_spread_abs,
+                    main_spread_prob=main_spread_prob,
                     clip_shares=clip_shares,
                 )
             )
 
-    strangles.sort(key=lambda r: r["maker_ev_sigma_14p0_bps"], reverse=True)
+    strangles.sort(key=lambda r: (r["is_long_gamma"], r["maker_ev_sigma_14p0_bps"]), reverse=True)
     return {
         "schema_version": LONG_GAMMA_STRANGLE_SCHEMA,
         "execution_mode": EXECUTION_MODE,
@@ -781,6 +979,7 @@ def scan_live_nba_strangle_long_gamma(
             "taker_candidates": sum(1 for r in strangles if r["verdict"] == "TAKER_LONG_GAMMA_CANDIDATE"),
             "maker_candidates": sum(1 for r in strangles if r["verdict"] == "MAKER_LONG_GAMMA_CANDIDATE"),
             "high_pace_maker_candidates": sum(1 for r in strangles if r["verdict"] == "HIGH_PACE_REGIME_MAKER_CANDIDATE"),
+            "non_long_gamma_negative_vega": sum(1 for r in strangles if r["verdict"] == "NON_LONG_GAMMA_NEGATIVE_VEGA"),
             "no_trade_efficient_pin": sum(1 for r in strangles if r["verdict"] == "NO_TRADE_EFFICIENT_PIN"),
         },
         "top_strangles": strangles[:25],
