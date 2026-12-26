@@ -105,13 +105,22 @@ pub enum ShockFoundryPushEvent {
     },
 }
 
+/// Explicit relation target for `RelateV3DomainRecords` scoped to guaranteed-existing edges.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct RelateTargetSpec {
+    pub domain: &'static str,
+    pub object_type: &'static str,
+    pub object_ids: Vec<String>,
+    pub relation_names: &'static [&'static str],
+}
+
 /// Pure, unit-testable Foundry batch bundle ready to submit to `MondayV3`.
 #[derive(Debug, Clone)]
 pub struct BuiltShockFoundryBatch {
     pub observed_iso: String,
     pub batch_tag: String,
     pub batches: Vec<StreamBatchSpec>,
-    pub relate_targets: Vec<(&'static str, &'static str, Vec<String>)>,
+    pub relate_targets: Vec<RelateTargetSpec>,
     pub cached_opportunity: Option<(String, Value)>,
 }
 
@@ -301,7 +310,13 @@ pub fn build_shock_program_batch(
         observed_iso,
         batch_tag: tag_digest[0..12].to_owned(),
         batches: vec![batch],
-        relate_targets: vec![("Strategy", "PlaybookProgram", vec![prog_id])],
+        relate_targets: vec![RelateTargetSpec {
+            domain: "Strategy",
+            object_type: "PlaybookProgram",
+            object_ids: vec![prog_id],
+            // Scope to addressedDirectives so tomorrow's not-yet-created Underlyings never 404.
+            relation_names: &["addressedDirectives"],
+        }],
         cached_opportunity: None,
     };
     assert_shock_foundry_boundary(&built)?;
@@ -541,7 +556,12 @@ pub fn build_breaking_injury_foundry_batch(
             rows: vec![opp_row.clone()],
         },
     ];
-    let mut relate_targets = vec![("Opportunity", "Opportunity", vec![opp_id.clone()])];
+    let mut relate_targets = vec![RelateTargetSpec {
+        domain: "Opportunity",
+        object_type: "Opportunity",
+        object_ids: vec![opp_id.clone()],
+        relation_names: &["program"],
+    }];
 
     if let Some(entry_px) = ask_opt.filter(|p| *p > 0.0 && *p < 1.0) {
         let leg_row = json!({
@@ -567,7 +587,12 @@ pub fn build_breaking_injury_foundry_batch(
             source: "OpportunityLegSource",
             rows: vec![leg_row],
         });
-        relate_targets.push(("Opportunity", "OpportunityLeg", vec![leg_id]));
+        relate_targets.push(RelateTargetSpec {
+            domain: "Opportunity",
+            object_type: "OpportunityLeg",
+            object_ids: vec![leg_id],
+            relation_names: &["opportunity"],
+        });
     }
 
     let built = BuiltShockFoundryBatch {
@@ -773,7 +798,12 @@ pub fn build_cross_venue_shock_foundry_batch(
             rows: vec![opp_row.clone()],
         },
     ];
-    let mut relate_targets = vec![("Opportunity", "Opportunity", vec![opp_id.clone()])];
+    let mut relate_targets = vec![RelateTargetSpec {
+        domain: "Opportunity",
+        object_type: "Opportunity",
+        object_ids: vec![opp_id.clone()],
+        relation_names: &["program"],
+    }];
 
     if let Some(entry_px) = ask_opt.filter(|p| *p > 0.0 && *p < 1.0) {
         let leg_row = json!({
@@ -799,7 +829,12 @@ pub fn build_cross_venue_shock_foundry_batch(
             source: "OpportunityLegSource",
             rows: vec![leg_row],
         });
-        relate_targets.push(("Opportunity", "OpportunityLeg", vec![leg_id]));
+        relate_targets.push(RelateTargetSpec {
+            domain: "Opportunity",
+            object_type: "OpportunityLeg",
+            object_ids: vec![leg_id],
+            relation_names: &["opportunity"],
+        });
     }
 
     let built = BuiltShockFoundryBatch {
@@ -872,7 +907,12 @@ pub fn build_markout_decay_update_batch(
             source: "OpportunitySource",
             rows: vec![updated.clone()],
         }],
-        relate_targets: vec![("Opportunity", "Opportunity", vec![opp_id])],
+        relate_targets: vec![RelateTargetSpec {
+            domain: "Opportunity",
+            object_type: "Opportunity",
+            object_ids: vec![opp_id],
+            relation_names: &["program"],
+        }],
         cached_opportunity: Some((sample.parent_event_id.clone(), updated)),
     };
     assert_shock_foundry_boundary(&built)?;
@@ -970,7 +1010,7 @@ async fn submit_built_shock_batch(
             continue;
         }
         let mut state = item.final_state.clone();
-        for _ in 0..80 {
+        for _ in 0..120 {
             let poll_body = json!({
                 "id": item.tx_id,
                 "_organization": cfg.organization,
@@ -994,7 +1034,7 @@ async fn submit_built_shock_batch(
             if state == "applied" || state == "failed" || state == "canceled" {
                 break;
             }
-            tokio::time::sleep(Duration::from_millis(250)).await;
+            tokio::time::sleep(Duration::from_millis(500)).await;
         }
         if state != "applied" {
             bail!(
@@ -1006,19 +1046,23 @@ async fn submit_built_shock_batch(
         item.final_state = state;
     }
 
-    for (domain, obj_type, ids) in &built.relate_targets {
-        if ids.is_empty() {
+    for target in &built.relate_targets {
+        if target.object_ids.is_empty() {
             continue;
+        }
+        let mut input_map = Map::new();
+        input_map.insert("domain".to_owned(), json!(target.domain));
+        input_map.insert("objectTypes".to_owned(), json!([target.object_type]));
+        input_map.insert("objectIds".to_owned(), json!(target.object_ids));
+        if !target.relation_names.is_empty() {
+            input_map.insert("relationNames".to_owned(), json!(target.relation_names));
         }
         let req_body = json!({
             "action": "RelateV3DomainRecords",
-            "input": {
-                "domain": domain,
-                "objectTypes": [obj_type],
-                "objectIds": ids,
-            },
+            "input": Value::Object(input_map),
             "requestId": format!(
-                "nba-shock-rel-{obj_type}-{}-{}",
+                "nba-shock-rel-{}-{}-{}",
+                target.object_type,
                 built.batch_tag,
                 &Uuid::new_v4().to_string()[0..8]
             ),
@@ -1027,7 +1071,12 @@ async fn submit_built_shock_batch(
         });
         post_foundry_json(http, base_url, token, "/ontology/actions", &req_body)
             .await
-            .with_context(|| format!("RelateV3DomainRecords failed for {domain}/{obj_type}"))?;
+            .with_context(|| {
+                format!(
+                    "RelateV3DomainRecords failed for {}/{}",
+                    target.domain, target.object_type
+                )
+            })?;
     }
 
     Ok(())
@@ -1186,6 +1235,9 @@ pub fn spawn_shock_foundry_pusher_task(
                                         telemetry
                                             .pushes_failed_total
                                             .fetch_add(1, Ordering::Relaxed);
+                                        eprintln!(
+                                            "[FOUNDRY-WARN] Failed registering rolled-over month PlaybookProgramSource: {err:#}"
+                                        );
                                         tracing::warn!(error = %err, "Failed registering rolled-over month PlaybookProgramSource");
                                         continue;
                                     }
@@ -1193,6 +1245,9 @@ pub fn spawn_shock_foundry_pusher_task(
                             }
                             Err(err) => {
                                 telemetry.pushes_failed_total.fetch_add(1, Ordering::Relaxed);
+                                eprintln!(
+                                    "[FOUNDRY-WARN] Failed building rolled-over month PlaybookProgramSource: {err:#}"
+                                );
                                 tracing::warn!(error = %err, "Failed building rolled-over month PlaybookProgramSource");
                                 continue;
                             }
@@ -1223,6 +1278,7 @@ pub fn spawn_shock_foundry_pusher_task(
                         }
                         Err(err) => {
                             telemetry.pushes_failed_total.fetch_add(1, Ordering::Relaxed);
+                            eprintln!("[FOUNDRY-WARN] Async Foundry shock push failed: {err:#}");
                             tracing::warn!(error = %err, "Async Foundry shock push failed");
                         }
                     }
@@ -1230,6 +1286,7 @@ pub fn spawn_shock_foundry_pusher_task(
                 Ok(None) => {}
                 Err(err) => {
                     telemetry.pushes_failed_total.fetch_add(1, Ordering::Relaxed);
+                    eprintln!("[FOUNDRY-WARN] Failed building Foundry shock projection: {err:#}");
                     tracing::warn!(error = %err, "Failed building Foundry shock projection");
                 }
             }

@@ -4330,6 +4330,10 @@ mod tests {
         .expect("program batch");
         assert_eq!(prog_built.batches[0].source, "PlaybookProgramSource");
         assert_eq!(
+            prog_built.relate_targets[0].relation_names,
+            &["addressedDirectives"]
+        );
+        assert_eq!(
             prog_built.batches[0].rows[0].pointer("/properties/addressedDirectiveRefs"),
             Some(&json!(NBA_SHOCK_ADDRESSED_DIRECTIVES))
         );

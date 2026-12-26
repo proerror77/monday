@@ -8,6 +8,10 @@ Contains:
   with dead-ball / shock-shield gating, strict 1-cent trade-through fills, and ungated A/B control.
 """
 
+from .crypto_vol_replay import (
+    CRYPTO_VOL_REPLAY_SCHEMA,
+    replay_crypto_vol_tape,
+)
 from .crypto_vol_surface import (
     CRYPTO_VOL_SURFACE_SCHEMA,
     bgk_one_touch_prob,
@@ -23,6 +27,7 @@ from .shock_gated_mm import (
 )
 
 __all__ = [
+    "CRYPTO_VOL_REPLAY_SCHEMA",
     "CRYPTO_VOL_SURFACE_SCHEMA",
     "SHOCK_GATED_MM_SCHEMA",
     "ShockGatedMMSpec",
@@ -30,6 +35,7 @@ __all__ = [
     "breeden_litzenberger_digital_prob",
     "evaluate_crypto_leg_against_deribit",
     "replay_combinatorial_tape_mm",
+    "replay_crypto_vol_tape",
     "replay_nba_tape_mm",
     "scan_live_crypto_vol_surface",
 ]

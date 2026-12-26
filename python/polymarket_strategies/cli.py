@@ -6,6 +6,7 @@ import argparse
 import json
 from pathlib import Path
 
+from .crypto_vol_replay import replay_crypto_vol_tape
 from .crypto_vol_surface import run_crypto_vol_surface_daemon, scan_live_crypto_vol_surface
 from .shock_gated_mm import replay_combinatorial_tape_mm, replay_nba_tape_mm
 
@@ -30,6 +31,14 @@ def main(argv: list[str] | None = None) -> int:
     p_daemon.add_argument("--shock-interval-secs", type=int, default=10)
     p_daemon.add_argument("--shock-hold-secs", type=int, default=300)
     p_daemon.add_argument("--max-cycles", type=int, default=None)
+
+    p_rep = sub.add_parser("crypto-vol-replay", help="Replay hash-chained crypto vol surface tape for strict-PIT 0-fee Maker markouts")
+    p_rep.add_argument("--tape", required=True)
+    p_rep.add_argument("--min-edge-bps", type=float, default=150.0)
+    p_rep.add_argument("--quote-ttl-secs", type=float, default=300.0)
+    p_rep.add_argument("--clip-shares", type=float, default=25.0)
+    p_rep.add_argument("--min-samples", type=int, default=20)
+    p_rep.add_argument("--output-json", default=None)
 
     p_mm_nba = sub.add_parser("mm-replay-nba", help="Replay Shock-Gated AS Market Maker vs Naive MM on NBA L2 tape")
     p_mm_nba.add_argument("--tape", required=True)
@@ -58,6 +67,14 @@ def main(argv: list[str] | None = None) -> int:
             shock_interval_secs=args.shock_interval_secs,
             shock_hold_secs=args.shock_hold_secs,
             max_cycles=args.max_cycles,
+        )
+    elif args.cmd == "crypto-vol-replay":
+        res = replay_crypto_vol_tape(
+            args.tape,
+            min_edge_bps=args.min_edge_bps,
+            quote_ttl_secs=args.quote_ttl_secs,
+            clip_shares=args.clip_shares,
+            min_samples=args.min_samples,
         )
     elif args.cmd == "mm-replay-nba":
         res = replay_nba_tape_mm(args.tape, clip_shares=args.clip_shares, jump_cancel_bps=args.jump_cancel_bps)

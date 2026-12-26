@@ -45,6 +45,11 @@ from .ncaa import (
     run_ncaa_live_schedule_prediction,
     run_ncaa_walkforward_backtest_and_backfill,
 )
+from .q4_surge_study import (
+    Q4L2ReplaySpec,
+    replay_l2_tape_q4_surge_file,
+    run_q4_surge_study_file,
+)
 from .settlement import (
     extract_games_meta_from_state_dir,
     load_outcomes_json,
@@ -300,6 +305,24 @@ def main(argv: list[str] | None = None) -> int:
     p_lg_str.add_argument("--max-workers", type=int, default=10)
     p_lg_str.add_argument("--empirical-margins", type=Path, default=None)
     p_lg_str.add_argument("--output-json", type=Path)
+
+    p_q4s = sub.add_parser(
+        "q4-surge-study",
+        help="Run strict-PIT non-garbage-time CloseQ4 & Q4 Surge multi-season study and export PIT profiles.",
+    )
+    p_q4s.add_argument("--dataset", required=True, type=Path)
+    p_q4s.add_argument("--profiles-out", type=Path, default=None)
+    p_q4s.add_argument("--output-json", type=Path)
+
+    p_q4l2 = sub.add_parser(
+        "q4-surge-l2-replay",
+        help="Replay an RFC-8785 verified NBA L2 tape with Q4 Surge Specialist & Dual-Strong Rebound Shadow arms.",
+    )
+    p_q4l2.add_argument("--tape", required=True, type=Path)
+    p_q4l2.add_argument("--profiles", required=True, type=Path)
+    p_q4l2.add_argument("--outcomes-json", type=Path, default=None)
+    p_q4l2.add_argument("--clip-shares", type=float, default=25.0)
+    p_q4l2.add_argument("--output-json", type=Path)
 
     p_ncaa_pred = sub.add_parser(
         "predict-ncaa",
@@ -592,6 +615,28 @@ def main(argv: list[str] | None = None) -> int:
             clip_shares=args.clip_shares,
             max_workers=args.max_workers,
             empirical_margins_path=args.empirical_margins,
+        )
+        if args.output_json is not None:
+            write_json_canonical(args.output_json, report)
+        print(json.dumps(report, indent=2, sort_keys=True))
+        return 0
+
+    if args.command == "q4-surge-study":
+        report = run_q4_surge_study_file(
+            args.dataset,
+            profiles_out_path=args.profiles_out,
+        )
+        if args.output_json is not None:
+            write_json_canonical(args.output_json, report)
+        print(json.dumps(report, indent=2, sort_keys=True))
+        return 0
+
+    if args.command == "q4-surge-l2-replay":
+        report = replay_l2_tape_q4_surge_file(
+            args.tape,
+            args.profiles,
+            outcomes_path=args.outcomes_json,
+            spec=Q4L2ReplaySpec(clip_shares=args.clip_shares),
         )
         if args.output_json is not None:
             write_json_canonical(args.output_json, report)

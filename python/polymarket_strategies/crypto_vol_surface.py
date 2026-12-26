@@ -943,6 +943,7 @@ def scan_live_crypto_vol_surface(
                 books[tid] = bk
 
     evaluated: list[dict[str, Any]] = []
+    legs_l2: list[dict[str, Any]] = []
     above_enriched: list[dict[str, Any]] = []
     touch_enriched: list[dict[str, Any]] = []
     bracket_enriched: list[dict[str, Any]] = []
@@ -985,6 +986,22 @@ def scan_live_crypto_vol_surface(
         )
         if res is not None:
             evaluated.append(res)
+            legs_l2.append({
+                "token_id": leg["token_id"],
+                "asset": leg["asset"],
+                "event_slug": leg["event_slug"],
+                "payoff_type": leg["payoff_type"],
+                "strike_usd": leg["strike"],
+                "end_ts": int(round(leg["end_ts"])),
+                "deribit_fair_yes": res["deribit_fair_yes"],
+                "recommended_side": res["recommended_side"],
+                "mid_edge_bps": res["mid_edge_bps"],
+                "maker_edge_bps": res["maker_edge_bps"],
+                "spread_bps": res["spread_bps"],
+                "verdict": res["verdict"],
+                "bids": [[px, sz] for px, sz in bk["bids"][:4]],
+                "asks": [[px, sz] for px, sz in bk["asks"][:4]],
+            })
 
     for br in bracket_raw:
         bk = books.get(br["token_id"])
@@ -999,6 +1016,7 @@ def scan_live_crypto_vol_surface(
     )
 
     evaluated.sort(key=lambda r: r["maker_edge_bps"], reverse=True)
+    legs_l2.sort(key=lambda r: r["token_id"])
     summary = {
         "assets": {a: {"spot_usd": round(chains[a]["spot_usd"], 2), "deribit_expiries": len(chains[a]["expiries"])} for a in assets},
         "l2_books_fetched": len(books),
@@ -1019,6 +1037,7 @@ def scan_live_crypto_vol_surface(
         "summary": summary,
         "parity_violations": parity_violations[:20],
         "top_opportunities": evaluated[:25],
+        "legs_l2": legs_l2,
     }
 
 
@@ -1109,6 +1128,7 @@ def run_crypto_vol_surface_daemon(
                 "summary": scan["summary"],
                 "parity_violations": scan["parity_violations"][:10],
                 "top_opportunities": scan["top_opportunities"][:15],
+                "legs_l2": scan.get("legs_l2") or [],
             }
             frame_hash = sha256_jcs_value(frame_body)
             frame = {**frame_body, "frame_sha256": frame_hash}
