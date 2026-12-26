@@ -341,25 +341,109 @@ def invert_one_touch_iv(
 
 
 def invert_digital_iv(*, spot: float, strike: float, t_years: float, target_prob: float) -> float | None:
+    """Invert European digital `N(d2(sigma)) = target_prob` across monotonic branches.
+
+    When `strike > spot`, `d2(sigma) = (ln(S/K) - 0.5*sigma^2*T) / (sigma*sqrt(T))` is
+    non-monotonic, peaking at `sigma_star = sqrt(2 * ln(K/S) / T)`. Splitting at `sigma_star`
+    isolates both monotonic branches and prefers the lower-volatility physical branch.
+    """
     if not (0.005 < target_prob < 0.995 and spot > 0.0 and strike > 0.0 and t_years > 0.0):
         return None
-    # Note: for ATM strikes where target_prob is on the opposite side of 0.5 vs log(S/K), IV may not exist
-    lo, hi = 0.05, 3.0
+    lo_all, hi_all = 0.05, 3.0
+
     def _dig(sig: float) -> float:
         d2 = (math.log(spot / strike) - 0.5 * sig * sig * t_years) / (sig * math.sqrt(t_years))
         return _norm_cdf(d2)
-    v_lo, v_hi = _dig(lo), _dig(hi)
-    if not (min(v_lo, v_hi) <= target_prob <= max(v_lo, v_hi)):
+
+    def _bisect(a: float, b: float) -> float | None:
+        if b - a <= 1e-9:
+            return None
+        va, vb = _dig(a), _dig(b)
+        if not (min(va, vb) - 1e-12 <= target_prob <= max(va, vb) + 1e-12):
+            return None
+        inc = vb > va
+        lo, hi = a, b
+        for _ in range(56):
+            mid = 0.5 * (lo + hi)
+            val = _dig(mid)
+            if (inc and val < target_prob) or ((not inc) and val > target_prob):
+                lo = mid
+            else:
+                hi = mid
+        return round(0.5 * (lo + hi) * 100.0, 2)
+
+    if strike > spot:
+        sigma_star = math.sqrt(2.0 * math.log(strike / spot) / t_years)
+        if lo_all < sigma_star < hi_all:
+            # Prefer lower-volatility physical branch [lo_all, sigma_star], then upper branch
+            sol = _bisect(lo_all, sigma_star)
+            return sol if sol is not None else _bisect(sigma_star, hi_all)
+    return _bisect(lo_all, hi_all)
+
+
+def verify_crypto_vol_tape(tape_path: str | Path) -> tuple[int, str, int]:
+    """Fail-closed verify existing `surface_tape.jsonl` JSON syntax, trailing newline, JCS hash chain, and timestamps.
+
+    Returns `(frame_count, last_frame_sha256, last_captured_utc_ms)`. Raises `ValueError` on any corruption.
+    """
+    p = Path(tape_path)
+    if not p.exists() or p.stat().st_size == 0:
+        return (0, "0" * 64, -1)
+    raw_bytes = p.read_bytes()
+    if not raw_bytes.endswith(b"\n"):
+        raise ValueError(f"Corrupted tape {p}: truncated tail without trailing newline")
+    expected_prev = "0" * 64
+    prev_ts = -1
+    count = 0
+    for line_no, raw in enumerate(raw_bytes.decode("utf-8").splitlines(), start=1):
+        ln = raw.strip()
+        if not ln:
+            raise ValueError(f"Corrupted tape {p} line {line_no}: unexpected blank line")
+        rec = json.loads(ln)
+        if rec.get("schema_version") != CRYPTO_VOL_SURFACE_SCHEMA:
+            raise ValueError(f"Corrupted tape {p} line {line_no}: unexpected schema_version={rec.get('schema_version')}")
+        if rec.get("execution_mode") != EXECUTION_MODE:
+            raise ValueError(f"Corrupted tape {p} line {line_no}: non-shadow execution_mode={rec.get('execution_mode')}")
+        rec_hash = rec.get("frame_sha256")
+        if not isinstance(rec_hash, str) or len(rec_hash) != 64:
+            raise ValueError(f"Corrupted tape {p} line {line_no}: invalid frame_sha256")
+        if rec.get("prev_frame_sha256") != expected_prev:
+            raise ValueError(f"Corrupted tape {p} line {line_no}: prev_frame_sha256 chain mismatch")
+        body = {k: v for k, v in rec.items() if k != "frame_sha256"}
+        recomputed = sha256_jcs_value(body)
+        if recomputed != rec_hash:
+            raise ValueError(f"Corrupted tape {p} line {line_no}: RFC-8785 JCS SHA-256 mismatch")
+        ts = int(rec.get("captured_utc_ms") or 0)
+        if ts < prev_ts:
+            raise ValueError(f"Corrupted tape {p} line {line_no}: non-monotonic captured_utc_ms")
+        prev_ts = ts
+        expected_prev = rec_hash
+        count += 1
+    return (count, expected_prev, prev_ts)
+
+
+def _fetch_deribit_window_range(asset: str, start_ms: int, end_ms: int) -> tuple[float, float] | None:
+    """Fetch observed `[min_low, max_high]` over `[start_ms, end_ms]` from Deribit perpetual 1h candles."""
+    if end_ms <= start_ms:
         return None
-    inc = v_hi > v_lo
-    for _ in range(56):
-        mid = 0.5 * (lo + hi)
-        val = _dig(mid)
-        if (inc and val < target_prob) or ((not inc) and val > target_prob):
-            lo = mid
-        else:
-            hi = mid
-    return round(0.5 * (lo + hi) * 100.0, 2)
+    inst = f"{asset.upper()}-PERPETUAL"
+    url = (
+        f"{DERIBIT_API_BASE}/get_tradingview_chart_data?"
+        f"instrument_name={urllib.parse.quote(inst)}&start_timestamp={int(start_ms)}"
+        f"&end_timestamp={int(end_ms)}&resolution=60"
+    )
+    try:
+        resp = _fetch_public_json(url, timeout_secs=10.0)
+        res = resp.get("result") or {}
+        if res.get("status") != "ok":
+            return None
+        highs = [float(x) for x in (res.get("high") or []) if isinstance(x, (int, float))]
+        lows = [float(x) for x in (res.get("low") or []) if isinstance(x, (int, float))]
+        if not highs or not lows:
+            return None
+        return (min(lows), max(highs))
+    except Exception:
+        return None
 
 
 def evaluate_crypto_leg_against_deribit(
@@ -372,10 +456,18 @@ def evaluate_crypto_leg_against_deribit(
     t_years: float,
     chain: dict[str, Any],
     yes_book: dict[str, Any],
+    prior_touch_verified_untouched: bool | None = None,
     clip_shares: float = 25.0,
     fee_rate: float = POLYMARKET_CRYPTO_V2_FEE_RATE,
 ) -> dict[str, Any] | None:
-    """Price a single Polymarket BTC/ETH binary or one-touch leg against live Deribit option surface."""
+    """Price a single Polymarket BTC/ETH binary or one-touch leg against live Deribit option surface.
+
+    Fail-closed for One-Touch barriers:
+      - Requires `prior_touch_verified_untouched=True` (confirming the barrier was NOT already
+        hit earlier in the event monitoring window).
+      - Rejects already-crossed directional barriers (`one_touch_up` with `strike <= spot` or
+        `one_touch_down` with `strike >= spot`).
+    """
     spot = float(chain["spot_usd"])
     bb = float(yes_book["best_bid"])
     ba = float(yes_book["best_ask"])
@@ -383,6 +475,13 @@ def evaluate_crypto_leg_against_deribit(
     if not (0.0 < bb < ba < 1.0):
         return None
     spread_bps = round((ba - bb) * 10_000.0, 1)
+
+    if payoff_type == "one_touch_up":
+        if prior_touch_verified_untouched is not True or strike <= spot:
+            return None
+    elif payoff_type == "one_touch_down":
+        if prior_touch_verified_untouched is not True or strike >= spot:
+            return None
 
     smile_iv = interpolate_deribit_smile_iv(chain, strike=strike, t_years=t_years)
     if smile_iv is None:
@@ -503,14 +602,19 @@ def detect_cross_event_parity_violations(
 ) -> list[dict[str, Any]]:
     """Detect structural cross-event parity / monotonicity violations on the same underlying & date."""
     violations: list[dict[str, Any]] = []
-    # 1. Bracket [K1, K2] vs Above(K1) - Above(K2) on matching end_date
-    above_by_key = {(r["asset"], r["end_date_day"], r["strike"]): r for r in above_legs}
+    # 1. Bracket [K1, K2] vs Above(K1) - Above(K2) matched on exact expiry timestamp `end_ts`
+    above_by_key: dict[tuple[str, int, float], list[dict[str, Any]]] = {}
+    for r in above_legs:
+        k = (r["asset"], int(round(r["end_ts"])), float(r["strike"]))
+        above_by_key.setdefault(k, []).append(r)
     for br in bracket_legs:
-        k1, k2 = br["strike_lo"], br["strike_hi"]
-        a1 = above_by_key.get((br["asset"], br["end_date_day"], k1))
-        a2 = above_by_key.get((br["asset"], br["end_date_day"], k2))
-        if not a1 or not a2:
+        k1, k2 = float(br["strike_lo"]), float(br["strike_hi"])
+        exp_sec = int(round(br["end_ts"]))
+        a1_list = above_by_key.get((br["asset"], exp_sec, k1)) or []
+        a2_list = above_by_key.get((br["asset"], exp_sec, k2)) or []
+        if len(a1_list) != 1 or len(a2_list) != 1:
             continue
+        a1, a2 = a1_list[0], a2_list[0]
         implied_bracket_mid = a1["yes_book"]["mid"] - a2["yes_book"]["mid"]
         actual_bracket_mid = br["yes_book"]["mid"]
         dislocation_bps = round((actual_bracket_mid - implied_bracket_mid) * 10_000.0, 1)
@@ -518,6 +622,7 @@ def detect_cross_event_parity_violations(
             violations.append({
                 "parity_type": "bracket_vs_digital_call_spread",
                 "asset": br["asset"],
+                "end_ts": exp_sec,
                 "end_date_day": br["end_date_day"],
                 "strikes": [k1, k2],
                 "bracket_mid": actual_bracket_mid,
@@ -667,12 +772,13 @@ def scan_live_crypto_vol_surface(
                     strike = _parse_strike(m_ab.group(1))
                 elif (m_re := REACH_RE.search(q)):
                     strike = _parse_strike(m_re.group(1))
-                    payoff_type = "one_touch_up" if strike >= spot else "one_touch_down"
+                    payoff_type = "one_touch_up"
                 elif (m_dp := DIP_RE.search(q)):
                     strike = _parse_strike(m_dp.group(1))
                     payoff_type = "one_touch_down"
                 if payoff_type is None or strike is None or not (0.4 * spot <= strike <= 2.5 * spot):
                     continue
+                m_start = _parse_iso_utc(m.get("startDate")) or _parse_iso_utc(ev.get("startDate"))
                 seen_tids.add(tid)
                 raw_legs.append({
                     "asset": asset,
@@ -682,9 +788,24 @@ def scan_live_crypto_vol_surface(
                     "payoff_type": payoff_type,
                     "strike": strike,
                     "t_years": t_years,
+                    "start_ts": m_start.timestamp() if m_start else None,
                     "end_date_day": end_day,
                     "end_ts": m_end.timestamp(),
                 })
+
+    # Verify prior-touch status over each One-Touch event's observed monitoring window using Deribit candles
+    now_ms = int(now_utc.timestamp() * 1000)
+    window_ranges: dict[tuple[str, int], tuple[float, float] | None] = {}
+    for leg in raw_legs:
+        if not leg["payoff_type"].startswith("one_touch"):
+            continue
+        st_ts = leg.get("start_ts")
+        if st_ts is None:
+            continue
+        st_ms = int(st_ts * 1000)
+        key = (leg["asset"], st_ms)
+        if key not in window_ranges:
+            window_ranges[key] = _fetch_deribit_window_range(leg["asset"], st_ms, now_ms) if st_ms < now_ms else (chains[leg["asset"]]["spot_usd"], chains[leg["asset"]]["spot_usd"])
 
     books: dict[str, dict[str, Any]] = {}
     with ThreadPoolExecutor(max_workers=max(1, int(max_workers))) as pool:
@@ -709,6 +830,19 @@ def scan_live_crypto_vol_surface(
             above_enriched.append(enriched_leg)
         else:
             touch_enriched.append(enriched_leg)
+        prior_untouched: bool | None = None
+        if leg["payoff_type"].startswith("one_touch"):
+            st_ts = leg.get("start_ts")
+            rng = window_ranges.get((leg["asset"], int(st_ts * 1000))) if st_ts is not None else None
+            if rng is not None:
+                obs_low, obs_high = rng
+                spot_cur = chains[leg["asset"]]["spot_usd"]
+                obs_low = min(obs_low, spot_cur)
+                obs_high = max(obs_high, spot_cur)
+                if leg["payoff_type"] == "one_touch_up":
+                    prior_untouched = bool(leg["strike"] > obs_high)
+                else:
+                    prior_untouched = bool(leg["strike"] < obs_low)
         res = evaluate_crypto_leg_against_deribit(
             asset=leg["asset"],
             event_slug=leg["event_slug"],
@@ -718,6 +852,7 @@ def scan_live_crypto_vol_surface(
             t_years=leg["t_years"],
             chain=chains[leg["asset"]],
             yes_book=bk,
+            prior_touch_verified_untouched=prior_untouched,
             clip_shares=clip_shares,
         )
         if res is not None:
@@ -778,16 +913,24 @@ def run_crypto_vol_surface_daemon(
     tape_path = sdir / "surface_tape.jsonl"
     status_path = Path(status_json) if status_json else (sdir / "status.json")
 
-    prev_hash = "0" * 64
-    if tape_path.exists() and tape_path.stat().st_size > 0:
-        with tape_path.open("rb") as fh:
-            for line in fh:
-                ln = line.strip()
-                if ln:
-                    try:
-                        prev_hash = json.loads(ln).get("frame_sha256", prev_hash)
-                    except Exception:
-                        pass
+    # Fail-closed integrity verification of any existing tape before appending new frames
+    try:
+        _, prev_hash, _ = verify_crypto_vol_tape(tape_path)
+    except Exception as exc:
+        err_status = {
+            "ok": False,
+            "execution_mode": EXECUTION_MODE,
+            "executable": False,
+            "schema_version": CRYPTO_VOL_SURFACE_SCHEMA,
+            "cycle_count": 0,
+            "error_count": 1,
+            "last_error": f"tape_integrity_failed:{exc}",
+            "updated_iso": datetime.datetime.now(datetime.timezone.utc).isoformat(),
+        }
+        tmp_st = status_path.with_suffix(".tmp")
+        tmp_st.write_text(json.dumps(err_status, indent=2, sort_keys=True) + "\n", encoding="utf-8")
+        tmp_st.replace(status_path)
+        raise ValueError(f"Refusing to append to corrupted tape {tape_path}: {exc}") from exc
 
     last_spots: dict[str, float] = {}
     shock_until_ms = 0

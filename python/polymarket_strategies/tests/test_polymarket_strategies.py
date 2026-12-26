@@ -16,7 +16,10 @@ from python.polymarket_strategies.crypto_vol_surface import (
     breeden_litzenberger_digital_prob,
     detect_cross_event_parity_violations,
     evaluate_crypto_leg_against_deribit,
+    invert_digital_iv,
     parse_deribit_chain,
+    run_crypto_vol_surface_daemon,
+    verify_crypto_vol_tape,
 )
 from python.polymarket_strategies.shock_gated_mm import (
     replay_combinatorial_tape_mm,
@@ -150,6 +153,7 @@ class CryptoVolSurfaceTests(unittest.TestCase):
                 "bids": [(0.085, 200.0)],
                 "asks": [(0.095, 200.0)],
             },
+            prior_touch_verified_untouched=True,
             clip_shares=25.0,
         )
         self.assertIsNotNone(res)
@@ -159,7 +163,53 @@ class CryptoVolSurfaceTests(unittest.TestCase):
         self.assertIn(res["verdict"], ("TAKER_BUY_NO_CANDIDATE", "MAKER_SELL_LOTTERY_WING_CANDIDATE"))
         self.assertFalse(res["executable"])
 
-        # Cross-event parity violation: One-Touch(52k) < Above(52k) and Bracket [50k, 52k] != Above(50k)-Above(52k)
+        # Already-crossed or unverified One-Touch barrier MUST fail-closed (return None)
+        self.assertIsNone(
+            evaluate_crypto_leg_against_deribit(
+                asset="BTC",
+                event_slug="already-hit",
+                question="Will Bitcoin reach $44,000?",
+                payoff_type="one_touch_up",
+                strike=44_000.0,
+                t_years=t_40h,
+                chain=chain,
+                yes_book={"best_bid": 0.97, "best_ask": 0.98, "mid": 0.975, "bids": [(0.97, 200.0)], "asks": [(0.98, 200.0)]},
+                prior_touch_verified_untouched=True,
+            )
+        )
+        self.assertIsNone(
+            evaluate_crypto_leg_against_deribit(
+                asset="BTC",
+                event_slug="unverified-window",
+                question="Will Bitcoin reach $55,000?",
+                payoff_type="one_touch_up",
+                strike=55_000.0,
+                t_years=t_40h,
+                chain=chain,
+                yes_book={"best_bid": 0.085, "best_ask": 0.095, "mid": 0.090, "bids": [(0.085, 200.0)], "asks": [(0.095, 200.0)]},
+                prior_touch_verified_untouched=None,
+            )
+        )
+
+        # Non-monotonic OTM digital IV inversion (K > S, T=0.25, sigma=0.50 -> p≈0.3890167) must recover 50.0%
+        iv_otm = invert_digital_iv(spot=50_000.0, strike=52_000.0, t_years=0.25, target_prob=0.3890167)
+        self.assertIsNotNone(iv_otm)
+        self.assertAlmostEqual(iv_otm, 50.0, places=1)
+
+        # Cross-event parity matches exact end_ts (same day but different end_ts MUST NOT match)
+        viols_diff_ts = detect_cross_event_parity_violations(
+            above_legs=[
+                {"asset": "BTC", "end_date_day": "2026-12-27", "end_ts": 1000.0, "strike": 50000.0, "yes_book": {"best_bid": 0.49, "best_ask": 0.51, "mid": 0.50}},
+                {"asset": "BTC", "end_date_day": "2026-12-27", "end_ts": 1000.0, "strike": 52000.0, "yes_book": {"best_bid": 0.19, "best_ask": 0.21, "mid": 0.20}},
+            ],
+            bracket_legs=[
+                {"asset": "BTC", "end_date_day": "2026-12-27", "end_ts": 5000.0, "strike_lo": 50000.0, "strike_hi": 52000.0, "yes_book": {"best_bid": 0.35, "best_ask": 0.37, "mid": 0.36}},
+            ],
+            touch_legs=[],
+        )
+        self.assertEqual(viols_diff_ts, [])
+
+        # Exact end_ts parity violation IS detected
         viols = detect_cross_event_parity_violations(
             above_legs=[
                 {"asset": "BTC", "end_date_day": "2026-12-27", "end_ts": 1000.0, "strike": 50000.0, "yes_book": {"best_bid": 0.49, "best_ask": 0.51, "mid": 0.50}},
@@ -175,6 +225,21 @@ class CryptoVolSurfaceTests(unittest.TestCase):
         types = {v["parity_type"] for v in viols}
         self.assertIn("bracket_vs_digital_call_spread", types)
         self.assertIn("one_touch_below_european_digital", types)
+
+    def test_daemon_refuses_to_append_to_truncated_or_corrupted_tape(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            sdir = Path(tmp)
+            tape = sdir / "surface_tape.jsonl"
+            tape.write_text('{"schema_version":', encoding="utf-8")
+            with self.assertRaises(ValueError):
+                verify_crypto_vol_tape(tape)
+            with self.assertRaises(ValueError):
+                run_crypto_vol_surface_daemon(state_dir=sdir, max_cycles=1)
+            # File must remain untouched (not concatenated with a new JSON object)
+            self.assertEqual(tape.read_text(encoding="utf-8"), '{"schema_version":')
+            st = json.loads((sdir / "status.json").read_text(encoding="utf-8"))
+            self.assertFalse(st["ok"])
+            self.assertIn("tape_integrity_failed", st["last_error"])
 
 
 class ShockGatedMarketMakingTests(unittest.TestCase):
@@ -216,16 +281,28 @@ class ShockGatedMarketMakingTests(unittest.TestCase):
             self.assertGreaterEqual(db_arm["round_trips_completed"], 1)
             self.assertGreater(db_arm["net_pnl_usd"], 0.0)
             self.assertGreaterEqual(shield_arm["shock_triggers"], 1)
-            # Shock shield + AS skew strictly outperforms ungated naive MM during informed crash
+            # Shock shield + AS skew strictly outperforms ungated naive MM and skew-only control during crash
             self.assertGreater(shield_arm["net_pnl_usd"], naive_arm["net_pnl_usd"])
             self.assertGreater(rep["shock_shield_net_pnl_delta_usd"], 0.0)
+            self.assertGreater(rep["combined_vs_naive_net_pnl_delta_usd"], 0.0)
 
-    def test_combinatorial_mm_replay_handles_fail_closed_cancels(self) -> None:
+            # With jump_cancel_bps=10000 (0 shock triggers), pure shock_shield delta MUST be exact 0.0
+            rep_no_trig = replay_nba_tape_mm(tape, clip_shares=25.0, jump_cancel_bps=10_000.0)
+            self.assertEqual(rep_no_trig["arms"]["inplay_shock_shield_as_mm"]["shock_triggers"], 0)
+            self.assertEqual(rep_no_trig["shock_shield_net_pnl_delta_usd"], 0.0)
+
+    def test_combinatorial_mm_replay_handles_fail_closed_cancels_and_terminal_fail_closed(self) -> None:
         t0 = 1_798_200_000_000
         snaps = [
             {"captured_utc_ms": t0, "l2_books": {"tok1": {"bids": [[0.49, 100.0]], "asks": [[0.51, 100.0]]}}},
             {"captured_utc_ms": t0 + 10_000, "l2_books": {}},  # empty books -> fail-closed cancel!
             {"captured_utc_ms": t0 + 20_000, "l2_books": {"tok1": {"bids": [[0.47, 100.0]], "asks": [[0.48, 100.0]]}}},
+        ]
+        # Open inventory ending on a fail-closed terminal frame MUST NOT liquidate at stale historical book
+        snaps_stale_term = [
+            {"captured_utc_ms": t0, "l2_books": {"tok1": {"bids": [[0.48, 100.0]], "asks": [[0.52, 100.0]]}}},
+            {"captured_utc_ms": t0 + 10_000, "l2_books": {"tok1": {"bids": [[0.45, 100.0]], "asks": [[0.46, 100.0]]}}},
+            {"captured_utc_ms": t0 + 20_000, "l2_books": {}},
         ]
         with tempfile.TemporaryDirectory() as tmp:
             sp = Path(tmp) / "snaps.jsonl"
@@ -233,6 +310,15 @@ class ShockGatedMarketMakingTests(unittest.TestCase):
             rep = replay_combinatorial_tape_mm(sp, clip_shares=25.0)
             self.assertEqual(rep["arms"]["shock_shield_as_mm"]["total_fills"], 0)
             self.assertGreaterEqual(rep["arms"]["shock_shield_as_mm"]["cancels_fail_closed"], 2)
+
+            sp2 = Path(tmp) / "snaps_stale.jsonl"
+            sp2.write_text("\n".join(json.dumps(r) for r in snaps_stale_term) + "\n", encoding="utf-8")
+            rep2 = replay_combinatorial_tape_mm(sp2, clip_shares=25.0)
+            arm2 = rep2["arms"]["shock_shield_as_mm"]
+            self.assertEqual(arm2["bid_fills"], 1)
+            self.assertEqual(arm2["unclosed_illiquid_markets"], 1)
+            self.assertIsNone(arm2["net_pnl_usd"])
+            self.assertEqual(arm2["verdict"], "UNEVALUABLE_ILLIQUID_TERMINAL")
 
 
 if __name__ == "__main__":

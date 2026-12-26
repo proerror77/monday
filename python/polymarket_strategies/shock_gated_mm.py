@@ -123,7 +123,12 @@ def _simulate_mm_on_series(
         if len(valid_pts) < 2:
             continue
 
-        last_valid = valid_pts[-1]
+        terminal_pt = pts[-1]
+        terminal_tradable = (
+            not bool(terminal_pt.get("control_cancel_only"))
+            and bool(terminal_pt.get("book_valid"))
+            and str(terminal_pt.get("phase") or "active") not in ("fail_closed_blocked", "post_game_settled")
+        )
         cash_usd = 0.0
         inv_shares = 0.0
         resting_bid: dict[str, Any] | None = None
@@ -245,14 +250,18 @@ def _simulate_mm_on_series(
             else:
                 resting_ask = None
 
-        # Terminal liquidation of residual inventory on real L2 depth minus V2 taker fee
+        # Terminal liquidation of residual inventory requires a live tradable terminal frame
+        # (never falls back to stale historical books when the tape ends in fail-closed/missing state).
         m_round_trips = min(m_bid_fills, m_ask_fills)
         round_trips += m_round_trips
         m_evaluable = True
         m_pnl = cash_usd
         if abs(inv_shares) > 1e-6:
-            if inv_shares > 0.0:
-                walk = _walk_l2_for_shares(last_valid["bids"], inv_shares)
+            if not terminal_tradable:
+                m_evaluable = False
+                unclosed_illiquid_markets += 1
+            elif inv_shares > 0.0:
+                walk = _walk_l2_for_shares(terminal_pt["bids"], inv_shares)
                 if walk["fillable"] and walk["vwap"] is not None:
                     fee = polymarket_v2_taker_fee_per_share(walk["vwap"], spec.fee_rate, 1.0)
                     m_pnl += (walk["vwap"] - fee) * inv_shares
@@ -261,7 +270,7 @@ def _simulate_mm_on_series(
                     unclosed_illiquid_markets += 1
             else:
                 need = abs(inv_shares)
-                walk = _walk_l2_for_shares(last_valid["asks"], need)
+                walk = _walk_l2_for_shares(terminal_pt["asks"], need)
                 if walk["fillable"] and walk["vwap"] is not None:
                     fee = polymarket_v2_taker_fee_per_share(walk["vwap"], spec.fee_rate, 1.0)
                     m_pnl -= (walk["vwap"] + fee) * need
@@ -407,6 +416,15 @@ def replay_nba_tape_mm(
             allowed_phases=("in_play_dead_ball_intermission", "in_play_live_active"),
         ),
     )
+    as_skew_no_shield = _simulate_mm_on_series(
+        series,
+        ShockGatedMMSpec(
+            clip_shares=clip_shares,
+            inventory_skew_bps_per_clip=50.0,
+            jump_cancel_bps=None,
+            allowed_phases=("in_play_dead_ball_intermission", "in_play_live_active"),
+        ),
+    )
     ungated_control = _simulate_mm_on_series(
         series,
         ShockGatedMMSpec(
@@ -416,7 +434,12 @@ def replay_nba_tape_mm(
             allowed_phases=("in_play_dead_ball_intermission", "in_play_live_active"),
         ),
     )
-    delta_usd = (
+    shield_delta_usd = (
+        round(gated_inplay_shield["net_pnl_usd"] - as_skew_no_shield["net_pnl_usd"], 4)
+        if (gated_inplay_shield["net_pnl_usd"] is not None and as_skew_no_shield["net_pnl_usd"] is not None)
+        else None
+    )
+    combined_delta_usd = (
         round(gated_inplay_shield["net_pnl_usd"] - ungated_control["net_pnl_usd"], 4)
         if (gated_inplay_shield["net_pnl_usd"] is not None and ungated_control["net_pnl_usd"] is not None)
         else None
@@ -432,9 +455,11 @@ def replay_nba_tape_mm(
         "arms": {
             "deadball_only_as_mm": gated_deadball,
             "inplay_shock_shield_as_mm": gated_inplay_shield,
+            "as_skew_no_shield_control": as_skew_no_shield,
             "ungated_naive_mm_control": ungated_control,
         },
-        "shock_shield_net_pnl_delta_usd": delta_usd,
+        "shock_shield_net_pnl_delta_usd": shield_delta_usd,
+        "combined_vs_naive_net_pnl_delta_usd": combined_delta_usd,
     }
 
 
@@ -543,6 +568,14 @@ def replay_combinatorial_tape_mm(
             jump_cancel_bps=jump_cancel_bps,
         ),
     )
+    as_skew_no_shield = _simulate_mm_on_series(
+        series,
+        ShockGatedMMSpec(
+            clip_shares=clip_shares,
+            inventory_skew_bps_per_clip=50.0,
+            jump_cancel_bps=None,
+        ),
+    )
     ungated = _simulate_mm_on_series(
         series,
         ShockGatedMMSpec(
@@ -551,7 +584,12 @@ def replay_combinatorial_tape_mm(
             jump_cancel_bps=None,
         ),
     )
-    delta_usd = (
+    shield_delta_usd = (
+        round(gated["net_pnl_usd"] - as_skew_no_shield["net_pnl_usd"], 4)
+        if (gated["net_pnl_usd"] is not None and as_skew_no_shield["net_pnl_usd"] is not None)
+        else None
+    )
+    combined_delta_usd = (
         round(gated["net_pnl_usd"] - ungated["net_pnl_usd"], 4)
         if (gated["net_pnl_usd"] is not None and ungated["net_pnl_usd"] is not None)
         else None
@@ -566,7 +604,9 @@ def replay_combinatorial_tape_mm(
         "markets_observed": len(series),
         "arms": {
             "shock_shield_as_mm": gated,
+            "as_skew_no_shield_control": as_skew_no_shield,
             "ungated_naive_mm_control": ungated,
         },
-        "shock_shield_net_pnl_delta_usd": delta_usd,
+        "shock_shield_net_pnl_delta_usd": shield_delta_usd,
+        "combined_vs_naive_net_pnl_delta_usd": combined_delta_usd,
     }
