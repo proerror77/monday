@@ -276,12 +276,45 @@ def load_outcomes_json(outcomes_path: Path) -> dict[str, GameOutcome]:
             trimmed_gid = raw_gid.strip()
             gid_str = trimmed_gid if trimmed_gid else None
 
+        raw_status = row.get("status", "final")
+        if not isinstance(raw_status, str) or not raw_status.strip():
+            raise ValueError(f"Invalid outcome status {raw_status!r} for {slug}")
+        status_str = raw_status.strip()
+        is_final_status = status_str.lower() == "final"
+
+        away_norm = _normalize_sport_team_id(str(row["away_team"]))
+        home_norm = _normalize_sport_team_id(str(row["home_team"]))
+        raw_winner = row.get("winner_team")
+        if is_final_status:
+            if not isinstance(raw_winner, str) or not raw_winner.strip():
+                raise ValueError(
+                    f"Missing or invalid winner_team {raw_winner!r} for final outcome {slug}"
+                )
+            winner_norm = _normalize_sport_team_id(raw_winner)
+            if winner_norm not in (away_norm, home_norm):
+                raise ValueError(
+                    f"Invalid winner_team '{winner_norm}' for {slug}"
+                )
+        else:
+            if raw_winner is None or (isinstance(raw_winner, str) and not raw_winner.strip()):
+                winner_norm = ""
+            elif isinstance(raw_winner, str):
+                winner_norm = _normalize_sport_team_id(raw_winner)
+                if winner_norm not in (away_norm, home_norm):
+                    raise ValueError(
+                        f"Invalid winner_team '{winner_norm}' for {slug}"
+                    )
+            else:
+                raise ValueError(
+                    f"Invalid non-string winner_team {raw_winner!r} for {slug}"
+                )
+
         outcome = GameOutcome(
             poly_slug=slug,
             date_iso=str(row["date_iso"]),
-            away_team=_normalize_sport_team_id(str(row["away_team"])),
-            home_team=_normalize_sport_team_id(str(row["home_team"])),
-            winner_team=_normalize_sport_team_id(str(row["winner_team"])),
+            away_team=away_norm,
+            home_team=home_norm,
+            winner_team=winner_norm,
             away_score=row.get("away_score"),
             home_score=row.get("home_score"),
             settled_utc_ms=(
@@ -290,14 +323,10 @@ def load_outcomes_json(outcomes_path: Path) -> dict[str, GameOutcome]:
             espn_verified=bool(row.get("espn_verified", False)),
             poly_verified=bool(row.get("poly_verified", False)),
             kalshi_verified=bool(row.get("kalshi_verified", False)),
-            status=str(row.get("status", "final")),
+            status=status_str,
             authoritative_tipoff_utc_ms=auth_tip_ms,
             game_id=gid_str,
         )
-        if outcome.winner_team not in (outcome.away_team, outcome.home_team):
-            raise ValueError(
-                f"Invalid winner_team '{outcome.winner_team}' for {outcome.poly_slug}"
-            )
         if slug in out:
             existing = out[slug]
             raise ValueError(
@@ -455,7 +484,16 @@ def resolve_live_outcomes_for_games(
                     fetch_fn=fetch_fn,
                 )
             except Exception as exc:
-                issues.append({"league": lg_spec.league, "reason": f"espn_fetch_failed:{exc}"})
+                err_reason = f"espn_fetch_failed:{exc}"
+                for g_meta in lg_games:
+                    issues.append(
+                        {
+                            "poly_slug": str(g_meta.get("poly_slug") or ""),
+                            "game_id": str(g_meta.get("game_id") or ""),
+                            "league": lg_spec.league,
+                            "reason": err_reason,
+                        }
+                    )
                 continue
             lg_res, lg_issues = resolve_ncaa_outcomes_from_schedule_games(
                 lg_games, sched_games, spec=lg_spec
@@ -702,6 +740,84 @@ def _is_ncaa_outcome(outcome: GameOutcome) -> bool:
     return str(outcome.poly_slug).strip().lower().startswith(("ncaam-", "ncaaw-"))
 
 
+def _validate_outcome_identity_for_prediction_row(
+    prediction_row: dict[str, Any],
+    outcome: GameOutcome,
+    *,
+    default_league: str = "",
+) -> str | None:
+    """Validate `game_id`, league prefix, and `(away_team, home_team)` identity before checking finality."""
+    raw_pred_gid = prediction_row.get("game_id")
+    if raw_pred_gid is not None and not isinstance(raw_pred_gid, str):
+        return "league_identity_mismatch"
+    pred_gid = raw_pred_gid.strip() if isinstance(raw_pred_gid, str) else ""
+
+    raw_out_gid = outcome.game_id
+    if raw_out_gid is not None and not isinstance(raw_out_gid, str):
+        return "outcome_game_id_mismatch"
+    out_gid = raw_out_gid.strip() if isinstance(raw_out_gid, str) else ""
+
+    pred_ncaa_lg = _infer_ncaa_league_from_row(prediction_row, default_league=default_league)
+    raw_pred_lg = str(prediction_row.get("league") or default_league or "").strip().upper()
+    is_ncaa = pred_ncaa_lg is not None or _is_ncaa_outcome(outcome)
+
+    if is_ncaa:
+        if raw_pred_lg and raw_pred_lg not in ("NCAAM", "NCAAW"):
+            return "league_identity_mismatch"
+        expected_lg = raw_pred_lg if raw_pred_lg in ("NCAAM", "NCAAW") else pred_ncaa_lg
+        if expected_lg is None:
+            return "league_identity_mismatch"
+        expected_gid_prefix = f"{expected_lg.lower()}:espn:"
+        if pred_gid and not pred_gid.lower().startswith(expected_gid_prefix):
+            return "league_identity_mismatch"
+
+        if not out_gid:
+            return "missing_outcome_game_id"
+        if not out_gid.lower().startswith(expected_gid_prefix):
+            return "league_identity_mismatch"
+        if pred_gid and out_gid != pred_gid:
+            return "outcome_game_id_mismatch"
+
+        pred_away = _normalize_sport_team_id(str(prediction_row.get("away_team") or ""))
+        pred_home = _normalize_sport_team_id(str(prediction_row.get("home_team") or ""))
+        out_away = _normalize_sport_team_id(str(outcome.away_team or ""))
+        out_home = _normalize_sport_team_id(str(outcome.home_team or ""))
+        expected_team_prefix = f"{expected_lg}:"
+        if (
+            not pred_away.startswith(expected_team_prefix)
+            or not pred_home.startswith(expected_team_prefix)
+            or not out_away.startswith(expected_team_prefix)
+            or not out_home.startswith(expected_team_prefix)
+        ):
+            return "league_identity_mismatch"
+        if (out_away, out_home) != (pred_away, pred_home):
+            return "team_identity_mismatch"
+        return None
+
+    if pred_gid:
+        if not out_gid:
+            return "missing_outcome_game_id"
+        if out_gid != pred_gid:
+            return "outcome_game_id_mismatch"
+    pred_away_nba = (
+        _normalize_sport_team_id(str(prediction_row["away_team"]))
+        if prediction_row.get("away_team")
+        else ""
+    )
+    pred_home_nba = (
+        _normalize_sport_team_id(str(prediction_row["home_team"]))
+        if prediction_row.get("home_team")
+        else ""
+    )
+    out_away_nba = _normalize_sport_team_id(str(outcome.away_team or ""))
+    out_home_nba = _normalize_sport_team_id(str(outcome.home_team or ""))
+    if pred_away_nba and out_away_nba != pred_away_nba:
+        return "team_identity_mismatch"
+    if pred_home_nba and out_home_nba != pred_home_nba:
+        return "team_identity_mismatch"
+    return None
+
+
 def _validate_outcome_for_prediction_row(
     prediction_row: dict[str, Any],
     outcome: GameOutcome,
@@ -727,59 +843,21 @@ def _validate_outcome_for_prediction_row(
     Preserves 100% backward compatibility for legacy NBA rows/outcomes that omit `game_id` and
     `authoritative_tipoff_utc_ms`.
     """
-    raw_pred_gid = prediction_row.get("game_id")
-    if raw_pred_gid is not None and not isinstance(raw_pred_gid, str):
-        return "league_identity_mismatch"
-    pred_gid = raw_pred_gid.strip() if isinstance(raw_pred_gid, str) else ""
-
-    raw_out_gid = outcome.game_id
-    if raw_out_gid is not None and not isinstance(raw_out_gid, str):
-        return "outcome_game_id_mismatch"
-    out_gid = raw_out_gid.strip() if isinstance(raw_out_gid, str) else ""
+    identity_err = _validate_outcome_identity_for_prediction_row(
+        prediction_row, outcome, default_league=default_league
+    )
+    if identity_err is not None:
+        return identity_err
 
     pred_ncaa_lg = _infer_ncaa_league_from_row(prediction_row, default_league=default_league)
-    raw_pred_lg = str(prediction_row.get("league") or default_league or "").strip().upper()
     is_ncaa = pred_ncaa_lg is not None or _is_ncaa_outcome(outcome)
 
+    out_away = _normalize_sport_team_id(str(outcome.away_team or ""))
+    out_home = _normalize_sport_team_id(str(outcome.home_team or ""))
+    if _normalize_sport_team_id(str(outcome.winner_team or "")) not in (out_away, out_home):
+        return "invalid_outcome_winner"
+
     if is_ncaa:
-        # Cross-check prediction row's own league vs game_id prefix first
-        if raw_pred_lg and raw_pred_lg not in ("NCAAM", "NCAAW"):
-            return "league_identity_mismatch"
-        expected_lg = raw_pred_lg if raw_pred_lg in ("NCAAM", "NCAAW") else pred_ncaa_lg
-        if expected_lg is None:
-            # Prediction row appears to be NBA while outcome is NCAA!
-            return "league_identity_mismatch"
-        expected_gid_prefix = f"{expected_lg.lower()}:espn:"
-        if pred_gid and not pred_gid.lower().startswith(expected_gid_prefix):
-            return "league_identity_mismatch"
-
-        # 1. Mandatory non-empty outcome `game_id` whenever prediction has `game_id` (and on all NCAA rows)
-        if not out_gid:
-            return "missing_outcome_game_id"
-        if not out_gid.lower().startswith(expected_gid_prefix):
-            return "league_identity_mismatch"
-        if pred_gid and out_gid != pred_gid:
-            return "outcome_game_id_mismatch"
-
-        # 2. League-scoped team prefix & exact team identity verification
-        pred_away = _normalize_sport_team_id(str(prediction_row.get("away_team") or ""))
-        pred_home = _normalize_sport_team_id(str(prediction_row.get("home_team") or ""))
-        out_away = _normalize_sport_team_id(str(outcome.away_team or ""))
-        out_home = _normalize_sport_team_id(str(outcome.home_team or ""))
-        expected_team_prefix = f"{expected_lg}:"
-        if (
-            not pred_away.startswith(expected_team_prefix)
-            or not pred_home.startswith(expected_team_prefix)
-            or not out_away.startswith(expected_team_prefix)
-            or not out_home.startswith(expected_team_prefix)
-        ):
-            return "league_identity_mismatch"
-        if (out_away, out_home) != (pred_away, pred_home):
-            return "team_identity_mismatch"
-        if _normalize_sport_team_id(str(outcome.winner_team or "")) not in (out_away, out_home):
-            return "invalid_outcome_winner"
-
-        # 3. Authoritative final tipoff causality check
         auth_tip_ms = outcome.authoritative_tipoff_utc_ms
         known_ms = prediction_row.get("known_at_utc_ms")
         pred_tip_ms = prediction_row.get("tipoff_utc_ms")
@@ -800,35 +878,6 @@ def _validate_outcome_for_prediction_row(
         if known_ms >= auth_tip_ms:
             return "prediction_not_before_authoritative_tipoff"
         return None
-
-    # Non-NCAA (NBA) path: preserve 100% backward compatibility when `game_id` and
-    # `authoritative_tipoff_utc_ms` are omitted, while still enforcing strict identity if present.
-    if pred_gid:
-        if not out_gid:
-            return "missing_outcome_game_id"
-        if out_gid != pred_gid:
-            return "outcome_game_id_mismatch"
-    pred_away_nba = (
-        _normalize_sport_team_id(str(prediction_row["away_team"]))
-        if prediction_row.get("away_team")
-        else ""
-    )
-    pred_home_nba = (
-        _normalize_sport_team_id(str(prediction_row["home_team"]))
-        if prediction_row.get("home_team")
-        else ""
-    )
-    out_away_nba = _normalize_sport_team_id(str(outcome.away_team or ""))
-    out_home_nba = _normalize_sport_team_id(str(outcome.home_team or ""))
-    if pred_away_nba and out_away_nba != pred_away_nba:
-        return "team_identity_mismatch"
-    if pred_home_nba and out_home_nba != pred_home_nba:
-        return "team_identity_mismatch"
-    if _normalize_sport_team_id(str(outcome.winner_team or "")) not in (
-        out_away_nba,
-        out_home_nba,
-    ):
-        return "invalid_outcome_winner"
 
     auth_tip_ms = outcome.authoritative_tipoff_utc_ms
     known_ms = prediction_row.get("known_at_utc_ms")
@@ -860,6 +909,70 @@ def _logloss(prob: float, y: float) -> float:
     return -(y * math.log(p) + (1.0 - y) * math.log(1.0 - p))
 
 
+_EXTERNAL_MARKET_SERIES_KEYS = frozenset(
+    {"poly_mid", "kalshi_mid", "sportsbook_prob", "bpi_prob"}
+)
+
+
+def _is_replay_forecast_row(game_report: dict[str, Any]) -> bool:
+    if bool(game_report.get("is_replay")):
+        return True
+    raw_mode = game_report.get("clock_mode")
+    if isinstance(raw_mode, str) and raw_mode.strip():
+        return raw_mode.strip() != "live_wall_clock"
+    return False
+
+
+def _has_verified_replay_odds_quote_ts(
+    game_report: dict[str, Any],
+    away_rep: dict[str, Any],
+) -> bool:
+    quoted_ms = away_rep.get(
+        "odds_quoted_at_utc_ms", game_report.get("odds_quoted_at_utc_ms")
+    )
+    known_ms = game_report.get("known_at_utc_ms")
+    return (
+        isinstance(quoted_ms, int)
+        and not isinstance(quoted_ms, bool)
+        and isinstance(known_ms, int)
+        and not isinstance(known_ms, bool)
+        and 0 < quoted_ms <= known_ms
+    )
+
+
+def _build_outcomes_by_game_id(
+    outcomes: dict[str, GameOutcome],
+) -> dict[str, GameOutcome]:
+    by_gid: dict[str, GameOutcome] = {}
+    ambiguous: set[str] = set()
+    for out in outcomes.values():
+        gid = str(out.game_id).strip() if isinstance(out.game_id, str) else ""
+        if not gid or gid in ambiguous:
+            continue
+        if gid in by_gid and by_gid[gid].poly_slug != out.poly_slug:
+            by_gid.pop(gid, None)
+            ambiguous.add(gid)
+            continue
+        by_gid[gid] = out
+    return by_gid
+
+
+def _lookup_outcome_for_prediction_row(
+    slug: str,
+    prediction_row: dict[str, Any],
+    outcomes: dict[str, GameOutcome],
+    outcomes_by_gid: dict[str, GameOutcome],
+) -> GameOutcome | None:
+    direct = outcomes.get(slug)
+    if direct is not None:
+        return direct
+    raw_gid = prediction_row.get("game_id")
+    pred_gid = raw_gid.strip() if isinstance(raw_gid, str) else ""
+    if pred_gid:
+        return outcomes_by_gid.get(pred_gid)
+    return None
+
+
 def compute_forecast_metrics(
     latest_pregame_by_slug: dict[str, dict[str, Any]],
     outcomes: dict[str, GameOutcome],
@@ -873,6 +986,7 @@ def compute_forecast_metrics(
         "sportsbook_prob": [],
         "bpi_prob": [],
     }
+    outcomes_by_gid = _build_outcomes_by_game_id(outcomes)
     matched_games = 0
     paired_l2: list[tuple[float, float]] = []
     paired_poly: list[tuple[float, float]] = []
@@ -890,8 +1004,10 @@ def compute_forecast_metrics(
         )
         if not _is_valid_pregame_forecast_row(candidate_row):
             continue
-        outcome = outcomes.get(slug)
-        if outcome is None or outcome.status != "final":
+        outcome = _lookup_outcome_for_prediction_row(
+            slug, candidate_row, outcomes, outcomes_by_gid
+        )
+        if outcome is None or str(outcome.status or "").strip().lower() != "final":
             continue
         if _validate_outcome_for_prediction_row(candidate_row, outcome) is not None:
             continue
@@ -902,7 +1018,12 @@ def compute_forecast_metrics(
         y_away = 1.0 if outcome.winner_team == away_team else 0.0
         matched_games += 1
         is_ncaa = _infer_ncaa_league_from_row(game_report) is not None
+        replay_unverified_odds = _is_replay_forecast_row(game_report) and not _has_verified_replay_odds_quote_ts(
+            game_report, away_rep if isinstance(away_rep, dict) else {}
+        )
         for key in series:
+            if replay_unverified_odds and key in _EXTERNAL_MARKET_SERIES_KEYS:
+                continue
             val = away_rep.get(key)
             if isinstance(val, (int, float)) and not isinstance(val, bool):
                 fval = float(val)
@@ -914,7 +1035,7 @@ def compute_forecast_metrics(
                 if valid_entry:
                     series[key].append((fval, y_away))
         l2_raw = away_rep.get("fair_prob_l2")
-        poly_raw = away_rep.get("poly_mid")
+        poly_raw = None if replay_unverified_odds else away_rep.get("poly_mid")
         if (
             isinstance(l2_raw, (int, float))
             and isinstance(poly_raw, (int, float))
@@ -994,6 +1115,8 @@ def settle_shadow_state_dir(
     pregame_slug_by_game_id: dict[str, str] = {}
     for frame in frames:
         frame_league = str(frame.get("league") or "").strip()
+        frame_clock_mode = frame.get("clock_mode")
+        frame_is_replay = frame.get("is_replay")
         for g in frame.get("games") or []:
             if _is_valid_pregame_forecast_row(g, default_league=frame_league):
                 slug_str = str(g["poly_slug"]).strip()
@@ -1006,6 +1129,10 @@ def settle_shadow_state_dir(
                 row = dict(g)
                 if frame_league and not row.get("league"):
                     row["league"] = frame_league
+                if frame_clock_mode and not row.get("clock_mode"):
+                    row["clock_mode"] = frame_clock_mode
+                if frame_is_replay is not None and row.get("is_replay") is None:
+                    row["is_replay"] = bool(frame_is_replay)
                 latest_pregame_by_slug[slug_str] = row
 
     filled_positions = list(ledger.get("filled_positions") or [])
@@ -1016,71 +1143,117 @@ def settle_shadow_state_dir(
     by_mode: dict[str, dict[str, float | int]] = {}
     settled_by_game: dict[str, dict[str, Any]] = {}
 
-    raw_final_outcomes = {
-        slug: out for slug, out in outcomes.items() if out.status == "final"
-    }
-    combined_issues: list[dict[str, Any]] = list(unresolved_issues or [])
-    recorded_issue_keys: set[tuple[str, str]] = {
-        (str(item.get("poly_slug") or ""), str(item.get("reason") or ""))
-        for item in combined_issues
-        if isinstance(item, dict)
-    }
+    outcomes_by_gid = _build_outcomes_by_game_id(outcomes)
+    combined_issues: list[dict[str, Any]] = []
+    recorded_issue_keys: set[tuple[str, str]] = set()
+    covered_game_keys: set[str] = set()
+    covered_slugs: set[str] = set()
+
+    def _record_unresolved_issue(issue_obj: dict[str, Any]) -> None:
+        i_slug = str(issue_obj.get("poly_slug") or "").strip()
+        i_gid = str(issue_obj.get("game_id") or "").strip()
+        i_reason = str(issue_obj.get("reason") or "").strip()
+        canonical_key = i_gid or i_slug
+        dedup_key = (canonical_key, i_reason)
+        if dedup_key in recorded_issue_keys:
+            return
+        combined_issues.append(issue_obj)
+        recorded_issue_keys.add(dedup_key)
+        if i_gid:
+            covered_game_keys.add(i_gid)
+        if i_slug:
+            covered_slugs.add(i_slug)
+
+    for incoming in unresolved_issues or []:
+        if isinstance(incoming, dict):
+            _record_unresolved_issue(dict(incoming))
+
     final_outcomes: dict[str, GameOutcome] = {}
-    for slug, out in sorted(raw_final_outcomes.items()):
-        pred_row = latest_pregame_by_slug.get(slug)
-        if pred_row is not None:
-            val_err = _validate_outcome_for_prediction_row(pred_row, out)
-            if val_err is not None:
-                key = (slug, val_err)
-                if key not in recorded_issue_keys:
-                    issue_entry: dict[str, Any] = {
+    for slug, pred_row in sorted(latest_pregame_by_slug.items()):
+        raw_pred_gid = pred_row.get("game_id")
+        pred_gid = raw_pred_gid.strip() if isinstance(raw_pred_gid, str) else ""
+        game_key = pred_gid or slug
+        already_covered = (game_key in covered_game_keys) or (slug in covered_slugs)
+
+        out = _lookup_outcome_for_prediction_row(
+            slug, pred_row, outcomes, outcomes_by_gid
+        )
+        if out is None:
+            if not already_covered:
+                _record_unresolved_issue(
+                    {
                         "poly_slug": slug,
-                        "game_id": str(pred_row.get("game_id") or ""),
-                        "outcome_game_id": out.game_id,
-                        "reason": val_err,
+                        "game_id": pred_gid,
+                        "reason": "missing_offline_outcome",
                     }
-                    if pred_row.get("away_team") is not None or pred_row.get("home_team") is not None:
-                        issue_entry["expected_teams"] = [
-                            pred_row.get("away_team"),
-                            pred_row.get("home_team"),
-                        ]
-                        issue_entry["outcome_teams"] = [out.away_team, out.home_team]
-                    if pred_row.get("known_at_utc_ms") is not None:
-                        issue_entry["known_at_utc_ms"] = pred_row.get("known_at_utc_ms")
-                    if pred_row.get("tipoff_utc_ms") is not None:
-                        issue_entry["scheduled_tipoff_utc_ms"] = pred_row.get("tipoff_utc_ms")
-                    issue_entry["authoritative_tipoff_utc_ms"] = out.authoritative_tipoff_utc_ms
-                    combined_issues.append(issue_entry)
-                    recorded_issue_keys.add(key)
-                continue
-        elif _is_ncaa_outcome(out):
-            out_gid_clean = str(out.game_id).strip() if isinstance(out.game_id, str) else ""
-            unmatched_err: str | None = None
-            if not out_gid_clean:
-                unmatched_err = "missing_outcome_game_id"
-            elif (
-                not isinstance(out.authoritative_tipoff_utc_ms, int)
-                or isinstance(out.authoritative_tipoff_utc_ms, bool)
-                or out.authoritative_tipoff_utc_ms <= 0
-            ):
-                unmatched_err = "missing_authoritative_tipoff"
-            elif out.winner_team not in (out.away_team, out.home_team):
-                unmatched_err = "invalid_outcome_winner"
-            if unmatched_err is not None:
-                key = (slug, unmatched_err)
-                if key not in recorded_issue_keys:
-                    combined_issues.append(
-                        {
-                            "poly_slug": slug,
-                            "game_id": out_gid_clean,
-                            "outcome_game_id": out.game_id,
-                            "authoritative_tipoff_utc_ms": out.authoritative_tipoff_utc_ms,
-                            "reason": unmatched_err,
-                        }
-                    )
-                    recorded_issue_keys.add(key)
-                continue
-        elif out.winner_team not in (out.away_team, out.home_team):
+                )
+            continue
+
+        id_err = _validate_outcome_identity_for_prediction_row(pred_row, out)
+        if id_err is not None:
+            issue_entry: dict[str, Any] = {
+                "poly_slug": slug,
+                "game_id": pred_gid,
+                "outcome_game_id": out.game_id,
+                "reason": id_err,
+            }
+            if pred_row.get("away_team") is not None or pred_row.get("home_team") is not None:
+                issue_entry["expected_teams"] = [
+                    pred_row.get("away_team"),
+                    pred_row.get("home_team"),
+                ]
+                issue_entry["outcome_teams"] = [out.away_team, out.home_team]
+            _record_unresolved_issue(issue_entry)
+            continue
+
+        out_status = str(out.status or "").strip()
+        if out_status.lower() != "final":
+            if not already_covered:
+                _record_unresolved_issue(
+                    {
+                        "poly_slug": slug,
+                        "game_id": pred_gid,
+                        "outcome_game_id": out.game_id,
+                        "outcome_status": out_status or "unknown",
+                        "reason": "outcome_not_final",
+                    }
+                )
+            continue
+
+        val_err = _validate_outcome_for_prediction_row(pred_row, out)
+        if val_err is not None:
+            val_issue: dict[str, Any] = {
+                "poly_slug": slug,
+                "game_id": pred_gid,
+                "outcome_game_id": out.game_id,
+                "reason": val_err,
+            }
+            if pred_row.get("away_team") is not None or pred_row.get("home_team") is not None:
+                val_issue["expected_teams"] = [
+                    pred_row.get("away_team"),
+                    pred_row.get("home_team"),
+                ]
+                val_issue["outcome_teams"] = [out.away_team, out.home_team]
+            if pred_row.get("known_at_utc_ms") is not None:
+                val_issue["known_at_utc_ms"] = pred_row.get("known_at_utc_ms")
+            if pred_row.get("tipoff_utc_ms") is not None:
+                val_issue["scheduled_tipoff_utc_ms"] = pred_row.get("tipoff_utc_ms")
+            val_issue["authoritative_tipoff_utc_ms"] = out.authoritative_tipoff_utc_ms
+            _record_unresolved_issue(val_issue)
+            continue
+
+        final_outcomes[slug] = out
+
+    # Preserve legacy NBA shadow position settlement for finalized NBA outcomes whose snapshot
+    # rows were not `pre_game_safe` (e.g., in-play snipes).
+    for slug, out in sorted(outcomes.items()):
+        if slug in latest_pregame_by_slug or slug in final_outcomes:
+            continue
+        if str(out.status or "").strip().lower() != "final":
+            continue
+        if _is_ncaa_outcome(out):
+            continue
+        if out.winner_team not in (out.away_team, out.home_team):
             continue
         final_outcomes[slug] = out
 

@@ -47,7 +47,9 @@ from zoneinfo import ZoneInfo
 from .alpha_study import _fit_l2_logistic_residual
 from .settlement import (
     GameOutcome,
+    _build_outcomes_by_game_id,
     _is_valid_pregame_forecast_row,
+    _lookup_outcome_for_prediction_row,
     _validate_outcome_for_prediction_row,
     fetch_json_https,
     settle_shadow_state_dir,
@@ -464,6 +466,7 @@ class NcaaScheduleGame:
     settled_utc_ms: int | None
     away_sportsbook_prob: float | None = None
     home_sportsbook_prob: float | None = None
+    odds_quoted_at_utc_ms: int | None = None
     rescheduled_from_dates: tuple[str, ...] = ()
 
     def available_at_utc_ms(self, spec: NcaaLeagueSpec) -> int | None:
@@ -1490,10 +1493,27 @@ def evaluate_ncaa_pregame_predictions(
             k: v for k, v in raw_feats.items() if not k.startswith("_")
         }
         known_at_iso = format_utc_iso(g_known_ms)
-        # Only preserve pre-game sportsbook consensus when querying a live `scheduled` game;
-        # never copy closing summary odds onto historical completed games without PIT quote timestamps.
-        pit_away_sb = g.away_sportsbook_prob if g.status == "scheduled" else None
-        pit_home_sb = g.home_sportsbook_prob if g.status == "scheduled" else None
+        # Preserve current sportsbook odds ONLY in real-time `live_wall_clock` pre-game queries
+        # (`is_replay == False`, where `known_at_utc_ms == fetch_completed_at_utc_ms < tipoff_utc_ms`)
+        # OR when an explicit verifiable quote timestamp `0 < odds_quoted_at_utc_ms <= g_known_ms`
+        # is present. Replay / walk-forward backtests strip un-timestamped live ESPN odds!
+        has_verified_sb_odds = g.status == "scheduled" and _has_pit_verified_ncaa_sportsbook_odds(
+            g.odds_quoted_at_utc_ms,
+            g_known_ms,
+            is_replay=is_replay,
+            clock_mode=resolved_clock_mode,
+        )
+        pit_away_sb = g.away_sportsbook_prob if has_verified_sb_odds else None
+        pit_home_sb = g.home_sportsbook_prob if has_verified_sb_odds else None
+        verified_quote_fields = (
+            {"odds_quoted_at_utc_ms": int(g.odds_quoted_at_utc_ms)}
+            if (
+                has_verified_sb_odds
+                and isinstance(g.odds_quoted_at_utc_ms, int)
+                and not isinstance(g.odds_quoted_at_utc_ms, bool)
+            )
+            else {}
+        )
 
         predicted_games.append(
             {
@@ -1550,6 +1570,7 @@ def evaluate_ncaa_pregame_predictions(
                     "poly_mid": None,
                     "kalshi_mid": None,
                     "sportsbook_prob": pit_away_sb,
+                    **verified_quote_fields,
                     "bpi_prob": None,
                     "zero_fit_elo_prob": zero_fit_away,
                     "fair_prob_l2": away_win_prob,
@@ -1567,6 +1588,7 @@ def evaluate_ncaa_pregame_predictions(
                     "poly_mid": None,
                     "kalshi_mid": None,
                     "sportsbook_prob": pit_home_sb,
+                    **verified_quote_fields,
                     "bpi_prob": None,
                     "zero_fit_elo_prob": zero_fit_home,
                     "fair_prob_l2": home_win_prob,
@@ -1616,6 +1638,225 @@ def evaluate_ncaa_pregame_predictions(
     }
 
 
+ALLOWED_NCAA_STATE_DIR_FILES = frozenset(
+    {"snapshots.jsonl", "shadow_ledger.json", "predictions.json"}
+)
+
+
+def _has_pit_verified_ncaa_sportsbook_odds(
+    odds_quoted_at_utc_ms: int | None,
+    known_at_utc_ms: int,
+    *,
+    is_replay: bool,
+    clock_mode: str,
+) -> bool:
+    if isinstance(odds_quoted_at_utc_ms, bool):
+        return False
+    if is_replay or clock_mode != CLOCK_MODE_LIVE_WALL:
+        return (
+            isinstance(odds_quoted_at_utc_ms, int)
+            and 0 < odds_quoted_at_utc_ms <= known_at_utc_ms
+        )
+    if odds_quoted_at_utc_ms is None:
+        return True
+    return isinstance(odds_quoted_at_utc_ms, int) and 0 < odds_quoted_at_utc_ms <= known_at_utc_ms
+
+
+def _build_ncaa_shadow_ledger_payload(
+    *,
+    cfg: NcaaLeagueSpec,
+    batch_clock_mode: str,
+    batch_is_replay: bool,
+    frame_sha256: str,
+) -> dict[str, Any]:
+    return {
+        "canceled_quotes": [],
+        "clock_mode": batch_clock_mode,
+        "division": cfg.division,
+        "execution_mode": EXECUTION_MODE,
+        "filled_positions": [],
+        "is_replay": batch_is_replay,
+        "last_applied_frame_sha256": frame_sha256,
+        "league": cfg.league,
+        "model_id": cfg.model_id,
+        "open_maker_quotes": {},
+        "spec_sha256": cfg.sha256(),
+        "spec_version": cfg.spec_version,
+    }
+
+
+def _validate_ncaa_state_dir_for_write(
+    state_dir: Path,
+    *,
+    cfg: NcaaLeagueSpec,
+    batch_clock_mode: str | None = None,
+    batch_is_replay: bool | None = None,
+) -> list[dict[str, Any]]:
+    """Fail-closed state directory ownership & spec-version guard BEFORE any filesystem write.
+
+    Guarantees zero bytes are created, opened, or mutated when `state_dir` belongs to an NBA
+    scanner, contains filled/open/canceled shadow positions or quotes, belongs to the other
+    NCAA division (`NCAAM` vs `NCAAW`), mixes live and replay clocks, or contains unknown files.
+    """
+    if not state_dir.exists():
+        return []
+    if not state_dir.is_dir():
+        raise ValueError(f"Refusing to write NCAA state: {state_dir} exists and is not a directory")
+
+    entries = sorted(state_dir.iterdir(), key=lambda p: p.name)
+    if not entries:
+        return []
+
+    for entry in entries:
+        if entry.name not in ALLOWED_NCAA_STATE_DIR_FILES or entry.is_dir() or not entry.is_file():
+            raise ValueError(
+                f"State directory ownership check failed in {state_dir}: unexpected non-NCAA entry "
+                f"{entry.name!r} (allowed: {sorted(ALLOWED_NCAA_STATE_DIR_FILES)})"
+            )
+
+    snapshots_path = state_dir / "snapshots.jsonl"
+    ledger_path = state_dir / "shadow_ledger.json"
+    predictions_path = state_dir / "predictions.json"
+
+    if not snapshots_path.is_file():
+        raise ValueError(
+            f"State directory ownership check failed in {state_dir}: non-empty state_dir "
+            f"({[e.name for e in entries]}) is missing NCAA snapshots.jsonl"
+        )
+
+    existing_frames = verify_and_load_snapshots(snapshots_path)
+    for line_idx, prior in enumerate(existing_frames, start=1):
+        raw_prior_league = prior.get("league")
+        if not isinstance(raw_prior_league, str) or not raw_prior_league.strip():
+            raise ValueError(
+                f"State directory ownership check failed at {snapshots_path}:{line_idx}: "
+                f"existing snapshot lacks explicit NCAA 'league' (expected {cfg.league!r}; "
+                "refusing to overwrite potential NBA state_dir)"
+            )
+        prior_league = raw_prior_league.strip().upper()
+        if prior_league != cfg.league:
+            raise ValueError(
+                f"Cross-league state_dir collision blocked at {snapshots_path}:{line_idx}: "
+                f"existing snapshots belong to {prior_league!r}, refusing to write {cfg.league!r}"
+            )
+        prior_spec_ver = prior.get("spec_version")
+        if not isinstance(prior_spec_ver, str) or prior_spec_ver != cfg.spec_version:
+            raise ValueError(
+                f"State directory spec_version check failed at {snapshots_path}:{line_idx}: "
+                f"existing spec_version={prior_spec_ver!r}, expected {cfg.spec_version!r}"
+            )
+        prior_exec_mode = prior.get("execution_mode")
+        if prior_exec_mode != EXECUTION_MODE:
+            raise ValueError(
+                f"State directory execution_mode check failed at {snapshots_path}:{line_idx}: "
+                f"existing execution_mode={prior_exec_mode!r}, expected {EXECUTION_MODE!r}"
+            )
+        prior_clock_mode = prior.get("clock_mode")
+        prior_is_replay = prior.get("is_replay")
+        if (
+            batch_is_replay is not None
+            and prior_is_replay is not None
+            and bool(prior_is_replay) != batch_is_replay
+        ):
+            raise ValueError(
+                f"Clock-mode mixing blocked in {state_dir}: existing snapshots have "
+                f"clock_mode={prior_clock_mode!r} (is_replay={prior_is_replay}), "
+                f"refusing to mix with clock_mode={batch_clock_mode!r} (is_replay={batch_is_replay})"
+            )
+        if batch_clock_mode is not None and prior_clock_mode and prior_clock_mode != batch_clock_mode:
+            raise ValueError(
+                f"Clock-mode mixing blocked in {state_dir}: existing snapshots have "
+                f"clock_mode={prior_clock_mode!r}, refusing to mix with {batch_clock_mode!r}"
+            )
+
+    if ledger_path.is_file():
+        try:
+            existing_ledger = json.loads(ledger_path.read_text(encoding="utf-8"))
+        except Exception as exc:
+            raise ValueError(f"Corrupt shadow_ledger.json in {state_dir}: {exc}") from exc
+        if not isinstance(existing_ledger, dict):
+            raise ValueError(f"Invalid shadow_ledger.json in {state_dir}: expected JSON object")
+
+        raw_ledger_league = existing_ledger.get("league")
+        if not isinstance(raw_ledger_league, str) or raw_ledger_league.strip().upper() != cfg.league:
+            raise ValueError(
+                f"Shadow ledger ownership check failed in {ledger_path}: "
+                f"league={raw_ledger_league!r}, expected {cfg.league!r}"
+            )
+        ledger_spec_ver = existing_ledger.get("spec_version")
+        if not isinstance(ledger_spec_ver, str) or ledger_spec_ver != cfg.spec_version:
+            raise ValueError(
+                f"Shadow ledger spec_version check failed in {ledger_path}: "
+                f"spec_version={ledger_spec_ver!r}, expected {cfg.spec_version!r}"
+            )
+        if existing_ledger.get("execution_mode") != EXECUTION_MODE:
+            raise ValueError(
+                f"Shadow ledger execution_mode check failed in {ledger_path}: "
+                f"execution_mode={existing_ledger.get('execution_mode')!r}, expected {EXECUTION_MODE!r}"
+            )
+        if existing_ledger.get("last_applied_frame_sha256") != existing_frames[-1]["frame_sha256"]:
+            raise ValueError(
+                f"Shadow ledger frame digest mismatch in {ledger_path}: "
+                f"last_applied_frame_sha256={existing_ledger.get('last_applied_frame_sha256')!r} != "
+                f"snapshots tail {existing_frames[-1]['frame_sha256']!r}"
+            )
+
+        omq = existing_ledger.get("open_maker_quotes")
+        if not isinstance(omq, dict) or len(omq) > 0:
+            raise ValueError(
+                f"Refusing to overwrite non-empty or malformed open_maker_quotes in {ledger_path}"
+            )
+        fp = existing_ledger.get("filled_positions")
+        if not isinstance(fp, list) or len(fp) > 0:
+            raise ValueError(
+                f"Refusing to overwrite non-empty or malformed filled_positions in {ledger_path}"
+            )
+        cq = existing_ledger.get("canceled_quotes")
+        if not isinstance(cq, list) or len(cq) > 0:
+            raise ValueError(
+                f"Refusing to overwrite non-empty or malformed canceled_quotes in {ledger_path}"
+            )
+
+        ledger_clock_mode = existing_ledger.get("clock_mode")
+        ledger_is_replay = existing_ledger.get("is_replay")
+        if (
+            batch_is_replay is not None
+            and ledger_is_replay is not None
+            and bool(ledger_is_replay) != batch_is_replay
+        ):
+            raise ValueError(
+                f"Clock-mode mixing blocked in {ledger_path}: "
+                f"existing is_replay={ledger_is_replay!r} vs {batch_is_replay!r}"
+            )
+        if batch_clock_mode is not None and ledger_clock_mode and ledger_clock_mode != batch_clock_mode:
+            raise ValueError(
+                f"Clock-mode mixing blocked in {ledger_path}: "
+                f"existing clock_mode={ledger_clock_mode!r} vs {batch_clock_mode!r}"
+            )
+
+    if predictions_path.is_file():
+        try:
+            existing_pred = json.loads(predictions_path.read_text(encoding="utf-8"))
+        except Exception as exc:
+            raise ValueError(f"Corrupt predictions.json in {state_dir}: {exc}") from exc
+        if not isinstance(existing_pred, dict):
+            raise ValueError(f"Invalid predictions.json in {state_dir}: expected JSON object")
+        if existing_pred.get("schema_version") != NCAA_PREDICTION_REPORT_SCHEMA:
+            raise ValueError(
+                f"predictions.json schema check failed in {predictions_path}: "
+                f"schema_version={existing_pred.get('schema_version')!r}, "
+                f"expected {NCAA_PREDICTION_REPORT_SCHEMA!r}"
+            )
+        raw_pred_league = existing_pred.get("league")
+        if not isinstance(raw_pred_league, str) or raw_pred_league.strip().upper() != cfg.league:
+            raise ValueError(
+                f"predictions.json league check failed in {predictions_path}: "
+                f"league={raw_pred_league!r}, expected {cfg.league!r}"
+            )
+
+    return existing_frames
+
+
 def persist_ncaa_prediction_state_dir(
     state_dir: Path,
     prediction_batch: dict[str, Any],
@@ -1632,10 +1873,10 @@ def persist_ncaa_prediction_state_dir(
     """
     league = str(prediction_batch["league"])
     cfg = spec or get_ncaa_league_spec(league)
-    state_dir.mkdir(parents=True, exist_ok=True)
-    snapshots_path = state_dir / "snapshots.jsonl"
-    ledger_path = state_dir / "shadow_ledger.json"
-    predictions_path = state_dir / "predictions.json"
+    if cfg.league != league.strip().upper():
+        raise ValueError(
+            f"prediction_batch league {league!r} does not match spec league {cfg.league!r}"
+        )
 
     batch_clock_mode = str(
         prediction_batch.get("clock_mode") or CLOCK_MODE_EXPLICIT_REPLAY
@@ -1656,29 +1897,18 @@ def persist_ncaa_prediction_state_dir(
         else None
     )
 
-    existing_frames: list[dict[str, Any]] = []
-    if snapshots_path.is_file() and snapshots_path.stat().st_size > 0:
-        existing_frames = verify_and_load_snapshots(snapshots_path)
-        for prior in existing_frames:
-            prior_league = prior.get("league")
-            if prior_league and prior_league != cfg.league:
-                raise ValueError(
-                    f"Cross-league state_dir collision blocked: existing snapshots belong to "
-                    f"{prior_league}, refusing to write {cfg.league}"
-                )
-            prior_clock_mode = prior.get("clock_mode")
-            prior_is_replay = prior.get("is_replay")
-            if prior_is_replay is not None and bool(prior_is_replay) != batch_is_replay:
-                raise ValueError(
-                    f"Clock-mode mixing blocked in {state_dir}: existing snapshots have "
-                    f"clock_mode={prior_clock_mode!r} (is_replay={prior_is_replay}), "
-                    f"refusing to mix with clock_mode={batch_clock_mode!r} (is_replay={batch_is_replay})"
-                )
-            if prior_clock_mode and prior_clock_mode != batch_clock_mode:
-                raise ValueError(
-                    f"Clock-mode mixing blocked in {state_dir}: existing snapshots have "
-                    f"clock_mode={prior_clock_mode!r}, refusing to mix with {batch_clock_mode!r}"
-                )
+    # Validate ownership, spec_version, ledger emptiness, and clock-mode BEFORE creating or mutating any file!
+    existing_frames = _validate_ncaa_state_dir_for_write(
+        state_dir,
+        cfg=cfg,
+        batch_clock_mode=batch_clock_mode,
+        batch_is_replay=batch_is_replay,
+    )
+
+    state_dir.mkdir(parents=True, exist_ok=True)
+    snapshots_path = state_dir / "snapshots.jsonl"
+    ledger_path = state_dir / "shadow_ledger.json"
+    predictions_path = state_dir / "predictions.json"
 
     content_fingerprint = sha256_jcs_value(
         {
@@ -1697,14 +1927,12 @@ def persist_ncaa_prediction_state_dir(
         if not ledger_path.is_file():
             write_json_canonical(
                 ledger_path,
-                {
-                    "clock_mode": batch_clock_mode,
-                    "is_replay": batch_is_replay,
-                    "last_applied_frame_sha256": tail["frame_sha256"],
-                    "open_maker_quotes": {},
-                    "filled_positions": [],
-                    "canceled_quotes": [],
-                },
+                _build_ncaa_shadow_ledger_payload(
+                    cfg=cfg,
+                    batch_clock_mode=batch_clock_mode,
+                    batch_is_replay=batch_is_replay,
+                    frame_sha256=str(tail["frame_sha256"]),
+                ),
             )
         return {
             "idempotent_reused": True,
@@ -1750,17 +1978,15 @@ def persist_ncaa_prediction_state_dir(
     with snapshots_path.open("a", encoding="utf-8") as fh:
         fh.write(canonical_jcs_string(signed_frame) + "\n")
 
-    ledger_payload = {
-        "clock_mode": batch_clock_mode,
-        "execution_mode": EXECUTION_MODE,
-        "is_replay": batch_is_replay,
-        "league": cfg.league,
-        "last_applied_frame_sha256": frame_sha,
-        "open_maker_quotes": {},
-        "filled_positions": [],
-        "canceled_quotes": [],
-    }
-    write_json_canonical(ledger_path, ledger_payload)
+    write_json_canonical(
+        ledger_path,
+        _build_ncaa_shadow_ledger_payload(
+            cfg=cfg,
+            batch_clock_mode=batch_clock_mode,
+            batch_is_replay=batch_is_replay,
+            frame_sha256=frame_sha,
+        ),
+    )
 
     report_to_write = dict(prediction_batch)
     report_to_write["clock_mode"] = batch_clock_mode
@@ -2295,6 +2521,7 @@ def compute_ncaa_calibration_summary(
     calibrated_pairs: list[tuple[float, float, bool]] = []
     zero_fit_pairs: list[tuple[float, float, bool]] = []
     reconciled_rows: list[dict[str, Any]] = []
+    outcomes_by_gid = _build_outcomes_by_game_id(outcomes)
 
     for slug in sorted(latest_pregame_by_slug):
         g = latest_pregame_by_slug[slug]
@@ -2311,8 +2538,10 @@ def compute_ncaa_calibration_summary(
         )
         if not _is_valid_pregame_forecast_row(candidate_row):
             continue
-        out = outcomes.get(slug)
-        if out is None or out.status != "final":
+        out = _lookup_outcome_for_prediction_row(
+            slug, candidate_row, outcomes, outcomes_by_gid
+        )
+        if out is None or str(out.status or "").strip().lower() != "final":
             continue
         if _validate_outcome_for_prediction_row(candidate_row, out) is not None:
             continue
@@ -2441,6 +2670,8 @@ def backfill_ncaa_outcomes_for_state_dir(
     frame_dates: set[str] = set()
     for f in frames:
         frame_league = str(f.get("league") or spec.league).strip()
+        frame_clock_mode = f.get("clock_mode")
+        frame_is_replay = f.get("is_replay")
         if f.get("date_iso"):
             frame_dates.add(str(f["date_iso"]))
         for g in f.get("games") or []:
@@ -2460,6 +2691,10 @@ def backfill_ncaa_outcomes_for_state_dir(
                 row = dict(g)
                 if frame_league and not row.get("league"):
                     row["league"] = frame_league
+                if frame_clock_mode and not row.get("clock_mode"):
+                    row["clock_mode"] = frame_clock_mode
+                if frame_is_replay is not None and row.get("is_replay") is None:
+                    row["is_replay"] = bool(frame_is_replay)
                 latest_pregame_by_slug[slug_str] = row
         for sk in f.get("skipped_games") or []:
             if isinstance(sk, dict):
@@ -2502,6 +2737,17 @@ def backfill_ncaa_outcomes_for_state_dir(
     )
     merged_issues = list(base_settlement["unresolved_outcome_issues"])
     ncaa_calibration = compute_ncaa_calibration_summary(latest_pregame_by_slug, outcomes)
+    predicted_game_keys = {
+        (str(g.get("game_id") or "").strip() or slug)
+        for slug, g in latest_pregame_by_slug.items()
+    }
+    reconciled_game_keys = {
+        (str(r.get("game_id") or "").strip() or str(r["poly_slug"]))
+        for r in ncaa_calibration["reconciled_games"]
+    }
+    unresolved_game_keys = predicted_game_keys - reconciled_game_keys
+    assert len(reconciled_game_keys) + len(unresolved_game_keys) == len(latest_pregame_by_slug)
+
     clock_modes = sorted({str(f["clock_mode"]) for f in frames if f.get("clock_mode")})
     replay_flags = sorted(
         {bool(f["is_replay"]) for f in frames if f.get("is_replay") is not None}
@@ -2528,8 +2774,8 @@ def backfill_ncaa_outcomes_for_state_dir(
         "skip_reason_counts": dict(
             sorted(Counter(str(s.get("skip_reason", "unknown")) for s in all_skipped_by_id.values()).items())
         ),
-        "reconciled_final_games": ncaa_calibration["reconciled_game_count"],
-        "unresolved_or_nonfinal_games": len(merged_issues),
+        "reconciled_final_games": len(reconciled_game_keys),
+        "unresolved_or_nonfinal_games": len(unresolved_game_keys),
         "unresolved_outcome_issues": merged_issues,
         "settlement_report_sha256": base_settlement["report_sha256"],
         "settlement_forecast_metrics": base_settlement["forecast_metrics"],
@@ -2620,6 +2866,16 @@ def run_ncaa_live_schedule_prediction(
         isinstance(known_at_utc_ms, bool) or int(known_at_utc_ms) <= 0
     ):
         raise ValueError(f"known_at_utc_ms must be a positive int, got {known_at_utc_ms!r}")
+
+    expected_mode = (
+        CLOCK_MODE_LIVE_WALL if known_at_utc_ms is None else CLOCK_MODE_EXPLICIT_REPLAY
+    )
+    _validate_ncaa_state_dir_for_write(
+        state_dir,
+        cfg=spec,
+        batch_clock_mode=expected_mode,
+        batch_is_replay=(known_at_utc_ms is not None),
+    )
 
     registry = fetch_espn_ncaa_d1_team_registry(spec.league, fetch_fn=fetch_fn)
 
@@ -2763,6 +3019,13 @@ def run_ncaa_walkforward_backtest_and_backfill(
         if tipoff_freeze_seconds is not None
         else spec.tipoff_freeze_seconds
     )
+    if state_dir is not None:
+        _validate_ncaa_state_dir_for_write(
+            state_dir,
+            cfg=spec,
+            batch_clock_mode=CLOCK_MODE_WALKFORWARD_REPLAY,
+            batch_is_replay=True,
+        )
     registry = fetch_espn_ncaa_d1_team_registry(spec.league, fetch_fn=fetch_fn)
 
     initial_elos: dict[str, float] | None = None
@@ -2844,6 +3107,15 @@ def run_ncaa_walkforward_backtest_and_backfill(
 
     latest_by_slug = {str(p["poly_slug"]): p for p in pred_batch["predictions"]}
     calibration = compute_ncaa_calibration_summary(latest_by_slug, outcomes)
+    bt_predicted_keys = {
+        (str(p.get("game_id") or "").strip() or str(p["poly_slug"]))
+        for p in pred_batch["predictions"]
+    }
+    bt_reconciled_keys = {
+        (str(r.get("game_id") or "").strip() or str(r["poly_slug"]))
+        for r in calibration["reconciled_games"]
+    }
+    bt_unresolved_keys = bt_predicted_keys - bt_reconciled_keys
 
     report = {
         "schema_version": NCAA_BACKTEST_REPORT_SCHEMA,
@@ -2869,8 +3141,8 @@ def run_ncaa_walkforward_backtest_and_backfill(
         "skipped_game_count": pred_batch["skipped_game_count"],
         "coverage_ratio": pred_batch["coverage_ratio"],
         "skip_reason_counts": pred_batch["skip_reason_counts"],
-        "total_games": calibration["reconciled_game_count"],
-        "unresolved_or_nonfinal_count": len(unresolved_issues),
+        "total_games": len(bt_reconciled_keys),
+        "unresolved_or_nonfinal_count": len(bt_unresolved_keys),
         "unresolved_outcome_issues": unresolved_issues,
         "persistence": persist_receipt,
         "settlement_report_sha256": settlement_sha,
