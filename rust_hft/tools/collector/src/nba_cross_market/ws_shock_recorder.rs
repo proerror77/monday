@@ -716,16 +716,32 @@ pub fn verify_shock_tape_chain(shock_dir: &Path) -> Result<ShockTapeVerification
 }
 
 /// Live Polymarket WS event delivered from the Polymarket CLOB WebSocket task.
+/// Tagged with monotonic `generation` so queued frames from an aborted prior connection
+/// can never repopulate cache after a reconnect/resubscribe invalidation.
 pub enum PolyWsEvent {
     BookSnapshot {
+        generation: u64,
         token_id: String,
         book: OutcomeOrderBook,
         received_utc_ms: i64,
     },
     InvalidateToken {
+        generation: u64,
         token_id: String,
     },
-    InvalidateAll,
+    InvalidateAll {
+        generation: u64,
+    },
+}
+
+impl PolyWsEvent {
+    pub fn generation(&self) -> u64 {
+        match self {
+            Self::BookSnapshot { generation, .. }
+            | Self::InvalidateToken { generation, .. }
+            | Self::InvalidateAll { generation } => *generation,
+        }
+    }
 }
 
 /// Clears cached Polymarket WS depth and freshness timestamp fail-closed when the adapter
@@ -810,6 +826,7 @@ fn convert_adapter_snapshot_to_outcome_book(
 }
 
 fn spawn_polymarket_ws_book_task(
+    generation: u64,
     token_ids: Vec<String>,
     tx: mpsc::Sender<PolyWsEvent>,
     connected_flag: Arc<AtomicBool>,
@@ -840,7 +857,11 @@ fn spawn_polymarket_ws_book_task(
                                     MarketEvent::Disconnect { .. } => {
                                         books.clear();
                                         connected_flag.store(false, Ordering::Relaxed);
-                                        if tx.send(PolyWsEvent::InvalidateAll).await.is_err() {
+                                        if tx
+                                            .send(PolyWsEvent::InvalidateAll { generation })
+                                            .await
+                                            .is_err()
+                                        {
                                             return;
                                         }
                                         None
@@ -861,6 +882,7 @@ fn spawn_polymarket_ws_book_task(
                                             let (now_ms, _, _) = watcher_utc_now();
                                             if tx
                                                 .send(PolyWsEvent::BookSnapshot {
+                                                    generation,
                                                     token_id,
                                                     book: out_book,
                                                     received_utc_ms: now_ms,
@@ -881,7 +903,10 @@ fn spawn_polymarket_ws_book_task(
                                             );
                                             entry.invalidate();
                                             if tx
-                                                .send(PolyWsEvent::InvalidateToken { token_id })
+                                                .send(PolyWsEvent::InvalidateToken {
+                                                    generation,
+                                                    token_id,
+                                                })
                                                 .await
                                                 .is_err()
                                             {
@@ -894,17 +919,17 @@ fn spawn_polymarket_ws_book_task(
                             }
                             Err(err) => {
                                 tracing::warn!(error = %err, "Polymarket WS stream error");
-                                let _ = tx.send(PolyWsEvent::InvalidateAll).await;
+                                let _ = tx.send(PolyWsEvent::InvalidateAll { generation }).await;
                                 break;
                             }
                         }
                     }
                     connected_flag.store(false, Ordering::Relaxed);
-                    let _ = tx.send(PolyWsEvent::InvalidateAll).await;
+                    let _ = tx.send(PolyWsEvent::InvalidateAll { generation }).await;
                 }
                 Err(err) => {
                     connected_flag.store(false, Ordering::Relaxed);
-                    let _ = tx.send(PolyWsEvent::InvalidateAll).await;
+                    let _ = tx.send(PolyWsEvent::InvalidateAll { generation }).await;
                     tracing::warn!(error = %err, "Polymarket WS subscribe failed");
                 }
             }
@@ -1221,7 +1246,9 @@ pub async fn run_subsecond_shock_watcher(
         token_to_game_side.insert(g.home_token_id.clone(), (g.poly_slug.clone(), false));
     }
 
+    let mut poly_ws_generation = 1u64;
     let mut poly_ws_task = spawn_polymarket_ws_book_task(
+        poly_ws_generation,
         subscribed_tokens.clone(),
         poly_tx.clone(),
         Arc::clone(&poly_ws_connected),
@@ -1346,11 +1373,15 @@ pub async fn run_subsecond_shock_watcher(
                 break;
             }
             Some(ws_ev) = poly_rx.recv() => {
+                if ws_ev.generation() != poly_ws_generation {
+                    continue;
+                }
                 match ws_ev {
                     PolyWsEvent::BookSnapshot {
                         token_id,
                         book,
                         received_utc_ms,
+                        ..
                     } => {
                         if let Some((slug, is_away)) = token_to_game_side.get(&token_id) {
                             if let Some(g) = games.get_mut(slug) {
@@ -1364,10 +1395,10 @@ pub async fn run_subsecond_shock_watcher(
                             }
                         }
                     }
-                    PolyWsEvent::InvalidateToken { token_id } => {
+                    PolyWsEvent::InvalidateToken { token_id, .. } => {
                         apply_poly_ws_invalidation(&mut games, &token_to_game_side, Some(&token_id));
                     }
-                    PolyWsEvent::InvalidateAll => {
+                    PolyWsEvent::InvalidateAll { .. } => {
                         apply_poly_ws_invalidation(&mut games, &token_to_game_side, None);
                     }
                 }
@@ -1639,8 +1670,12 @@ pub async fn run_subsecond_shock_watcher(
                 player_absence_history_by_game.retain(|(slug, _), _| games.contains_key(slug));
                 if new_tokens != subscribed_tokens {
                     poly_ws_task.abort();
+                    poly_ws_generation = poly_ws_generation.saturating_add(1);
+                    poly_ws_connected.store(false, Ordering::Relaxed);
+                    apply_poly_ws_invalidation(&mut games, &token_to_game_side, None);
                     subscribed_tokens = new_tokens;
                     poly_ws_task = spawn_polymarket_ws_book_task(
+                        poly_ws_generation,
                         subscribed_tokens.clone(),
                         poly_tx.clone(),
                         Arc::clone(&poly_ws_connected),

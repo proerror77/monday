@@ -3975,6 +3975,18 @@ mod tests {
         assert_eq!(multi_ev[1].player_norm, "austin reaves");
         assert_eq!(multi_ev[1].status, InjuryStatus::Available);
 
+        // 6b. Single-player mixed historical + current status in one clause MUST fail closed
+        let mixed_single_post = IncomingSocialPost {
+            source_kind: SocialSourceKind::BlueskyJetstream,
+            author_handle: "shamsbot.bsky.social".to_owned(),
+            post_id: "at://mixed-single".to_owned(),
+            created_utc_ms: 1_798_160_000_000,
+            received_utc_ms: 1_798_160_000_200,
+            text: "Luka Doncic was ruled out yesterday and will play tonight.".to_owned(),
+            image_alts: Vec::new(),
+        };
+        assert!(parse_breaking_nba_post(&mixed_single_post, &table).is_empty());
+
         // 7. Abbreviations/suffixes ("P.J.", "Jr.") MUST NOT break sentence splitting
         let abbrev_post = IncomingSocialPost {
             source_kind: SocialSourceKind::BlueskyJetstream,

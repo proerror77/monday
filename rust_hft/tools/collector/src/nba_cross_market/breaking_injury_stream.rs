@@ -773,8 +773,9 @@ pub fn parse_breaking_nba_post(
         if players.is_empty() {
             continue;
         }
-        // Fail closed on ambiguous multi-player multi-status clauses that could not be split
-        if statuses.len() > 1 && players.len() > 1 {
+        // Fail closed on any clause containing multiple conflicting injury statuses
+        // (e.g., "was ruled out yesterday and will play tonight" or unsplit multi-player statuses)
+        if statuses.len() > 1 {
             continue;
         }
         let status = statuses[0];
