@@ -123,21 +123,35 @@ impl TrackedNbaGame {
         self.kalshi_home_history.back().copied()
     }
 
-    /// Returns a clean pre-news anchor probability for `away_team`, preferring Kalshi from
-    /// 20-60s prior to `now_utc_ms` so breaking-news repricing never double-counts an already-moved quote.
-    pub fn pre_shock_away_anchor_prob(&self, now_utc_ms: i64) -> Option<f64> {
+    /// Returns a freshness-bounded `(anchor_ts_ms, away_prob)` pre-news baseline for `away_team`.
+    /// Prefers Kalshi from 15-90s prior, falls back to latest Kalshi ONLY if `<= 120s` old,
+    /// then fresh Polymarket WS mid ONLY if `<= max_poly_ws_age_ms` old; returns `None` fail-closed otherwise.
+    pub fn pre_shock_away_anchor_prob(
+        &self,
+        now_utc_ms: i64,
+        max_poly_ws_age_ms: i64,
+    ) -> Option<(i64, f64)> {
         let target_lo = now_utc_ms - 90_000;
         let target_hi = now_utc_ms - 15_000;
-        if let Some((_, mid)) = self
+        if let Some(&(ts, mid)) = self
             .kalshi_away_history
             .iter()
             .rev()
             .find(|(ts, _)| *ts >= target_lo && *ts <= target_hi)
         {
-            return Some(*mid);
+            return Some((ts, mid));
         }
-        self.latest_kalshi_away_mid()
-            .or_else(|| self.away_book.mid_price())
+        if let Some(&(ts, mid)) = self.kalshi_away_history.back() {
+            if now_utc_ms - ts <= 120_000 {
+                return Some((ts, mid));
+            }
+        }
+        if let (Some(ws_ts), Some(mid)) = (self.away_ws_updated_ms, self.away_book.mid_price()) {
+            if now_utc_ms - ws_ts <= max_poly_ws_age_ms {
+                return Some((ws_ts, mid));
+            }
+        }
+        None
     }
 
     pub fn push_kalshi_sample(&mut self, utc_ms: i64, away_mid: Option<f64>, home_mid: Option<f64>) {
@@ -906,17 +920,43 @@ pub fn select_matching_pregame_slug(
     None
 }
 
-/// Snapshot of discovered active NBA games produced by the off-loop background discovery task.
-struct DiscoveredGameMeta {
-    poly: PolymarketNbaGame,
-    tipoff_utc_ms: Option<i64>,
-    espn_state: Option<String>,
+/// Snapshot of discovered active NBA games produced by the off-loop background discovery task,
+/// recording which calendar dates succeeded so failed dates never prune already-tracked games.
+pub struct DiscoveredGameMeta {
+    pub poly: PolymarketNbaGame,
+    pub tipoff_utc_ms: Option<i64>,
+    pub espn_state: Option<String>,
+}
+
+pub struct DiscoveredGamesSnapshot {
+    pub games: Vec<DiscoveredGameMeta>,
+    pub succeeded_dates: std::collections::HashSet<String>,
+}
+
+/// Resolves the player absence weight already reflected in a quote captured at `anchor_ts_ms`,
+/// avoiding double-counting or false bounce-backs when a retraction arrives before the anchor moves.
+pub fn absence_weight_at_anchor(
+    history: Option<&[(i64, f64)]>,
+    anchor_ts_ms: i64,
+    status: InjuryStatus,
+) -> Option<f64> {
+    let hist = history?;
+    if let Some(&(_, w)) = hist.iter().rev().find(|(ts, _)| *ts <= anchor_ts_ms) {
+        return Some(w);
+    }
+    // Anchor predates all recorded transitions for this player: if a rapid retraction to Available
+    // arrives while the anchor still reflects the pre-news healthy market, report `Some(0.0)` so
+    // `evaluate_injury_repricing` treats it as delta=0 instead of inventing a fresh return surprise.
+    if !hist.is_empty() && matches!(status, InjuryStatus::Available) {
+        return Some(0.0);
+    }
+    None
 }
 
 async fn fetch_discovered_games_snapshot(
     client: &NbaMarketDataClient,
     date_override: Option<&str>,
-) -> Vec<DiscoveredGameMeta> {
+) -> DiscoveredGamesSnapshot {
     let (now_ms, _, _) = watcher_utc_now();
     let dates: Vec<String> = match date_override {
         Some(d) => vec![d.to_owned()],
@@ -924,11 +964,15 @@ async fn fetch_discovered_games_snapshot(
     };
 
     let mut out = Vec::new();
+    let mut succeeded_dates = std::collections::HashSet::new();
     for d in &dates {
         let poly_games = match client.fetch_polymarket_nba_games(d).await {
-            Ok(g) => g,
+            Ok(g) => {
+                succeeded_dates.insert(d.clone());
+                g
+            }
             Err(err) => {
-                tracing::warn!(date = %d, error = %err, "Polymarket NBA discovery failed for date");
+                tracing::warn!(date = %d, error = %err, "Polymarket NBA discovery failed for date; preserving tracked games");
                 continue;
             }
         };
@@ -951,17 +995,20 @@ async fn fetch_discovered_games_snapshot(
             });
         }
     }
-    out
+    DiscoveredGamesSnapshot {
+        games: out,
+        succeeded_dates,
+    }
 }
 
-fn merge_discovered_games(
-    discovered: Vec<DiscoveredGameMeta>,
+pub fn merge_discovered_games(
+    snapshot: DiscoveredGamesSnapshot,
     games: &mut HashMap<String, TrackedNbaGame>,
 ) -> Vec<String> {
-    let mut active_slugs = Vec::with_capacity(discovered.len());
-    for item in discovered {
+    let mut active_slugs = std::collections::HashSet::with_capacity(snapshot.games.len());
+    for item in snapshot.games {
         let pg = item.poly;
-        active_slugs.push(pg.slug.clone());
+        active_slugs.insert(pg.slug.clone());
         let entry = games
             .entry(pg.slug.clone())
             .or_insert_with(|| TrackedNbaGame {
@@ -992,10 +1039,11 @@ fn merge_discovered_games(
         }
     }
 
-    if !active_slugs.is_empty() {
-        let active_set: std::collections::HashSet<&str> =
-            active_slugs.iter().map(String::as_str).collect();
-        games.retain(|slug, _| active_set.contains(slug.as_str()));
+    // Only prune games belonging to dates whose discovery actually succeeded; preserve failed dates.
+    if !snapshot.succeeded_dates.is_empty() {
+        games.retain(|slug, g| {
+            !snapshot.succeeded_dates.contains(&g.date_iso) || active_slugs.contains(slug)
+        });
     }
 
     let mut tokens = Vec::with_capacity(games.len() * 2);
@@ -1011,7 +1059,7 @@ fn merge_discovered_games(
 fn spawn_game_discovery_task(
     client: NbaMarketDataClient,
     date_override: Option<String>,
-    tx: mpsc::Sender<Vec<DiscoveredGameMeta>>,
+    tx: mpsc::Sender<DiscoveredGamesSnapshot>,
 ) -> JoinHandle<()> {
     tokio::spawn(async move {
         let mut interval = tokio::time::interval(Duration::from_secs(300));
@@ -1093,7 +1141,7 @@ pub async fn run_subsecond_shock_watcher(
         Arc::clone(&poly_ws_connected),
         Arc::clone(&poly_ws_updates_total),
     );
-    let (disc_tx, mut disc_rx) = mpsc::channel::<Vec<DiscoveredGameMeta>>(4);
+    let (disc_tx, mut disc_rx) = mpsc::channel::<DiscoveredGamesSnapshot>(4);
     let disc_task =
         spawn_game_discovery_task(client.clone(), config.date_override.clone(), disc_tx);
     let (kalshi_tx, mut kalshi_rx) = mpsc::channel::<(i64, KalshiFastQuoteMap)>(16);
@@ -1102,7 +1150,8 @@ pub async fn run_subsecond_shock_watcher(
     let mut pending_markouts: Vec<PendingMarkout> = Vec::new();
     let mut seen_post_ids: VecDeque<String> = VecDeque::new();
     let mut seen_post_set: std::collections::HashSet<String> = std::collections::HashSet::new();
-    let mut player_absence_by_game: HashMap<(String, String), f64> = HashMap::new();
+    let mut player_absence_history_by_game: HashMap<(String, String), Vec<(i64, f64)>> =
+        HashMap::new();
     let mut kalshi_polls_total = 0u64;
     let mut shocks_detected_total = 0u64;
     let mut injury_signals_detected_total = 0u64;
@@ -1244,17 +1293,19 @@ pub async fn run_subsecond_shock_watcher(
                         config.tipoff_freeze_secs,
                     );
 
-                    let prior_w = matching_slug
-                        .as_ref()
-                        .and_then(|s| player_absence_by_game.get(&(s.clone(), ev.player_norm.clone())).copied());
-
                     let stale_backfill = is_backfill_stale_post(post.created_utc_ms, now_ms);
                     let decision = if stale_backfill {
                         None
                     } else {
                         matching_slug.as_deref().and_then(|slug| {
                             let g = games.get(slug)?;
-                            let away_anchor = g.pre_shock_away_anchor_prob(now_ms)?;
+                            let (anchor_ts_ms, away_anchor) =
+                                g.pre_shock_away_anchor_prob(now_ms, config.max_poly_ws_age_ms)?;
+                            let hist = player_absence_history_by_game
+                                .get(&(slug.to_owned(), ev.player_norm.clone()))
+                                .map(Vec::as_slice);
+                            let prior_w_at_anchor =
+                                absence_weight_at_anchor(hist, anchor_ts_ms, ev.status);
                             let away_ws_age = g.away_ws_updated_ms.map(|t| (now_ms - t).max(0));
                             let home_ws_age = g.home_ws_updated_ms.map(|t| (now_ms - t).max(0));
                             evaluate_injury_repricing(&InjuryRepricingInput {
@@ -1269,7 +1320,7 @@ pub async fn run_subsecond_shock_watcher(
                                 max_poly_ws_age_ms: config.max_poly_ws_age_ms,
                                 kalshi_away_mid: g.latest_kalshi_away_mid(),
                                 kalshi_home_mid: g.latest_kalshi_home_mid(),
-                                prior_absence_weight: prior_w,
+                                prior_absence_weight: prior_w_at_anchor,
                                 min_net_edge_prob: config.min_rapm_net_edge_prob,
                                 min_fillable_usd: config.min_fillable_usd,
                             })
@@ -1277,15 +1328,19 @@ pub async fn run_subsecond_shock_watcher(
                     };
 
                     if let Some(ref slug) = matching_slug {
-                        let new_recorded_w = match (prior_w, ev.status) {
+                        let key = (slug.clone(), ev.player_norm.clone());
+                        let hist = player_absence_history_by_game.entry(key).or_default();
+                        let latest_prev = hist.last().map(|(_, w)| *w);
+                        let new_recorded_w = match (latest_prev, ev.status) {
                             (None, InjuryStatus::Available) => -0.35,
                             (Some(prev), InjuryStatus::Available) if prev <= 0.0 => prev,
                             _ => ev.absence_weight,
                         };
-                        player_absence_by_game.insert(
-                            (slug.clone(), ev.player_norm.clone()),
-                            new_recorded_w,
-                        );
+                        let ts_mark = post.created_utc_ms.min(now_ms);
+                        hist.push((ts_mark, new_recorded_w));
+                        if hist.len() > 32 {
+                            hist.drain(..hist.len() - 32);
+                        }
                     }
 
                     if let Some(ref dec) = decision {
@@ -1485,7 +1540,7 @@ pub async fn run_subsecond_shock_watcher(
                     token_to_game_side.insert(g.home_token_id.clone(), (g.poly_slug.clone(), false));
                 }
                 // Prune player absence cache for settled/removed games
-                player_absence_by_game.retain(|(slug, _), _| games.contains_key(slug));
+                player_absence_history_by_game.retain(|(slug, _), _| games.contains_key(slug));
                 if new_tokens != subscribed_tokens {
                     poly_ws_task.abort();
                     subscribed_tokens = new_tokens;

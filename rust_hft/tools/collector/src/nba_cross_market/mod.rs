@@ -4054,11 +4054,12 @@ mod tests {
     fn cross_venue_shock_detector_and_jcs_shock_tape_chain_detect_lag_overshoot_and_tamper() {
         use super::market_data::{parse_kalshi_fast_events_quotes, parse_kalshi_nba_event_ticker};
         use super::ws_shock_recorder::{
-            build_fresh_markout_sample, default_discovery_dates_for_utc_ms,
-            evaluate_cross_venue_shock, is_backfill_stale_post, verify_shock_tape_chain,
-            CrossVenueShockParams, MarkoutSampleInput, ShockTapeWriter, TrackedNbaGame,
+            absence_weight_at_anchor, build_fresh_markout_sample,
+            default_discovery_dates_for_utc_ms, evaluate_cross_venue_shock, is_backfill_stale_post,
+            merge_discovered_games, verify_shock_tape_chain, CrossVenueShockParams,
+            DiscoveredGamesSnapshot, MarkoutSampleInput, ShockTapeWriter, TrackedNbaGame,
         };
-        use super::breaking_injury_stream::ShadowSnipeVerdict;
+        use super::breaking_injury_stream::{InjuryStatus, ShadowSnipeVerdict};
         use std::collections::VecDeque;
 
         assert_eq!(
@@ -4148,6 +4149,47 @@ mod tests {
         // Backfill stale social posts (> 120s old) must be separated from live breaking shocks
         assert!(!is_backfill_stale_post(now_ms - 10_000, now_ms));
         assert!(is_backfill_stale_post(now_ms - 180_000, now_ms));
+
+        // Stale Kalshi fallback anchor (>120s) + stale Poly WS MUST return None fail-closed
+        let mut stale_anchor_game = game.clone();
+        stale_anchor_game.kalshi_away_history.clear();
+        stale_anchor_game
+            .kalshi_away_history
+            .push_back((now_ms - 300_000, 0.41));
+        stale_anchor_game.away_ws_updated_ms = Some(now_ms - 120_000);
+        assert!(stale_anchor_game
+            .pre_shock_away_anchor_prob(now_ms, 30_000)
+            .is_none());
+
+        // Rapid retraction alignment: Out recorded at t=0, retraction Available at t=+10s while anchor
+        // is still at t=-10s -> absence_weight_at_anchor returns Some(0.0) (delta=0, no false bounce!)
+        let hist = vec![(now_ms, 1.0_f64)];
+        assert_eq!(
+            absence_weight_at_anchor(Some(&hist), now_ms - 10_000, InjuryStatus::Available),
+            Some(0.0)
+        );
+        // After anchor updates past t=0, absence_weight_at_anchor returns Some(1.0) (real upgrade delta!)
+        assert_eq!(
+            absence_weight_at_anchor(Some(&hist), now_ms + 30_000, InjuryStatus::Available),
+            Some(1.0)
+        );
+
+        // Partial discovery failure MUST preserve games belonging to the failed date (2026-12-25)
+        let mut tracked = std::collections::HashMap::new();
+        tracked.insert(game.poly_slug.clone(), game.clone());
+        let mut only_dec26 = std::collections::HashSet::new();
+        only_dec26.insert("2026-12-26".to_owned());
+        let _ = merge_discovered_games(
+            DiscoveredGamesSnapshot {
+                games: Vec::new(),
+                succeeded_dates: only_dec26,
+            },
+            &mut tracked,
+        );
+        assert!(
+            tracked.contains_key(&game.poly_slug),
+            "2026-12-25 game must be preserved when 2026-12-25 discovery failed"
+        );
 
         // Freshness-gated markout: stale Poly WS (>30s) emits None Poly markout while fresh Kalshi still records
         let mut stale_poly_game = game.clone();
