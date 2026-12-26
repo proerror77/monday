@@ -1,8 +1,11 @@
-# Polymarket NBA Shadow Settlement And Backtest Engine (`nba_backtest`)
+# Multi-League Basketball Prediction, Shadow Settlement & Backtest Engine (`nba_backtest`)
 
-Pure-stdlib ADR-0006 Python package for read-only NBA Shadow ledger settlement,
-deterministic RFC-8785 JCS hash-chain verification, and strict-PIT historical
-trade-only backtesting (`SHADOW_ONLY_ZERO_REAL_MONEY`).
+Pure-stdlib ADR-0006 Python package owning multi-league basketball (`NBA`,
+`NCAAM`, `NCAAW`) pre-game schedule prediction, RFC-8785 JCS hash-chained
+snapshot settlement, `MondayV3` read-only batch projection, and strict-PIT NBA
+historical backtesting (`SHADOW_ONLY_ZERO_REAL_MONEY`). Note:
+`rust_hft/tools/collector/src/nba_cross_market` remains the NBA-scoped live
+Polymarket CLOB scanner.
 
 ## Modes
 
@@ -71,4 +74,12 @@ python3 -m python.nba_backtest.cli backtest-q4-ontology --dataset /tmp/nba-q4-on
 # 10. Cross-Season (2025-26 Prior -> 2026-27 OOS) Boxscore-Prior Ridge RAPM + Official Injury PDF Study
 python3 -m python.nba_backtest.cli fetch-cross-season-rapm --out /tmp/nba-cross-season-rapm.jsonl
 python3 -m python.nba_backtest.cli backtest-cross-season-rapm --dataset /tmp/nba-cross-season-rapm.jsonl --output-json /tmp/nba-cross-season-rapm-report.json
+
+# 11. NCAA Division I Men's (`NCAAM`) & Women's (`NCAAW`) Pre-Game Prediction & Outcome Backfill
+python3 -m python.nba_backtest.cli predict-ncaa --league NCAAM --date 2026-12-28 --state-dir /tmp/ncaam-state --print-table
+python3 -m python.nba_backtest.cli predict-ncaa --league NCAAW --date 2026-12-28 --state-dir /tmp/ncaaw-state --print-table
+python3 -m python.nba_backtest.cli settle --state-dir /tmp/ncaam-state --fetch-live-outcomes --output-json /tmp/ncaam-settled.json
+python3 -m python.nba_backtest.cli backfill-ncaa --state-dir /tmp/ncaaw-state --fetch-live-outcomes --output-json /tmp/ncaaw-backfill.json
+python3 -m python.nba_backtest.cli backtest-ncaa --league NCAAM --season-start-date 2026-11-02 --eval-start-date 2026-12-01 --end-date 2026-12-25 --output-json /tmp/ncaam-bt.json
+python3 -m python.nba_backtest.cli backtest-ncaa --league NCAAW --season-start-date 2026-11-02 --eval-start-date 2026-12-01 --end-date 2026-12-25 --output-json /tmp/ncaaw-bt.json
 ```

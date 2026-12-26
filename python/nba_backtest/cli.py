@@ -1,4 +1,4 @@
-"""CLI entrypoint for NBA Shadow settlement and historical trade-only backtesting."""
+"""CLI entrypoint for multi-league basketball (NBA, NCAAM, NCAAW) pre-game prediction, JCS hash-chained snapshot settlement, MondayV3 read-only batch projection, and NBA historical backtesting."""
 
 from __future__ import annotations
 
@@ -38,6 +38,13 @@ from .long_gamma_study import (
     replay_l2_tape_long_gamma,
     scan_live_nba_strangle_long_gamma,
 )
+from .ncaa import (
+    backfill_ncaa_outcomes_for_state_dir,
+    format_ncaa_prediction_table,
+    parse_iso_utc_strict,
+    run_ncaa_live_schedule_prediction,
+    run_ncaa_walkforward_backtest_and_backfill,
+)
 from .q4_surge_study import (
     Q4L2ReplaySpec,
     replay_l2_tape_q4_surge_file,
@@ -51,6 +58,31 @@ from .settlement import (
     write_json_canonical,
 )
 from .spec import NbaBacktestSpec
+
+
+def _write_ncaa_report_no_clock_mix(path: Path, report: dict) -> None:
+    if path.is_file() and path.stat().st_size > 0:
+        existing = json.loads(path.read_text(encoding="utf-8"))
+        if isinstance(existing, dict):
+            prev_replay = existing.get("is_replay")
+            prev_mode = existing.get("clock_mode")
+            new_replay = report.get("is_replay")
+            new_mode = report.get("clock_mode")
+            if (
+                prev_replay is not None
+                and new_replay is not None
+                and bool(prev_replay) != bool(new_replay)
+            ):
+                raise ValueError(
+                    f"Clock-mode mixing blocked on output_json {path}: "
+                    f"existing is_replay={prev_replay} ({prev_mode!r}), new is_replay={new_replay} ({new_mode!r})"
+                )
+            if prev_mode and new_mode and prev_mode != new_mode:
+                raise ValueError(
+                    f"Clock-mode mixing blocked on output_json {path}: "
+                    f"existing clock_mode={prev_mode!r}, new clock_mode={new_mode!r}"
+                )
+    write_json_canonical(path, report)
 
 
 def _parse_slippage_bps(raw: str) -> tuple[int, ...]:
@@ -72,8 +104,10 @@ def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(
         prog="python -m python.nba_backtest.cli",
         description=(
-            "Read-only Polymarket NBA Shadow ledger settler and strict-PIT historical "
-            "trade-only backtest evaluator (SHADOW_ONLY_ZERO_REAL_MONEY)."
+            "Read-only multi-league basketball (NBA, NCAAM, NCAAW) pre-game schedule predictor, "
+            "RFC-8785 JCS hash-chained snapshot settler, MondayV3 read-only batch projector, and "
+            "strict-PIT NBA backtest evaluator (SHADOW_ONLY_ZERO_REAL_MONEY; "
+            "rust_hft/tools/collector/src/nba_cross_market remains the NBA-scoped live Polymarket CLOB scanner)."
         ),
     )
     sub = parser.add_subparsers(dest="command", required=True)
@@ -289,6 +323,50 @@ def main(argv: list[str] | None = None) -> int:
     p_q4l2.add_argument("--outcomes-json", type=Path, default=None)
     p_q4l2.add_argument("--clip-shares", type=float, default=25.0)
     p_q4l2.add_argument("--output-json", type=Path)
+
+    p_ncaa_pred = sub.add_parser(
+        "predict-ncaa",
+        help="Ingest NCAA D1 (NCAAM or NCAAW) schedule/history and emit pre-game predictions into state-dir.",
+    )
+    p_ncaa_pred.add_argument("--league", required=True, choices=("NCAAM", "NCAAW"))
+    p_ncaa_pred.add_argument("--date", help="Single target slate date YYYY-MM-DD")
+    p_ncaa_pred.add_argument("--start-date", help="Target window start date YYYY-MM-DD")
+    p_ncaa_pred.add_argument("--end-date", help="Target window end date YYYY-MM-DD")
+    p_ncaa_pred.add_argument("--season-start-date", default="2026-11-02", help="YYYY-MM-DD D1 season start")
+    p_ncaa_pred.add_argument("--prior-season-start", help="Optional prior season start YYYY-MM-DD")
+    p_ncaa_pred.add_argument("--prior-season-end", help="Optional prior season end YYYY-MM-DD")
+    p_ncaa_pred.add_argument("--known-at", help="Explicit UTC ISO-8601 knownAt timestamp (default: current UTC)")
+    p_ncaa_pred.add_argument("--state-dir", required=True, type=Path)
+    p_ncaa_pred.add_argument("--monday-v3-out", type=Path, help="Optional MondayV3 read-only projection JSON path")
+    p_ncaa_pred.add_argument("--output-json", type=Path)
+    p_ncaa_pred.add_argument("--print-table", action="store_true", help="Print ASCII summary table before JSON")
+    p_ncaa_pred.add_argument("--max-workers", type=int, default=8)
+
+    p_ncaa_bf = sub.add_parser(
+        "backfill-ncaa",
+        help="Verify NCAA snapshots.jsonl hash-chain, backfill finalized D1 outcomes, and score calibration.",
+    )
+    p_ncaa_bf.add_argument("--state-dir", required=True, type=Path)
+    ncaa_src_group = p_ncaa_bf.add_mutually_exclusive_group(required=True)
+    ncaa_src_group.add_argument("--outcomes-json", type=Path)
+    ncaa_src_group.add_argument("--fetch-live-outcomes", action="store_true")
+    p_ncaa_bf.add_argument("--output-json", type=Path)
+    p_ncaa_bf.add_argument("--max-workers", type=int, default=8)
+
+    p_ncaa_bt = sub.add_parser(
+        "backtest-ncaa",
+        help="Run strict-PIT pre-game walk-forward NCAA D1 (NCAAM or NCAAW) prediction & outcome backfill.",
+    )
+    p_ncaa_bt.add_argument("--league", required=True, choices=("NCAAM", "NCAAW"))
+    p_ncaa_bt.add_argument("--season-start-date", default="2026-11-02", help="YYYY-MM-DD season start")
+    p_ncaa_bt.add_argument("--eval-start-date", required=True, help="YYYY-MM-DD eval window start")
+    p_ncaa_bt.add_argument("--end-date", required=True, help="YYYY-MM-DD eval window end inclusive")
+    p_ncaa_bt.add_argument("--prior-season-start", help="Optional prior season start YYYY-MM-DD")
+    p_ncaa_bt.add_argument("--prior-season-end", help="Optional prior season end YYYY-MM-DD")
+    p_ncaa_bt.add_argument("--tipoff-freeze-seconds", type=int, default=180)
+    p_ncaa_bt.add_argument("--state-dir", type=Path, help="Optional state-dir to write & settle snapshots.jsonl")
+    p_ncaa_bt.add_argument("--output-json", type=Path)
+    p_ncaa_bt.add_argument("--max-workers", type=int, default=8)
 
     args = parser.parse_args(argv)
     spec = NbaBacktestSpec()
@@ -562,6 +640,96 @@ def main(argv: list[str] | None = None) -> int:
         )
         if args.output_json is not None:
             write_json_canonical(args.output_json, report)
+        print(json.dumps(report, indent=2, sort_keys=True))
+        return 0
+
+    if args.command == "predict-ncaa":
+        if args.date and (args.start_date or args.end_date):
+            raise ValueError(
+                "predict-ncaa cannot combine --date with --start-date or --end-date"
+            )
+        if bool(args.start_date) != bool(args.end_date):
+            raise ValueError(
+                "predict-ncaa requires both --start-date and --end-date when specifying a date range"
+            )
+        if args.date:
+            t_start = t_end = args.date
+        elif args.start_date and args.end_date:
+            t_start, t_end = args.start_date, args.end_date
+        else:
+            raise ValueError("predict-ncaa requires either --date or both --start-date and --end-date")
+        if bool(args.prior_season_start) != bool(args.prior_season_end):
+            raise ValueError(
+                "predict-ncaa requires both --prior-season-start and --prior-season-end or neither"
+            )
+        known_ms: int | None = None
+        if args.known_at:
+            parsed_known = parse_iso_utc_strict(args.known_at)
+            if parsed_known is None:
+                raise ValueError(
+                    f"Invalid --known-at '{args.known_at}': expected ISO-8601 timestamp with explicit timezone offset"
+                )
+            known_ms = int(round(parsed_known.timestamp() * 1000))
+        prior_range = (
+            (args.prior_season_start, args.prior_season_end)
+            if (args.prior_season_start and args.prior_season_end)
+            else None
+        )
+        report = run_ncaa_live_schedule_prediction(
+            args.league,
+            target_start_date=t_start,
+            target_end_date=t_end,
+            season_start_date=args.season_start_date,
+            state_dir=args.state_dir,
+            known_at_utc_ms=known_ms,
+            prior_season_range=prior_range,
+            monday_v3_out=args.monday_v3_out,
+            max_workers=args.max_workers,
+        )
+        if args.output_json is not None:
+            _write_ncaa_report_no_clock_mix(args.output_json, report)
+        if args.print_table:
+            print(format_ncaa_prediction_table(report), file=sys.stderr)
+        print(json.dumps(report, indent=2, sort_keys=True))
+        return 0
+
+    if args.command == "backfill-ncaa":
+        loaded_outcomes = (
+            load_outcomes_json(args.outcomes_json) if args.outcomes_json is not None else None
+        )
+        report = backfill_ncaa_outcomes_for_state_dir(
+            args.state_dir,
+            outcomes=loaded_outcomes,
+            fetch_live_outcomes=bool(args.fetch_live_outcomes),
+            max_workers=args.max_workers,
+        )
+        if args.output_json is not None:
+            _write_ncaa_report_no_clock_mix(args.output_json, report)
+        print(json.dumps(report, indent=2, sort_keys=True))
+        return 0
+
+    if args.command == "backtest-ncaa":
+        if bool(args.prior_season_start) != bool(args.prior_season_end):
+            raise ValueError(
+                "backtest-ncaa requires both --prior-season-start and --prior-season-end or neither"
+            )
+        prior_range = (
+            (args.prior_season_start, args.prior_season_end)
+            if (args.prior_season_start and args.prior_season_end)
+            else None
+        )
+        report = run_ncaa_walkforward_backtest_and_backfill(
+            args.league,
+            season_start_date=args.season_start_date,
+            eval_start_date=args.eval_start_date,
+            end_date=args.end_date,
+            state_dir=args.state_dir,
+            tipoff_freeze_seconds=args.tipoff_freeze_seconds,
+            prior_season_range=prior_range,
+            max_workers=args.max_workers,
+        )
+        if args.output_json is not None:
+            _write_ncaa_report_no_clock_mix(args.output_json, report)
         print(json.dumps(report, indent=2, sort_keys=True))
         return 0
 
