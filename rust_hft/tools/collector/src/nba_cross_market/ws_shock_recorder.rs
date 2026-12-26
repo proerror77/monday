@@ -48,6 +48,8 @@ use super::spec::{
 
 pub const SHOCK_TAPE_SCHEMA_VERSION: &str = "monday.nba_subsecond_shock_tape.v1";
 pub const DEFAULT_MARKOUT_HORIZONS_SECS: &[i64] = &[5, 15, 30, 60, 180];
+pub const MAX_LIVE_SOCIAL_POST_AGE_MS: i64 = 120_000;
+pub const MAX_MARKOUT_KALSHI_AGE_MS: i64 = 30_000;
 
 /// Configuration for the read-only sub-second NBA shock & breaking-injury Shadow watcher.
 #[derive(Debug, Clone)]
@@ -111,6 +113,14 @@ impl TrackedNbaGame {
 
     pub fn latest_kalshi_home_mid(&self) -> Option<f64> {
         self.kalshi_home_history.back().map(|(_, m)| *m)
+    }
+
+    pub fn latest_kalshi_away_sample(&self) -> Option<(i64, f64)> {
+        self.kalshi_away_history.back().copied()
+    }
+
+    pub fn latest_kalshi_home_sample(&self) -> Option<(i64, f64)> {
+        self.kalshi_home_history.back().copied()
     }
 
     /// Returns a clean pre-news anchor probability for `away_team`, preferring Kalshi from
@@ -196,9 +206,10 @@ struct PendingMarkout {
     trigger_kalshi_mid: Option<f64>,
 }
 
-/// Persisted markout sample comparing live books at `trigger + horizon_secs` against entry ask.
+/// Persisted markout sample comparing live fresh books at `trigger + horizon_secs` against entry ask.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct MarkoutSampleRecord {
+    pub session_id: String,
     pub parent_event_id: String,
     pub parent_kind: String,
     pub poly_slug: String,
@@ -208,6 +219,10 @@ pub struct MarkoutSampleRecord {
     pub captured_utc_ms: i64,
     pub trigger_poly_ask: Option<f64>,
     pub trigger_kalshi_mid: Option<f64>,
+    pub poly_ws_age_ms: Option<i64>,
+    pub poly_quote_fresh: bool,
+    pub kalshi_age_ms: Option<i64>,
+    pub kalshi_quote_fresh: bool,
     pub poly_best_bid_now: Option<f64>,
     pub poly_best_ask_now: Option<f64>,
     pub poly_mid_now: Option<f64>,
@@ -215,6 +230,109 @@ pub struct MarkoutSampleRecord {
     pub gross_markout_bps_vs_poly_mid: Option<f64>,
     pub net_markout_bps_vs_poly_mid: Option<f64>,
     pub gross_markout_bps_vs_kalshi: Option<f64>,
+}
+
+/// Inputs for constructing a freshness-gated markout sample.
+#[derive(Debug, Clone)]
+pub struct MarkoutSampleInput<'a> {
+    pub session_id: &'a str,
+    pub parent_event_id: &'a str,
+    pub parent_kind: &'a str,
+    pub poly_slug: &'a str,
+    pub beneficiary_team: &'a str,
+    pub trigger_utc_ms: i64,
+    pub horizon_secs: i64,
+    pub captured_utc_ms: i64,
+    pub trigger_poly_ask: Option<f64>,
+    pub trigger_kalshi_mid: Option<f64>,
+}
+
+/// Captures a single freshness-gated markout observation for one due horizon.
+/// Stale or disconnected venues emit `None` quotes and `None` markouts (never reusing stale cached books).
+pub fn build_fresh_markout_sample(
+    input: &MarkoutSampleInput<'_>,
+    game: Option<&TrackedNbaGame>,
+    max_poly_ws_age_ms: i64,
+    max_kalshi_age_ms: i64,
+) -> MarkoutSampleRecord {
+    let (poly_ws_age_ms, poly_quote_fresh, poly_bid, poly_ask, poly_mid, kalshi_age_ms, kalshi_quote_fresh, kalshi_mid) =
+        match game {
+            Some(g) => {
+                let (book, ws_ts, k_sample) = if g.away_team == input.beneficiary_team {
+                    (&g.away_book, g.away_ws_updated_ms, g.latest_kalshi_away_sample())
+                } else {
+                    (&g.home_book, g.home_ws_updated_ms, g.latest_kalshi_home_sample())
+                };
+                let p_age = ws_ts.map(|t| (input.captured_utc_ms - t).max(0));
+                let p_fresh = p_age.is_some_and(|a| a <= max_poly_ws_age_ms)
+                    && book.has_valid_two_sided_book();
+                let (pb, pa, pm) = if p_fresh {
+                    (book.best_bid(), book.best_ask(), book.mid_price())
+                } else {
+                    (None, None, None)
+                };
+                let k_age = k_sample.map(|(t, _)| (input.captured_utc_ms - t).max(0));
+                let k_fresh = k_age.is_some_and(|a| a <= max_kalshi_age_ms);
+                let km = if k_fresh { k_sample.map(|(_, m)| m) } else { None };
+                (p_age, p_fresh, pb, pa, pm, k_age, k_fresh, km)
+            }
+            None => (None, false, None, None, None, None, false, None),
+        };
+
+    let gross_vs_poly = input
+        .trigger_poly_ask
+        .zip(poly_mid)
+        .map(|(ask, mid)| (mid - ask) * 10_000.0);
+    let net_vs_poly = input.trigger_poly_ask.zip(poly_mid).map(|(ask, mid)| {
+        let fee = polymarket_v2_taker_fee_per_share(ask, 0.05, 1.0);
+        (mid - ask - fee) * 10_000.0
+    });
+    let gross_vs_kalshi = input
+        .trigger_poly_ask
+        .zip(kalshi_mid)
+        .map(|(ask, kmid)| (kmid - ask) * 10_000.0);
+
+    MarkoutSampleRecord {
+        session_id: input.session_id.to_owned(),
+        parent_event_id: input.parent_event_id.to_owned(),
+        parent_kind: input.parent_kind.to_owned(),
+        poly_slug: input.poly_slug.to_owned(),
+        beneficiary_team: input.beneficiary_team.to_owned(),
+        trigger_utc_ms: input.trigger_utc_ms,
+        horizon_secs: input.horizon_secs,
+        captured_utc_ms: input.captured_utc_ms,
+        trigger_poly_ask: input.trigger_poly_ask,
+        trigger_kalshi_mid: input.trigger_kalshi_mid,
+        poly_ws_age_ms,
+        poly_quote_fresh,
+        kalshi_age_ms,
+        kalshi_quote_fresh,
+        poly_best_bid_now: poly_bid,
+        poly_best_ask_now: poly_ask,
+        poly_mid_now: poly_mid,
+        kalshi_mid_now: kalshi_mid,
+        gross_markout_bps_vs_poly_mid: gross_vs_poly,
+        net_markout_bps_vs_poly_mid: net_vs_poly,
+        gross_markout_bps_vs_kalshi: gross_vs_kalshi,
+    }
+}
+
+/// Returns default UTC discovery dates `[yesterday, today, tomorrow]` so US evening NBA slates
+/// tipping after 00:00 UTC remain covered without dropping pre-tipoff games at UTC midnight.
+pub fn default_discovery_dates_for_utc_ms(now_utc_ms: i64) -> Vec<String> {
+    let dt = chrono::DateTime::<Utc>::from_timestamp_millis(now_utc_ms)
+        .unwrap_or(chrono::DateTime::<Utc>::UNIX_EPOCH);
+    vec![
+        (dt - chrono::Duration::days(1)).format("%Y-%m-%d").to_string(),
+        dt.format("%Y-%m-%d").to_string(),
+        (dt + chrono::Duration::days(1)).format("%Y-%m-%d").to_string(),
+    ]
+}
+
+/// Returns `true` when a received social post is stale (e.g. Bluesky cursor backfill after reconnect)
+/// and must only synchronize player state without triggering live snipes or markouts.
+pub fn is_backfill_stale_post(post_created_utc_ms: i64, now_utc_ms: i64) -> bool {
+    now_utc_ms - post_created_utc_ms > MAX_LIVE_SOCIAL_POST_AGE_MS
 }
 
 /// Top-level hash-chained JSONL tape record written to `shock_events.jsonl`.
@@ -266,6 +384,7 @@ pub struct ShockTapeVerificationSummary {
     pub schema_version: String,
     pub execution_mode: String,
     pub record_count: u64,
+    pub session_starts: u64,
     pub cross_venue_shocks: u64,
     pub breaking_injury_signals: u64,
     pub markout_samples: u64,
@@ -504,6 +623,7 @@ pub fn verify_shock_tape_chain(shock_dir: &Path) -> Result<ShockTapeVerification
             schema_version: SHOCK_TAPE_SCHEMA_VERSION.to_owned(),
             execution_mode: EXECUTION_MODE.to_owned(),
             record_count: 0,
+            session_starts: 0,
             cross_venue_shocks: 0,
             breaking_injury_signals: 0,
             markout_samples: 0,
@@ -515,6 +635,7 @@ pub fn verify_shock_tape_chain(shock_dir: &Path) -> Result<ShockTapeVerification
     let reader = BufReader::new(file);
     let mut expected_prev = "0".repeat(64);
     let mut expected_seq = 1u64;
+    let mut session_starts = 0u64;
     let mut cross_venue_shocks = 0u64;
     let mut breaking_injury_signals = 0u64;
     let mut markout_samples = 0u64;
@@ -558,6 +679,7 @@ pub fn verify_shock_tape_chain(shock_dir: &Path) -> Result<ShockTapeVerification
             );
         }
         match rec.record_type.as_str() {
+            "session_start" => session_starts += 1,
             "cross_venue_shock" => cross_venue_shocks += 1,
             "breaking_injury_rapm_signal" => breaking_injury_signals += 1,
             "markout_sample" => markout_samples += 1,
@@ -571,6 +693,7 @@ pub fn verify_shock_tape_chain(shock_dir: &Path) -> Result<ShockTapeVerification
         schema_version: SHOCK_TAPE_SCHEMA_VERSION.to_owned(),
         execution_mode: EXECUTION_MODE.to_owned(),
         record_count: expected_seq - 1,
+        session_starts,
         cross_venue_shocks,
         breaking_injury_signals,
         markout_samples,
@@ -794,10 +917,10 @@ async fn fetch_discovered_games_snapshot(
     client: &NbaMarketDataClient,
     date_override: Option<&str>,
 ) -> Vec<DiscoveredGameMeta> {
-    let (_, today, tomorrow) = watcher_utc_now();
+    let (now_ms, _, _) = watcher_utc_now();
     let dates: Vec<String> = match date_override {
         Some(d) => vec![d.to_owned()],
-        None => vec![today, tomorrow],
+        None => default_discovery_dates_for_utc_ms(now_ms),
     };
 
     let mut out = Vec::new();
@@ -988,6 +1111,33 @@ pub async fn run_subsecond_shock_watcher(
     let mut markouts_recorded_total = 0u64;
 
     let (start_ms, _, _) = watcher_utc_now();
+    let rev_prefix: String = config.source_revision.chars().take(12).collect();
+    let session_id = format!("shock-session:{start_ms}:{rev_prefix}");
+
+    // Append immutable session provenance record binding code revision, RAPM SHA-256, and thresholds
+    tape.append(
+        "session_start",
+        start_ms,
+        json!({
+            "session_id": session_id,
+            "source_revision": config.source_revision,
+            "rapm_as_of_date": rapm_table.as_of_date,
+            "rapm_table_sha256": rapm_table.artifact_sha256,
+            "rapm_player_count": rapm_table.by_norm.len(),
+            "kalshi_poll_secs": config.kalshi_poll_secs,
+            "min_kalshi_shock_bps": config.min_kalshi_shock_bps,
+            "shock_lookback_ms": config.shock_lookback_ms,
+            "min_lag_net_edge_bps": config.min_lag_net_edge_bps,
+            "min_rapm_net_edge_prob": config.min_rapm_net_edge_prob,
+            "min_fillable_usd": config.min_fillable_usd,
+            "tipoff_freeze_secs": config.tipoff_freeze_secs,
+            "max_poly_ws_age_ms": config.max_poly_ws_age_ms,
+            "bluesky_handles": resolved_handle_labels,
+            "x_stream_enabled": x_stream_enabled,
+        }),
+    )
+    .context("failed persisting session_start provenance record to shock_events.jsonl")?;
+
     let mut markout_tick = tokio::time::interval(Duration::from_secs(1));
     let mut heartbeat_tick = tokio::time::interval(Duration::from_secs(30));
 
@@ -1098,28 +1248,33 @@ pub async fn run_subsecond_shock_watcher(
                         .as_ref()
                         .and_then(|s| player_absence_by_game.get(&(s.clone(), ev.player_norm.clone())).copied());
 
-                    let decision = matching_slug.as_deref().and_then(|slug| {
-                        let g = games.get(slug)?;
-                        let away_anchor = g.pre_shock_away_anchor_prob(now_ms)?;
-                        let away_ws_age = g.away_ws_updated_ms.map(|t| (now_ms - t).max(0));
-                        let home_ws_age = g.home_ws_updated_ms.map(|t| (now_ms - t).max(0));
-                        evaluate_injury_repricing(&InjuryRepricingInput {
-                            event: &ev,
-                            away_team: &g.away_team,
-                            home_team: &g.home_team,
-                            away_anchor_prob: away_anchor,
-                            away_book: &g.away_book,
-                            home_book: &g.home_book,
-                            away_ws_age_ms: away_ws_age,
-                            home_ws_age_ms: home_ws_age,
-                            max_poly_ws_age_ms: config.max_poly_ws_age_ms,
-                            kalshi_away_mid: g.latest_kalshi_away_mid(),
-                            kalshi_home_mid: g.latest_kalshi_home_mid(),
-                            prior_absence_weight: prior_w,
-                            min_net_edge_prob: config.min_rapm_net_edge_prob,
-                            min_fillable_usd: config.min_fillable_usd,
+                    let stale_backfill = is_backfill_stale_post(post.created_utc_ms, now_ms);
+                    let decision = if stale_backfill {
+                        None
+                    } else {
+                        matching_slug.as_deref().and_then(|slug| {
+                            let g = games.get(slug)?;
+                            let away_anchor = g.pre_shock_away_anchor_prob(now_ms)?;
+                            let away_ws_age = g.away_ws_updated_ms.map(|t| (now_ms - t).max(0));
+                            let home_ws_age = g.home_ws_updated_ms.map(|t| (now_ms - t).max(0));
+                            evaluate_injury_repricing(&InjuryRepricingInput {
+                                event: &ev,
+                                away_team: &g.away_team,
+                                home_team: &g.home_team,
+                                away_anchor_prob: away_anchor,
+                                away_book: &g.away_book,
+                                home_book: &g.home_book,
+                                away_ws_age_ms: away_ws_age,
+                                home_ws_age_ms: home_ws_age,
+                                max_poly_ws_age_ms: config.max_poly_ws_age_ms,
+                                kalshi_away_mid: g.latest_kalshi_away_mid(),
+                                kalshi_home_mid: g.latest_kalshi_home_mid(),
+                                prior_absence_weight: prior_w,
+                                min_net_edge_prob: config.min_rapm_net_edge_prob,
+                                min_fillable_usd: config.min_fillable_usd,
+                            })
                         })
-                    });
+                    };
 
                     if let Some(ref slug) = matching_slug {
                         let new_recorded_w = match (prior_w, ev.status) {
@@ -1164,6 +1319,8 @@ pub async fn run_subsecond_shock_watcher(
                     }
 
                     let payload = json!({
+                        "session_id": session_id,
+                        "backfill_stale_post": stale_backfill,
                         "event": ev,
                         "matched_poly_slug": matching_slug,
                         "repricing_decision": decision,
@@ -1231,7 +1388,12 @@ pub async fn run_subsecond_shock_watcher(
                             });
                         }
                         let payload = match serde_json::to_value(&shock) {
-                            Ok(v) => v,
+                            Ok(mut v) => {
+                                if let Some(obj) = v.as_object_mut() {
+                                    obj.insert("session_id".to_owned(), json!(session_id));
+                                }
+                                v
+                            }
                             Err(err) => {
                                 fatal_persistence_err = Some(
                                     anyhow::Error::from(err)
@@ -1272,58 +1434,23 @@ pub async fn run_subsecond_shock_watcher(
                         continue;
                     }
                     let pm = &pending_markouts[idx];
-                    let (poly_bid, poly_ask, poly_mid, kalshi_mid) = games
-                        .get(&pm.poly_slug)
-                        .map(|g| {
-                            if g.away_team == pm.beneficiary_team {
-                                (
-                                    g.away_book.best_bid(),
-                                    g.away_book.best_ask(),
-                                    g.away_book.mid_price(),
-                                    g.latest_kalshi_away_mid(),
-                                )
-                            } else {
-                                (
-                                    g.home_book.best_bid(),
-                                    g.home_book.best_ask(),
-                                    g.home_book.mid_price(),
-                                    g.latest_kalshi_home_mid(),
-                                )
-                            }
-                        })
-                        .unwrap_or((None, None, None, None));
-
-                    let gross_vs_poly = pm
-                        .trigger_poly_ask
-                        .zip(poly_mid)
-                        .map(|(ask, mid)| (mid - ask) * 10_000.0);
-                    let net_vs_poly = pm.trigger_poly_ask.zip(poly_mid).map(|(ask, mid)| {
-                        let fee = polymarket_v2_taker_fee_per_share(ask, 0.05, 1.0);
-                        (mid - ask - fee) * 10_000.0
-                    });
-                    let gross_vs_kalshi = pm
-                        .trigger_poly_ask
-                        .zip(kalshi_mid)
-                        .map(|(ask, kmid)| (kmid - ask) * 10_000.0);
-
-                    let sample = MarkoutSampleRecord {
-                        parent_event_id: pm.parent_event_id.clone(),
-                        parent_kind: pm.parent_kind.clone(),
-                        poly_slug: pm.poly_slug.clone(),
-                        beneficiary_team: pm.beneficiary_team.clone(),
-                        trigger_utc_ms: pm.trigger_utc_ms,
-                        horizon_secs: pm.horizon_secs,
-                        captured_utc_ms: now_ms,
-                        trigger_poly_ask: pm.trigger_poly_ask,
-                        trigger_kalshi_mid: pm.trigger_kalshi_mid,
-                        poly_best_bid_now: poly_bid,
-                        poly_best_ask_now: poly_ask,
-                        poly_mid_now: poly_mid,
-                        kalshi_mid_now: kalshi_mid,
-                        gross_markout_bps_vs_poly_mid: gross_vs_poly,
-                        net_markout_bps_vs_poly_mid: net_vs_poly,
-                        gross_markout_bps_vs_kalshi: gross_vs_kalshi,
-                    };
+                    let sample = build_fresh_markout_sample(
+                        &MarkoutSampleInput {
+                            session_id: &session_id,
+                            parent_event_id: &pm.parent_event_id,
+                            parent_kind: &pm.parent_kind,
+                            poly_slug: &pm.poly_slug,
+                            beneficiary_team: &pm.beneficiary_team,
+                            trigger_utc_ms: pm.trigger_utc_ms,
+                            horizon_secs: pm.horizon_secs,
+                            captured_utc_ms: now_ms,
+                            trigger_poly_ask: pm.trigger_poly_ask,
+                            trigger_kalshi_mid: pm.trigger_kalshi_mid,
+                        },
+                        games.get(&pm.poly_slug),
+                        config.max_poly_ws_age_ms,
+                        MAX_MARKOUT_KALSHI_AGE_MS,
+                    );
                     let payload = match serde_json::to_value(&sample) {
                         Ok(v) => v,
                         Err(err) => {

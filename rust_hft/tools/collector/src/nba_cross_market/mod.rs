@@ -4054,8 +4054,9 @@ mod tests {
     fn cross_venue_shock_detector_and_jcs_shock_tape_chain_detect_lag_overshoot_and_tamper() {
         use super::market_data::{parse_kalshi_fast_events_quotes, parse_kalshi_nba_event_ticker};
         use super::ws_shock_recorder::{
-            evaluate_cross_venue_shock, verify_shock_tape_chain, CrossVenueShockParams,
-            ShockTapeWriter, TrackedNbaGame,
+            build_fresh_markout_sample, default_discovery_dates_for_utc_ms,
+            evaluate_cross_venue_shock, is_backfill_stale_post, verify_shock_tape_chain,
+            CrossVenueShockParams, MarkoutSampleInput, ShockTapeWriter, TrackedNbaGame,
         };
         use super::breaking_injury_stream::ShadowSnipeVerdict;
         use std::collections::VecDeque;
@@ -4133,17 +4134,61 @@ mod tests {
         };
         assert!(evaluate_cross_venue_shock(&frozen_game, now_ms, &shock_params).is_none());
 
-        // Hash-chained shock_events.jsonl + tamper fail-closed check
+        // Hash-chained shock_events.jsonl + session_start + freshness-gated markouts + tamper fail-closed check
+        // UTC 2026-12-26 01:00:00Z MUST include 2026-12-25 so US evening NBA slates are never dropped at UTC midnight
+        let dec26_0100_utc_ms = 1_798_246_800_000_i64;
+        assert_eq!(
+            default_discovery_dates_for_utc_ms(dec26_0100_utc_ms),
+            vec![
+                "2026-12-25".to_owned(),
+                "2026-12-26".to_owned(),
+                "2026-12-27".to_owned(),
+            ]
+        );
+        // Backfill stale social posts (> 120s old) must be separated from live breaking shocks
+        assert!(!is_backfill_stale_post(now_ms - 10_000, now_ms));
+        assert!(is_backfill_stale_post(now_ms - 180_000, now_ms));
+
+        // Freshness-gated markout: stale Poly WS (>30s) emits None Poly markout while fresh Kalshi still records
+        let mut stale_poly_game = game.clone();
+        stale_poly_game.away_ws_updated_ms = Some(now_ms - 60_000);
+        let mk_stale = build_fresh_markout_sample(
+            &MarkoutSampleInput {
+                session_id: "shock-session:test",
+                parent_event_id: &shock.event_id,
+                parent_kind: "cross_venue_shock",
+                poly_slug: &shock.poly_slug,
+                beneficiary_team: "PHI",
+                trigger_utc_ms: now_ms,
+                horizon_secs: 30,
+                captured_utc_ms: now_ms,
+                trigger_poly_ask: Some(0.49),
+                trigger_kalshi_mid: Some(0.52),
+            },
+            Some(&stale_poly_game),
+            30_000,
+            30_000,
+        );
+        assert!(!mk_stale.poly_quote_fresh);
+        assert!(mk_stale.poly_mid_now.is_none());
+        assert!(mk_stale.gross_markout_bps_vs_poly_mid.is_none());
+        assert!(mk_stale.kalshi_quote_fresh);
+        assert!(mk_stale.kalshi_mid_now.is_some());
+
         let td = tempdir().expect("shock tempdir");
         let mut writer = ShockTapeWriter::open(td.path()).expect("open shock tape");
+        writer
+            .append("session_start", now_ms, json!({"session_id": "shock-session:test"}))
+            .expect("append session_start");
         writer
             .append("cross_venue_shock", now_ms, serde_json::to_value(&shock).expect("val"))
             .expect("append 1");
         writer
-            .append("markout_sample", now_ms + 5_000, json!({"horizon_secs": 5}))
+            .append("markout_sample", now_ms + 5_000, serde_json::to_value(&mk_stale).expect("mk"))
             .expect("append 2");
         let summary = verify_shock_tape_chain(td.path()).expect("verify chain");
-        assert_eq!(summary.record_count, 2);
+        assert_eq!(summary.record_count, 3);
+        assert_eq!(summary.session_starts, 1);
         assert_eq!(summary.cross_venue_shocks, 1);
         assert_eq!(summary.markout_samples, 1);
 
