@@ -1,7 +1,6 @@
 //! Verify the detached research permit before accessing the tape.
 //! The independent reviewer binds one frozen replication and audit to these exact bytes.
 
-use std::fs::File;
 use std::path::Path;
 
 use ed25519_dalek::{Signature, VerifyingKey};
@@ -43,15 +42,18 @@ fn lower_hex<const N: usize>(text: &str) -> Result<[u8; N]> {
     Ok(bytes)
 }
 
+#[cfg(target_os = "linux")]
 fn running_engine_sha256() -> Result<String> {
-    // On Linux, follow the running image even if its original path has been replaced.
-    #[cfg(target_os = "linux")]
-    let mut file = File::open("/proc/self/exe")?;
-    #[cfg(not(target_os = "linux"))]
-    let mut file = File::open(std::env::current_exe()?)?;
+    // Follow the kernel's running image even if the original path has been replaced.
+    let mut file = std::fs::File::open("/proc/self/exe")?;
     let mut hash = Sha256::new();
     std::io::copy(&mut file, &mut hash)?;
     Ok(hex::encode(hash.finalize()))
+}
+
+#[cfg(not(target_os = "linux"))]
+fn running_engine_sha256() -> Result<String> {
+    Err("forward replay requires Linux /proc/self/exe".into())
 }
 
 pub(super) struct Authority<'a> {

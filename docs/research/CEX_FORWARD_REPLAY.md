@@ -28,6 +28,10 @@ The caller must stop if any upstream authorization changes.
 
 ## Build and verify
 
+Forward execution requires Linux with a readable `/proc/self/exe` handle to the running image.
+Other platforms and Linux hosts without that handle reject forward requests before opening the tape.
+Historical replay remains portable and does not read the executable.
+
 Pin the independent reviewer's 32-byte Ed25519 public key as 64 lowercase hexadecimal characters at compile time.
 Use a dedicated research key. Keep private keys outside this build and the replay environment.
 

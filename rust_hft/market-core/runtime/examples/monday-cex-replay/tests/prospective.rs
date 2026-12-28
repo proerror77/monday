@@ -91,15 +91,13 @@ fn signed_forward_replay_binds_the_permit_to_the_host_receipt() {
     let request = serde_json::to_vec(&forward_spec(&data)).unwrap();
     let key = synthetic_key();
     let pin = hex::encode(key.verifying_key().to_bytes());
-    let binary = std::fs::read(std::env::current_exe().unwrap()).unwrap();
-    let engine = hex::encode(Sha256::digest(binary));
-    let mut permit = serde_json::to_vec(&signed(&key, &request, &engine)).unwrap();
+    let mut permit = serde_json::to_vec(&signed(&key, &request, &"2".repeat(64))).unwrap();
     permit.push(b'\n');
     let receipt = run(
         &request,
         file(&data).path(),
         Some(file(&permit).path()),
-        &forward::Authority::for_test(Some(&pin), FixedClock(CLOSE_US)),
+        &authority(Some(&pin)),
     )
     .unwrap();
     assert_eq!(receipt.summary.fill_count, 2);
@@ -112,6 +110,48 @@ fn signed_forward_replay_binds_the_permit_to_the_host_receipt() {
     assert_eq!(
         receipt["requestSha256"],
         hex::encode(Sha256::digest(request))
+    );
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn admits_the_running_linux_image_digest() {
+    let data = wire(&[book(START_MS - T, "1", "1")]);
+    let request = serde_json::to_vec(&forward_spec(&data)).unwrap();
+    let key = synthetic_key();
+    let pin = hex::encode(key.verifying_key().to_bytes());
+    let binary = std::fs::read("/proc/self/exe").unwrap();
+    let engine = hex::encode(Sha256::digest(binary));
+    let permit = signed(&key, &request, &engine);
+    let host = forward::Authority::for_test(Some(&pin), FixedClock(CLOSE_US));
+    run(
+        &request,
+        file(&data).path(),
+        Some(file(permit.to_string().as_bytes()).path()),
+        &host,
+    )
+    .unwrap();
+}
+
+#[cfg(not(target_os = "linux"))]
+#[test]
+fn refuses_signed_forward_requests_without_a_trusted_image_handle() {
+    let request = serde_json::to_vec(&forward_spec(b"unused")).unwrap();
+    let key = synthetic_key();
+    let pin = hex::encode(key.verifying_key().to_bytes());
+    let permit = signed(&key, &request, &"2".repeat(64));
+    let host = forward::Authority::for_test(Some(&pin), FixedClock(CLOSE_US));
+    let err = run(
+        &request,
+        Path::new(""),
+        Some(file(permit.to_string().as_bytes()).path()),
+        &host,
+    )
+    .err()
+    .unwrap();
+    assert_eq!(
+        err.to_string(),
+        "forward replay requires Linux /proc/self/exe"
     );
 }
 
