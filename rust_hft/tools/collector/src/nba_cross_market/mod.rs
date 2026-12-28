@@ -4398,4 +4398,107 @@ mod tests {
         assert!(validate_shock_foundry_url("http://127.0.0.1:4780").is_ok());
         assert!(validate_shock_foundry_url("http://evil.example.com").is_err());
     }
+
+    #[test]
+    fn daemon_watermarks_preserve_rfc8785_chains_and_fail_closed_on_tamper() {
+        use super::l2_inplay_tape::{
+            persist_l2_tape_frame_cached, verify_l2_tape_chain, VerifiedTapeWatermark,
+        };
+        use super::ledger::{
+            load_replayed_shadow_ledger_locked_cached,
+            persist_scan_frame_and_ledger_locked_cached, StateDirWriterLock,
+            VerifiedLedgerWatermark,
+        };
+
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let state_dir = tmp.path().join("state");
+        let tape_dir = tmp.path().join("l2-tape");
+        let spec = NbaCrossMarketSpec::default();
+
+        // 1. Ledger watermark O(1) steady-state append + full chain verification
+        let lock = StateDirWriterLock::try_acquire(&state_dir).expect("state lock");
+        let mut lwm = VerifiedLedgerWatermark::default();
+        let _ = load_replayed_shadow_ledger_locked_cached(&lock, &spec, &mut lwm)
+            .expect("initial load");
+        let (f1, _, cnt1) = persist_scan_frame_and_ledger_locked_cached(
+            &lock,
+            "2026-12-26",
+            &spec,
+            Vec::new(),
+            1_798_300_000_000,
+            &mut lwm,
+        )
+        .expect("frame 1");
+        assert_eq!(cnt1, 1);
+
+        let led_cached = load_replayed_shadow_ledger_locked_cached(&lock, &spec, &mut lwm)
+            .expect("cached load");
+        assert_eq!(led_cached.last_applied_frame_sha256, f1.frame_sha256);
+
+        let (f2, _, cnt2) = persist_scan_frame_and_ledger_locked_cached(
+            &lock,
+            "2026-12-26",
+            &spec,
+            Vec::new(),
+            1_798_300_010_000,
+            &mut lwm,
+        )
+        .expect("frame 2");
+        assert_eq!(cnt2, 2);
+        assert_eq!(f2.prev_frame_sha256, f1.frame_sha256);
+
+        // Tamper snapshots.jsonl tail -> cached watermark MUST fall back and fail closed!
+        let snap_path = state_dir.join("snapshots.jsonl");
+        let raw_snaps = std::fs::read_to_string(&snap_path).expect("read snapshots");
+        std::fs::write(&snap_path, raw_snaps.replace("2026-12-26", "2026-12-29"))
+            .expect("tamper snapshots");
+        assert!(
+            load_replayed_shadow_ledger_locked_cached(&lock, &spec, &mut lwm).is_err(),
+            "tampered snapshots.jsonl must fail closed even with warm VerifiedLedgerWatermark"
+        );
+
+        // 2. L2 tape watermark O(1) steady-state append + full chain verification
+        let mut twm = VerifiedTapeWatermark::default();
+        let (tf1, st1) = persist_l2_tape_frame_cached(
+            &tape_dir,
+            "2026-12-26",
+            1_798_300_000_000,
+            Vec::new(),
+            &mut twm,
+        )
+        .expect("tape frame 1");
+        assert_eq!(st1.frame_count, 1);
+        let (tf2, st2) = persist_l2_tape_frame_cached(
+            &tape_dir,
+            "2026-12-26",
+            1_798_300_010_000,
+            Vec::new(),
+            &mut twm,
+        )
+        .expect("tape frame 2");
+        assert_eq!(st2.frame_count, 2);
+        assert_eq!(tf2.prev_frame_sha256, tf1.frame_sha256);
+
+        let (summary, frames) = verify_l2_tape_chain(&tape_dir).expect("full tape chain valid");
+        assert_eq!(summary.frame_count, 2);
+        assert_eq!(frames.len(), 2);
+        assert!(summary.state_machine_synced);
+
+        // Tamper l2_tape.jsonl -> cached watermark MUST fall back and fail closed!
+        let tape_path = tape_dir.join("l2_tape.jsonl");
+        let raw_tape = std::fs::read_to_string(&tape_path).expect("read tape");
+        std::fs::write(&tape_path, raw_tape.replace("2026-12-26", "2026-12-29"))
+            .expect("tamper tape");
+        assert!(
+            persist_l2_tape_frame_cached(
+                &tape_dir,
+                "2026-12-26",
+                1_798_300_020_000,
+                Vec::new(),
+                &mut twm,
+            )
+            .is_err(),
+            "tampered l2_tape.jsonl must fail closed even with warm VerifiedTapeWatermark"
+        );
+    }
 }

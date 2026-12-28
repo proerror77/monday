@@ -8,7 +8,7 @@
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::fs::{self, File, OpenOptions};
-use std::io::{BufRead, BufReader, Seek, SeekFrom, Write};
+use std::io::{BufRead, BufReader, Read, Seek, SeekFrom, Write};
 use std::path::{Path, PathBuf};
 
 use anyhow::{bail, Context, Result};
@@ -965,6 +965,106 @@ fn recover_tail_commit_boundary(tape_path: &Path, state_path: &Path) -> Result<(
     Ok(())
 }
 
+/// In-process verified watermark for `l2_tape.jsonl` held by a single long-running daemon.
+/// Allows O(1) tail-verified steady-state L2 frame appends and ontology quote reconciliations
+/// while automatically falling back to full line-1 RFC-8785 verification on startup or any drift.
+#[derive(Debug, Clone, Default)]
+pub struct VerifiedTapeWatermark {
+    tape_len: u64,
+    tail_frame_sha256: String,
+}
+
+fn read_last_committed_tape_line(path: &Path) -> Result<Option<(u64, String)>> {
+    if !path.exists() {
+        return Ok(None);
+    }
+    let mut file = File::open(path)?;
+    let len = file.metadata()?.len();
+    if len == 0 {
+        return Ok(None);
+    }
+    file.seek(SeekFrom::Start(len - 1))?;
+    let mut last_byte = [0u8; 1];
+    file.read_exact(&mut last_byte)?;
+    if last_byte[0] != b'\n' {
+        return Ok(None);
+    }
+
+    const CHUNK_SIZE: u64 = 65_536;
+    let mut end = len - 1;
+    let mut line_start = 0u64;
+    let mut buf = Vec::new();
+    while end > 0 {
+        let start = end.saturating_sub(CHUNK_SIZE);
+        let to_read = (end - start) as usize;
+        buf.resize(to_read, 0);
+        file.seek(SeekFrom::Start(start))?;
+        file.read_exact(&mut buf)?;
+        if let Some(pos) = buf.iter().rposition(|&b| b == b'\n') {
+            line_start = start + (pos as u64) + 1;
+            break;
+        }
+        end = start;
+    }
+
+    let line_len = (len - 1 - line_start) as usize;
+    let mut line_bytes = vec![0u8; line_len];
+    file.seek(SeekFrom::Start(line_start))?;
+    file.read_exact(&mut line_bytes)?;
+    let line = String::from_utf8(line_bytes)
+        .with_context(|| format!("invalid UTF-8 on tail line of {}", path.display()))?;
+    Ok(Some((len, line.trim().to_owned())))
+}
+
+fn try_load_caught_up_shadow_state_from_watermark(
+    tape_dir: &Path,
+    journal: &[OntologyQuoteJournalEntry],
+    watermark: &VerifiedTapeWatermark,
+) -> Option<(String, InPlayShadowStateMachine)> {
+    if watermark.tape_len == 0 || watermark.tail_frame_sha256.is_empty() {
+        return None;
+    }
+    let tape_path = tape_dir.join("l2_tape.jsonl");
+    let state_path = tape_dir.join("inplay_shadow_state.json");
+    let meta = fs::metadata(&tape_path).ok()?;
+    if meta.len() != watermark.tape_len || !state_path.exists() {
+        return None;
+    }
+    let loaded: InPlayShadowStateMachine =
+        serde_json::from_str(&fs::read_to_string(&state_path).ok()?).ok()?;
+    if loaded.last_frame_sha256 != watermark.tail_frame_sha256 {
+        return None;
+    }
+    if loaded.applied_ontology_journal_seq != journal.len() {
+        return None;
+    }
+    if journal.is_empty() && state_has_ontology_quote_history(&loaded) {
+        return None;
+    }
+    if loaded.applied_ontology_journal_seq > 0
+        && journal[loaded.applied_ontology_journal_seq - 1].entry_sha256
+            != loaded.last_ontology_journal_sha256
+    {
+        return None;
+    }
+    let (actual_len, tail_line) = read_last_committed_tape_line(&tape_path).ok()??;
+    if actual_len != watermark.tape_len || tail_line.is_empty() {
+        return None;
+    }
+    let tail_frame: NbaL2TapeFrame = serde_json::from_str(&tail_line).ok()?;
+    if tail_frame.schema_version != L2_TAPE_SCHEMA_VERSION
+        || tail_frame.execution_mode != EXECUTION_MODE
+        || tail_frame.frame_sha256 != watermark.tail_frame_sha256
+    {
+        return None;
+    }
+    let actual_hash = compute_tape_frame_hash(&tail_frame).ok()?;
+    if actual_hash != watermark.tail_frame_sha256 {
+        return None;
+    }
+    Some((watermark.tail_frame_sha256.clone(), loaded))
+}
+
 /// Appends one verified L2 orderbook tape frame to `l2_tape.jsonl` and atomically updates
 /// `inplay_shadow_state.json` under an exclusive file lock.
 pub fn persist_l2_tape_frame(
@@ -973,7 +1073,26 @@ pub fn persist_l2_tape_frame(
     captured_utc_ms: i64,
     games: Vec<NbaL2GameTapeRecord>,
 ) -> Result<(NbaL2TapeFrame, InPlayShadowStateMachine)> {
-    persist_l2_tape_frame_inner(tape_dir, date_iso, captured_utc_ms, games, None)
+    persist_l2_tape_frame_inner(tape_dir, date_iso, captured_utc_ms, games, None, None)
+}
+
+/// Daemon fast-path variant of `persist_l2_tape_frame` using an O(1) tail-verified
+/// `VerifiedTapeWatermark`, automatically falling back to full line-1 verification on any drift.
+pub fn persist_l2_tape_frame_cached(
+    tape_dir: &Path,
+    date_iso: &str,
+    captured_utc_ms: i64,
+    games: Vec<NbaL2GameTapeRecord>,
+    watermark: &mut VerifiedTapeWatermark,
+) -> Result<(NbaL2TapeFrame, InPlayShadowStateMachine)> {
+    persist_l2_tape_frame_inner(
+        tape_dir,
+        date_iso,
+        captured_utc_ms,
+        games,
+        None,
+        Some(watermark),
+    )
 }
 
 /// Persists a fail-closed acquisition-failure frame into `l2_tape.jsonl` and cancels all resting
@@ -990,6 +1109,25 @@ pub fn persist_l2_tape_acquisition_failure_cancel(
         captured_utc_ms,
         Vec::new(),
         Some(reason.to_owned()),
+        None,
+    )
+}
+
+/// Daemon fast-path variant of `persist_l2_tape_acquisition_failure_cancel`.
+pub fn persist_l2_tape_acquisition_failure_cancel_cached(
+    tape_dir: &Path,
+    date_iso: &str,
+    captured_utc_ms: i64,
+    reason: &str,
+    watermark: &mut VerifiedTapeWatermark,
+) -> Result<(NbaL2TapeFrame, InPlayShadowStateMachine)> {
+    persist_l2_tape_frame_inner(
+        tape_dir,
+        date_iso,
+        captured_utc_ms,
+        Vec::new(),
+        Some(reason.to_owned()),
+        Some(watermark),
     )
 }
 
@@ -1086,14 +1224,24 @@ fn state_has_ontology_quote_history(state: &InPlayShadowStateMachine) -> bool {
 
 fn load_caught_up_shadow_state(
     tape_dir: &Path,
+    watermark: Option<&mut VerifiedTapeWatermark>,
 ) -> Result<(String, InPlayShadowStateMachine, Vec<OntologyQuoteJournalEntry>, bool)> {
     let tape_path = tape_dir.join("l2_tape.jsonl");
     let journal_path = tape_dir.join("ontology_quote_events.jsonl");
     let state_path = tape_dir.join("inplay_shadow_state.json");
 
-    recover_tail_commit_boundary(&tape_path, &state_path)?;
     recover_ontology_journal_tail_commit_boundary(&journal_path, &state_path)?;
     let journal = read_and_verify_ontology_quote_journal(tape_dir)?;
+
+    if let Some(wm) = watermark.as_deref() {
+        if let Some((tail_sha, sm)) =
+            try_load_caught_up_shadow_state_from_watermark(tape_dir, &journal, wm)
+        {
+            return Ok((tail_sha, sm, journal, false));
+        }
+    }
+
+    recover_tail_commit_boundary(&tape_path, &state_path)?;
 
     if tape_path.exists() && fs::metadata(&tape_path)?.len() > 0 {
         let (summary, frames) = verify_l2_tape_chain(tape_dir)?;
@@ -1177,6 +1325,10 @@ fn load_caught_up_shadow_state(
             sm.last_frame_sha256 = summary.tail_frame_sha256.clone();
             caught_up = true;
         }
+        if let Some(wm) = watermark {
+            wm.tape_len = fs::metadata(&tape_path).map(|m| m.len()).unwrap_or(0);
+            wm.tail_frame_sha256 = summary.tail_frame_sha256.clone();
+        }
         Ok((summary.tail_frame_sha256, sm, journal, caught_up))
     } else {
         let genesis = "0".repeat(64);
@@ -1215,12 +1367,14 @@ fn persist_l2_tape_frame_inner(
     captured_utc_ms: i64,
     games: Vec<NbaL2GameTapeRecord>,
     acquisition_error: Option<String>,
+    mut watermark: Option<&mut VerifiedTapeWatermark>,
 ) -> Result<(NbaL2TapeFrame, InPlayShadowStateMachine)> {
     let _lock = acquire_tape_lock(tape_dir)?;
     let tape_path = tape_dir.join("l2_tape.jsonl");
     let state_path = tape_dir.join("inplay_shadow_state.json");
 
-    let (prev_hash, mut state, _, _) = load_caught_up_shadow_state(tape_dir)?;
+    let (prev_hash, mut state, _, _) =
+        load_caught_up_shadow_state(tape_dir, watermark.as_deref_mut())?;
 
     let mut frame = NbaL2TapeFrame {
         schema_version: L2_TAPE_SCHEMA_VERSION.to_owned(),
@@ -1243,10 +1397,16 @@ fn persist_l2_tape_frame_inner(
         .with_context(|| format!("failed writing L2 tape frame to {}", tape_path.display()))?;
     fh.sync_all()
         .with_context(|| format!("failed fsyncing {}", tape_path.display()))?;
+    let new_tape_len = fh.metadata()?.len();
 
     state.reconcile_frame(&frame);
     write_json_atomic(&state_path, &json!(state), WritePolicy::default())
         .with_context(|| format!("failed writing {}", state_path.display()))?;
+
+    if let Some(wm) = watermark {
+        wm.tape_len = new_tape_len;
+        wm.tail_frame_sha256 = frame.frame_sha256.clone();
+    }
 
     Ok((frame, state))
 }
@@ -1295,6 +1455,7 @@ fn append_and_apply_ontology_journal_op(
     op: OntologyQuoteJournalOp,
     decisions: &[super::inplay_ontology::OntologyAdjudicatedInPlayDecision],
     now_utc_ms: i64,
+    watermark: Option<&mut VerifiedTapeWatermark>,
 ) -> Result<(usize, usize)> {
     let _lock = acquire_tape_lock(tape_dir)?;
     let state_path = tape_dir.join("inplay_shadow_state.json");
@@ -1306,7 +1467,7 @@ fn append_and_apply_ontology_journal_op(
     {
         return Ok((0, 0));
     }
-    let (_, mut state, journal, caught_up) = load_caught_up_shadow_state(tape_dir)?;
+    let (_, mut state, journal, caught_up) = load_caught_up_shadow_state(tape_dir, watermark)?;
 
     let approved_keys: std::collections::BTreeSet<String> = decisions
         .iter()
@@ -1386,6 +1547,24 @@ pub fn revoke_unapproved_ontology_dead_ball_quotes(
         OntologyQuoteJournalOp::RevokeUnapproved,
         decisions,
         now_utc_ms,
+        None,
+    )?;
+    Ok(revoked)
+}
+
+/// Daemon fast-path variant of `revoke_unapproved_ontology_dead_ball_quotes`.
+pub fn revoke_unapproved_ontology_dead_ball_quotes_cached(
+    tape_dir: &Path,
+    decisions: &[super::inplay_ontology::OntologyAdjudicatedInPlayDecision],
+    now_utc_ms: i64,
+    watermark: &mut VerifiedTapeWatermark,
+) -> Result<usize> {
+    let (_armed, revoked) = append_and_apply_ontology_journal_op(
+        tape_dir,
+        OntologyQuoteJournalOp::RevokeUnapproved,
+        decisions,
+        now_utc_ms,
+        Some(watermark),
     )?;
     Ok(revoked)
 }
@@ -1403,6 +1582,24 @@ pub fn arm_ontology_adjudicated_dead_ball_quotes(
         OntologyQuoteJournalOp::ReconcileAndArm,
         decisions,
         now_utc_ms,
+        None,
+    )?;
+    Ok(armed)
+}
+
+/// Daemon fast-path variant of `arm_ontology_adjudicated_dead_ball_quotes`.
+pub fn arm_ontology_adjudicated_dead_ball_quotes_cached(
+    tape_dir: &Path,
+    decisions: &[super::inplay_ontology::OntologyAdjudicatedInPlayDecision],
+    now_utc_ms: i64,
+    watermark: &mut VerifiedTapeWatermark,
+) -> Result<usize> {
+    let (armed, _revoked) = append_and_apply_ontology_journal_op(
+        tape_dir,
+        OntologyQuoteJournalOp::ReconcileAndArm,
+        decisions,
+        now_utc_ms,
+        Some(watermark),
     )?;
     Ok(armed)
 }

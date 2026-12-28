@@ -3,7 +3,7 @@
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::fs::{self, OpenOptions};
-use std::io::{BufRead, BufReader, Seek, SeekFrom, Write};
+use std::io::{BufRead, BufReader, Read, Seek, SeekFrom, Write};
 use std::path::{Path, PathBuf};
 
 use anyhow::{bail, Context, Result};
@@ -544,17 +544,143 @@ pub fn load_shadow_ledger(state_dir: &Path) -> Result<ShadowLedger> {
         .with_context(|| format!("invalid shadow ledger JSON {}", path.display()))
 }
 
+/// In-process verified watermark for `snapshots.jsonl` held by a single long-running daemon
+/// owning `StateDirWriterLock`. Allows O(1) tail-verified steady-state reads and appends while
+/// automatically falling back to full line-1 RFC-8785 verification on startup or any file drift.
+#[derive(Debug, Clone, Default)]
+pub struct VerifiedLedgerWatermark {
+    snapshots_len: u64,
+    frame_count: usize,
+    tail_frame_sha256: String,
+}
+
+fn read_last_committed_jsonl_line(path: &Path) -> Result<Option<(u64, String)>> {
+    if !path.exists() {
+        return Ok(None);
+    }
+    let mut file = fs::File::open(path)?;
+    let len = file.metadata()?.len();
+    if len == 0 {
+        return Ok(None);
+    }
+    file.seek(SeekFrom::Start(len - 1))?;
+    let mut last_byte = [0u8; 1];
+    file.read_exact(&mut last_byte)?;
+    if last_byte[0] != b'\n' {
+        return Ok(None);
+    }
+
+    const CHUNK_SIZE: u64 = 65_536;
+    let mut end = len - 1;
+    let mut line_start = 0u64;
+    let mut buf = Vec::new();
+    while end > 0 {
+        let start = end.saturating_sub(CHUNK_SIZE);
+        let to_read = (end - start) as usize;
+        buf.resize(to_read, 0);
+        file.seek(SeekFrom::Start(start))?;
+        file.read_exact(&mut buf)?;
+        if let Some(pos) = buf.iter().rposition(|&b| b == b'\n') {
+            line_start = start + (pos as u64) + 1;
+            break;
+        }
+        end = start;
+    }
+
+    let line_len = (len - 1 - line_start) as usize;
+    let mut line_bytes = vec![0u8; line_len];
+    file.seek(SeekFrom::Start(line_start))?;
+    file.read_exact(&mut line_bytes)?;
+    let line = String::from_utf8(line_bytes)
+        .with_context(|| format!("invalid UTF-8 on tail line of {}", path.display()))?;
+    Ok(Some((len, line.trim().to_owned())))
+}
+
+fn verify_snapshots_tail_watermark(
+    snapshots_path: &Path,
+    ledger: &ShadowLedger,
+    watermark: &VerifiedLedgerWatermark,
+) -> bool {
+    if watermark.frame_count == 0
+        || watermark.snapshots_len == 0
+        || watermark.tail_frame_sha256.is_empty()
+        || ledger.last_applied_frame_sha256 != watermark.tail_frame_sha256
+    {
+        return false;
+    }
+    let Ok(meta) = fs::metadata(snapshots_path) else {
+        return false;
+    };
+    if meta.len() != watermark.snapshots_len {
+        return false;
+    }
+    let Ok(Some((actual_len, line))) = read_last_committed_jsonl_line(snapshots_path) else {
+        return false;
+    };
+    if actual_len != watermark.snapshots_len || line.is_empty() {
+        return false;
+    }
+    let Ok(mut val) = serde_json::from_str::<Value>(&line) else {
+        return false;
+    };
+    let recorded_sha = val
+        .get("frame_sha256")
+        .and_then(Value::as_str)
+        .unwrap_or_default()
+        .to_owned();
+    if recorded_sha != watermark.tail_frame_sha256 {
+        return false;
+    }
+    if let Some(obj) = val.as_object_mut() {
+        obj.remove("frame_sha256");
+    }
+    sha256_jcs_value(&val) == recorded_sha
+}
+
 /// Loads `shadow_ledger.json` and replays any persisted `snapshots.jsonl` frames not yet recorded
 /// in `last_applied_frame_sha256` under an already-held exclusive `StateDirWriterLock`.
 pub fn load_replayed_shadow_ledger_locked(
     lock: &StateDirWriterLock,
     spec: &NbaCrossMarketSpec,
 ) -> Result<ShadowLedger> {
+    load_replayed_shadow_ledger_locked_inner(lock, spec, None)
+}
+
+/// Daemon fast-path variant of `load_replayed_shadow_ledger_locked` that verifies only the tail
+/// frame in O(1) when the in-process `VerifiedLedgerWatermark` matches disk length and checkpoint,
+/// falling back to full line-1 RFC-8785 verification on startup or any drift.
+pub fn load_replayed_shadow_ledger_locked_cached(
+    lock: &StateDirWriterLock,
+    spec: &NbaCrossMarketSpec,
+    watermark: &mut VerifiedLedgerWatermark,
+) -> Result<ShadowLedger> {
+    load_replayed_shadow_ledger_locked_inner(lock, spec, Some(watermark))
+}
+
+fn load_replayed_shadow_ledger_locked_inner(
+    lock: &StateDirWriterLock,
+    spec: &NbaCrossMarketSpec,
+    watermark: Option<&mut VerifiedLedgerWatermark>,
+) -> Result<ShadowLedger> {
     let state_dir = lock.state_dir();
     let mut ledger = load_shadow_ledger(state_dir)?;
     let snapshots_path = state_dir.join("snapshots.jsonl");
+    if let Some(wm) = watermark.as_deref() {
+        if verify_snapshots_tail_watermark(&snapshots_path, &ledger, wm) {
+            return Ok(ledger);
+        }
+    }
     let existing_frames = recover_and_read_verified_frames(&snapshots_path, &ledger)?;
     replay_unapplied_frames(&mut ledger, &existing_frames, spec)?;
+    if let Some(wm) = watermark {
+        let len = fs::metadata(&snapshots_path).map(|m| m.len()).unwrap_or(0);
+        wm.snapshots_len = len;
+        wm.frame_count = existing_frames.len();
+        wm.tail_frame_sha256 = existing_frames
+            .last()
+            .map(|f| f.frame_sha256.clone())
+            .unwrap_or_default();
+    }
     Ok(ledger)
 }
 
@@ -583,7 +709,28 @@ pub fn persist_scan_frame_and_ledger_locked(
     games: Vec<GameScanReport>,
     now_utc_ms: i64,
 ) -> Result<(ScanFrame, ShadowLedger, usize)> {
-    persist_frame_internal(lock, date_iso, spec, games, None, now_utc_ms)
+    persist_frame_internal(lock, date_iso, spec, games, None, now_utc_ms, None)
+}
+
+/// Daemon fast-path variant of `persist_scan_frame_and_ledger_locked` using an O(1) tail-verified
+/// `VerifiedLedgerWatermark`, automatically falling back to full line-1 verification on any drift.
+pub fn persist_scan_frame_and_ledger_locked_cached(
+    lock: &StateDirWriterLock,
+    date_iso: &str,
+    spec: &NbaCrossMarketSpec,
+    games: Vec<GameScanReport>,
+    now_utc_ms: i64,
+    watermark: &mut VerifiedLedgerWatermark,
+) -> Result<(ScanFrame, ShadowLedger, usize)> {
+    persist_frame_internal(
+        lock,
+        date_iso,
+        spec,
+        games,
+        None,
+        now_utc_ms,
+        Some(watermark),
+    )
 }
 
 /// Acquires an exclusive `StateDirWriterLock`, appends a JCS SHA-256 hash-chained `ScanFrame` to
@@ -608,8 +755,37 @@ pub fn persist_acquisition_failure_cancel_locked(
     now_utc_ms: i64,
 ) -> Result<usize> {
     let summary: String = error_summary.chars().take(240).collect();
-    let (_frame, ledger, _count) =
-        persist_frame_internal(lock, date_iso, spec, Vec::new(), Some(summary), now_utc_ms)?;
+    let (_frame, ledger, _count) = persist_frame_internal(
+        lock,
+        date_iso,
+        spec,
+        Vec::new(),
+        Some(summary),
+        now_utc_ms,
+        None,
+    )?;
+    Ok(ledger.canceled_quotes.len())
+}
+
+/// Daemon fast-path variant of `persist_acquisition_failure_cancel_locked`.
+pub fn persist_acquisition_failure_cancel_locked_cached(
+    lock: &StateDirWriterLock,
+    date_iso: &str,
+    spec: &NbaCrossMarketSpec,
+    error_summary: &str,
+    now_utc_ms: i64,
+    watermark: &mut VerifiedLedgerWatermark,
+) -> Result<usize> {
+    let summary: String = error_summary.chars().take(240).collect();
+    let (_frame, ledger, _count) = persist_frame_internal(
+        lock,
+        date_iso,
+        spec,
+        Vec::new(),
+        Some(summary),
+        now_utc_ms,
+        Some(watermark),
+    )?;
     Ok(ledger.canceled_quotes.len())
 }
 
@@ -633,17 +809,32 @@ fn persist_frame_internal(
     games: Vec<GameScanReport>,
     acquisition_error: Option<String>,
     now_utc_ms: i64,
+    watermark: Option<&mut VerifiedLedgerWatermark>,
 ) -> Result<(ScanFrame, ShadowLedger, usize)> {
     let state_dir = lock.state_dir();
     let mut ledger = load_shadow_ledger(state_dir)?;
     let snapshots_path = state_dir.join("snapshots.jsonl");
-    let existing_frames = recover_and_read_verified_frames(&snapshots_path, &ledger)?;
-    let prior_count = existing_frames.len();
-    let prev_frame_sha256 = existing_frames
-        .last()
-        .map_or_else(|| "0".repeat(64), |f| f.frame_sha256.clone());
-
-    replay_unapplied_frames(&mut ledger, &existing_frames, spec)?;
+    let (prior_count, prev_frame_sha256) = if let Some(wm) = watermark.as_deref() {
+        if verify_snapshots_tail_watermark(&snapshots_path, &ledger, wm) {
+            (wm.frame_count, wm.tail_frame_sha256.clone())
+        } else {
+            let existing_frames = recover_and_read_verified_frames(&snapshots_path, &ledger)?;
+            let count = existing_frames.len();
+            let prev = existing_frames
+                .last()
+                .map_or_else(|| "0".repeat(64), |f| f.frame_sha256.clone());
+            replay_unapplied_frames(&mut ledger, &existing_frames, spec)?;
+            (count, prev)
+        }
+    } else {
+        let existing_frames = recover_and_read_verified_frames(&snapshots_path, &ledger)?;
+        let count = existing_frames.len();
+        let prev = existing_frames
+            .last()
+            .map_or_else(|| "0".repeat(64), |f| f.frame_sha256.clone());
+        replay_unapplied_frames(&mut ledger, &existing_frames, spec)?;
+        (count, prev)
+    };
 
     let spec_sha256 = spec.sha256()?;
     let mut body_val = json!({
@@ -701,7 +892,14 @@ fn persist_frame_internal(
     write_json_atomic(&ledger_path, &ledger, WritePolicy::default())
         .with_context(|| format!("failed atomic write to {}", ledger_path.display()))?;
 
-    Ok((frame, ledger, prior_count + 1))
+    let new_count = prior_count + 1;
+    if let Some(wm) = watermark {
+        wm.snapshots_len = committed_offset + (line.len() as u64);
+        wm.frame_count = new_count;
+        wm.tail_frame_sha256 = frame.frame_sha256.clone();
+    }
+
+    Ok((frame, ledger, new_count))
 }
 
 fn apply_persisted_frame_to_ledger(

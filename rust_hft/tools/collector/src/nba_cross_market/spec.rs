@@ -9,6 +9,35 @@ use sha2::{Digest, Sha256};
 pub const SPEC_VERSION: &str = "monday.nba_cross_market.v1";
 pub const EXECUTION_MODE: &str = "SHADOW_ONLY_ZERO_REAL_MONEY";
 
+/// NBA slate-day rollover offset from UTC (`UTC-7h`).
+///
+/// US NBA evening games tip off from 19:00–22:30 EST (`00:00–03:30 UTC` next day) and finish
+/// before `07:00 UTC` (02:00 EST / 03:00 EDT), while the next day's earliest matinee never
+/// starts before `17:00 UTC`. Shifting by `-7h` keeps evening and West Coast slates pinned to
+/// their true US calendar date across UTC midnight.
+pub const NBA_SLATE_ROLLOVER_UTC_OFFSET_HOURS: i64 = 7;
+
+/// Computes the active US NBA slate date (`YYYY-MM-DD`) from a UTC timestamp using the
+/// `UTC-7h` overnight rollover boundary.
+pub fn default_nba_slate_date_iso(now_utc: chrono::DateTime<chrono::Utc>) -> String {
+    (now_utc - chrono::Duration::hours(NBA_SLATE_ROLLOVER_UTC_OFFSET_HOURS))
+        .format("%Y-%m-%d")
+        .to_string()
+}
+
+/// Computes `(today_slate, tomorrow_slate)` (`YYYY-MM-DD`) for multi-day pre-game NBA watchers
+/// anchored to the `UTC-7h` US-Eastern slate boundary.
+pub fn default_nba_slate_date_pair_iso(
+    now_utc: chrono::DateTime<chrono::Utc>,
+) -> (String, String) {
+    let shifted = now_utc - chrono::Duration::hours(NBA_SLATE_ROLLOVER_UTC_OFFSET_HOURS);
+    let today = shifted.format("%Y-%m-%d").to_string();
+    let tomorrow = (shifted + chrono::Duration::days(1))
+        .format("%Y-%m-%d")
+        .to_string();
+    (today, tomorrow)
+}
+
 /// Pre-game vs in-play safety window protecting resting quotes from court-side latency sniping.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
