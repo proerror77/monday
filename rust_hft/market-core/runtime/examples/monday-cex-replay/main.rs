@@ -17,6 +17,7 @@ mod tape;
 mod tests;
 
 use std::path::Path;
+use std::sync::atomic::Ordering;
 
 use hft_core::{
     InstrumentPrecision, LotQty, LotSize, Price, Quantity, RoundingMode, Symbol, TickSize, VenueId,
@@ -200,6 +201,7 @@ fn run(request: &[u8], tape_path: &Path) -> Result<Receipt> {
     }
     let (config, strategy) = input.configure()?;
     let tape = tape::load(tape_path, &input, &config)?;
+    let depth_fault = strategy.depth_fault.clone();
     let (summary, checkpoint) = ReplayDriver::run_frames_with_checkpoint(
         config,
         input.tape_sha256,
@@ -208,6 +210,9 @@ fn run(request: &[u8], tape_path: &Path) -> Result<Receipt> {
         Box::new(strategy),
     )
     .map_err(|_| "deterministic replay failed")?;
+    if depth_fault.is_some_and(|fault| fault.load(Ordering::Relaxed)) {
+        return Err("formula requires five levels on each side".into());
+    }
     if summary.gapped_frames != 0 || summary.crossed_frames != 0 || summary.stale_frames != 0 {
         return Err("invalid feed during replay".into());
     }

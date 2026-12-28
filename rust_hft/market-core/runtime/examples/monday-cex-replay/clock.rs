@@ -3,6 +3,11 @@
 //! For a late packet, sample the preceding book before observing this packet.
 //! Risk, submission and fills still run at the actual packet time.
 
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::Arc;
+
+use hft_core::TOP5_DEPTH;
+use hft_factor_dsl::{FactorAst, FactorTerminal};
 use ports::{
     AccountView, ExecutionEvent, LedgerReadView, MarketEvent, OrderIntent, Strategy,
     StrategyContext,
@@ -11,7 +16,17 @@ use strategy_formula::FormulaStrategy;
 
 use super::Request;
 
+// The native validator has already restricted this tree to registered book fields.
+fn needs_top5(ast: &FactorAst) -> bool {
+    match ast {
+        FactorAst::Terminal(FactorTerminal::Field(name)) => name.contains("_top5"),
+        FactorAst::Terminal(FactorTerminal::Constant(_)) => false,
+        FactorAst::Call { args, .. } => args.iter().any(needs_top5),
+    }
+}
+
 pub(super) struct ClockedFormula {
+    pub(super) depth_fault: Option<Arc<AtomicBool>>,
     inner: FormulaStrategy,
     interval: u64,
     to_us: u64,
@@ -22,6 +37,7 @@ pub(super) struct ClockedFormula {
 impl ClockedFormula {
     pub(super) fn new(inner: FormulaStrategy, request: &Request) -> Self {
         Self {
+            depth_fault: needs_top5(&request.formula).then(Arc::default),
             inner,
             interval: request.interval_ms * 1_000,
             to_us: request.to_us,
@@ -55,16 +71,32 @@ impl Strategy for ClockedFormula {
         let Some(ledger) = context.ledger else {
             return Vec::new();
         };
+        // Inspect the assembled book, since a delta can remove the fifth level.
+        // The driver owns the boxed strategy, so retain a fault for receipt validation.
+        if let Some(fault) = &self.depth_fault {
+            if context.book.is_none_or(|book| {
+                book.bid_prices.len() < TOP5_DEPTH || book.ask_prices.len() < TOP5_DEPTH
+            }) {
+                fault.store(true, Ordering::Relaxed);
+                return Vec::new();
+            }
+        }
         // Do not let the simulator's final deadline drain imply fills outside the split.
         if now + self.latency_us >= self.to_us {
             return Vec::new();
         }
         let boundary = now - now % self.interval;
-        let due = self.last_bucket.replace(boundary) != Some(boundary);
+        let previous = self.last_bucket.replace(boundary);
+        let due = previous != Some(boundary);
         if due && boundary < now {
             let intents = self.inner.on_clock_with_ledger(boundary, ledger);
             self.inner.on_market_event_with_context(event, context);
             return intents;
+        }
+        // On an exact boundary after a gap, let the native clock reset the
+        // stale series before recording the new sample. Skip all empty buckets.
+        if previous.is_some_and(|last| boundary - last > self.interval) {
+            self.inner.on_clock_with_ledger(boundary, ledger);
         }
         self.inner.on_market_event_with_context(event, context);
         if due {

@@ -128,6 +128,17 @@ pub(super) fn load(path: &Path, req: &Request, cfg: &ReplayConfig) -> Result<Loa
     if loaded.frames.is_empty() || loaded.stats.event_count > MAX_FRAMES as u64 {
         return Err("empty tape or too many decoded events".into());
     }
+    // Replay advances from packet to packet and drains the final IOC deadline.
+    // Neither path may trade past the native feed's silence deadline.
+    let silence = cfg.engine_config.feed_validity.silence_limit_us;
+    if cfg.simulator_config.submit_latency_ms * 1_000 > silence
+        || loaded
+            .frames
+            .windows(2)
+            .any(|pair| pair[1].recv_ts_us.saturating_sub(pair[0].recv_ts_us) > silence)
+    {
+        return Err("replay gap or latency exceeds feed silence limit".into());
+    }
     for (i, frame) in loaded.frames.iter().enumerate() {
         if frame.recv_ts_us < req.from_us
             || frame.recv_ts_us != frame.replay_ts_us

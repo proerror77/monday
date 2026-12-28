@@ -218,3 +218,89 @@ fn rejects_bad_parameters_before_decoding() {
         .configure()
         .is_err());
 }
+
+#[test]
+fn a_gap_resets_history_before_the_next_sample() {
+    let first = book(0, "9", "1");
+    let exact = wire(&[first.clone(), book(2000, "3", "3")]);
+    let receipt = replay(&exact, &spec(&exact)).unwrap();
+    assert_eq!(receipt.summary.fill_count, 2);
+    assert_eq!(receipt.account.position_qty, "0");
+
+    // A late neutral sample belongs to the next decision, not the missed one.
+    let late = book(2010, "3", "3");
+    let data = wire(&[first.clone(), late.clone()]);
+    let open = replay(&data, &spec(&data)).unwrap();
+    assert_eq!(open.summary.fill_count, 1);
+    let data = wire(&[first, late, book(3010, "1", "9")]);
+    let closed = replay(&data, &spec(&data)).unwrap();
+    assert_eq!(closed.summary.fill_count, 2);
+    assert_eq!(closed.account.position_qty, "0");
+}
+
+#[test]
+fn rejects_silence_between_packets_and_before_the_final_fill() {
+    for (data, latency) in [
+        (wire(&[book(0, "9", "1"), book(40_000, "3", "3")]), 10),
+        (wire(&[book(0, "9", "1")]), 35_000),
+    ] {
+        let mut req = spec(&data);
+        req["toUs"] = json!((T + 60_000) * 1000);
+        req["latencyMs"] = json!(latency);
+        assert_eq!(
+            replay(&data, &req).err().unwrap().to_string(),
+            "replay gap or latency exceeds feed silence limit"
+        );
+    }
+}
+
+#[test]
+fn nested_depth_fields_require_an_assembled_five_level_book() {
+    let shallow = wire(&[book(0, "1", "1")]);
+    for field in [
+        "bid_depth_top5",
+        "ask_depth_top5",
+        "book_imbalance_top5",
+        "weighted_book_imbalance_top5",
+        "near_depth_concentration_skew_top5",
+        "vwap_center_deviation_top5_bps",
+    ] {
+        let mut req = spec(&shallow);
+        req["formula"] = json!({"Call":{"operator":"Abs","args":[{"Terminal":{"Field":field}}]}});
+        assert_eq!(
+            replay(&shallow, &req).err().unwrap().to_string(),
+            "formula requires five levels on each side"
+        );
+    }
+
+    let mut snapshot = book(0, "1", "1");
+    snapshot["stream"] = json!("bybit_ob50");
+    snapshot["event"]["d"]["topic"] = json!("orderbook.50.SOLUSDT");
+    let data = &mut snapshot["event"]["d"]["data"];
+    data["b"] = json!([99, 98, 97, 96, 95].map(|p| [p.to_string(), "1".into()]));
+    data["a"] = json!([100, 101, 102, 103, 104].map(|p| [p.to_string(), "1".into()]));
+    let top5_spec = |bytes: &[u8]| {
+        let mut req = spec(bytes);
+        req["formula"] = json!({"Terminal":{"Field":"book_imbalance_top5"}});
+        req
+    };
+    let bytes = wire(std::slice::from_ref(&snapshot));
+    let flat = replay(&bytes, &top5_spec(&bytes)).unwrap();
+    assert_eq!(flat.summary.fill_count, 0);
+    assert_eq!(flat.account.position_qty, "0");
+
+    let mut delta = snapshot.clone();
+    delta["event"]["r"] = json!(T + 1000);
+    let payload = &mut delta["event"]["d"];
+    payload["ts"] = json!(T + 1000);
+    payload["type"] = json!("delta");
+    payload["data"] = json!({"s":"SOLUSDT","b":[["95","0"]],"a":[],"u":2,"seq":2});
+    let bytes = wire(&[snapshot, delta]);
+    assert_eq!(
+        replay(&bytes, &top5_spec(&bytes))
+            .err()
+            .unwrap()
+            .to_string(),
+        "formula requires five levels on each side"
+    );
+}
