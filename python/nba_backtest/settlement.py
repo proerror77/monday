@@ -9,11 +9,13 @@ log-loss, and maker/taker attribution.
 from __future__ import annotations
 
 import datetime as dt
+import http.client
 import json
 import math
 import ssl
+import threading
+import urllib.error
 import urllib.parse
-import urllib.request
 from dataclasses import asdict, dataclass
 from pathlib import Path
 from typing import Any
@@ -106,17 +108,42 @@ def _parse_iso_to_utc_ms(raw: str | None) -> int | None:
 
 
 _TLS_CONTEXT = ssl.create_default_context()
+_HTTPS_CONN_LOCAL = threading.local()
 
 
-def _build_https_only_opener() -> urllib.request.OpenerDirector:
-    """Build a strict HTTPS-only OpenerDirector (no FileHandler, HTTPHandler, or FTPHandler)."""
-    opener = urllib.request.OpenerDirector()
-    opener.add_handler(urllib.request.HTTPSHandler(context=_TLS_CONTEXT))
-    opener.add_handler(urllib.request.HTTPErrorProcessor())
-    return opener
+def _get_thread_https_conn(host: str, port: int, timeout_secs: float) -> http.client.HTTPSConnection:
+    pool: dict[tuple[str, int], http.client.HTTPSConnection] | None = getattr(
+        _HTTPS_CONN_LOCAL, "pool", None
+    )
+    if pool is None:
+        pool = {}
+        _HTTPS_CONN_LOCAL.pool = pool
+    key = (host, port)
+    conn = pool.get(key)
+    if conn is None:
+        conn = http.client.HTTPSConnection(
+            host, port, timeout=timeout_secs, context=_TLS_CONTEXT
+        )
+        pool[key] = conn
+    else:
+        conn.timeout = timeout_secs
+        if conn.sock is not None:
+            conn.sock.settimeout(timeout_secs)
+    return conn
 
 
-_HTTPS_OPENER = _build_https_only_opener()
+def _drop_thread_https_conn(host: str, port: int) -> None:
+    pool: dict[tuple[str, int], http.client.HTTPSConnection] | None = getattr(
+        _HTTPS_CONN_LOCAL, "pool", None
+    )
+    if pool is None:
+        return
+    conn = pool.pop((host, port), None)
+    if conn is not None:
+        try:
+            conn.close()
+        except Exception:
+            pass
 
 
 def fetch_json_https(url: str, timeout_secs: float = 15.0) -> Any:
@@ -126,12 +153,49 @@ def fetch_json_https(url: str, timeout_secs: float = 15.0) -> Any:
         raise ValueError(f"Refusing non-allowlisted or non-HTTPS URL: {url}")
     if parsed.username or parsed.password:
         raise ValueError("Refusing URL with embedded credentials")
-    req = urllib.request.Request(
-        url,
-        headers={"User-Agent": "monday-nba-backtest/1.0", "Accept": "application/json"},
-    )
-    with _HTTPS_OPENER.open(req, timeout=timeout_secs) as resp:
-        return json.loads(resp.read().decode("utf-8"))
+    port = parsed.port or 443
+    target = parsed.path or "/"
+    if parsed.query:
+        target = f"{target}?{parsed.query}"
+    headers = {
+        "User-Agent": "monday-nba-backtest/1.0",
+        "Accept": "application/json",
+        "Connection": "keep-alive",
+    }
+    for attempt in range(2):
+        conn = _get_thread_https_conn(host, port, timeout_secs)
+        try:
+            conn.request("GET", target, headers=headers)
+            resp = conn.getresponse()
+            body = resp.read()
+            status = resp.status
+            reason = resp.reason
+            resp_headers = resp.headers
+            if resp.will_close:
+                _drop_thread_https_conn(host, port)
+            if 200 <= status < 300:
+                return json.loads(body.decode("utf-8"))
+            raise urllib.error.HTTPError(url, status, reason, resp_headers, None)
+        except (
+            http.client.RemoteDisconnected,
+            http.client.BadStatusLine,
+            http.client.CannotSendRequest,
+            http.client.ResponseNotReady,
+            BrokenPipeError,
+            ConnectionResetError,
+        ) as exc:
+            _drop_thread_https_conn(host, port)
+            if attempt == 0:
+                continue
+            raise urllib.error.URLError(exc) from exc
+        except urllib.error.HTTPError:
+            raise
+        except TimeoutError:
+            _drop_thread_https_conn(host, port)
+            raise
+        except (OSError, http.client.HTTPException) as exc:
+            _drop_thread_https_conn(host, port)
+            raise urllib.error.URLError(exc) from exc
 
 
 @dataclass(frozen=True)
