@@ -9,6 +9,7 @@ use std::path::Path;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Arc;
 
+use account_ledger::LedgerCheckpoint;
 use engine::{AccountLedger, Engine};
 use hft_core::{HftError, HftResult, OrderId, Symbol, Timestamp, VenueSymbol};
 use ports::{MarketEvent, OrderIntentEnvelope, Strategy};
@@ -107,6 +108,19 @@ impl ReplayDriver {
         load_stats: TapeLoadStats,
         strategy: Box<dyn Strategy>,
     ) -> HftResult<ReplaySummary> {
+        Self::run_frames_with_checkpoint(config, fixture_sha256, frames, load_stats, strategy)
+            .map(|(summary, _)| summary)
+    }
+
+    /// Return the exact virtual ledger checkpoint used to compute the replay summary.
+    /// It may contain an open position. The driver never invents a terminal fill.
+    pub fn run_frames_with_checkpoint(
+        config: ReplayConfig,
+        fixture_sha256: String,
+        frames: &[ReplayTapeFrame],
+        load_stats: TapeLoadStats,
+        strategy: Box<dyn Strategy>,
+    ) -> HftResult<(ReplaySummary, LedgerCheckpoint)> {
         validate_replay_config(&config)?;
 
         let initial_ts_us = frames.first().map_or(0, |f| f.replay_ts_us);
@@ -252,10 +266,10 @@ impl ReplayDriver {
             }
         }
 
-        let ledger_checkpoint_digest = engine
-            .account_ledger()
-            .export_checkpoint()
+        let checkpoint = engine.account_ledger().export_checkpoint();
+        let ledger_checkpoint_digest = checkpoint
             .canonical_state_digest
+            .clone()
             .unwrap_or_default();
 
         let (frame_count, event_count, min_event_ts_us, max_event_ts_us) =
@@ -270,7 +284,7 @@ impl ReplayDriver {
                 summarize_frames(frames)
             };
 
-        Ok(ReplaySummary {
+        let summary = ReplaySummary {
             fixture_sha256,
             frame_count,
             event_count,
@@ -288,7 +302,8 @@ impl ReplayDriver {
             ledger_checkpoint_digest,
             l2_queue_telemetry: simulator.l2_queue_telemetry_snapshot(),
             fill_markouts_bps: engine.fill_markout_snapshot(),
-        })
+        };
+        Ok((summary, checkpoint))
     }
 }
 
