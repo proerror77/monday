@@ -5,11 +5,13 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::fs::{self, OpenOptions};
 use std::io::{BufRead, BufReader, Read, Seek, SeekFrom, Write};
 use std::path::{Path, PathBuf};
+use std::time::SystemTime;
 
 use anyhow::{bail, Context, Result};
 use hft_fs_safety::{ensure_real_directory, write_json_atomic, WritePolicy};
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
+use sha2::{Digest, Sha256};
 
 use super::market_data::{BookLevel, OutcomeOrderBook};
 use super::model::{
@@ -544,97 +546,169 @@ pub fn load_shadow_ledger(state_dir: &Path) -> Result<ShadowLedger> {
         .with_context(|| format!("invalid shadow ledger JSON {}", path.display()))
 }
 
-/// In-process verified watermark for `snapshots.jsonl` held by a single long-running daemon
-/// owning `StateDirWriterLock`. Allows O(1) tail-verified steady-state reads and appends while
-/// automatically falling back to full line-1 RFC-8785 verification on startup or any file drift.
-#[derive(Debug, Clone, Default)]
-pub struct VerifiedLedgerWatermark {
-    snapshots_len: u64,
-    frame_count: usize,
-    tail_frame_sha256: String,
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct FileIdentityStamp {
+    len: u64,
+    modified: Option<SystemTime>,
+    #[cfg(unix)]
+    dev: u64,
+    #[cfg(unix)]
+    ino: u64,
+    #[cfg(unix)]
+    mtime: i64,
+    #[cfg(unix)]
+    mtime_nsec: i64,
+    #[cfg(unix)]
+    ctime: i64,
+    #[cfg(unix)]
+    ctime_nsec: i64,
 }
 
-fn read_last_committed_jsonl_line(path: &Path) -> Result<Option<(u64, String)>> {
+impl FileIdentityStamp {
+    fn capture(path: &Path) -> Option<Self> {
+        let meta = fs::metadata(path).ok()?;
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::MetadataExt;
+            Some(Self {
+                len: meta.len(),
+                modified: meta.modified().ok(),
+                dev: meta.dev(),
+                ino: meta.ino(),
+                mtime: meta.mtime(),
+                mtime_nsec: meta.mtime_nsec(),
+                ctime: meta.ctime(),
+                ctime_nsec: meta.ctime_nsec(),
+            })
+        }
+        #[cfg(not(unix))]
+        {
+            Some(Self {
+                len: meta.len(),
+                modified: meta.modified().ok(),
+            })
+        }
+    }
+}
+
+fn compute_file_raw_sha256(path: &Path) -> Result<Option<(u64, Sha256, [u8; 32])>> {
     if !path.exists() {
         return Ok(None);
     }
     let mut file = fs::File::open(path)?;
-    let len = file.metadata()?.len();
-    if len == 0 {
-        return Ok(None);
-    }
-    file.seek(SeekFrom::Start(len - 1))?;
-    let mut last_byte = [0u8; 1];
-    file.read_exact(&mut last_byte)?;
-    if last_byte[0] != b'\n' {
-        return Ok(None);
-    }
-
-    const CHUNK_SIZE: u64 = 65_536;
-    let mut end = len - 1;
-    let mut line_start = 0u64;
-    let mut buf = Vec::new();
-    while end > 0 {
-        let start = end.saturating_sub(CHUNK_SIZE);
-        let to_read = (end - start) as usize;
-        buf.resize(to_read, 0);
-        file.seek(SeekFrom::Start(start))?;
-        file.read_exact(&mut buf)?;
-        if let Some(pos) = buf.iter().rposition(|&b| b == b'\n') {
-            line_start = start + (pos as u64) + 1;
+    let mut hasher = Sha256::new();
+    let mut buf = [0u8; 65_536];
+    let mut total = 0u64;
+    loop {
+        let n = file.read(&mut buf)?;
+        if n == 0 {
             break;
         }
-        end = start;
+        hasher.update(&buf[..n]);
+        total += n as u64;
     }
-
-    let line_len = (len - 1 - line_start) as usize;
-    let mut line_bytes = vec![0u8; line_len];
-    file.seek(SeekFrom::Start(line_start))?;
-    file.read_exact(&mut line_bytes)?;
-    let line = String::from_utf8(line_bytes)
-        .with_context(|| format!("invalid UTF-8 on tail line of {}", path.display()))?;
-    Ok(Some((len, line.trim().to_owned())))
+    let digest: [u8; 32] = hasher.clone().finalize().into();
+    Ok(Some((total, hasher, digest)))
 }
 
-fn verify_snapshots_tail_watermark(
+/// In-process verified watermark for `snapshots.jsonl` held by a single long-running daemon
+/// owning `StateDirWriterLock`. Records both OS file identity/version (`dev`, `ino`, `len`,
+/// `mtime`, `ctime`) and a cryptographic raw-byte SHA-256 digest of the verified file so steady-state
+/// reads/appends skip O(N) JSON+JCS parsing while still detecting any historical-frame mutation
+/// (including equal-length in-place overwrites) and falling back to full line-1 RFC-8785 verification.
+#[derive(Debug, Clone, Default)]
+pub struct VerifiedLedgerWatermark {
+    file_identity: Option<FileIdentityStamp>,
+    file_hasher: Option<Sha256>,
+    file_raw_sha256: Option<[u8; 32]>,
+    frame_count: usize,
+    tail_frame_sha256: String,
+}
+
+impl VerifiedLedgerWatermark {
+    fn clear(&mut self) {
+        self.file_identity = None;
+        self.file_hasher = None;
+        self.file_raw_sha256 = None;
+        self.frame_count = 0;
+        self.tail_frame_sha256.clear();
+    }
+
+    fn record_from_disk(&mut self, path: &Path, frame_count: usize, tail_frame_sha256: String) {
+        if frame_count == 0 || tail_frame_sha256.is_empty() {
+            self.clear();
+            return;
+        }
+        let Some(identity) = FileIdentityStamp::capture(path) else {
+            self.clear();
+            return;
+        };
+        let Ok(Some((len, hasher, digest))) = compute_file_raw_sha256(path) else {
+            self.clear();
+            return;
+        };
+        if len != identity.len {
+            self.clear();
+            return;
+        }
+        self.file_identity = Some(identity);
+        self.file_hasher = Some(hasher);
+        self.file_raw_sha256 = Some(digest);
+        self.frame_count = frame_count;
+        self.tail_frame_sha256 = tail_frame_sha256;
+    }
+
+    fn advance_after_append(
+        &mut self,
+        path: &Path,
+        appended_bytes: &[u8],
+        new_count: usize,
+        new_tail_sha256: String,
+    ) {
+        if let Some(mut hasher) = self.file_hasher.take() {
+            hasher.update(appended_bytes);
+            let digest: [u8; 32] = hasher.clone().finalize().into();
+            if let Some(identity) = FileIdentityStamp::capture(path) {
+                self.file_identity = Some(identity);
+                self.file_hasher = Some(hasher);
+                self.file_raw_sha256 = Some(digest);
+                self.frame_count = new_count;
+                self.tail_frame_sha256 = new_tail_sha256;
+                return;
+            }
+        }
+        self.record_from_disk(path, new_count, new_tail_sha256);
+    }
+}
+
+fn verify_snapshots_watermark(
     snapshots_path: &Path,
     ledger: &ShadowLedger,
     watermark: &VerifiedLedgerWatermark,
 ) -> bool {
     if watermark.frame_count == 0
-        || watermark.snapshots_len == 0
         || watermark.tail_frame_sha256.is_empty()
         || ledger.last_applied_frame_sha256 != watermark.tail_frame_sha256
     {
         return false;
     }
-    let Ok(meta) = fs::metadata(snapshots_path) else {
+    let (Some(expected_id), Some(expected_raw_sha)) =
+        (&watermark.file_identity, &watermark.file_raw_sha256)
+    else {
         return false;
     };
-    if meta.len() != watermark.snapshots_len {
-        return false;
-    }
-    let Ok(Some((actual_len, line))) = read_last_committed_jsonl_line(snapshots_path) else {
+    let Some(current_id) = FileIdentityStamp::capture(snapshots_path) else {
         return false;
     };
-    if actual_len != watermark.snapshots_len || line.is_empty() {
+    if &current_id != expected_id || current_id.len == 0 {
         return false;
     }
-    let Ok(mut val) = serde_json::from_str::<Value>(&line) else {
-        return false;
-    };
-    let recorded_sha = val
-        .get("frame_sha256")
-        .and_then(Value::as_str)
-        .unwrap_or_default()
-        .to_owned();
-    if recorded_sha != watermark.tail_frame_sha256 {
-        return false;
+    match compute_file_raw_sha256(snapshots_path) {
+        Ok(Some((actual_len, _, actual_digest))) => {
+            actual_len == expected_id.len && &actual_digest == expected_raw_sha
+        }
+        _ => false,
     }
-    if let Some(obj) = val.as_object_mut() {
-        obj.remove("frame_sha256");
-    }
-    sha256_jcs_value(&val) == recorded_sha
 }
 
 /// Loads `shadow_ledger.json` and replays any persisted `snapshots.jsonl` frames not yet recorded
@@ -646,9 +720,9 @@ pub fn load_replayed_shadow_ledger_locked(
     load_replayed_shadow_ledger_locked_inner(lock, spec, None)
 }
 
-/// Daemon fast-path variant of `load_replayed_shadow_ledger_locked` that verifies only the tail
-/// frame in O(1) when the in-process `VerifiedLedgerWatermark` matches disk length and checkpoint,
-/// falling back to full line-1 RFC-8785 verification on startup or any drift.
+/// Daemon fast-path variant of `load_replayed_shadow_ledger_locked` that verifies OS file identity
+/// and whole-file raw SHA-256 against the in-process `VerifiedLedgerWatermark` to skip O(N) JSON
+/// parsing, falling back to full line-1 RFC-8785 verification on startup or any byte/metadata drift.
 pub fn load_replayed_shadow_ledger_locked_cached(
     lock: &StateDirWriterLock,
     spec: &NbaCrossMarketSpec,
@@ -666,20 +740,18 @@ fn load_replayed_shadow_ledger_locked_inner(
     let mut ledger = load_shadow_ledger(state_dir)?;
     let snapshots_path = state_dir.join("snapshots.jsonl");
     if let Some(wm) = watermark.as_deref() {
-        if verify_snapshots_tail_watermark(&snapshots_path, &ledger, wm) {
+        if verify_snapshots_watermark(&snapshots_path, &ledger, wm) {
             return Ok(ledger);
         }
     }
     let existing_frames = recover_and_read_verified_frames(&snapshots_path, &ledger)?;
     replay_unapplied_frames(&mut ledger, &existing_frames, spec)?;
     if let Some(wm) = watermark {
-        let len = fs::metadata(&snapshots_path).map(|m| m.len()).unwrap_or(0);
-        wm.snapshots_len = len;
-        wm.frame_count = existing_frames.len();
-        wm.tail_frame_sha256 = existing_frames
+        let tail_sha = existing_frames
             .last()
             .map(|f| f.frame_sha256.clone())
             .unwrap_or_default();
+        wm.record_from_disk(&snapshots_path, existing_frames.len(), tail_sha);
     }
     Ok(ledger)
 }
@@ -809,13 +881,13 @@ fn persist_frame_internal(
     games: Vec<GameScanReport>,
     acquisition_error: Option<String>,
     now_utc_ms: i64,
-    watermark: Option<&mut VerifiedLedgerWatermark>,
+    mut watermark: Option<&mut VerifiedLedgerWatermark>,
 ) -> Result<(ScanFrame, ShadowLedger, usize)> {
     let state_dir = lock.state_dir();
     let mut ledger = load_shadow_ledger(state_dir)?;
     let snapshots_path = state_dir.join("snapshots.jsonl");
-    let (prior_count, prev_frame_sha256) = if let Some(wm) = watermark.as_deref() {
-        if verify_snapshots_tail_watermark(&snapshots_path, &ledger, wm) {
+    let (prior_count, prev_frame_sha256) = if let Some(wm) = watermark.as_deref_mut() {
+        if verify_snapshots_watermark(&snapshots_path, &ledger, wm) {
             (wm.frame_count, wm.tail_frame_sha256.clone())
         } else {
             let existing_frames = recover_and_read_verified_frames(&snapshots_path, &ledger)?;
@@ -824,6 +896,11 @@ fn persist_frame_internal(
                 .last()
                 .map_or_else(|| "0".repeat(64), |f| f.frame_sha256.clone());
             replay_unapplied_frames(&mut ledger, &existing_frames, spec)?;
+            if count > 0 {
+                wm.record_from_disk(&snapshots_path, count, prev.clone());
+            } else {
+                wm.clear();
+            }
             (count, prev)
         }
     } else {
@@ -894,9 +971,12 @@ fn persist_frame_internal(
 
     let new_count = prior_count + 1;
     if let Some(wm) = watermark {
-        wm.snapshots_len = committed_offset + (line.len() as u64);
-        wm.frame_count = new_count;
-        wm.tail_frame_sha256 = frame.frame_sha256.clone();
+        wm.advance_after_append(
+            &snapshots_path,
+            line.as_bytes(),
+            new_count,
+            frame.frame_sha256.clone(),
+        );
     }
 
     Ok((frame, ledger, new_count))

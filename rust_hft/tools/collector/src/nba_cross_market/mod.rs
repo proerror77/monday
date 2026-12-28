@@ -4437,7 +4437,7 @@ mod tests {
 
         let (f2, _, cnt2) = persist_scan_frame_and_ledger_locked_cached(
             &lock,
-            "2026-12-26",
+            "2026-12-27",
             &spec,
             Vec::new(),
             1_798_300_010_000,
@@ -4447,17 +4447,41 @@ mod tests {
         assert_eq!(cnt2, 2);
         assert_eq!(f2.prev_frame_sha256, f1.frame_sha256);
 
-        // Tamper snapshots.jsonl tail -> cached watermark MUST fall back and fail closed!
+        // Equal-length in-place overwrite ONLY on historical frame 1 (last frame untouched!) ->
+        // cached watermark MUST detect the historical prefix change and fail closed.
         let snap_path = state_dir.join("snapshots.jsonl");
         let raw_snaps = std::fs::read_to_string(&snap_path).expect("read snapshots");
-        std::fs::write(&snap_path, raw_snaps.replace("2026-12-26", "2026-12-29"))
-            .expect("tamper snapshots");
+        let tampered_snaps = raw_snaps.replacen("2026-12-26", "2026-12-29", 1);
+        assert_eq!(tampered_snaps.len(), raw_snaps.len());
+        {
+            use std::io::{Seek, SeekFrom, Write};
+            let mut fh = std::fs::OpenOptions::new()
+                .write(true)
+                .open(&snap_path)
+                .expect("open snapshots in-place");
+            fh.seek(SeekFrom::Start(0)).expect("seek 0");
+            fh.write_all(tampered_snaps.as_bytes())
+                .expect("in-place overwrite snapshots");
+            fh.sync_data().expect("sync snapshots");
+        }
         assert!(
             load_replayed_shadow_ledger_locked_cached(&lock, &spec, &mut lwm).is_err(),
-            "tampered snapshots.jsonl must fail closed even with warm VerifiedLedgerWatermark"
+            "equal-length historical frame-1 tamper in snapshots.jsonl must fail closed"
+        );
+        assert!(
+            persist_scan_frame_and_ledger_locked_cached(
+                &lock,
+                "2026-12-28",
+                &spec,
+                Vec::new(),
+                1_798_300_020_000,
+                &mut lwm,
+            )
+            .is_err(),
+            "append after equal-length historical frame-1 tamper in snapshots.jsonl must fail closed"
         );
 
-        // 2. L2 tape watermark O(1) steady-state append + full chain verification
+        // 2. L2 tape watermark steady-state append + full chain verification
         let mut twm = VerifiedTapeWatermark::default();
         let (tf1, st1) = persist_l2_tape_frame_cached(
             &tape_dir,
@@ -4470,7 +4494,7 @@ mod tests {
         assert_eq!(st1.frame_count, 1);
         let (tf2, st2) = persist_l2_tape_frame_cached(
             &tape_dir,
-            "2026-12-26",
+            "2026-12-27",
             1_798_300_010_000,
             Vec::new(),
             &mut twm,
@@ -4484,21 +4508,33 @@ mod tests {
         assert_eq!(frames.len(), 2);
         assert!(summary.state_machine_synced);
 
-        // Tamper l2_tape.jsonl -> cached watermark MUST fall back and fail closed!
+        // Equal-length in-place overwrite ONLY on historical frame 1 (last frame untouched!) ->
+        // cached tape watermark MUST detect the historical prefix change and fail closed.
         let tape_path = tape_dir.join("l2_tape.jsonl");
         let raw_tape = std::fs::read_to_string(&tape_path).expect("read tape");
-        std::fs::write(&tape_path, raw_tape.replace("2026-12-26", "2026-12-29"))
-            .expect("tamper tape");
+        let tampered_tape = raw_tape.replacen("2026-12-26", "2026-12-29", 1);
+        assert_eq!(tampered_tape.len(), raw_tape.len());
+        {
+            use std::io::{Seek, SeekFrom, Write};
+            let mut fh = std::fs::OpenOptions::new()
+                .write(true)
+                .open(&tape_path)
+                .expect("open tape in-place");
+            fh.seek(SeekFrom::Start(0)).expect("seek 0");
+            fh.write_all(tampered_tape.as_bytes())
+                .expect("in-place overwrite tape");
+            fh.sync_data().expect("sync tape");
+        }
         assert!(
             persist_l2_tape_frame_cached(
                 &tape_dir,
-                "2026-12-26",
+                "2026-12-28",
                 1_798_300_020_000,
                 Vec::new(),
                 &mut twm,
             )
             .is_err(),
-            "tampered l2_tape.jsonl must fail closed even with warm VerifiedTapeWatermark"
+            "equal-length historical frame-1 tamper in l2_tape.jsonl must fail closed"
         );
     }
 }
