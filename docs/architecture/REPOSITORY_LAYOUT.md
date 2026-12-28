@@ -125,7 +125,7 @@ runtime-owned policy, and Paper/Shadow/Live gates determine its authority.
 
 `rust_hft/governance-contracts` owns the fixed `monday.runtime_bundle.v1`
 artifact and signed runtime attribution schema. `hft-foundry-seam` bridges
-Monday Ontology V2 (`proerror77/monday-foundry-solution`) and ADR-0006 Python
+`MondayV3` (`proerror77/monday-foundry-solution`) and ADR-0006 Python
 research workflows to Monday via three external binaries:
 
 - `monday-export-manifests`: exports content-addressed data/manifest metadata.

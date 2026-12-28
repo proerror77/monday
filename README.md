@@ -13,7 +13,7 @@ Legacy offline Rust research workspaces (`rust_hft/prediction-markets`,
 (`libduckdb-sys`), the paused PG/CH control-plane platform, and the legacy spot
 replay stack (`rust_hft/apps/backtest`, `rust_hft/research-core/{cex-input,manifest}`,
 `rust_hft/data-pipelines/core`, `parquet`) are retired.
-Ontology V2 lives in `proerror77/monday-foundry-solution` ([ADR-0005](docs/architecture/ADR-0005-foundry-ontology.md))
+MDN Foundry installs `MondayV3` from [the solution repository](https://github.com/proerror77/monday-foundry-solution/tree/main/solution-v3) ([ADR-0005](docs/architecture/ADR-0005-foundry-ontology.md))
 and offline research uses Python/Rust workflows ([ADR-0006](docs/architecture/ADR-0006-python-allowed.md)).
 Monday connects across that boundary strictly through the external leaf crate
 `hft-foundry-seam` (`monday-export-manifests`, `monday-executor`,

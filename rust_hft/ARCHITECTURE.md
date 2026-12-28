@@ -8,7 +8,7 @@ outside the trading loop.
 
 ```mermaid
 flowchart TB
-    subgraph Foundry["MDN Foundry / MondayV2"]
+    subgraph Foundry["MDN Foundry / MondayV3"]
         REG["Research plans and model registry"]
         GOV["Validation, allocation, approval and desired state"]
         OBS["Observed state and receipts"]
@@ -43,7 +43,7 @@ flowchart TB
 
 | Domain | Owns | Must exclude |
 | --- | --- | --- |
-| MDN Foundry | MondayV2 objects, permissions, lifecycle decisions, registry and observed projections | Signing keys, venue commands, runtime overrides |
+| MDN Foundry | MondayV3 objects, permissions, lifecycle decisions, registry and observed projections | Signing keys, venue commands, runtime overrides |
 | Python research | Exploration, training, evaluation and candidate export | Self-promotion, trading credentials, execution adapters |
 | Monday host | Offline signing, intent verification, bounded commands, independent readback and receipt delivery | Direct order submission through the Foundry seam |
 | Live acquisition | Market streams, account and reference archives, Polymarket tapes (`tools/collector`) | Order-loop engine, execution adapters, Parquet, ClickHouse, DuckDB |
