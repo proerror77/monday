@@ -8,6 +8,11 @@ rust-version.workspace = true
 [lib]
 name = "runtime"
 
+# Offline one-shot replay only. This target is never linked by hft-live.
+[[example]]
+name = "monday-cex-replay"
+required-features = ["deterministic-replay", "strategy-formula"]
+
 [dependencies]
 # Core dependencies
 hft_core = { package = "hft-core", path = "../core" }

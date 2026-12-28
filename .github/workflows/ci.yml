@@ -315,6 +315,11 @@ jobs:
             [[ ",${{ needs.scope.outputs.loop_packages }}," == *",$package,"* ]] || clippy_args+=(-p "$package")
           done
           if (( ${#clippy_args[@]} )); then "$GITHUB_WORKSPACE/rust_hft/scripts/cargo-scoped.sh" clippy "${clippy_args[@]}" --all-targets --locked --no-deps -- -D warnings; fi
+          if [[ ",$package_list," == *",hft-runtime,"* ]]; then
+            replay_args=(-p hft-runtime --no-default-features --features "deterministic-replay,strategy-formula" --example monday-cex-replay --locked)
+            "$GITHUB_WORKSPACE/rust_hft/scripts/cargo-scoped.sh" test "${replay_args[@]}"
+            "$GITHUB_WORKSPACE/rust_hft/scripts/cargo-scoped.sh" clippy "${replay_args[@]}" --no-deps -- -D warnings
+          fi
           if [[ ",$package_list," == *",hft-deep-wick-live,"* ]]; then
             "$GITHUB_WORKSPACE/rust_hft/scripts/cargo-scoped.sh" build -p hft-deep-wick-live --bin monday-deep-wick-live --locked
             bash "$GITHUB_WORKSPACE/deployment/aliyun/test-deep-wick-hostctl.sh"
