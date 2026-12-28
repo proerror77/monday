@@ -826,20 +826,37 @@ def replay_l2_tape_q4_surge(
             fav_side = "home" if surge_diff > 0.0 else "away"
             fav_team = home_t if fav_side == "home" else away_t
             resting_px: float | None = None
+            resting_posted_ts: int | None = None
             filled_px: float | None = None
             entry_ts: int | None = None
             for p in pts:
                 if not p["valid"]:
                     if resting_px is not None:
                         resting_px = None
+                        resting_posted_ts = None
                         arm1_cancels += 1
                     continue
                 sb = p[fav_side]
                 if filled_px is None and resting_px is not None:
+                    ttl_expired = (
+                        resting_posted_ts is not None
+                        and (p["ts"] - resting_posted_ts) > int(round(spec.quote_ttl_secs * 1000.0))
+                    )
+                    late_q4_cutoff = (
+                        p["period"] == 4
+                        and p["clock_secs"] is not None
+                        and p["clock_secs"] < 480.0
+                    )
+                    if ttl_expired or late_q4_cutoff:
+                        resting_px = None
+                        resting_posted_ts = None
+                        arm1_cancels += 1
+                        continue
                     if _strict_maker_buy_filled(sb["asks"], resting_px, spec.clip_shares):
                         filled_px = resting_px
                         entry_ts = p["ts"]
                         resting_px = None
+                        resting_posted_ts = None
                         break
                 if (
                     filled_px is None
@@ -856,6 +873,7 @@ def replay_l2_tape_q4_surge(
                     )
                     if margin_ok and 0.25 <= sb["mid"] <= 0.75:
                         resting_px = sb["best_bid"]
+                        resting_posted_ts = p["ts"]
             if filled_px is not None:
                 exit_px, exit_fee, reason = _terminal_mark(
                     last_valid[fav_side], fav_team, away_t, home_t, slug

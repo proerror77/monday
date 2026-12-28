@@ -4398,4 +4398,143 @@ mod tests {
         assert!(validate_shock_foundry_url("http://127.0.0.1:4780").is_ok());
         assert!(validate_shock_foundry_url("http://evil.example.com").is_err());
     }
+
+    #[test]
+    fn daemon_watermarks_preserve_rfc8785_chains_and_fail_closed_on_tamper() {
+        use super::l2_inplay_tape::{
+            persist_l2_tape_frame_cached, verify_l2_tape_chain, VerifiedTapeWatermark,
+        };
+        use super::ledger::{
+            load_replayed_shadow_ledger_locked_cached,
+            persist_scan_frame_and_ledger_locked_cached, StateDirWriterLock,
+            VerifiedLedgerWatermark,
+        };
+
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let state_dir = tmp.path().join("state");
+        let tape_dir = tmp.path().join("l2-tape");
+        let spec = NbaCrossMarketSpec::default();
+
+        // 1. Ledger watermark O(1) steady-state append + full chain verification
+        let lock = StateDirWriterLock::try_acquire(&state_dir).expect("state lock");
+        let mut lwm = VerifiedLedgerWatermark::default();
+        let _ = load_replayed_shadow_ledger_locked_cached(&lock, &spec, &mut lwm)
+            .expect("initial load");
+        let (f1, _, cnt1) = persist_scan_frame_and_ledger_locked_cached(
+            &lock,
+            "2026-12-26",
+            &spec,
+            Vec::new(),
+            1_798_300_000_000,
+            &mut lwm,
+        )
+        .expect("frame 1");
+        assert_eq!(cnt1, 1);
+
+        let led_cached = load_replayed_shadow_ledger_locked_cached(&lock, &spec, &mut lwm)
+            .expect("cached load");
+        assert_eq!(led_cached.last_applied_frame_sha256, f1.frame_sha256);
+
+        let (f2, _, cnt2) = persist_scan_frame_and_ledger_locked_cached(
+            &lock,
+            "2026-12-27",
+            &spec,
+            Vec::new(),
+            1_798_300_010_000,
+            &mut lwm,
+        )
+        .expect("frame 2");
+        assert_eq!(cnt2, 2);
+        assert_eq!(f2.prev_frame_sha256, f1.frame_sha256);
+
+        // Equal-length in-place overwrite ONLY on historical frame 1 (last frame untouched!) ->
+        // cached watermark MUST detect the historical prefix change and fail closed.
+        let snap_path = state_dir.join("snapshots.jsonl");
+        let raw_snaps = std::fs::read_to_string(&snap_path).expect("read snapshots");
+        let tampered_snaps = raw_snaps.replacen("2026-12-26", "2026-12-29", 1);
+        assert_eq!(tampered_snaps.len(), raw_snaps.len());
+        {
+            use std::io::{Seek, SeekFrom, Write};
+            let mut fh = std::fs::OpenOptions::new()
+                .write(true)
+                .open(&snap_path)
+                .expect("open snapshots in-place");
+            fh.seek(SeekFrom::Start(0)).expect("seek 0");
+            fh.write_all(tampered_snaps.as_bytes())
+                .expect("in-place overwrite snapshots");
+            fh.sync_data().expect("sync snapshots");
+        }
+        assert!(
+            load_replayed_shadow_ledger_locked_cached(&lock, &spec, &mut lwm).is_err(),
+            "equal-length historical frame-1 tamper in snapshots.jsonl must fail closed"
+        );
+        assert!(
+            persist_scan_frame_and_ledger_locked_cached(
+                &lock,
+                "2026-12-28",
+                &spec,
+                Vec::new(),
+                1_798_300_020_000,
+                &mut lwm,
+            )
+            .is_err(),
+            "append after equal-length historical frame-1 tamper in snapshots.jsonl must fail closed"
+        );
+
+        // 2. L2 tape watermark steady-state append + full chain verification
+        let mut twm = VerifiedTapeWatermark::default();
+        let (tf1, st1) = persist_l2_tape_frame_cached(
+            &tape_dir,
+            "2026-12-26",
+            1_798_300_000_000,
+            Vec::new(),
+            &mut twm,
+        )
+        .expect("tape frame 1");
+        assert_eq!(st1.frame_count, 1);
+        let (tf2, st2) = persist_l2_tape_frame_cached(
+            &tape_dir,
+            "2026-12-27",
+            1_798_300_010_000,
+            Vec::new(),
+            &mut twm,
+        )
+        .expect("tape frame 2");
+        assert_eq!(st2.frame_count, 2);
+        assert_eq!(tf2.prev_frame_sha256, tf1.frame_sha256);
+
+        let (summary, frames) = verify_l2_tape_chain(&tape_dir).expect("full tape chain valid");
+        assert_eq!(summary.frame_count, 2);
+        assert_eq!(frames.len(), 2);
+        assert!(summary.state_machine_synced);
+
+        // Equal-length in-place overwrite ONLY on historical frame 1 (last frame untouched!) ->
+        // cached tape watermark MUST detect the historical prefix change and fail closed.
+        let tape_path = tape_dir.join("l2_tape.jsonl");
+        let raw_tape = std::fs::read_to_string(&tape_path).expect("read tape");
+        let tampered_tape = raw_tape.replacen("2026-12-26", "2026-12-29", 1);
+        assert_eq!(tampered_tape.len(), raw_tape.len());
+        {
+            use std::io::{Seek, SeekFrom, Write};
+            let mut fh = std::fs::OpenOptions::new()
+                .write(true)
+                .open(&tape_path)
+                .expect("open tape in-place");
+            fh.seek(SeekFrom::Start(0)).expect("seek 0");
+            fh.write_all(tampered_tape.as_bytes())
+                .expect("in-place overwrite tape");
+            fh.sync_data().expect("sync tape");
+        }
+        assert!(
+            persist_l2_tape_frame_cached(
+                &tape_dir,
+                "2026-12-28",
+                1_798_300_020_000,
+                Vec::new(),
+                &mut twm,
+            )
+            .is_err(),
+            "equal-length historical frame-1 tamper in l2_tape.jsonl must fail closed"
+        );
+    }
 }

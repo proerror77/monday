@@ -47,7 +47,8 @@ use super::shock_foundry_v3::{
     ShockFoundryTelemetry,
 };
 use super::spec::{
-    polymarket_v2_taker_fee_per_share, sha256_jcs_value, EXECUTION_MODE,
+    default_nba_slate_date_pair_iso, polymarket_v2_taker_fee_per_share, sha256_jcs_value,
+    EXECUTION_MODE,
 };
 
 pub const SHOCK_TAPE_SCHEMA_VERSION: &str = "monday.nba_subsecond_shock_tape.v1";
@@ -795,10 +796,7 @@ pub fn apply_poly_ws_invalidation(
 )]
 fn watcher_utc_now() -> (i64, String, String) {
     let now = Utc::now();
-    let today = now.format("%Y-%m-%d").to_string();
-    let tomorrow = (now + chrono::Duration::days(1))
-        .format("%Y-%m-%d")
-        .to_string();
+    let (today, tomorrow) = default_nba_slate_date_pair_iso(now);
     (now.timestamp_millis(), today, tomorrow)
 }
 

@@ -8,13 +8,15 @@
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::fs::{self, File, OpenOptions};
-use std::io::{BufRead, BufReader, Seek, SeekFrom, Write};
+use std::io::{BufRead, BufReader, Read, Seek, SeekFrom, Write};
 use std::path::{Path, PathBuf};
+use std::time::SystemTime;
 
 use anyhow::{bail, Context, Result};
 use hft_fs_safety::{ensure_real_directory, write_json_atomic, WritePolicy};
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
+use sha2::{Digest, Sha256};
 
 use super::market_data::{
     BookLevel, EspnGameAnchor, EspnLiveGameStatus, KalshiNbaGame, OutcomeOrderBook,
@@ -965,6 +967,174 @@ fn recover_tail_commit_boundary(tape_path: &Path, state_path: &Path) -> Result<(
     Ok(())
 }
 
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct TapeFileIdentityStamp {
+    len: u64,
+    modified: Option<SystemTime>,
+    #[cfg(unix)]
+    dev: u64,
+    #[cfg(unix)]
+    ino: u64,
+    #[cfg(unix)]
+    mtime: i64,
+    #[cfg(unix)]
+    mtime_nsec: i64,
+    #[cfg(unix)]
+    ctime: i64,
+    #[cfg(unix)]
+    ctime_nsec: i64,
+}
+
+impl TapeFileIdentityStamp {
+    fn capture(path: &Path) -> Option<Self> {
+        let meta = fs::metadata(path).ok()?;
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::MetadataExt;
+            Some(Self {
+                len: meta.len(),
+                modified: meta.modified().ok(),
+                dev: meta.dev(),
+                ino: meta.ino(),
+                mtime: meta.mtime(),
+                mtime_nsec: meta.mtime_nsec(),
+                ctime: meta.ctime(),
+                ctime_nsec: meta.ctime_nsec(),
+            })
+        }
+        #[cfg(not(unix))]
+        {
+            Some(Self {
+                len: meta.len(),
+                modified: meta.modified().ok(),
+            })
+        }
+    }
+}
+
+fn compute_tape_file_raw_sha256(path: &Path) -> Result<Option<(u64, Sha256, [u8; 32])>> {
+    if !path.exists() {
+        return Ok(None);
+    }
+    let mut file = File::open(path)?;
+    let mut hasher = Sha256::new();
+    let mut buf = [0u8; 65_536];
+    let mut total = 0u64;
+    loop {
+        let n = file.read(&mut buf)?;
+        if n == 0 {
+            break;
+        }
+        hasher.update(&buf[..n]);
+        total += n as u64;
+    }
+    let digest: [u8; 32] = hasher.clone().finalize().into();
+    Ok(Some((total, hasher, digest)))
+}
+
+/// In-process verified watermark for `l2_tape.jsonl` held by a single long-running daemon.
+/// Records both OS file identity/version (`dev`, `ino`, `len`, `mtime`, `ctime`) and a
+/// cryptographic raw-byte SHA-256 digest of the verified tape so steady-state appends skip O(N)
+/// JSON+JCS parsing while detecting any historical-frame mutation (including equal-length
+/// in-place overwrites) and falling back to full line-1 RFC-8785 verification fail-closed.
+#[derive(Debug, Clone, Default)]
+pub struct VerifiedTapeWatermark {
+    file_identity: Option<TapeFileIdentityStamp>,
+    file_hasher: Option<Sha256>,
+    file_raw_sha256: Option<[u8; 32]>,
+    tail_frame_sha256: String,
+}
+
+impl VerifiedTapeWatermark {
+    fn clear(&mut self) {
+        self.file_identity = None;
+        self.file_hasher = None;
+        self.file_raw_sha256 = None;
+        self.tail_frame_sha256.clear();
+    }
+
+    fn record_from_disk(&mut self, path: &Path, tail_frame_sha256: String) {
+        if tail_frame_sha256.is_empty() {
+            self.clear();
+            return;
+        }
+        let Some(identity) = TapeFileIdentityStamp::capture(path) else {
+            self.clear();
+            return;
+        };
+        let Ok(Some((len, hasher, digest))) = compute_tape_file_raw_sha256(path) else {
+            self.clear();
+            return;
+        };
+        if len != identity.len {
+            self.clear();
+            return;
+        }
+        self.file_identity = Some(identity);
+        self.file_hasher = Some(hasher);
+        self.file_raw_sha256 = Some(digest);
+        self.tail_frame_sha256 = tail_frame_sha256;
+    }
+
+    fn advance_after_append(&mut self, path: &Path, appended_bytes: &[u8], new_tail_sha256: String) {
+        if let Some(mut hasher) = self.file_hasher.take() {
+            hasher.update(appended_bytes);
+            let digest: [u8; 32] = hasher.clone().finalize().into();
+            if let Some(identity) = TapeFileIdentityStamp::capture(path) {
+                self.file_identity = Some(identity);
+                self.file_hasher = Some(hasher);
+                self.file_raw_sha256 = Some(digest);
+                self.tail_frame_sha256 = new_tail_sha256;
+                return;
+            }
+        }
+        self.record_from_disk(path, new_tail_sha256);
+    }
+}
+
+fn try_load_caught_up_shadow_state_from_watermark(
+    tape_dir: &Path,
+    journal: &[OntologyQuoteJournalEntry],
+    watermark: &VerifiedTapeWatermark,
+) -> Option<(String, InPlayShadowStateMachine)> {
+    if watermark.tail_frame_sha256.is_empty() {
+        return None;
+    }
+    let (Some(expected_id), Some(expected_raw_sha)) =
+        (&watermark.file_identity, &watermark.file_raw_sha256)
+    else {
+        return None;
+    };
+    let tape_path = tape_dir.join("l2_tape.jsonl");
+    let state_path = tape_dir.join("inplay_shadow_state.json");
+    let current_id = TapeFileIdentityStamp::capture(&tape_path)?;
+    if &current_id != expected_id || current_id.len == 0 || !state_path.exists() {
+        return None;
+    }
+    let loaded: InPlayShadowStateMachine =
+        serde_json::from_str(&fs::read_to_string(&state_path).ok()?).ok()?;
+    if loaded.last_frame_sha256 != watermark.tail_frame_sha256 {
+        return None;
+    }
+    if loaded.applied_ontology_journal_seq != journal.len() {
+        return None;
+    }
+    if journal.is_empty() && state_has_ontology_quote_history(&loaded) {
+        return None;
+    }
+    if loaded.applied_ontology_journal_seq > 0
+        && journal[loaded.applied_ontology_journal_seq - 1].entry_sha256
+            != loaded.last_ontology_journal_sha256
+    {
+        return None;
+    }
+    let (actual_len, _, actual_digest) = compute_tape_file_raw_sha256(&tape_path).ok()??;
+    if actual_len != expected_id.len || &actual_digest != expected_raw_sha {
+        return None;
+    }
+    Some((watermark.tail_frame_sha256.clone(), loaded))
+}
+
 /// Appends one verified L2 orderbook tape frame to `l2_tape.jsonl` and atomically updates
 /// `inplay_shadow_state.json` under an exclusive file lock.
 pub fn persist_l2_tape_frame(
@@ -973,7 +1143,26 @@ pub fn persist_l2_tape_frame(
     captured_utc_ms: i64,
     games: Vec<NbaL2GameTapeRecord>,
 ) -> Result<(NbaL2TapeFrame, InPlayShadowStateMachine)> {
-    persist_l2_tape_frame_inner(tape_dir, date_iso, captured_utc_ms, games, None)
+    persist_l2_tape_frame_inner(tape_dir, date_iso, captured_utc_ms, games, None, None)
+}
+
+/// Daemon fast-path variant of `persist_l2_tape_frame` using an O(1) tail-verified
+/// `VerifiedTapeWatermark`, automatically falling back to full line-1 verification on any drift.
+pub fn persist_l2_tape_frame_cached(
+    tape_dir: &Path,
+    date_iso: &str,
+    captured_utc_ms: i64,
+    games: Vec<NbaL2GameTapeRecord>,
+    watermark: &mut VerifiedTapeWatermark,
+) -> Result<(NbaL2TapeFrame, InPlayShadowStateMachine)> {
+    persist_l2_tape_frame_inner(
+        tape_dir,
+        date_iso,
+        captured_utc_ms,
+        games,
+        None,
+        Some(watermark),
+    )
 }
 
 /// Persists a fail-closed acquisition-failure frame into `l2_tape.jsonl` and cancels all resting
@@ -990,6 +1179,25 @@ pub fn persist_l2_tape_acquisition_failure_cancel(
         captured_utc_ms,
         Vec::new(),
         Some(reason.to_owned()),
+        None,
+    )
+}
+
+/// Daemon fast-path variant of `persist_l2_tape_acquisition_failure_cancel`.
+pub fn persist_l2_tape_acquisition_failure_cancel_cached(
+    tape_dir: &Path,
+    date_iso: &str,
+    captured_utc_ms: i64,
+    reason: &str,
+    watermark: &mut VerifiedTapeWatermark,
+) -> Result<(NbaL2TapeFrame, InPlayShadowStateMachine)> {
+    persist_l2_tape_frame_inner(
+        tape_dir,
+        date_iso,
+        captured_utc_ms,
+        Vec::new(),
+        Some(reason.to_owned()),
+        Some(watermark),
     )
 }
 
@@ -1086,14 +1294,24 @@ fn state_has_ontology_quote_history(state: &InPlayShadowStateMachine) -> bool {
 
 fn load_caught_up_shadow_state(
     tape_dir: &Path,
+    watermark: Option<&mut VerifiedTapeWatermark>,
 ) -> Result<(String, InPlayShadowStateMachine, Vec<OntologyQuoteJournalEntry>, bool)> {
     let tape_path = tape_dir.join("l2_tape.jsonl");
     let journal_path = tape_dir.join("ontology_quote_events.jsonl");
     let state_path = tape_dir.join("inplay_shadow_state.json");
 
-    recover_tail_commit_boundary(&tape_path, &state_path)?;
     recover_ontology_journal_tail_commit_boundary(&journal_path, &state_path)?;
     let journal = read_and_verify_ontology_quote_journal(tape_dir)?;
+
+    if let Some(wm) = watermark.as_deref() {
+        if let Some((tail_sha, sm)) =
+            try_load_caught_up_shadow_state_from_watermark(tape_dir, &journal, wm)
+        {
+            return Ok((tail_sha, sm, journal, false));
+        }
+    }
+
+    recover_tail_commit_boundary(&tape_path, &state_path)?;
 
     if tape_path.exists() && fs::metadata(&tape_path)?.len() > 0 {
         let (summary, frames) = verify_l2_tape_chain(tape_dir)?;
@@ -1177,6 +1395,9 @@ fn load_caught_up_shadow_state(
             sm.last_frame_sha256 = summary.tail_frame_sha256.clone();
             caught_up = true;
         }
+        if let Some(wm) = watermark {
+            wm.record_from_disk(&tape_path, summary.tail_frame_sha256.clone());
+        }
         Ok((summary.tail_frame_sha256, sm, journal, caught_up))
     } else {
         let genesis = "0".repeat(64);
@@ -1215,12 +1436,14 @@ fn persist_l2_tape_frame_inner(
     captured_utc_ms: i64,
     games: Vec<NbaL2GameTapeRecord>,
     acquisition_error: Option<String>,
+    mut watermark: Option<&mut VerifiedTapeWatermark>,
 ) -> Result<(NbaL2TapeFrame, InPlayShadowStateMachine)> {
     let _lock = acquire_tape_lock(tape_dir)?;
     let tape_path = tape_dir.join("l2_tape.jsonl");
     let state_path = tape_dir.join("inplay_shadow_state.json");
 
-    let (prev_hash, mut state, _, _) = load_caught_up_shadow_state(tape_dir)?;
+    let (prev_hash, mut state, _, _) =
+        load_caught_up_shadow_state(tape_dir, watermark.as_deref_mut())?;
 
     let mut frame = NbaL2TapeFrame {
         schema_version: L2_TAPE_SCHEMA_VERSION.to_owned(),
@@ -1234,12 +1457,13 @@ fn persist_l2_tape_frame_inner(
     };
     frame.frame_sha256 = compute_tape_frame_hash(&frame)?;
 
+    let line = format!("{}\n", serde_json::to_string(&frame)?);
     let mut fh = OpenOptions::new()
         .create(true)
         .append(true)
         .open(&tape_path)
         .with_context(|| format!("failed opening {} for append", tape_path.display()))?;
-    writeln!(fh, "{}", serde_json::to_string(&frame)?)
+    fh.write_all(line.as_bytes())
         .with_context(|| format!("failed writing L2 tape frame to {}", tape_path.display()))?;
     fh.sync_all()
         .with_context(|| format!("failed fsyncing {}", tape_path.display()))?;
@@ -1247,6 +1471,10 @@ fn persist_l2_tape_frame_inner(
     state.reconcile_frame(&frame);
     write_json_atomic(&state_path, &json!(state), WritePolicy::default())
         .with_context(|| format!("failed writing {}", state_path.display()))?;
+
+    if let Some(wm) = watermark {
+        wm.advance_after_append(&tape_path, line.as_bytes(), frame.frame_sha256.clone());
+    }
 
     Ok((frame, state))
 }
@@ -1295,6 +1523,7 @@ fn append_and_apply_ontology_journal_op(
     op: OntologyQuoteJournalOp,
     decisions: &[super::inplay_ontology::OntologyAdjudicatedInPlayDecision],
     now_utc_ms: i64,
+    watermark: Option<&mut VerifiedTapeWatermark>,
 ) -> Result<(usize, usize)> {
     let _lock = acquire_tape_lock(tape_dir)?;
     let state_path = tape_dir.join("inplay_shadow_state.json");
@@ -1306,7 +1535,7 @@ fn append_and_apply_ontology_journal_op(
     {
         return Ok((0, 0));
     }
-    let (_, mut state, journal, caught_up) = load_caught_up_shadow_state(tape_dir)?;
+    let (_, mut state, journal, caught_up) = load_caught_up_shadow_state(tape_dir, watermark)?;
 
     let approved_keys: std::collections::BTreeSet<String> = decisions
         .iter()
@@ -1386,6 +1615,24 @@ pub fn revoke_unapproved_ontology_dead_ball_quotes(
         OntologyQuoteJournalOp::RevokeUnapproved,
         decisions,
         now_utc_ms,
+        None,
+    )?;
+    Ok(revoked)
+}
+
+/// Daemon fast-path variant of `revoke_unapproved_ontology_dead_ball_quotes`.
+pub fn revoke_unapproved_ontology_dead_ball_quotes_cached(
+    tape_dir: &Path,
+    decisions: &[super::inplay_ontology::OntologyAdjudicatedInPlayDecision],
+    now_utc_ms: i64,
+    watermark: &mut VerifiedTapeWatermark,
+) -> Result<usize> {
+    let (_armed, revoked) = append_and_apply_ontology_journal_op(
+        tape_dir,
+        OntologyQuoteJournalOp::RevokeUnapproved,
+        decisions,
+        now_utc_ms,
+        Some(watermark),
     )?;
     Ok(revoked)
 }
@@ -1403,6 +1650,24 @@ pub fn arm_ontology_adjudicated_dead_ball_quotes(
         OntologyQuoteJournalOp::ReconcileAndArm,
         decisions,
         now_utc_ms,
+        None,
+    )?;
+    Ok(armed)
+}
+
+/// Daemon fast-path variant of `arm_ontology_adjudicated_dead_ball_quotes`.
+pub fn arm_ontology_adjudicated_dead_ball_quotes_cached(
+    tape_dir: &Path,
+    decisions: &[super::inplay_ontology::OntologyAdjudicatedInPlayDecision],
+    now_utc_ms: i64,
+    watermark: &mut VerifiedTapeWatermark,
+) -> Result<usize> {
+    let (armed, _revoked) = append_and_apply_ontology_journal_op(
+        tape_dir,
+        OntologyQuoteJournalOp::ReconcileAndArm,
+        decisions,
+        now_utc_ms,
+        Some(watermark),
     )?;
     Ok(armed)
 }

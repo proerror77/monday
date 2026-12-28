@@ -15,19 +15,24 @@ use hft_collector::nba_cross_market::{
     },
     inplay_ontology::{build_event_checkpoint_for_game, BuildEventCheckpointInput},
     l2_inplay_tape::{
-        arm_ontology_adjudicated_dead_ball_quotes, classify_inplay_shadow_phase,
-        persist_l2_tape_acquisition_failure_cancel, persist_l2_tape_frame,
-        revoke_unapproved_ontology_dead_ball_quotes, verify_l2_tape_chain, InPlayShadowPhase,
-        NbaL2GameTapeRecord, DEFAULT_L2_TAPE_DEPTH,
+        arm_ontology_adjudicated_dead_ball_quotes,
+        arm_ontology_adjudicated_dead_ball_quotes_cached, classify_inplay_shadow_phase,
+        persist_l2_tape_acquisition_failure_cancel,
+        persist_l2_tape_acquisition_failure_cancel_cached, persist_l2_tape_frame,
+        persist_l2_tape_frame_cached, revoke_unapproved_ontology_dead_ball_quotes,
+        revoke_unapproved_ontology_dead_ball_quotes_cached, verify_l2_tape_chain,
+        InPlayShadowPhase, NbaL2GameTapeRecord, VerifiedTapeWatermark, DEFAULT_L2_TAPE_DEPTH,
     },
     ledger::{
-        load_replayed_shadow_ledger_locked, persist_acquisition_failure_cancel_locked,
-        persist_scan_frame_and_ledger_locked, StateDirWriterLock,
+        load_replayed_shadow_ledger_locked, load_replayed_shadow_ledger_locked_cached,
+        persist_acquisition_failure_cancel_locked,
+        persist_acquisition_failure_cancel_locked_cached, persist_scan_frame_and_ledger_locked,
+        persist_scan_frame_and_ledger_locked_cached, StateDirWriterLock, VerifiedLedgerWatermark,
     },
     market_data::NbaMarketDataClient,
     model::{evaluate_aligned_game, AlignedGameInput, GameScanReport},
     shock_foundry_v3::ShockFoundryConfig,
-    spec::{sha256_hex, ExecutionAction, NbaCrossMarketSpec},
+    spec::{default_nba_slate_date_iso, sha256_hex, ExecutionAction, NbaCrossMarketSpec},
     ws_shock_recorder::{
         run_subsecond_shock_watcher, verify_shock_tape_chain, ShockWatchConfig,
     },
@@ -90,7 +95,7 @@ struct WatchShocksArgs {
     #[arg(long)]
     rapm_table: PathBuf,
 
-    /// Optional single NBA slate date (`YYYY-MM-DD`); defaults to today + tomorrow UTC.
+    /// Optional single NBA slate date (`YYYY-MM-DD`); defaults to today + tomorrow US-Eastern NBA slate (UTC-7h rollover).
     #[arg(long)]
     date: Option<String>,
 
@@ -154,7 +159,7 @@ struct WatchShocksArgs {
 
 #[derive(Debug, Clone, Args)]
 struct ScanArgs {
-    /// Target NBA slate date (`YYYY-MM-DD`); defaults to current UTC date.
+    /// Target NBA slate date (`YYYY-MM-DD`); defaults to current US-Eastern NBA slate date (UTC-7h rollover).
     #[arg(long)]
     date: Option<String>,
 
@@ -382,13 +387,24 @@ struct CliRunSummary {
     foundry_push: Option<FoundryPushReceipt>,
 }
 
+#[derive(Debug, Clone, Default)]
+struct DaemonRuntimeState {
+    cadence: AdaptiveCadenceState,
+    ledger_watermark: VerifiedLedgerWatermark,
+    tape_watermark: VerifiedTapeWatermark,
+}
+
+fn compute_paced_sleep_secs(target_interval_secs: u64, cycle_elapsed_secs: u64) -> u64 {
+    target_interval_secs.saturating_sub(cycle_elapsed_secs).max(1)
+}
+
 #[expect(
     clippy::disallowed_methods,
-    reason = "CLI acquisition boundary injects UTC wall-clock timestamp into pure scanner and Foundry projector"
+    reason = "CLI acquisition boundary injects UTC wall-clock timestamp and US-Eastern NBA slate date into pure scanner"
 )]
 fn boundary_utc_now() -> (i64, String) {
     let now = Utc::now();
-    (now.timestamp_millis(), now.format("%Y-%m-%d").to_string())
+    (now.timestamp_millis(), default_nba_slate_date_iso(now))
 }
 
 fn validate_date_iso(raw: &str) -> Result<String> {
@@ -451,7 +467,7 @@ async fn execute_single_scan(
     spec: &NbaCrossMarketSpec,
     args: &ScanArgs,
     state_lock: &StateDirWriterLock,
-    daemon_cadence: Option<(&AdaptiveCadenceConfig, &mut AdaptiveCadenceState)>,
+    mut daemon_runtime: Option<(&AdaptiveCadenceConfig, &mut DaemonRuntimeState)>,
 ) -> Result<(CliRunSummary, Option<AdaptiveCadenceDecision>)> {
     let bound_code_digest = if args.push_foundry {
         Some(resolve_verified_code_digest(option_env!(
@@ -470,26 +486,47 @@ async fn execute_single_scan(
         Ok(fetched) => fetched,
         Err(fetch_err) => {
             let (failure_utc_ms, _) = boundary_utc_now();
-            persist_acquisition_failure_cancel_locked(
-                state_lock,
-                &date_iso,
-                spec,
-                &format!("{fetch_err:#}"),
-                failure_utc_ms,
-            )
-            .with_context(|| {
+            let ledger_res = if let Some((_, ref mut rt)) = daemon_runtime {
+                persist_acquisition_failure_cancel_locked_cached(
+                    state_lock,
+                    &date_iso,
+                    spec,
+                    &format!("{fetch_err:#}"),
+                    failure_utc_ms,
+                    &mut rt.ledger_watermark,
+                )
+            } else {
+                persist_acquisition_failure_cancel_locked(
+                    state_lock,
+                    &date_iso,
+                    spec,
+                    &format!("{fetch_err:#}"),
+                    failure_utc_ms,
+                )
+            };
+            ledger_res.with_context(|| {
                 format!(
                     "acquisition failed ({fetch_err:#}) and fail-closed quote cancellation persistence also failed"
                 )
             })?;
             if let Some(tape_dir) = &args.record_l2_tape {
-                persist_l2_tape_acquisition_failure_cancel(
-                    tape_dir,
-                    &date_iso,
-                    failure_utc_ms,
-                    &format!("{fetch_err:#}"),
-                )
-                .with_context(|| {
+                let tape_res = if let Some((_, ref mut rt)) = daemon_runtime {
+                    persist_l2_tape_acquisition_failure_cancel_cached(
+                        tape_dir,
+                        &date_iso,
+                        failure_utc_ms,
+                        &format!("{fetch_err:#}"),
+                        &mut rt.tape_watermark,
+                    )
+                } else {
+                    persist_l2_tape_acquisition_failure_cancel(
+                        tape_dir,
+                        &date_iso,
+                        failure_utc_ms,
+                        &format!("{fetch_err:#}"),
+                    )
+                };
+                tape_res.with_context(|| {
                     format!(
                         "acquisition failed ({fetch_err:#}) and fail-closed L2 tape quote cancellation also failed"
                     )
@@ -512,15 +549,18 @@ async fn execute_single_scan(
         current_game_phases.insert(pg.slug.clone(), phase);
     }
 
-    let mut daemon_cadence = daemon_cadence;
-    let (cadence_decision, push_foundry_now) = match daemon_cadence.as_mut() {
-        Some((cfg, cadence_state)) => {
-            let decision =
-                compute_adaptive_cadence(captured_utc_ms, &current_game_phases, cadence_state, cfg);
+    let (cadence_decision, push_foundry_now) = match daemon_runtime.as_mut() {
+        Some((cfg, rt)) => {
+            let decision = compute_adaptive_cadence(
+                captured_utc_ms,
+                &current_game_phases,
+                &mut rt.cadence,
+                cfg,
+            );
             let push_now = should_push_foundry_this_cycle(
                 bound_code_digest.is_some(),
                 captured_utc_ms,
-                cadence_state.last_foundry_push_ms,
+                rt.cadence.last_foundry_push_ms,
                 decision.critical_phase_transition,
                 cfg.foundry_push_interval_secs,
             );
@@ -532,7 +572,11 @@ async fn execute_single_scan(
 
     let (inplay_subgraphs, team_q4_priors) =
         client.resolve_inplay_ontology_context(&date_iso).await;
-    let current_ledger = load_replayed_shadow_ledger_locked(state_lock, spec)?;
+    let current_ledger = if let Some((_, ref mut rt)) = daemon_runtime {
+        load_replayed_shadow_ledger_locked_cached(state_lock, spec, &mut rt.ledger_watermark)?
+    } else {
+        load_replayed_shadow_ledger_locked(state_lock, spec)?
+    };
 
     let mut reports = Vec::with_capacity(poly_games.len());
     for pg in &poly_games {
@@ -578,13 +622,24 @@ async fn execute_single_scan(
 
     print_scan_table(&date_iso, &reports);
 
-    let (frame, ledger, frame_count) = persist_scan_frame_and_ledger_locked(
-        state_lock,
-        &date_iso,
-        spec,
-        reports,
-        captured_utc_ms,
-    )?;
+    let (frame, ledger, frame_count) = if let Some((_, ref mut rt)) = daemon_runtime {
+        persist_scan_frame_and_ledger_locked_cached(
+            state_lock,
+            &date_iso,
+            spec,
+            reports,
+            captured_utc_ms,
+            &mut rt.ledger_watermark,
+        )?
+    } else {
+        persist_scan_frame_and_ledger_locked(
+            state_lock,
+            &date_iso,
+            spec,
+            reports,
+            captured_utc_ms,
+        )?
+    };
 
     let game_count = frame.games.len();
     let actionable_signals = count_actionable_signals(&frame.games);
@@ -634,26 +689,44 @@ async fn execute_single_scan(
 
         match foundry_attempt {
             Ok((etl_receipt, receipt)) => {
-                if let Some((_, cadence_state)) = daemon_cadence.as_mut() {
-                    cadence_state.last_foundry_push_ms = Some(captured_utc_ms);
+                if let Some((_, ref mut rt)) = daemon_runtime {
+                    rt.cadence.last_foundry_push_ms = Some(captured_utc_ms);
                 }
                 if let Some(tape_dir) = &args.record_l2_tape {
-                    revoke_unapproved_ontology_dead_ball_quotes(
-                        tape_dir,
-                        &receipt.ontology_inplay_decisions,
-                        captured_utc_ms,
-                    )?;
+                    if let Some((_, ref mut rt)) = daemon_runtime {
+                        revoke_unapproved_ontology_dead_ball_quotes_cached(
+                            tape_dir,
+                            &receipt.ontology_inplay_decisions,
+                            captured_utc_ms,
+                            &mut rt.tape_watermark,
+                        )?;
+                    } else {
+                        revoke_unapproved_ontology_dead_ball_quotes(
+                            tape_dir,
+                            &receipt.ontology_inplay_decisions,
+                            captured_utc_ms,
+                        )?;
+                    }
                 }
                 (Some(etl_receipt), Some(receipt))
             }
             Err(push_err) => {
                 if let Some(tape_dir) = &args.record_l2_tape {
-                    revoke_unapproved_ontology_dead_ball_quotes(tape_dir, &[], captured_utc_ms)
-                        .with_context(|| {
-                            format!(
-                                "Foundry push failed ({push_err:#}) and revoking resting Ontology dead-ball quotes also failed"
-                            )
-                        })?;
+                    let revoke_res = if let Some((_, ref mut rt)) = daemon_runtime {
+                        revoke_unapproved_ontology_dead_ball_quotes_cached(
+                            tape_dir,
+                            &[],
+                            captured_utc_ms,
+                            &mut rt.tape_watermark,
+                        )
+                    } else {
+                        revoke_unapproved_ontology_dead_ball_quotes(tape_dir, &[], captured_utc_ms)
+                    };
+                    revoke_res.with_context(|| {
+                        format!(
+                            "Foundry push failed ({push_err:#}) and revoking resting Ontology dead-ball quotes also failed"
+                        )
+                    })?;
                 }
                 deferred_foundry_err = Some(push_err);
                 (None, None)
@@ -692,8 +765,17 @@ async fn execute_single_scan(
                 )
             })
             .collect();
-        let (tape_frame, tape_state) =
-            persist_l2_tape_frame(tape_dir, &date_iso, captured_utc_ms, tape_records)?;
+        let (tape_frame, tape_state) = if let Some((_, ref mut rt)) = daemon_runtime {
+            persist_l2_tape_frame_cached(
+                tape_dir,
+                &date_iso,
+                captured_utc_ms,
+                tape_records,
+                &mut rt.tape_watermark,
+            )?
+        } else {
+            persist_l2_tape_frame(tape_dir, &date_iso, captured_utc_ms, tape_records)?
+        };
         println!(
             "L2 tape recorded: games={} frame={} fills={} resting_dip_quotes={}",
             tape_frame.games.len(),
@@ -712,11 +794,20 @@ async fn execute_single_scan(
 
     if let (Some(receipt), Some(etl_receipt)) = (&foundry_push, &shadow_etl_receipt) {
         let armed_inplay_quotes = if let Some(tape_dir) = &args.record_l2_tape {
-            arm_ontology_adjudicated_dead_ball_quotes(
-                tape_dir,
-                &receipt.ontology_inplay_decisions,
-                captured_utc_ms,
-            )?
+            if let Some((_, ref mut rt)) = daemon_runtime {
+                arm_ontology_adjudicated_dead_ball_quotes_cached(
+                    tape_dir,
+                    &receipt.ontology_inplay_decisions,
+                    captured_utc_ms,
+                    &mut rt.tape_watermark,
+                )?
+            } else {
+                arm_ontology_adjudicated_dead_ball_quotes(
+                    tape_dir,
+                    &receipt.ontology_inplay_decisions,
+                    captured_utc_ms,
+                )?
+            }
         } else {
             0
         };
@@ -868,40 +959,52 @@ async fn main() {
                 }
             };
             let cadence_cfg = AdaptiveCadenceConfig::from(&daemon_args);
-            let mut cadence_state = AdaptiveCadenceState::default();
+            let mut daemon_runtime = DaemonRuntimeState::default();
             let mut cycle = 0usize;
             loop {
                 cycle += 1;
-                let sleep_secs = match execute_single_scan(
+                let cycle_started = std::time::Instant::now();
+                let target_sleep_secs = match execute_single_scan(
                     &client,
                     &spec,
                     &daemon_args.scan,
                     &state_lock,
-                    Some((&cadence_cfg, &mut cadence_state)),
+                    Some((&cadence_cfg, &mut daemon_runtime)),
                 )
                 .await
                 {
                     Ok((summary, Some(decision))) => {
+                        let elapsed_secs = cycle_started.elapsed().as_secs();
+                        let paced_sleep =
+                            compute_paced_sleep_secs(decision.next_interval_secs, elapsed_secs);
                         println!(
-                            "Adaptive cadence: regime={} next_sleep={}s foundry_throttled={} critical_transition={}",
+                            "Adaptive cadence: regime={} target={}s elapsed={}s next_sleep={}s foundry_throttled={} critical_transition={}",
                             decision.regime,
                             decision.next_interval_secs,
+                            elapsed_secs,
+                            paced_sleep,
                             summary.foundry_push_throttled,
                             decision.critical_phase_transition,
                         );
-                        decision.next_interval_secs
+                        paced_sleep
                     }
-                    Ok((_, None)) => cadence_cfg.calm_interval_secs,
+                    Ok((_, None)) => compute_paced_sleep_secs(
+                        cadence_cfg.calm_interval_secs,
+                        cycle_started.elapsed().as_secs(),
+                    ),
                     Err(err) => {
                         eprintln!("daemon cycle {cycle} error: {err:#}");
-                        cadence_cfg.calm_interval_secs
+                        compute_paced_sleep_secs(
+                            cadence_cfg.calm_interval_secs,
+                            cycle_started.elapsed().as_secs(),
+                        )
                     }
                 };
                 if daemon_args.max_cycles > 0 && cycle >= daemon_args.max_cycles {
                     break;
                 }
                 tokio::select! {
-                    _ = tokio::time::sleep(Duration::from_secs(sleep_secs)) => {}
+                    _ = tokio::time::sleep(Duration::from_secs(target_sleep_secs)) => {}
                     _ = tokio::signal::ctrl_c() => {
                         eprintln!("Received shutdown signal; exiting cleanly.");
                         break;
@@ -1041,11 +1144,16 @@ async fn main() {
 #[cfg(test)]
 mod tests {
     use super::{
-        compute_adaptive_cadence, resolve_verified_code_digest, should_push_foundry_this_cycle,
-        validate_date_iso, AdaptiveCadenceConfig, AdaptiveCadenceState, Cli, Command,
+        compute_adaptive_cadence, compute_paced_sleep_secs, resolve_verified_code_digest,
+        should_push_foundry_this_cycle, validate_date_iso, AdaptiveCadenceConfig,
+        AdaptiveCadenceState, Cli, Command,
     };
+    use chrono::TimeZone;
     use clap::Parser;
-    use hft_collector::nba_cross_market::l2_inplay_tape::InPlayShadowPhase;
+    use hft_collector::nba_cross_market::{
+        l2_inplay_tape::InPlayShadowPhase,
+        spec::{default_nba_slate_date_iso, default_nba_slate_date_pair_iso},
+    };
     use std::collections::BTreeMap;
     use std::path::PathBuf;
 
@@ -1239,5 +1347,46 @@ mod tests {
         let bound = resolve_verified_code_digest(Some("3e8184241887a86438264f7b0a10e07674364f2b"))
             .expect("40-char git SHA allowed");
         assert_eq!(bound.len(), 64);
+    }
+
+    #[test]
+    fn nba_slate_date_stays_on_us_eastern_day_across_utc_midnight_and_paces_sleep() {
+        // 2026-12-26 23:59 UTC (18:59 EST) -> still 2026-12-26
+        let before_midnight = chrono::Utc
+            .with_ymd_and_hms(2026, 12, 26, 23, 59, 0)
+            .unwrap();
+        assert_eq!(default_nba_slate_date_iso(before_midnight), "2026-12-26");
+
+        // 2026-12-27 00:01 UTC (19:01 EST, evening tipoffs!) -> MUST stay 2026-12-26
+        let evening_tip = chrono::Utc
+            .with_ymd_and_hms(2026, 12, 27, 0, 1, 0)
+            .unwrap();
+        assert_eq!(default_nba_slate_date_iso(evening_tip), "2026-12-26");
+        assert_eq!(
+            default_nba_slate_date_pair_iso(evening_tip),
+            ("2026-12-26".to_owned(), "2026-12-27".to_owned())
+        );
+
+        // 2026-12-27 06:59 UTC (01:59 EST, late West Coast OT) -> still 2026-12-26
+        let late_west = chrono::Utc
+            .with_ymd_and_hms(2026, 12, 27, 6, 59, 59)
+            .unwrap();
+        assert_eq!(default_nba_slate_date_iso(late_west), "2026-12-26");
+
+        // 2026-12-27 07:00 UTC (02:00 EST, overnight dead window) -> rolls over to 2026-12-27
+        let rollover = chrono::Utc
+            .with_ymd_and_hms(2026, 12, 27, 7, 0, 0)
+            .unwrap();
+        assert_eq!(default_nba_slate_date_iso(rollover), "2026-12-27");
+        assert_eq!(
+            default_nba_slate_date_pair_iso(rollover),
+            ("2026-12-27".to_owned(), "2026-12-28".to_owned())
+        );
+
+        // Wall-clock cadence pacing subtracts elapsed scan time with 1s floor
+        assert_eq!(compute_paced_sleep_secs(10, 4), 6);
+        assert_eq!(compute_paced_sleep_secs(10, 10), 1);
+        assert_eq!(compute_paced_sleep_secs(10, 25), 1);
+        assert_eq!(compute_paced_sleep_secs(60, 0), 60);
     }
 }

@@ -451,6 +451,80 @@ class TestQ4SurgeStudy(unittest.TestCase):
             prof = json.loads(pf.read_text(encoding="utf-8"))
             self.assertEqual(prof["schema_version"], Q4_SURGE_PROFILE_SCHEMA)
 
+    def test_arm1_cancels_stale_resting_bid_after_ttl_or_late_q4_clock(self) -> None:
+        """Arm 1 must cancel unfilled Q3-end resting bids past TTL or Q4 < 480s to avoid late toxic fills."""
+        profiles = {
+            "schema_version": Q4_SURGE_PROFILE_SCHEMA,
+            "execution_mode": EXECUTION_MODE,
+            "profile_sha256": "c" * 64,
+            "teams": {
+                "CHA": {"close_q4_shrunk": -2.0, "q4_surge_shrunk": -2.0},
+                "ATL": {"close_q4_shrunk": 1.5, "q4_surge_shrunk": 1.5},
+            },
+        }
+        raw_frames = [
+            # Q3 end dead-ball: Arm 1 posts ATL bid at 0.52
+            {
+                "captured_utc_ms": 1_000_000,
+                "games": [
+                    {
+                        "date_iso": "2026-12-26",
+                        "poly_slug": "nba-cha-atl-2026-12-26",
+                        "away_team": "CHA",
+                        "home_team": "ATL",
+                        "phase": "in_play_dead_ball_intermission",
+                        "live_status": {"period": 3, "clock_secs": 0.0, "away_score": 92, "home_score": 89},
+                        "away_l2": _make_book(0.47, 0.48, 50.0),
+                        "home_l2": _make_book(0.52, 0.53, 50.0),
+                    }
+                ],
+            },
+            # Early Q4: ATL surges to 0.79/0.80 -> resting 0.52 bid stays unfilled
+            {
+                "captured_utc_ms": 1_120_000,
+                "games": [
+                    {
+                        "date_iso": "2026-12-26",
+                        "poly_slug": "nba-cha-atl-2026-12-26",
+                        "away_team": "CHA",
+                        "home_team": "ATL",
+                        "phase": "in_play_live_active",
+                        "live_status": {"period": 4, "clock_secs": 540.0, "away_score": 97, "home_score": 103},
+                        "away_l2": _make_book(0.20, 0.21, 50.0),
+                        "home_l2": _make_book(0.79, 0.80, 50.0),
+                    }
+                ],
+            },
+            # Late Q4 (47.6s left, 28m later): ATL collapses to 0.41/0.42 -> MUST cancel, NOT fill!
+            {
+                "captured_utc_ms": 2_680_000,
+                "games": [
+                    {
+                        "date_iso": "2026-12-26",
+                        "poly_slug": "nba-cha-atl-2026-12-26",
+                        "away_team": "CHA",
+                        "home_team": "ATL",
+                        "phase": "in_play_live_active",
+                        "live_status": {"period": 4, "clock_secs": 47.6, "away_score": 108, "home_score": 107},
+                        "away_l2": _make_book(0.58, 0.59, 50.0),
+                        "home_l2": _make_book(0.41, 0.42, 50.0),
+                    }
+                ],
+            },
+        ]
+        with tempfile.TemporaryDirectory() as td:
+            tape_p = Path(td) / "late_cancel.jsonl"
+            _write_chained_tape(tape_p, raw_frames)
+            rep = replay_l2_tape_q4_surge(
+                tape_p,
+                profiles,
+                spec=Q4L2ReplaySpec(clip_shares=25.0),
+                outcomes_by_slug={"nba-cha-atl-2026-12-26": "CHA"},
+            )
+            a1 = rep["arms"]["q4_surge_specialist_spread"]
+            self.assertEqual(a1["trades_filled"], 0)
+            self.assertEqual(a1["quotes_canceled_fail_closed"], 1)
+
 
 if __name__ == "__main__":
     unittest.main()
