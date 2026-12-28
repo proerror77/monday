@@ -3006,6 +3006,7 @@ dependencies = [
  "chrono",
  "clickhouse",
  "core_affinity",
+ "ed25519-dalek 3.0.0",
  "flate2",
  "futures",
  "hex",

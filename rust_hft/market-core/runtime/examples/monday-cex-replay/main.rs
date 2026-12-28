@@ -1,5 +1,5 @@
 //! One-shot CEX replay over an admitted, non-sealed, single-symbol tape.
-//! Usage: monday-cex-replay REQUEST.json TAPE.ndjson[.gz]
+//! Usage: monday-cex-replay REQUEST.json TAPE.ndjson[.gz] [FORWARD_PERMIT.json]
 //!
 //! The caller verifies the study, split, immutable input and approval before launch.
 //! This executable uses only the receive clock and the virtual IOC simulator.
@@ -12,6 +12,7 @@
 #![forbid(unsafe_code)]
 
 mod clock;
+mod forward;
 mod tape;
 #[cfg(test)]
 mod tests;
@@ -37,6 +38,7 @@ type Result<T> = std::result::Result<T, Box<dyn std::error::Error>>;
 
 // v1 stops at 2026-08-31T00:00:00Z. Preserve 24 hours before the first
 // protected MondayV3 window. A narrower approved split always takes precedence.
+const HISTORICAL_SCHEMA: &str = "monday.cex_replay.request.v1";
 const NONSEALED_END_US: u64 = 1_788_134_400_000_000;
 const DAY_MS: u64 = 86_400_000;
 
@@ -69,6 +71,8 @@ struct Receipt {
     schema: &'static str,
     engine: &'static str,
     request_sha256: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    forward_permit_sha256: Option<String>,
     study_id: String,
     split_id: String,
     summary: ReplaySummary,
@@ -107,10 +111,7 @@ impl Request {
                     .bytes()
                     .all(|b| b.is_ascii_alphanumeric() || b":._-".contains(&b))
         };
-        if self.schema != "monday.cex_replay.request.v1"
-            || !id_ok(&self.study_id)
-            || !id_ok(&self.split_id)
-        {
+        if !id_ok(&self.study_id) || !id_ok(&self.split_id) {
             return Err("invalid request identity".into());
         }
         let venue = match self.venue.as_str() {
@@ -127,9 +128,13 @@ impl Request {
         {
             return Err("expected one USDT perpetual symbol".into());
         }
+        match self.schema.as_str() {
+            HISTORICAL_SCHEMA if self.to_us <= NONSEALED_END_US => {}
+            forward::REQUEST_SCHEMA if forward::valid_window(self) => {}
+            _ => return Err("unsupported replay schema or window".into()),
+        }
         if self.from_us == 0
             || self.to_us <= self.from_us
-            || self.to_us > NONSEALED_END_US
             || self.to_us - self.from_us > DAY_MS * 1000
             || !(1..=DAY_MS).contains(&self.interval_ms)
             || self.latency_ms > 60_000
@@ -191,7 +196,12 @@ impl Request {
     }
 }
 
-fn run(request: &[u8], tape_path: &Path) -> Result<Receipt> {
+fn run(
+    request: &[u8],
+    tape_path: &Path,
+    permit_path: Option<&Path>,
+    authority: &forward::Authority<'_>,
+) -> Result<Receipt> {
     let input: Request = serde_json::from_slice(request).map_err(|_| "malformed replay request")?;
     // FactorAst::Call accepts unknown keys through its native serde implementation.
     // Require its exact JSON shape without changing the shared DSL.
@@ -200,6 +210,14 @@ fn run(request: &[u8], tape_path: &Path) -> Result<Receipt> {
         return Err("expected a request object with a canonical formula".into());
     }
     let (config, strategy) = input.configure()?;
+    let request_sha256 = hex::encode(Sha256::digest(request));
+    let forward_permit_sha256 = match (input.schema.as_str(), permit_path) {
+        (HISTORICAL_SCHEMA, None) => None,
+        (forward::REQUEST_SCHEMA, Some(path)) => {
+            Some(authority.verify(path, &request_sha256, input.to_us)?)
+        }
+        _ => return Err("permit required only for forward replay".into()),
+    };
     let tape = tape::load(tape_path, &input, &config)?;
     let depth_fault = strategy.depth_fault.clone();
     let (summary, checkpoint) = ReplayDriver::run_frames_with_checkpoint(
@@ -223,7 +241,8 @@ fn run(request: &[u8], tape_path: &Path) -> Result<Receipt> {
     Ok(Receipt {
         schema: "monday.cex_replay.receipt.v1",
         engine: "hft-runtime/ReplayDriver",
-        request_sha256: hex::encode(Sha256::digest(request)),
+        request_sha256,
+        forward_permit_sha256,
         study_id: input.study_id,
         split_id: input.split_id,
         summary,
@@ -238,10 +257,22 @@ fn run(request: &[u8], tape_path: &Path) -> Result<Receipt> {
 
 fn main() -> Result<()> {
     let args: Vec<_> = std::env::args_os().skip(1).collect();
-    let [request, tape] = args.as_slice() else {
-        return Err("usage: monday-cex-replay REQUEST.json TAPE.ndjson[.gz]".into());
+    let (request, tape, permit) = match args.as_slice() {
+        [request, tape] => (request, tape, None),
+        [request, tape, permit] => (request, tape, Some(Path::new(permit))),
+        _ => {
+            return Err(
+                "usage: monday-cex-replay REQUEST.json TAPE.ndjson[.gz] [FORWARD_PERMIT.json]"
+                    .into(),
+            )
+        }
     };
-    let receipt = run(&tape::read(Path::new(request), 64 * 1024)?, Path::new(tape))?;
+    let receipt = run(
+        &tape::read(Path::new(request), 64 * 1024)?,
+        Path::new(tape),
+        permit,
+        &forward::Authority::host(),
+    )?;
     println!("{}", serde_json::to_string(&receipt)?);
     Ok(())
 }
