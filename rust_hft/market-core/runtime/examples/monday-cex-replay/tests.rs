@@ -41,7 +41,12 @@ fn wire(rows: &[Value]) -> Vec<u8> {
 fn replay(bytes: &[u8], request: &Value) -> Result<Receipt> {
     let mut file = NamedTempFile::new()?;
     file.write_all(bytes)?;
-    run(&serde_json::to_vec(request)?, file.path())
+    run(
+        &serde_json::to_vec(request)?,
+        file.path(),
+        None,
+        &forward::Authority::host(),
+    )
 }
 
 #[test]
@@ -53,6 +58,10 @@ fn enters_and_flattens_via_the_virtual_ledger() {
     ]);
     let req = spec(&data);
     let receipt = replay(&data, &req).unwrap();
+    assert!(serde_json::to_value(&receipt)
+        .unwrap()
+        .get("forwardPermitSha256")
+        .is_none());
     let summary = &receipt.summary;
     assert_eq!(
         (
@@ -304,3 +313,5 @@ fn nested_depth_fields_require_an_assembled_five_level_book() {
         "formula requires five levels on each side"
     );
 }
+
+mod prospective;
