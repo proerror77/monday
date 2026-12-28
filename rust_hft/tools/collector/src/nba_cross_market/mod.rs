@@ -411,7 +411,20 @@ mod tests {
             .iter()
             .all(|pt| pt.datasource == "MarketSource" && pt.sync == "market-mid-price"));
         assert_eq!(built.shadow_time_series_points.len(), 2);
-        assert_eq!(built.relate_plans.len(), 7);
+        assert_eq!(built.relate_plans.len(), 8);
+        let program_plans: Vec<_> = built
+            .relate_plans
+            .iter()
+            .filter(|p| p.object_type == "PlaybookProgram")
+            .map(|p| p.relation_names.clone())
+            .collect();
+        assert_eq!(
+            program_plans,
+            vec![
+                Some(vec!["targetUnderlyings"]),
+                Some(vec!["addressedDirectives"]),
+            ]
+        );
         assert_live_ontology_storage_boundary(&built).expect("live ontology boundary clean");
 
         let prog_batch = built

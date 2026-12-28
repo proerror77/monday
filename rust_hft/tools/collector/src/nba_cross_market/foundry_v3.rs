@@ -2,6 +2,7 @@
 //! TimeSeries sync, key-scoped chunked `RelateV3DomainRecords` linker, and live
 //! `ScanCrossVenuePredictionOpportunities` + `EvaluateSportsInPlayReversal` Ontology reasoning.
 
+use std::collections::{BTreeMap, BTreeSet};
 use std::fs::{self, OpenOptions};
 use std::io::Write;
 use std::path::{Path, PathBuf};
@@ -1283,7 +1284,13 @@ pub fn build_monday_v3_batches(
             domain: "Strategy",
             object_type: "PlaybookProgram",
             object_ids: vec![program_id.clone()],
-            relation_names: Some(vec!["targetUnderlyings", "addressedDirectives"]),
+            relation_names: Some(vec!["targetUnderlyings"]),
+        },
+        RelateTypePlan {
+            domain: "Strategy",
+            object_type: "PlaybookProgram",
+            object_ids: vec![program_id.clone()],
+            relation_names: Some(vec!["addressedDirectives"]),
         },
         RelateTypePlan {
             domain: "Opportunity",
@@ -1485,6 +1492,111 @@ fn validate_foundry_base_url(raw: &str) -> Result<String> {
     Ok(parsed.as_str().trim_end_matches('/').to_owned())
 }
 
+/// Tracks recently applied `RelateV3DomainRecords` plans so periodic daemon pushes skip
+/// redundant link-reconciliation writes when a type's target keyset and reference fields
+/// have not changed.
+#[derive(Debug, Clone, Default)]
+pub struct RelatePlanCache {
+    applied_at_ms: BTreeMap<(String, String, Vec<String>), (String, i64)>,
+}
+
+fn collect_ref_fields<'a>(
+    prefix: &str,
+    value: &'a Value,
+    out: &mut BTreeMap<String, &'a Value>,
+) {
+    if let Some(obj) = value.as_object() {
+        for (k, v) in obj {
+            let path = if prefix.is_empty() {
+                k.clone()
+            } else {
+                format!("{prefix}.{k}")
+            };
+            if k.ends_with("Ref") || k.ends_with("Refs") {
+                out.insert(path, v);
+            } else if v.is_object() {
+                collect_ref_fields(&path, v, out);
+            }
+        }
+    }
+}
+
+impl RelatePlanCache {
+    pub const DEFAULT_TTL_MS: i64 = 30 * 60 * 1_000;
+
+    fn plan_key(plan: &RelateTypePlan) -> (String, String, Vec<String>) {
+        (
+            plan.domain.to_owned(),
+            plan.object_type.to_owned(),
+            plan.relation_names
+                .as_ref()
+                .map(|names| names.iter().map(|s| (*s).to_owned()).collect())
+                .unwrap_or_default(),
+        )
+    }
+
+    fn plan_digest(plan: &RelateTypePlan, ordered_batches: &[StreamBatchSpec]) -> String {
+        let mut sorted_ids: Vec<&str> = plan.object_ids.iter().map(String::as_str).collect();
+        sorted_ids.sort_unstable();
+        sorted_ids.dedup();
+        let id_set: BTreeSet<&str> = sorted_ids.iter().copied().collect();
+
+        let expected_source = format!("{}Source", plan.object_type);
+        let mut ref_fields_by_key: BTreeMap<&str, BTreeMap<String, &Value>> = BTreeMap::new();
+        for batch in ordered_batches {
+            if batch.source != expected_source {
+                continue;
+            }
+            for row in &batch.rows {
+                let Some(key) = row.get("key").and_then(Value::as_str) else {
+                    continue;
+                };
+                if !id_set.contains(key) {
+                    continue;
+                }
+                let mut refs = BTreeMap::new();
+                if let Some(props) = row.get("properties") {
+                    collect_ref_fields("", props, &mut refs);
+                }
+                ref_fields_by_key.insert(key, refs);
+            }
+        }
+        sha256_jcs_value(&json!({
+            "ids": sorted_ids,
+            "refs": ref_fields_by_key,
+        }))
+    }
+
+    pub fn should_apply(
+        &self,
+        plan: &RelateTypePlan,
+        ordered_batches: &[StreamBatchSpec],
+        now_ms: i64,
+        ttl_ms: i64,
+    ) -> bool {
+        let digest = Self::plan_digest(plan, ordered_batches);
+        let key = Self::plan_key(plan);
+        !matches!(
+            self.applied_at_ms.get(&key),
+            Some((prev_digest, prev_ms))
+                if prev_digest == &digest
+                    && now_ms >= *prev_ms
+                    && now_ms.saturating_sub(*prev_ms) < ttl_ms
+        )
+    }
+
+    pub fn record_applied(
+        &mut self,
+        plan: &RelateTypePlan,
+        ordered_batches: &[StreamBatchSpec],
+        now_ms: i64,
+    ) {
+        let digest = Self::plan_digest(plan, ordered_batches);
+        let key = Self::plan_key(plan);
+        self.applied_at_ms.insert(key, (digest, now_ms));
+    }
+}
+
 /// Pushes the 9 live `MondayV3 3.7.0` market/program/opportunity batches & real `market-mid-price`
 /// TimeSeries to Foundry (`submit_stream_batch` -> `index_status` -> `ingest_time_series` ->
 /// key-scoped chunked `RelateV3DomainRecords` -> `ScanCrossVenuePredictionOpportunities`),
@@ -1492,6 +1604,18 @@ fn validate_foundry_base_url(raw: &str) -> Result<String> {
 pub async fn push_projection_to_foundry(
     cfg: &FoundryTargetConfig,
     built: &BuiltMondayV3Projection,
+) -> Result<FoundryPushReceipt> {
+    push_projection_to_foundry_with_cache(cfg, built, None, 0).await
+}
+
+/// Same as [`push_projection_to_foundry`], but skips redundant `RelateV3DomainRecords` writes
+/// when `relate_cache` already applied the exact same `(domain, object_type, relation_names, ids)`
+/// within `RelatePlanCache::DEFAULT_TTL_MS`.
+pub async fn push_projection_to_foundry_with_cache(
+    cfg: &FoundryTargetConfig,
+    built: &BuiltMondayV3Projection,
+    mut relate_cache: Option<&mut RelatePlanCache>,
+    now_ms: i64,
 ) -> Result<FoundryPushReceipt> {
     assert_live_ontology_storage_boundary(built)?;
     let base_url = validate_foundry_base_url(&cfg.foundry_url)?;
@@ -1621,6 +1745,11 @@ pub async fn push_projection_to_foundry(
         if plan.object_ids.is_empty() {
             continue;
         }
+        if let Some(cache) = relate_cache.as_deref() {
+            if !cache.should_apply(plan, &built.ordered_batches, now_ms, RelatePlanCache::DEFAULT_TTL_MS) {
+                continue;
+            }
+        }
         for (chunk_idx, chunk) in plan.object_ids.chunks(RELATE_KEY_CHUNK_SIZE).enumerate() {
             let mut action_input = Map::new();
             action_input.insert("domain".to_owned(), json!(plan.domain));
@@ -1651,6 +1780,9 @@ pub async fn push_projection_to_foundry(
                 )
             })?;
             relate_chunks_applied += 1;
+        }
+        if let Some(cache) = relate_cache.as_deref_mut() {
+            cache.record_applied(plan, &built.ordered_batches, now_ms);
         }
     }
 
@@ -2011,4 +2143,82 @@ fn round2(v: f64) -> f64 {
 
 fn round4(v: f64) -> f64 {
     (v * 10_000.0).round() / 10_000.0
+}
+
+#[cfg(test)]
+mod relate_cache_tests {
+    use super::*;
+
+    #[test]
+    fn relate_plan_cache_invalidates_on_ref_change_ttl_and_backward_clock() {
+        let plan = RelateTypePlan {
+            domain: "Strategy",
+            object_type: "PlaybookProgram",
+            object_ids: vec!["prog:nba".to_owned()],
+            relation_names: Some(vec!["targetUnderlyings"]),
+        };
+        let batch_v1 = vec![StreamBatchSpec {
+            source: "PlaybookProgramSource",
+            rows: vec![json!({
+                "key": "prog:nba",
+                "properties": {
+                    "targetUnderlyingRefs": ["src:underlying:nba:game-1"],
+                    "knownAt": "2026-12-28T00:00:00Z"
+                }
+            })],
+        }];
+        let batch_same_refs_new_ts = vec![StreamBatchSpec {
+            source: "PlaybookProgramSource",
+            rows: vec![json!({
+                "key": "prog:nba",
+                "properties": {
+                    "targetUnderlyingRefs": ["src:underlying:nba:game-1"],
+                    "knownAt": "2026-12-28T00:01:00Z"
+                }
+            })],
+        }];
+        let batch_new_ref = vec![StreamBatchSpec {
+            source: "PlaybookProgramSource",
+            rows: vec![json!({
+                "key": "prog:nba",
+                "properties": {
+                    "targetUnderlyingRefs": ["src:underlying:nba:game-1", "src:underlying:nba:game-2"],
+                    "knownAt": "2026-12-28T00:02:00Z"
+                }
+            })],
+        }];
+
+        let mut cache = RelatePlanCache::default();
+        assert!(cache.should_apply(&plan, &batch_v1, 1_000, RelatePlanCache::DEFAULT_TTL_MS));
+        cache.record_applied(&plan, &batch_v1, 1_000);
+
+        // Same keyset and refs with a newer volatile timestamp should be skipped within TTL.
+        assert!(!cache.should_apply(
+            &plan,
+            &batch_same_refs_new_ts,
+            61_000,
+            RelatePlanCache::DEFAULT_TTL_MS
+        ));
+        // A new targetUnderlyingRef on the same PlaybookProgram key must immediately invalidate.
+        assert!(cache.should_apply(
+            &plan,
+            &batch_new_ref,
+            61_000,
+            RelatePlanCache::DEFAULT_TTL_MS
+        ));
+        // Backward clock jump must fail-open to re-applying instead of staying cached.
+        assert!(cache.should_apply(
+            &plan,
+            &batch_v1,
+            500,
+            RelatePlanCache::DEFAULT_TTL_MS
+        ));
+        // TTL expiry must re-apply.
+        assert!(cache.should_apply(
+            &plan,
+            &batch_v1,
+            1_000 + RelatePlanCache::DEFAULT_TTL_MS,
+            RelatePlanCache::DEFAULT_TTL_MS
+        ));
+    }
 }

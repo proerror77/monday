@@ -9,8 +9,9 @@ use clap::{Args, Parser, Subcommand};
 use hft_collector::nba_cross_market::{
     breaking_injury_stream::DEFAULT_BLUESKY_HANDLES,
     foundry_v3::{
-        build_monday_v3_batches, push_projection_to_foundry, write_shadow_etl_snapshot,
-        FoundryPushReceipt, FoundryTargetConfig, ProjectionBuildInput, ShadowEtlReceipt,
+        build_monday_v3_batches, push_projection_to_foundry,
+        push_projection_to_foundry_with_cache, write_shadow_etl_snapshot, FoundryPushReceipt,
+        FoundryTargetConfig, ProjectionBuildInput, RelatePlanCache, ShadowEtlReceipt,
         DEFAULT_MAX_STALE_MS,
     },
     inplay_ontology::{build_event_checkpoint_for_game, BuildEventCheckpointInput},
@@ -392,6 +393,7 @@ struct DaemonRuntimeState {
     cadence: AdaptiveCadenceState,
     ledger_watermark: VerifiedLedgerWatermark,
     tape_watermark: VerifiedTapeWatermark,
+    relate_cache: RelatePlanCache,
 }
 
 fn compute_paced_sleep_secs(target_interval_secs: u64, cycle_elapsed_secs: u64) -> u64 {
@@ -682,7 +684,17 @@ async fn execute_single_scan(
                 organization: args.org.clone(),
                 ontology: args.ontology.clone(),
             };
-            let receipt = push_projection_to_foundry(&target, &built).await?;
+            let receipt = if let Some((_, ref mut rt)) = daemon_runtime {
+                push_projection_to_foundry_with_cache(
+                    &target,
+                    &built,
+                    Some(&mut rt.relate_cache),
+                    captured_utc_ms,
+                )
+                .await?
+            } else {
+                push_projection_to_foundry(&target, &built).await?
+            };
             Ok((etl_receipt, receipt))
         }
         .await;
