@@ -18,6 +18,9 @@ pub(super) fn submission_rejection(status: u16, text: &str) -> Option<Rejection>
     }
     match (status, body["code"].as_str()?, body["error"].as_str()?) {
         (400, "INVALID_INPUT", _) => Some(Rejection("invalid input")),
+        (413, "LIMIT_EXCEEDED", "Request body is too large") => {
+            Some(Rejection("request size limit"))
+        }
         (409, "CONFLICT", "A source transaction must contain each object once") => {
             Some(Rejection("duplicate object"))
         }
@@ -437,6 +440,25 @@ impl Proxy<'_> {
     }
 }
 
+pub(super) async fn verify_reasoning_release(
+    http: &Client,
+    base_url: &str,
+    cfg: &FoundryTargetConfig,
+    expected: &str,
+) -> Result<()> {
+    let proxy = Proxy {
+        http,
+        base_url,
+        cfg,
+        path: None,
+    };
+    ensure!(
+        proxy.release().await? == expected,
+        "Foundry release changed during NBA reasoning"
+    );
+    Ok(())
+}
+
 pub(super) async fn project(
     http: &Client,
     base_url: &str,
@@ -445,7 +467,7 @@ pub(super) async fn project(
     state_dir: Option<&Path>,
     mut relate: Option<&mut RelatePlanCache>,
     now_ms: i64,
-) -> Result<(Vec<SubmittedBatchReceipt>, usize, usize)> {
+) -> Result<(Vec<SubmittedBatchReceipt>, usize, usize, String)> {
     let target = sha256_jcs_value(&json!([
         base_url,
         cfg.organization,
@@ -545,7 +567,7 @@ pub(super) async fn project(
         proxy.release().await? == release,
         "Foundry release changed before NBA reasoning"
     );
-    Ok((receipts, count, link_count))
+    Ok((receipts, count, link_count, release))
 }
 
 #[cfg(test)]

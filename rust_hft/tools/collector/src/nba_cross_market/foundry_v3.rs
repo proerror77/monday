@@ -1609,8 +1609,14 @@ pub async fn push_projection_to_foundry(
     built: &BuiltMondayV3Projection,
 ) -> Result<FoundryPushReceipt> {
     push_projection_to_foundry_locked(
-        cfg, built, None, None, 0, tokio::time::Instant::now() + Duration::from_secs(60),
-    ).await
+        cfg,
+        built,
+        None,
+        None,
+        0,
+        tokio::time::Instant::now() + Duration::from_secs(60),
+    )
+    .await
 }
 
 /// Checkpoint submissions under the same writer lock as the local scan ledger.
@@ -1637,18 +1643,23 @@ pub async fn push_projection_to_foundry_locked(
     let run_tag = &built.frame_sha256[0..12];
     // Even a slow acquisition must make bounded progress on facts. Only the
     // original scan window can authorize decisions, never this extra grace.
-    let facts_deadline = decision_deadline.max(tokio::time::Instant::now() + Duration::from_secs(5));
-    let (submitted_batches, time_series_ingested, relate_chunks_applied) =
-        tokio::time::timeout_at(facts_deadline, projection_queue::project(
-            &http,
-            &base_url,
-            cfg,
-            built,
-            writer.map(super::ledger::StateDirWriterLock::state_dir),
-            relate_cache,
-            now_ms,
-        ))
-        .await.context("NBA projection deadline exceeded, reconcile checkpoint before retry")??;
+    let facts_deadline =
+        decision_deadline.max(tokio::time::Instant::now() + Duration::from_secs(5));
+    let (submitted_batches, time_series_ingested, relate_chunks_applied, release) =
+        tokio::time::timeout_at(
+            facts_deadline,
+            projection_queue::project(
+                &http,
+                &base_url,
+                cfg,
+                built,
+                writer.map(super::ledger::StateDirWriterLock::state_dir),
+                relate_cache,
+                now_ms,
+            ),
+        )
+        .await
+        .context("NBA projection deadline exceeded, reconcile checkpoint before retry")??;
 
     if tokio::time::Instant::now() >= decision_deadline {
         bail!("NBA facts confirmed after the decision deadline, skipping reasoning");
@@ -1666,14 +1677,21 @@ pub async fn push_projection_to_foundry_locked(
     let (live_engine_scan, ontology_inplay_decisions) =
         tokio::time::timeout_at(decision_deadline, async {
             let scan = foundry_post(
-                &http, &base_url, &cfg.bearer_token, "/ontology/functions", &scan_body,
-            ).await?;
-            let decisions = run_ontology_inplay_reasoning_pipeline(
-                &http, &base_url, cfg, built, run_tag,
-            ).await?;
+                &http,
+                &base_url,
+                &cfg.bearer_token,
+                "/ontology/functions",
+                &scan_body,
+            )
+            .await?;
+            let decisions =
+                run_ontology_inplay_reasoning_pipeline(&http, &base_url, cfg, built, run_tag)
+                    .await?;
+            projection_queue::verify_reasoning_release(&http, &base_url, cfg, &release).await?;
             Ok::<_, anyhow::Error>((scan, decisions))
         })
-        .await.context("NBA reasoning exceeded the scan deadline")??;
+        .await
+        .context("NBA reasoning exceeded the scan deadline")??;
     if tokio::time::Instant::now() >= decision_deadline {
         bail!("NBA decisions arrived after the scan deadline");
     }
@@ -1968,7 +1986,9 @@ async fn foundry_post(
             .await
             .unwrap_or_else(|err| format!("<failed reading error body: {err}>"));
         if path == "/ontology/services/submit_stream_batch" {
-            if let Some(rejection) = projection_queue::submission_rejection(status.as_u16(), &err_text) {
+            if let Some(rejection) =
+                projection_queue::submission_rejection(status.as_u16(), &err_text)
+            {
                 return Err(rejection.into());
             }
         }

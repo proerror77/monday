@@ -65,6 +65,7 @@ struct Server {
     reject_at: Option<usize>,
     wrong_ontology: bool,
     slow_scan: bool,
+    switch_during_scan: bool,
     reads: Vec<usize>,
     scans: Vec<Value>,
     links: Vec<Value>,
@@ -144,6 +145,9 @@ impl Server {
                 Some(json!({"ok":true}))
             }
             "/ontology/functions" => {
+                if self.switch_during_scan {
+                    self.release = "b".repeat(64);
+                }
                 self.scans.push(body["input"]["asOf"].clone());
                 Some(json!({"opportunities":[]}))
             }
@@ -487,4 +491,33 @@ async fn two_quotes_for_one_market_key_do_not_silently_replace_each_other() {
     let err = push(&cfg, dir.path(), &built).await.unwrap_err();
     assert!(err.to_string().contains("ambiguous NBA market key"));
     assert!(server.lock().unwrap().submits.is_empty());
+}
+
+#[tokio::test]
+async fn release_switch_during_reasoning_invalidates_decisions_and_static_proofs() {
+    let (cfg, server) = loopback().await;
+    let dir = tempdir().unwrap();
+    server.lock().unwrap().switch_during_scan = true;
+    let err = push(&cfg, dir.path(), &projection(START))
+        .await
+        .unwrap_err();
+    assert!(
+        err.to_string()
+            .contains("release changed during NBA reasoning"),
+        "{err:?}"
+    );
+    let fresh = push(&cfg, dir.path(), &projection(START + 1))
+        .await
+        .unwrap();
+    assert_eq!(fresh.submitted_batches.len(), 3);
+    assert_eq!(server.lock().unwrap().scans.len(), 2);
+}
+
+#[test]
+fn only_the_explicit_gateway_size_rejection_is_a_known_413() {
+    let mut error = json!({"status":413,"code":"LIMIT_EXCEEDED","error":"Request body is too large","retryable":false});
+    assert!(submission_rejection(413, &error.to_string()).is_some());
+    assert!(submission_rejection(502, &error.to_string()).is_none());
+    error["error"] = json!("proxy unavailable");
+    assert!(submission_rejection(413, &error.to_string()).is_none());
 }
