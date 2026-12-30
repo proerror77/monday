@@ -9,10 +9,9 @@ use clap::{Args, Parser, Subcommand};
 use hft_collector::nba_cross_market::{
     breaking_injury_stream::DEFAULT_BLUESKY_HANDLES,
     foundry_v3::{
-        build_monday_v3_batches, push_projection_to_foundry,
-        push_projection_to_foundry_with_cache, write_shadow_etl_snapshot, FoundryPushReceipt,
-        FoundryTargetConfig, ProjectionBuildInput, RelatePlanCache, ShadowEtlReceipt,
-        DEFAULT_MAX_STALE_MS,
+        build_monday_v3_batches, push_projection_to_foundry_locked, write_shadow_etl_snapshot,
+        FoundryPushReceipt, FoundryTargetConfig, ProjectionBuildInput, RelatePlanCache,
+        ShadowEtlReceipt, DEFAULT_MAX_STALE_MS,
     },
     inplay_ontology::{build_event_checkpoint_for_game, BuildEventCheckpointInput},
     l2_inplay_tape::{
@@ -263,7 +262,9 @@ impl From<&DaemonArgs> for AdaptiveCadenceConfig {
 #[derive(Debug, Clone, Default)]
 struct AdaptiveCadenceState {
     deadball_hold_until_ms: i64,
-    last_foundry_push_ms: Option<i64>,
+    last_foundry_attempt_ms: Option<i64>,
+    last_foundry_success_ms: Option<i64>,
+    next_interval_secs: Option<u64>,
     last_game_phases: BTreeMap<String, InPlayShadowPhase>,
 }
 
@@ -305,7 +306,7 @@ fn has_critical_phase_transition(
 fn should_push_foundry_this_cycle(
     push_enabled: bool,
     now_utc_ms: i64,
-    last_foundry_push_ms: Option<i64>,
+    last_foundry_attempt_ms: Option<i64>,
     critical_phase_transition: bool,
     foundry_push_interval_secs: u64,
 ) -> bool {
@@ -315,7 +316,7 @@ fn should_push_foundry_this_cycle(
     if critical_phase_transition {
         return true;
     }
-    match last_foundry_push_ms {
+    match last_foundry_attempt_ms {
         None => true,
         Some(prev_ms) => {
             let min_gap_ms = i64::try_from(foundry_push_interval_secs)
@@ -359,6 +360,7 @@ fn compute_adaptive_cadence(
         ("calm", cfg.calm_interval_secs)
     };
 
+    state.next_interval_secs = Some(next_interval_secs);
     state.last_game_phases = game_phases.clone();
     AdaptiveCadenceDecision {
         regime,
@@ -383,6 +385,8 @@ struct CliRunSummary {
     next_interval_secs: Option<u64>,
     game_phases: BTreeMap<String, String>,
     foundry_push_throttled: bool,
+    last_foundry_attempt_ms: Option<i64>,
+    last_foundry_success_ms: Option<i64>,
     l2_tape_frame_sha256: Option<String>,
     shadow_etl_receipt: Option<ShadowEtlReceipt>,
     foundry_push: Option<FoundryPushReceipt>,
@@ -562,7 +566,7 @@ async fn execute_single_scan(
             let push_now = should_push_foundry_this_cycle(
                 bound_code_digest.is_some(),
                 captured_utc_ms,
-                rt.cadence.last_foundry_push_ms,
+                rt.cadence.last_foundry_attempt_ms,
                 decision.critical_phase_transition,
                 cfg.foundry_push_interval_secs,
             );
@@ -657,6 +661,10 @@ async fn execute_single_scan(
     let (shadow_etl_receipt, foundry_push) = if let (true, Some(code_digest)) =
         (push_foundry_now, bound_code_digest.as_deref())
     {
+        if let Some((_, ref mut rt)) = daemon_runtime {
+            // A failed or interrupted admission consumes the routine slot too.
+            rt.cadence.last_foundry_attempt_ms = Some(captured_utc_ms);
+        }
         let foundry_attempt: Result<(ShadowEtlReceipt, FoundryPushReceipt)> = async {
             let (projection_now_ms, _) = boundary_utc_now();
             let built = build_monday_v3_batches(&ProjectionBuildInput {
@@ -684,16 +692,23 @@ async fn execute_single_scan(
                 organization: args.org.clone(),
                 ontology: args.ontology.clone(),
             };
-            let receipt = if let Some((_, ref mut rt)) = daemon_runtime {
-                push_projection_to_foundry_with_cache(
-                    &target,
-                    &built,
-                    Some(&mut rt.relate_cache),
-                    captured_utc_ms,
-                )
-                .await?
+            let push = push_projection_to_foundry_locked(
+                &target,
+                &built,
+                Some(state_lock),
+                daemon_runtime.as_mut().map(|(_, rt)| &mut rt.relate_cache),
+                captured_utc_ms,
+            );
+            // Keep the next L2 scan on its local clock even during an index outage.
+            let receipt = if let Some(decision) = &cadence_decision {
+                let budget = decision.next_interval_secs.saturating_sub(1).clamp(1, 55);
+                tokio::time::timeout(Duration::from_secs(budget), push)
+                    .await
+                    .context(
+                        "NBA Foundry deadline exceeded, check pending projection before retry",
+                    )??
             } else {
-                push_projection_to_foundry(&target, &built).await?
+                push.await?
             };
             Ok((etl_receipt, receipt))
         }
@@ -702,7 +717,7 @@ async fn execute_single_scan(
         match foundry_attempt {
             Ok((etl_receipt, receipt)) => {
                 if let Some((_, ref mut rt)) = daemon_runtime {
-                    rt.cadence.last_foundry_push_ms = Some(captured_utc_ms);
+                    rt.cadence.last_foundry_success_ms = Some(captured_utc_ms);
                 }
                 if let Some(tape_dir) = &args.record_l2_tape {
                     if let Some((_, ref mut rt)) = daemon_runtime {
@@ -857,6 +872,14 @@ async fn execute_single_scan(
         next_interval_secs: cadence_decision.as_ref().map(|d| d.next_interval_secs),
         game_phases: game_phases_str,
         foundry_push_throttled,
+        last_foundry_attempt_ms: daemon_runtime.as_ref().map_or_else(
+            || foundry_push.as_ref().map(|_| captured_utc_ms),
+            |(_, rt)| rt.cadence.last_foundry_attempt_ms,
+        ),
+        last_foundry_success_ms: daemon_runtime.as_ref().map_or_else(
+            || foundry_push.as_ref().map(|_| captured_utc_ms),
+            |(_, rt)| rt.cadence.last_foundry_success_ms,
+        ),
         l2_tape_frame_sha256,
         shadow_etl_receipt,
         foundry_push,
@@ -976,6 +999,7 @@ async fn main() {
             loop {
                 cycle += 1;
                 let cycle_started = std::time::Instant::now();
+                daemon_runtime.cadence.next_interval_secs = None;
                 let target_sleep_secs = match execute_single_scan(
                     &client,
                     &spec,
@@ -1007,7 +1031,10 @@ async fn main() {
                     Err(err) => {
                         eprintln!("daemon cycle {cycle} error: {err:#}");
                         compute_paced_sleep_secs(
-                            cadence_cfg.calm_interval_secs,
+                            daemon_runtime
+                                .cadence
+                                .next_interval_secs
+                                .unwrap_or(cadence_cfg.calm_interval_secs),
                             cycle_started.elapsed().as_secs(),
                         )
                     }
@@ -1170,6 +1197,60 @@ mod tests {
     use std::path::PathBuf;
 
     #[test]
+    fn failed_admission_consumes_180s_slot_but_real_phase_edges_bypass_it() {
+        let mut state = AdaptiveCadenceState {
+            last_foundry_attempt_ms: Some(1_000),
+            ..Default::default()
+        };
+        let cfg = AdaptiveCadenceConfig {
+            calm_interval_secs: 60,
+            deadball_interval_secs: 10,
+            live_interval_secs: 20,
+            post_deadball_hold_secs: 300,
+            foundry_push_interval_secs: 180,
+        };
+        let mut phases = BTreeMap::from([("game".to_owned(), InPlayShadowPhase::InPlayLiveActive)]);
+        for now in [11_000, 61_000, 121_000, 180_999] {
+            let decision = compute_adaptive_cadence(now, &phases, &mut state, &cfg);
+            assert!(!should_push_foundry_this_cycle(
+                true,
+                now,
+                state.last_foundry_attempt_ms,
+                decision.critical_phase_transition,
+                cfg.foundry_push_interval_secs
+            ));
+        }
+        assert!(state.last_foundry_success_ms.is_none());
+        assert!(should_push_foundry_this_cycle(
+            true,
+            181_000,
+            state.last_foundry_attempt_ms,
+            false,
+            180
+        ));
+        phases.insert("game".to_owned(), InPlayShadowPhase::TipoffFreezeCancel);
+        let edge = compute_adaptive_cadence(181_001, &phases, &mut state, &cfg);
+        assert!(should_push_foundry_this_cycle(
+            true,
+            181_001,
+            Some(181_000),
+            edge.critical_phase_transition,
+            180
+        ));
+        assert_eq!(state.next_interval_secs, Some(10));
+        assert!(
+            !compute_adaptive_cadence(191_001, &phases, &mut state, &cfg).critical_phase_transition
+        );
+        phases.clear();
+        assert!(
+            compute_adaptive_cadence(201_001, &phases, &mut state, &cfg).critical_phase_transition
+        );
+        assert!(!should_push_foundry_this_cycle(
+            false, 201_001, None, true, 180
+        ));
+    }
+
+    #[test]
     fn adaptive_cadence_accelerates_on_deadball_holds_5m_tail_and_bypasses_foundry_throttle() {
         let cfg = AdaptiveCadenceConfig {
             calm_interval_secs: 60,
@@ -1193,11 +1274,11 @@ mod tests {
         assert!(should_push_foundry_this_cycle(
             true,
             t0,
-            st.last_foundry_push_ms,
+            st.last_foundry_attempt_ms,
             d0.critical_phase_transition,
             cfg.foundry_push_interval_secs
         ));
-        st.last_foundry_push_ms = Some(t0);
+        st.last_foundry_attempt_ms = Some(t0);
 
         // 2. Game enters dead-ball 15s later -> 10s burst AND bypasses 60s Foundry throttle!
         phases.insert(
@@ -1212,11 +1293,11 @@ mod tests {
         assert!(should_push_foundry_this_cycle(
             true,
             t1,
-            st.last_foundry_push_ms,
+            st.last_foundry_attempt_ms,
             d1.critical_phase_transition,
             cfg.foundry_push_interval_secs
         ));
-        st.last_foundry_push_ms = Some(t1);
+        st.last_foundry_attempt_ms = Some(t1);
 
         // 3. 10s later still in dead-ball -> keeps 10s L2 burst, throttles routine Foundry push
         let t2 = t1 + 10_000;
@@ -1227,7 +1308,7 @@ mod tests {
         assert!(!should_push_foundry_this_cycle(
             true,
             t2,
-            st.last_foundry_push_ms,
+            st.last_foundry_attempt_ms,
             d2.critical_phase_transition,
             cfg.foundry_push_interval_secs
         ));
@@ -1245,11 +1326,11 @@ mod tests {
         assert!(should_push_foundry_this_cycle(
             true,
             t3,
-            st.last_foundry_push_ms,
+            st.last_foundry_attempt_ms,
             d3.critical_phase_transition,
             cfg.foundry_push_interval_secs
         ));
-        st.last_foundry_push_ms = Some(t3);
+        st.last_foundry_attempt_ms = Some(t3);
 
         // 5. After 300s hold expires while still live -> transitions to 20s inplay_live_fast
         let t4 = t2 + 310_000;
@@ -1259,7 +1340,7 @@ mod tests {
         assert!(should_push_foundry_this_cycle(
             true,
             t4,
-            st.last_foundry_push_ms,
+            st.last_foundry_attempt_ms,
             d4.critical_phase_transition,
             cfg.foundry_push_interval_secs
         ));

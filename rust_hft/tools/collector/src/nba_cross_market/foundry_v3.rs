@@ -20,6 +20,8 @@ use super::inplay_ontology::OntologyAdjudicatedInPlayDecision;
 use super::ledger::{FilledShadowPosition, ScanFrame, ShadowLedger};
 use super::spec::{sha256_jcs_value, ClockSafetyWindow, ExecutionAction, SPEC_VERSION};
 
+mod projection_queue;
+
 pub const DEFAULT_MAX_STALE_MS: i64 = 15 * 60 * 1_000;
 pub const ONTOLOGY_VERSION: &str = "3.8.0";
 pub const SHADOW_ETL_SCHEMA_VERSION: &str = "monday.shadow_etl_snapshot.v1";
@@ -1497,6 +1499,7 @@ fn validate_foundry_base_url(raw: &str) -> Result<String> {
 /// have not changed.
 #[derive(Debug, Clone, Default)]
 pub struct RelatePlanCache {
+    scope: Option<(String, String)>,
     applied_at_ms: BTreeMap<(String, String, Vec<String>), (String, i64)>,
 }
 
@@ -1598,23 +1601,23 @@ impl RelatePlanCache {
 }
 
 /// Pushes the 9 live `MondayV3 3.7.0` market/program/opportunity batches & real `market-mid-price`
-/// TimeSeries to Foundry (`submit_stream_batch` -> `index_status` -> `ingest_time_series` ->
+/// TimeSeries to Foundry (`submit_stream_batch` -> `index_status` -> `ingest_time_series_batch` ->
 /// key-scoped chunked `RelateV3DomainRecords` -> `ScanCrossVenuePredictionOpportunities`),
 /// failing closed if any simulated Shadow source/series/relation is present.
 pub async fn push_projection_to_foundry(
     cfg: &FoundryTargetConfig,
     built: &BuiltMondayV3Projection,
 ) -> Result<FoundryPushReceipt> {
-    push_projection_to_foundry_with_cache(cfg, built, None, 0).await
+    push_projection_to_foundry_locked(cfg, built, None, None, 0).await
 }
 
-/// Same as [`push_projection_to_foundry`], but skips redundant `RelateV3DomainRecords` writes
-/// when `relate_cache` already applied the exact same `(domain, object_type, relation_names, ids)`
-/// within `RelatePlanCache::DEFAULT_TTL_MS`.
-pub async fn push_projection_to_foundry_with_cache(
+/// Checkpoint submissions under the same writer lock as the local scan ledger.
+/// The standalone library caller uses no durable state.
+pub async fn push_projection_to_foundry_locked(
     cfg: &FoundryTargetConfig,
     built: &BuiltMondayV3Projection,
-    mut relate_cache: Option<&mut RelatePlanCache>,
+    writer: Option<&super::ledger::StateDirWriterLock>,
+    relate_cache: Option<&mut RelatePlanCache>,
     now_ms: i64,
 ) -> Result<FoundryPushReceipt> {
     assert_live_ontology_storage_boundary(built)?;
@@ -1629,162 +1632,16 @@ pub async fn push_projection_to_foundry_with_cache(
         .context("failed to build Foundry HTTP client")?;
 
     let run_tag = &built.frame_sha256[0..12];
-    let mut submitted_batches = Vec::new();
-
-    for batch in &built.ordered_batches {
-        if batch.rows.is_empty() {
-            continue;
-        }
-        let body = json!({
-            "source": batch.source,
-            "stream": STREAM_NAME,
-            "observedAt": built.now_iso,
-            "batchId": format!("nba-rust-v370-{}-{run_tag}", batch.source),
-            "mode": "stream",
-            "rows": batch.rows,
-            "deleted": [],
-            "_organization": cfg.organization,
-            "_ontology": cfg.ontology,
-        });
-        let resp = foundry_post(
-            &http,
-            &base_url,
-            &cfg.bearer_token,
-            "/ontology/services/submit_stream_batch",
-            &body,
-        )
-        .await
-        .with_context(|| format!("submit_stream_batch source={}", batch.source))?;
-        let tx_id = resp
-            .get("transactionId")
-            .or_else(|| resp.get("id"))
-            .or_else(|| resp.pointer("/transaction/id"))
-            .and_then(Value::as_str)
-            .unwrap_or_default()
-            .to_owned();
-        let initial_state = resp
-            .get("state")
-            .and_then(Value::as_str)
-            .unwrap_or("pending")
-            .to_owned();
-        submitted_batches.push(SubmittedBatchReceipt {
-            source: batch.source.to_owned(),
-            row_count: batch.rows.len(),
-            tx_id,
-            final_state: initial_state,
-        });
-    }
-
-    for item in &mut submitted_batches {
-        if !batch_requires_index_poll(item)? {
-            continue;
-        }
-        let mut state = item.final_state.clone();
-        for _ in 0..80 {
-            let poll_body = json!({
-                "id": item.tx_id,
-                "_organization": cfg.organization,
-                "_ontology": cfg.ontology,
-            });
-            let st_resp = foundry_post(
-                &http,
-                &base_url,
-                &cfg.bearer_token,
-                "/ontology/services/index_status",
-                &poll_body,
-            )
-            .await?;
-            if let Some(s) = st_resp
-                .get("state")
-                .or_else(|| st_resp.get("status"))
-                .and_then(Value::as_str)
-            {
-                state = s.to_owned();
-            }
-            if state == "applied" || state == "failed" || state == "canceled" {
-                break;
-            }
-            tokio::time::sleep(Duration::from_millis(250)).await;
-        }
-        if state != "applied" {
-            bail!(
-                "Foundry stream batch {} ({}) ended in state={state}",
-                item.source,
-                item.tx_id
-            );
-        }
-        item.final_state = state;
-    }
-
-    let mut time_series_ingested = 0usize;
-    for pt in &built.time_series_points {
-        if !pt.value.is_finite() {
-            continue;
-        }
-        let ts_body = json!({
-            "sync": pt.sync,
-            "datasource": pt.datasource,
-            "seriesId": pt.series_id,
-            "points": [{ "ts": pt.ts, "value": pt.value }],
-            "_organization": cfg.organization,
-            "_ontology": cfg.ontology,
-        });
-        foundry_post(
-            &http,
-            &base_url,
-            &cfg.bearer_token,
-            "/ontology/services/ingest_time_series",
-            &ts_body,
-        )
-        .await?;
-        time_series_ingested += 1;
-    }
-
-    let mut relate_chunks_applied = 0usize;
-    for plan in &built.relate_plans {
-        if plan.object_ids.is_empty() {
-            continue;
-        }
-        if let Some(cache) = relate_cache.as_deref() {
-            if !cache.should_apply(plan, &built.ordered_batches, now_ms, RelatePlanCache::DEFAULT_TTL_MS) {
-                continue;
-            }
-        }
-        for (chunk_idx, chunk) in plan.object_ids.chunks(RELATE_KEY_CHUNK_SIZE).enumerate() {
-            let mut action_input = Map::new();
-            action_input.insert("domain".to_owned(), json!(plan.domain));
-            action_input.insert("objectTypes".to_owned(), json!([plan.object_type]));
-            action_input.insert("objectIds".to_owned(), json!(chunk));
-            if let Some(rel_names) = &plan.relation_names {
-                action_input.insert("relationNames".to_owned(), json!(rel_names));
-            }
-            let req_body = json!({
-                "action": "RelateV3DomainRecords",
-                "input": action_input,
-                "requestId": format!("nba-rust-v359-rel-{}-{chunk_idx}-{run_tag}-{}", plan.object_type, &Uuid::new_v4().to_string()[0..8]),
-                "organization": cfg.organization,
-                "ontology": cfg.ontology,
-            });
-            foundry_post(
-                &http,
-                &base_url,
-                &cfg.bearer_token,
-                "/ontology/actions",
-                &req_body,
-            )
-            .await
-            .with_context(|| {
-                format!(
-                    "RelateV3DomainRecords failed for {} chunk {chunk_idx}",
-                    plan.object_type
-                )
-            })?;
-            relate_chunks_applied += 1;
-        }
-        if let Some(cache) = relate_cache.as_deref_mut() {
-            cache.record_applied(plan, &built.ordered_batches, now_ms);
-        }
-    }
+    let (submitted_batches, time_series_ingested, relate_chunks_applied) = projection_queue::project(
+        &http,
+        &base_url,
+        cfg,
+        built,
+        writer.map(super::ledger::StateDirWriterLock::state_dir),
+        relate_cache,
+        now_ms,
+    )
+    .await?;
 
     let scan_body = json!({
         "function": "ScanCrossVenuePredictionOpportunities",
