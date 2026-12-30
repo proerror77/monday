@@ -83,3 +83,37 @@ python3 -m python.nba_backtest.cli backfill-ncaa --state-dir /tmp/ncaaw-state --
 python3 -m python.nba_backtest.cli backtest-ncaa --league NCAAM --season-start-date 2026-11-02 --eval-start-date 2026-12-01 --end-date 2026-12-25 --output-json /tmp/ncaam-bt.json
 python3 -m python.nba_backtest.cli backtest-ncaa --league NCAAW --season-start-date 2026-11-02 --eval-start-date 2026-12-01 --end-date 2026-12-25 --output-json /tmp/ncaaw-bt.json
 ```
+
+## Offline quote archive
+
+Read historical NBA quotes from immutable UTC Parquet partitions. Use the source
+frame hash to join a quote to `MarketRegime.evidenceDigest`. The archive covers
+collector observations only. Foundry can apply a frame later or skip it.
+Use the original index receipt to establish when a decision could see it.
+
+Run on a research host with Python 3.12+ and DuckDB 2.0.1 in an isolated environment.
+Obtain the tail hash from the verified shadow ledger or an applied NBA projection.
+Use the same writer's append-only snapshots. The reader verifies the chain from
+genesis and stops exactly at that hash. Keep sealed holdouts out of this workflow.
+
+```bash
+uv run --no-project --with duckdb==2.0.1 python -m python.nba_backtest.quote_archive seal \
+  --snapshots "$SNAPSHOTS" --tail-sha256 "$TAIL_SHA256" --output "$ARCHIVE"
+uv run --no-project --with duckdb==2.0.1 python -m python.nba_backtest.quote_archive at \
+  --manifest "$MANIFEST" --as-of-ms "$CAPTURE_MS" --max-age-ms 60000
+uv run --no-project --with duckdb==2.0.1 python -m unittest python.nba_backtest.tests.test_quote_archive
+```
+
+Keep the manifest path printed by `seal` and its independently recorded digest.
+The writer compares each partition to its typed rows and commits the manifest last.
+When publishing to the private `nba_prediction_lake/quote_archive/v1/` prefix,
+copy each `YYYY-MM-DD/<sha256>.parquet` first with a create-only precondition.
+Verify every object digest before copying `<sha256>.json` with the same precondition.
+Readers use only the selected manifest. Never glob successive snapshots together.
+A later manifest can share immutable days with earlier manifests.
+
+`at` selects the last frame captured by the requested millisecond. It rejects
+stale frames or times outside the archive. Empty and failed frames return no quotes.
+Conflicting market keys remain in Parquet and appear in `excluded_markets`.
+A missing or crossed book has no midpoint. Archive creation and queries leave the
+collector, the execution ledger, Foundry history and trading gates unchanged.

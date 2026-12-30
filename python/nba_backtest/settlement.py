@@ -16,6 +16,7 @@ import ssl
 import threading
 import urllib.error
 import urllib.parse
+from collections.abc import Iterator
 from dataclasses import asdict, dataclass
 from pathlib import Path
 from typing import Any
@@ -219,13 +220,13 @@ class GameOutcome:
         return asdict(self)
 
 
-def verify_and_load_snapshots(snapshots_path: Path) -> list[dict[str, Any]]:
-    """Load `snapshots.jsonl` and fail closed on any RFC-8785 JCS SHA-256 chain break."""
+def iter_verified_snapshots(snapshots_path: Path) -> Iterator[dict[str, Any]]:
+    """Verify every link from genesis before yielding the corresponding frame."""
     if not snapshots_path.is_file():
         raise FileNotFoundError(f"Missing snapshots.jsonl: {snapshots_path}")
 
-    frames: list[dict[str, Any]] = []
     expected_prev = "0" * 64
+    seen = False
     with snapshots_path.open("r", encoding="utf-8") as fh:
         for line_no, raw in enumerate(fh, start=1):
             stripped = raw.strip()
@@ -256,11 +257,16 @@ def verify_and_load_snapshots(snapshots_path: Path) -> list[dict[str, Any]]:
                     f"got {recorded_hash[:16]}"
                 )
             expected_prev = recorded_hash
-            frames.append(parsed)
+            seen = True
+            yield parsed
 
-    if not frames:
+    if not seen:
         raise ValueError(f"Empty snapshots.jsonl: {snapshots_path}")
-    return frames
+
+
+def verify_and_load_snapshots(snapshots_path: Path) -> list[dict[str, Any]]:
+    """Load the entire verified chain for settlement."""
+    return list(iter_verified_snapshots(snapshots_path))
 
 
 def _normalize_sport_team_id(raw: str) -> str:
