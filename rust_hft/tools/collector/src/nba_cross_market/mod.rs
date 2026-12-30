@@ -2428,16 +2428,17 @@ mod tests {
                 let mut buf = [0u8; 4096];
                 let n = stream.read(&mut buf).await.unwrap_or(0);
                 let req_str = String::from_utf8_lossy(&buf[..n]);
-                if req_str.contains("/ontology/services/submit_stream_batch") {
-                    let ok_body = b"{\"transactionId\":\"tx-1\",\"state\":\"applied\"}";
+                if req_str.contains("/ontology/services/workbench_access") {
+                    let ok_body = serde_json::json!({"ontology":"MondayV3","release":"a".repeat(64)}).to_string();
                     let hdr = format!(
                         "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
                         ok_body.len()
                     );
                     let _ = stream.write_all(hdr.as_bytes()).await;
-                    let _ = stream.write_all(ok_body).await;
+                    let _ = stream.write_all(ok_body.as_bytes()).await;
                     let _ = stream.shutdown().await;
                 } else {
+                    assert!(req_str.contains("/ontology/services/submit_stream_batch"));
                     // Declare Content-Length: 200 on HTTP 200 OK with 0 bytes sent and drop socket:
                     // old `unwrap_or_default()` converted this empty string to `Ok({})`!
                     let _ = stream
@@ -2458,11 +2459,9 @@ mod tests {
             ontology: "MondayV3".to_owned(),
         };
         let push_res = push_projection_to_foundry(&cfg, &built).await;
-        let _ = server_task.await;
-        assert!(
-            push_res.is_err(),
-            "truncated HTTP 200 body must propagate error instead of succeeding as empty JSON"
-        );
+        server_task.await.expect("expected submission after metadata read");
+        let error = format!("{:#}", push_res.expect_err("truncated HTTP 200 body"));
+        assert!(error.contains("response body on /ontology/services/submit_stream_batch"), "{error}");
 
         // 3. Foundry Balance.available & Portfolio.navUsd deduct incurred unsettled Taker V2 fees ($2.50 on $100 @ 0.50 w/ 0.0125/sh fee -> $4,897.50)
         // and transition cleanly to settled net PnL without double-counting fees.
