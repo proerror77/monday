@@ -1,7 +1,10 @@
 //! Binance Prediction REST order-book market data adapter.
 //!
-//! Binance's Prediction Trading API exposes REST order books rather than a public websocket.
-//! This adapter polls only explicitly configured outcome tokens and never fabricates quotes.
+//! Signed REST books identify outcome tokens. The WebSocket book identifies a market,
+//! so this adapter queries each configured token separately.
+
+mod quotes;
+pub use quotes::PredictionMarketReader;
 
 use std::collections::{HashMap, HashSet};
 use std::sync::{
@@ -12,7 +15,9 @@ use std::time::Duration;
 
 use async_trait::async_trait;
 use binance_sdk::{
-    config::ConfigurationRestApi,
+    config::{ConfigurationRestApi, HttpAgent},
+    errors::ConnectorError,
+    models::RestApiResponse,
     w3w_prediction::{
         rest_api::{QueryOrderBookParams, RestApi},
         W3WPredictionRestApi,
@@ -21,14 +26,14 @@ use binance_sdk::{
 use hft_core::{HftError, HftResult, Price, Quantity, Symbol, VenueId};
 use ports::{BookLevel, BoxStream, ConnectionHealth, MarketEvent, MarketSnapshot, MarketStream};
 use rust_decimal::Decimal;
-use serde::Deserialize;
+use serde::{Deserialize, Serialize};
 use tokio::sync::mpsc;
 use tokio::time::{interval, MissedTickBehavior};
 
 const EVENT_QUEUE_CAPACITY: usize = 1_024;
 const DEFAULT_POLL_INTERVAL_MS: u64 = 1_000;
 
-#[derive(Debug, Clone, Deserialize)]
+#[derive(Debug, Clone, Deserialize, Serialize)]
 pub struct PredictionOutcomeConfig {
     pub token_id: String,
     pub market_id: i64,
@@ -103,19 +108,128 @@ impl BinancePredictionMarketStream {
             state: Arc::new(ConnectionState::default()),
         })
     }
+}
 
-    fn api(&self) -> HftResult<RestApi> {
-        let config = ConfigurationRestApi::builder()
-            .api_key(self.config.api_key.clone())
-            .api_secret(self.config.api_secret.clone())
-            .base_path(self.config.rest_base_url.clone())
-            .timeout(self.config.poll_interval_ms.max(1_000))
-            .keep_alive(true)
-            .retries(1)
-            .build()
-            .map_err(|error| HftError::Config(error.to_string()))?;
-        Ok(W3WPredictionRestApi::from_config(config))
+fn rest_api(key: String, secret: String, base_url: String, timeout_ms: u64) -> HftResult<RestApi> {
+    let config = ConfigurationRestApi::builder()
+        .api_key(key)
+        .api_secret(secret)
+        .base_path(base_url)
+        .timeout(timeout_ms)
+        .keep_alive(true)
+        .agent(HttpAgent(Arc::new(|client| {
+            client.redirect(reqwest::redirect::Policy::none())
+        })))
+        .retries(1)
+        .build()
+        .map_err(|_| HftError::Config("Cannot configure Binance Prediction REST".into()))?;
+    Ok(W3WPredictionRestApi::from_config(config))
+}
+
+// SDK diagnostics may contain the signed URL or the raw response. Retain only safe metadata.
+fn request_error(operation: &str, error: anyhow::Error) -> HftError {
+    use ConnectorError::*;
+    let rejected = |code: &Option<i64>| {
+        let prefix = format!("Binance Prediction {operation} rejected request");
+        match code {
+            Some(-2015) => {
+                format!("{prefix} (code -2015): check API key, IP restrictions and permissions")
+            }
+            Some(n) => format!("{prefix} (code {n})"),
+            None => prefix,
+        }
+    };
+    match error.downcast_ref::<ConnectorError>() {
+        Some(
+            UnauthorizedError { code, .. }
+            | ForbiddenError { code, .. }
+            | BadRequestError {
+                code: code @ Some(-2015),
+                ..
+            },
+        ) => HftError::Authentication(rejected(code)),
+        Some(TooManyRequestsError { code, .. } | RateLimitBanError { code, .. }) => {
+            HftError::RateLimit(rejected(code))
+        }
+        Some(
+            BadRequestError { code, .. }
+            | NotFoundError { code, .. }
+            | ConnectorClientError {
+                code: code @ Some(_),
+                ..
+            },
+        ) => HftError::Exchange(rejected(code)),
+        Some(ServerError { .. }) => {
+            HftError::Exchange(format!("Binance Prediction {operation} server error"))
+        }
+        _ => HftError::Network(format!("Binance Prediction {operation} request failed")),
     }
+}
+
+async fn response<T: Send + 'static>(
+    operation: &str,
+    result: anyhow::Result<RestApiResponse<T>>,
+) -> HftResult<T> {
+    let response = result.map_err(|error| request_error(operation, error))?;
+    if !(200..300).contains(&response.status) {
+        return Err(HftError::Exchange(format!(
+            "Binance Prediction {operation} HTTP {}",
+            response.status
+        )));
+    }
+    response
+        .data()
+        .await
+        .map_err(|_| HftError::Parse(format!("Invalid Binance Prediction {operation} response")))
+}
+
+async fn read_book(
+    api: &RestApi,
+    outcome: &PredictionOutcomeConfig,
+    expected_name: Option<&str>,
+    sequence: u64,
+) -> HftResult<MarketSnapshot> {
+    let params = QueryOrderBookParams::builder(
+        outcome.vendor.clone(),
+        outcome.market_id,
+        outcome.token_id.clone(),
+    )
+    .build()
+    .map_err(|_| HftError::Config("Invalid Binance Prediction book parameters".into()))?;
+    let book = response("order-book", api.query_order_book(params).await).await?;
+    if book.token_id.as_deref() != Some(outcome.token_id.as_str()) {
+        return Err(HftError::Parse(
+            "Binance Prediction book tokenId missing or mismatched".into(),
+        ));
+    }
+    if let (Some(name), Some(returned)) = (expected_name, book.outcome.as_deref()) {
+        if !returned.eq_ignore_ascii_case(name) {
+            return Err(HftError::Parse(
+                "Binance Prediction book outcome mismatched".into(),
+            ));
+        }
+    }
+    let bids = parse_levels(
+        book.bids
+            .unwrap_or_default()
+            .into_iter()
+            .map(|row| (row.price, row.size)),
+        "bid",
+    )?;
+    let asks = parse_levels(
+        book.asks
+            .unwrap_or_default()
+            .into_iter()
+            .map(|row| (row.price, row.size)),
+        "ask",
+    )?;
+    snapshot_from_levels(
+        Symbol::new(&outcome.token_id),
+        sequence,
+        book.timestamp,
+        bids,
+        asks,
+    )
 }
 
 fn default_vendor() -> String {
@@ -134,6 +248,7 @@ fn timestamp_micros(timestamp_ms: Option<i64>) -> HftResult<u64> {
     })?;
     u64::try_from(timestamp)
         .ok()
+        .filter(|value| *value > 0)
         .and_then(|value| value.checked_mul(1_000))
         .ok_or_else(|| HftError::Parse("Binance Prediction timestamp is invalid".to_string()))
 }
@@ -157,17 +272,11 @@ fn parse_levels(
 }
 
 fn level(price: &str, size: &str) -> HftResult<BookLevel> {
-    let price = price.parse::<Decimal>().map_err(|error| {
-        HftError::Parse(format!(
-            "Binance Prediction order-book price is invalid: {error}"
-        ))
-    })?;
-    let size = size.parse::<Decimal>().map_err(|error| {
-        HftError::Parse(format!(
-            "Binance Prediction order-book size is invalid: {error}"
-        ))
-    })?;
-    if !(Decimal::ZERO..=Decimal::ONE).contains(&price) || size < Decimal::ZERO {
+    let price = Decimal::from_str_exact(price)
+        .map_err(|_| HftError::Parse("Binance Prediction order-book price is invalid".into()))?;
+    let size = Decimal::from_str_exact(size)
+        .map_err(|_| HftError::Parse("Binance Prediction order-book size is invalid".into()))?;
+    if price <= Decimal::ZERO || price >= Decimal::ONE || size <= Decimal::ZERO {
         return Err(HftError::Parse(
             "Binance Prediction order-book level is out of range".to_string(),
         ));
@@ -223,16 +332,20 @@ impl MarketStream for BinancePredictionMarketStream {
         let selected: Vec<_> = symbols
             .into_iter()
             .map(|symbol| {
-                let token_id = symbol.as_str().to_string();
-                let outcome = outcomes.get(token_id.as_str()).cloned().ok_or_else(|| {
+                let token_id = symbol.as_str();
+                outcomes.get(token_id).cloned().ok_or_else(|| {
                     HftError::Config(format!(
                         "Binance Prediction token {token_id} is missing from data_config.outcomes"
                     ))
-                })?;
-                Ok((symbol, outcome))
+                })
             })
             .collect::<HftResult<_>>()?;
-        let api = self.api()?;
+        let api = rest_api(
+            self.config.api_key.clone(),
+            self.config.api_secret.clone(),
+            self.config.rest_base_url.clone(),
+            self.config.poll_interval_ms.max(1_000),
+        )?;
         let state = Arc::clone(&self.state);
         let poll_interval = Duration::from_millis(self.config.poll_interval_ms);
         let (tx, mut rx) = mpsc::channel(EVENT_QUEUE_CAPACITY);
@@ -242,67 +355,16 @@ impl MarketStream for BinancePredictionMarketStream {
             ticker.set_missed_tick_behavior(MissedTickBehavior::Skip);
             loop {
                 ticker.tick().await;
-                for (symbol, outcome) in &selected {
-                    let params = match QueryOrderBookParams::builder(
-                        outcome.vendor.clone(),
-                        outcome.market_id,
-                        outcome.token_id.clone(),
-                    )
-                    .build()
-                    {
-                        Ok(params) => params,
-                        Err(error) => {
-                            let _ = tx.send(Err(HftError::Config(error.to_string()))).await;
-                            continue;
-                        }
-                    };
-                    let response = match api.query_order_book(params).await {
-                        Ok(response) => response
-                            .data()
-                            .await
-                            .map_err(|error| HftError::Exchange(error.to_string())),
-                        Err(error) => Err(HftError::Exchange(error.to_string())),
-                    };
-                    match response {
-                        Ok(book) => {
-                            let bids = parse_levels(
-                                book.bids
-                                    .unwrap_or_default()
-                                    .into_iter()
-                                    .map(|row| (row.price, row.size)),
-                                "bid",
-                            );
-                            let asks = parse_levels(
-                                book.asks
-                                    .unwrap_or_default()
-                                    .into_iter()
-                                    .map(|row| (row.price, row.size)),
-                                "ask",
-                            );
-                            match bids.and_then(|bids| {
-                                asks.and_then(|asks| {
-                                    snapshot_from_levels(
-                                        symbol.clone(),
-                                        sequence.saturating_add(1),
-                                        book.timestamp,
-                                        bids,
-                                        asks,
-                                    )
-                                })
-                            }) {
-                                Ok(snapshot) => {
-                                    sequence = sequence.saturating_add(1);
-                                    state.connected.store(true, Ordering::SeqCst);
-                                    state
-                                        .last_heartbeat
-                                        .store(hft_core::now_micros(), Ordering::SeqCst);
-                                    if tx.send(Ok(MarketEvent::Snapshot(snapshot))).await.is_err() {
-                                        return;
-                                    }
-                                }
-                                Err(error) => {
-                                    let _ = tx.send(Err(error)).await;
-                                }
+                for outcome in &selected {
+                    match read_book(&api, outcome, None, sequence.saturating_add(1)).await {
+                        Ok(snapshot) => {
+                            sequence = snapshot.sequence;
+                            state.connected.store(true, Ordering::SeqCst);
+                            state
+                                .last_heartbeat
+                                .store(hft_core::now_micros(), Ordering::SeqCst);
+                            if tx.send(Ok(MarketEvent::Snapshot(snapshot))).await.is_err() {
+                                return;
                             }
                         }
                         Err(error) => {

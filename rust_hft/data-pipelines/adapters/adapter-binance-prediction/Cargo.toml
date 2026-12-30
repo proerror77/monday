@@ -4,17 +4,23 @@ name = "hft-data-adapter-binance-prediction"
 version = "0.1.0"
 edition = "2021"
 rust-version.workspace = true
-description = "Binance Prediction public order-book market data adapter"
+description = "Binance Prediction signed REST market data adapter"
 
 [dependencies]
 hft-core = { package = "hft-core", path = "../../../market-core/core" }
 ports = { package = "hft-ports", path = "../../../market-core/ports" }
+anyhow = "1"
 async-trait = { workspace = true }
 binance-sdk = { version = "61.0.0", default-features = false, features = ["rustls-tls", "w3w_prediction"] }
 futures = { workspace = true }
+reqwest = { workspace = true }
 rust_decimal = { workspace = true }
 serde = { workspace = true }
-tokio = { workspace = true, features = ["rt", "sync", "time"] }
+serde_json = { workspace = true }
+tokio = { workspace = true, features = ["macros", "rt", "sync", "time"] }
+
+[dev-dependencies]
+tokio = { workspace = true, features = ["io-util", "net"] }
 
 [lib]
 name = "adapter_binance_prediction_data"
