@@ -2391,6 +2391,7 @@ dependencies = [
  "polymarket-tape-contract",
  "rand 0.8.6",
  "reqwest 0.12.28",
+ "ring",
  "rust_decimal",
  "rustls",
  "serde",

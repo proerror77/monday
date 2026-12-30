@@ -9,9 +9,9 @@ use std::time::SystemTime;
 
 use anyhow::{bail, Context, Result};
 use hft_fs_safety::{ensure_real_directory, write_json_atomic, WritePolicy};
+use ring::digest;
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
-use sha2::{Digest, Sha256};
 
 use super::market_data::{BookLevel, OutcomeOrderBook};
 use super::model::{
@@ -591,24 +591,53 @@ impl FileIdentityStamp {
     }
 }
 
-fn compute_file_raw_sha256(path: &Path) -> Result<Option<(u64, Sha256, [u8; 32])>> {
-    if !path.exists() {
-        return Ok(None);
+/// Raw bytes only. Frame hashes still use the canonical JSON verifier.
+/// ring can select AVX on Intel CPUs that lack SHA extensions.
+#[derive(Clone)]
+pub(super) struct RawFileSha256 {
+    context: digest::Context,
+    digest: digest::Digest,
+}
+
+impl std::fmt::Debug for RawFileSha256 {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        self.digest.fmt(f)
     }
-    let mut file = fs::File::open(path)?;
-    let mut hasher = Sha256::new();
-    let mut buf = [0u8; 65_536];
-    let mut total = 0u64;
-    loop {
-        let n = file.read(&mut buf)?;
-        if n == 0 {
-            break;
+}
+
+impl RawFileSha256 {
+    pub(super) fn read(path: &Path) -> Result<Option<(u64, Self)>> {
+        if !path.exists() {
+            return Ok(None);
         }
-        hasher.update(&buf[..n]);
-        total += n as u64;
+        let mut file = fs::File::open(path)?;
+        let mut context = digest::Context::new(&digest::SHA256);
+        let mut buf = [0u8; 65_536];
+        let mut total = 0u64;
+        loop {
+            let n = file.read(&mut buf)?;
+            if n == 0 {
+                break;
+            }
+            context.update(&buf[..n]);
+            total += n as u64;
+        }
+        let digest = context.clone().finish();
+        Ok(Some((total, Self { context, digest })))
     }
-    let digest: [u8; 32] = hasher.clone().finalize().into();
-    Ok(Some((total, hasher, digest)))
+
+    pub(super) fn extend(&mut self, bytes: &[u8]) {
+        self.context.update(bytes);
+        self.digest = self.context.clone().finish();
+    }
+
+    pub(super) fn matches(&self, path: &Path, expected_len: u64) -> bool {
+        matches!(
+            Self::read(path),
+            Ok(Some((len, actual)))
+                if len == expected_len && actual.digest.as_ref() == self.digest.as_ref()
+        )
+    }
 }
 
 /// In-process verified watermark for `snapshots.jsonl` held by a single long-running daemon
@@ -619,8 +648,7 @@ fn compute_file_raw_sha256(path: &Path) -> Result<Option<(u64, Sha256, [u8; 32])
 #[derive(Debug, Clone, Default)]
 pub struct VerifiedLedgerWatermark {
     file_identity: Option<FileIdentityStamp>,
-    file_hasher: Option<Sha256>,
-    file_raw_sha256: Option<[u8; 32]>,
+    file_raw_sha256: Option<RawFileSha256>,
     frame_count: usize,
     tail_frame_sha256: String,
 }
@@ -628,7 +656,6 @@ pub struct VerifiedLedgerWatermark {
 impl VerifiedLedgerWatermark {
     fn clear(&mut self) {
         self.file_identity = None;
-        self.file_hasher = None;
         self.file_raw_sha256 = None;
         self.frame_count = 0;
         self.tail_frame_sha256.clear();
@@ -643,7 +670,7 @@ impl VerifiedLedgerWatermark {
             self.clear();
             return;
         };
-        let Ok(Some((len, hasher, digest))) = compute_file_raw_sha256(path) else {
+        let Ok(Some((len, digest))) = RawFileSha256::read(path) else {
             self.clear();
             return;
         };
@@ -652,7 +679,6 @@ impl VerifiedLedgerWatermark {
             return;
         }
         self.file_identity = Some(identity);
-        self.file_hasher = Some(hasher);
         self.file_raw_sha256 = Some(digest);
         self.frame_count = frame_count;
         self.tail_frame_sha256 = tail_frame_sha256;
@@ -665,13 +691,10 @@ impl VerifiedLedgerWatermark {
         new_count: usize,
         new_tail_sha256: String,
     ) {
-        if let Some(mut hasher) = self.file_hasher.take() {
-            hasher.update(appended_bytes);
-            let digest: [u8; 32] = hasher.clone().finalize().into();
+        if let Some(digest) = &mut self.file_raw_sha256 {
+            digest.extend(appended_bytes);
             if let Some(identity) = FileIdentityStamp::capture(path) {
                 self.file_identity = Some(identity);
-                self.file_hasher = Some(hasher);
-                self.file_raw_sha256 = Some(digest);
                 self.frame_count = new_count;
                 self.tail_frame_sha256 = new_tail_sha256;
                 return;
@@ -703,12 +726,7 @@ fn verify_snapshots_watermark(
     if &current_id != expected_id || current_id.len == 0 {
         return false;
     }
-    match compute_file_raw_sha256(snapshots_path) {
-        Ok(Some((actual_len, _, actual_digest))) => {
-            actual_len == expected_id.len && &actual_digest == expected_raw_sha
-        }
-        _ => false,
-    }
+    expected_raw_sha.matches(snapshots_path, expected_id.len)
 }
 
 /// Loads `shadow_ledger.json` and replays any persisted `snapshots.jsonl` frames not yet recorded
@@ -1184,4 +1202,59 @@ fn recover_and_read_verified_frames(
         repair_file.sync_data()?;
     }
     Ok(frames)
+}
+
+#[cfg(test)]
+mod raw_file_tests {
+    use super::*;
+    use sha2::{Digest, Sha256};
+
+    #[test]
+    fn raw_sha256_matches_known_vector_and_repeated_cross_block_appends() -> Result<()> {
+        let mut file = tempfile::NamedTempFile::new()?;
+        file.write_all(b"abc")?;
+        let (len, mut proof) = RawFileSha256::read(file.path())?.unwrap();
+        assert_eq!(len, 3);
+        assert_eq!(
+            hex::encode(proof.digest.as_ref()),
+            "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad"
+        );
+        let mut expected = Sha256::new();
+        expected.update(b"abc");
+        for bytes in [&[0x80; 61][..], &[0xff; 65_537], b"\r\n"] {
+            file.write_all(bytes)?;
+            proof.extend(bytes);
+            expected.update(bytes);
+            assert_eq!(proof.digest.as_ref(), &expected.clone().finalize()[..]);
+            let len = file.as_file().metadata()?.len();
+            assert!(proof.matches(file.path(), len));
+            assert!(!proof.matches(file.path(), len + 1));
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn snapshot_digest_rejects_same_length_overwrite_even_when_identity_matches() -> Result<()> {
+        let mut file = tempfile::NamedTempFile::new()?;
+        file.write_all(b"first\n")?;
+        let mut watermark = VerifiedLedgerWatermark::default();
+        watermark.record_from_disk(file.path(), 1, "first".into());
+        file.write_all(b"last\n")?;
+        watermark.advance_after_append(file.path(), b"last\n", 2, "last".into());
+        let ledger = ShadowLedger {
+            last_applied_frame_sha256: "last".into(),
+            ..Default::default()
+        };
+        assert!(verify_snapshots_watermark(file.path(), &ledger, &watermark));
+        file.rewind()?;
+        file.write_all(b"other")?;
+        // Simulate an unchanged metadata stamp to exercise the digest guard alone.
+        watermark.file_identity = FileIdentityStamp::capture(file.path());
+        assert!(!verify_snapshots_watermark(
+            file.path(),
+            &ledger,
+            &watermark
+        ));
+        Ok(())
+    }
 }
