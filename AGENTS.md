@@ -2,7 +2,7 @@
 
 ## Authority
 
-- Monday is one multi-venue system in a single unified Rust workspace (`rust_hft/Cargo.toml`, 38 crates): acquisition (`rust_hft/tools/collector`), foundry seam (`rust_hft/tools/foundry-seam` bridging to `proerror77/monday-foundry-solution`), prediction adapters (`rust_hft/data-pipelines`, `rust_hft/execution-gateway`), and runtime/risk/execution (`rust_hft/apps/live`, `rust_hft/risk-control`, `rust_hft/execution-gateway`). The legacy `rust_hft/prediction-markets` workspace, `rust_hft/alpha-harness` + `rust_hft/research-core/Cargo.toml`, bundled DuckDB (`libduckdb-sys`), `rust_hft/research-core/{platform,worker-contracts,worker-io}` (stateless release tools and PG/CH control-plane platform), `rust_hft/infra-services/core/metrics` (`prometheus`), and `rust_hft/apps/backtest` + `rust_hft/research-core/{cex-input,manifest}` + `rust_hft/data-pipelines/core` (`parquet`) are retired.
+- Monday is one multi-venue system in a single unified Rust workspace (`rust_hft/Cargo.toml`): acquisition (`rust_hft/tools/collector`), foundry seam (`rust_hft/tools/foundry-seam` bridging to `proerror77/monday-foundry-solution`), prediction adapters (`rust_hft/data-pipelines`, `rust_hft/execution-gateway`), and runtime/risk/execution (`rust_hft/apps/live`, `rust_hft/risk-control`, `rust_hft/execution-gateway`). The legacy `rust_hft/prediction-markets` workspace, `rust_hft/alpha-harness` + `rust_hft/research-core/Cargo.toml`, bundled DuckDB (`libduckdb-sys`), `rust_hft/research-core/{platform,worker-contracts,worker-io}` (stateless release tools and PG/CH control-plane platform), `rust_hft/infra-services/core/metrics` (`prometheus`), and `rust_hft/apps/backtest` + `rust_hft/research-core/{cex-input,manifest}` + `rust_hft/data-pipelines/core` (`parquet`) are retired.
 - Research emits typed candidates and signed envelopes only; it never imports execution adapters, broadcasts transactions, submits orders, changes risk limits, or resumes a paused runtime. Hot-path isolation (`hft-live` excludes `hft-foundry-seam`, ClickHouse, Redis, DuckDB, SQLx, and research crates; `hft-foundry-seam` stays leaf-only) is enforced mechanically by [test-rust-workspaces.sh](.github/scripts/test-rust-workspaces.sh), [check-structural-ratchets.sh](.github/scripts/check-structural-ratchets.sh), and `rust_hft/clippy.toml`.
 - Live stays disabled until a reviewed runtime contract proves every gate; `LiveSmall` enforces envelope order-size and slippage limits on every order path.
 - Research and `MondayV3` run outside the live hot path in `proerror77/monday-foundry-solution` (ADR-0005) and Python/Rust workflows ([ADR-0006](docs/architecture/ADR-0006-python-allowed.md)), crossing into Monday only via `hft-foundry-seam` (`monday-export-manifests`, `monday-executor`, `monday-bundle-sign`) and signed `monday.runtime_bundle.v1` envelopes.
@@ -18,7 +18,8 @@
 
 ## Default delivery loop
 
-- Default loop: `Code -> focused validation -> review -> PR/CI -> merge`; assigned publication, research, or production tasks continue through publication, run/cutover, and readback. Honor explicit narrower stops.
+- For discussion, preliminary screening or a ledger question, answer from the closest sufficient evidence. State limits without starting a full audit or delivery cycle.
+- Repository changes follow `Code -> focused validation -> review -> PR/CI -> merge`. Continue assigned publication, research or production work through publication, run/cutover and readback as applicable. Honor explicit narrower stops.
 - Review the actual diff. Require current-head checks, resolved blocking reviews, base compatibility, and repo merge rules before merge; bind published artifacts to verified source and read back identity ([publication.md](docs/agents/publication.md)).
 - Collector/runtime transitions follow `release -> one Gate -> cutover -> Runtime -> Readback`. A failed Gate blocks only its cutover; re-run only after cause/input changes with a new hypothesis. Keep one controller, exact target/rollback identities, stop rules, pre-cutover identity re-read (drift pauses writes), and task-scoped cleanup armed before the first mutation.
 - Classify behavior before selecting CI or a Gate: read-only monitoring/reports deploy and read back independently without a collector Shadow Gate or acquisition restart; writes, locks, upload, recovery, risk, signatures, revocations, holdout, and trading controls keep mandatory contracts. Separate Governance from transitions; verify terminal research results even when negative.
@@ -33,7 +34,8 @@
 
 ## Research progression
 
-- One active real-data CEX research lane at a time; finish bounded execution and readback before starting another track/cutover/schema layer. Keep governance proportional to real throughput.
+- Start with the smallest authorized check that could disprove the hypothesis. Add infrastructure only to resolve a demonstrated blocker or meet an explicit requirement.
+- Keep one active real-data CEX research lane. Finish bounded execution and readback before starting another track, cutover or schema layer.
 - Advance via outer-loop hypotheses (data readiness, representation, horizon, calibration, model family, cost-matched decision rules), not shallow AST mutation when returns miss costs. After zero-trade/negative runs, run zero-fit attribution on existing artifacts before requesting new trials.
 - Feed score-guided search only train-only or inner-dev feedback—never walk-forward `fold.validation`, independent selection, or sealed holdout—and require an unguided control arm. Claim self-improvement only after an adopted change improves independent-period results on a bounded real-data run under the same budget.
 
@@ -45,7 +47,7 @@
 
 ## Focused validation
 
-- Start with the fastest disproving check (<15 min) in the unified workspace (`cargo test --manifest-path rust_hft/Cargo.toml -p <crate> --locked <filter>`, scoped Clippy; `cargo metadata --manifest-path rust_hft/Cargo.toml --locked --no-deps` on graph changes). Reuse caches.
+- For Rust changes, start with the fastest disproving check (<15 min) in the unified workspace (`cargo test --manifest-path rust_hft/Cargo.toml -p <crate> --locked <filter>`, scoped Clippy; `cargo metadata --manifest-path rust_hft/Cargo.toml --locked --no-deps` on graph changes). Reuse caches.
 - For docs, workflow, or shell edits, run `git diff --check`, [check-docs-hygiene.sh](.github/scripts/check-docs-hygiene.sh), and the closest contract test.
 - CI planning, cancellation, and gating are enforced by [select-rust-ci-scope.sh](.github/scripts/select-rust-ci-scope.sh) and [ci.yml](.github/workflows/ci.yml).
 - Track outcome, source identity, completed checks, pending op IDs, and next step across sessions. Reattach pending remote ops by ID, reuse valid checks on unchanged inputs, and stop after 3 identical failures with unchanged inputs until cause changes.

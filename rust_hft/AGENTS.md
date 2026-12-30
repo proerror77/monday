@@ -2,7 +2,7 @@
 
 Use the repository-root `AGENTS.md` for authority, delivery, evidence, and validation.
 This directory contains one unified Cargo workspace (`Cargo.toml` + `Cargo.lock`,
-46 crates, Rust 1.98.1, resolver 2), registered in `workspaces.json` as `core`.
+Rust 1.98.1, resolver 2), registered in `workspaces.json` as `core`.
 
 Select packages with `cargo ... --manifest-path rust_hft/Cargo.toml -p <crate> --locked`
 or `scripts/cargo-scoped.sh`. Crate isolation and hot-path boundaries are enforced
