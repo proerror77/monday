@@ -475,6 +475,7 @@ async fn execute_single_scan(
     state_lock: &StateDirWriterLock,
     mut daemon_runtime: Option<(&AdaptiveCadenceConfig, &mut DaemonRuntimeState)>,
 ) -> Result<(CliRunSummary, Option<AdaptiveCadenceDecision>)> {
+    let cycle_started = tokio::time::Instant::now();
     let bound_code_digest = if args.push_foundry {
         Some(resolve_verified_code_digest(option_env!(
             "MONDAY_SOURCE_REVISION"
@@ -657,6 +658,10 @@ async fn execute_single_scan(
         &frame.frame_sha256[0..16],
     );
 
+    // Acquisition, enrichment and local persistence consume the same decision window.
+    let decision_deadline = cycle_started + Duration::from_secs(
+        cadence_decision.as_ref().map_or(60, |d| d.next_interval_secs.clamp(1, 60)),
+    );
     let mut deferred_foundry_err: Option<anyhow::Error> = None;
     let (shadow_etl_receipt, foundry_push) = if let (true, Some(code_digest)) =
         (push_foundry_now, bound_code_digest.as_deref())
@@ -692,33 +697,21 @@ async fn execute_single_scan(
                 organization: args.org.clone(),
                 ontology: args.ontology.clone(),
             };
-            let push = push_projection_to_foundry_locked(
+            let receipt = push_projection_to_foundry_locked(
                 &target,
                 &built,
                 Some(state_lock),
                 daemon_runtime.as_mut().map(|(_, rt)| &mut rt.relate_cache),
                 captured_utc_ms,
-            );
-            // Keep the next L2 scan on its local clock even during an index outage.
-            let receipt = if let Some(decision) = &cadence_decision {
-                let budget = decision.next_interval_secs.saturating_sub(1).clamp(1, 55);
-                tokio::time::timeout(Duration::from_secs(budget), push)
-                    .await
-                    .context(
-                        "NBA Foundry deadline exceeded, check pending projection before retry",
-                    )??
-            } else {
-                push.await?
-            };
+                decision_deadline,
+            )
+            .await?;
             Ok((etl_receipt, receipt))
         }
         .await;
 
         match foundry_attempt {
             Ok((etl_receipt, receipt)) => {
-                if let Some((_, ref mut rt)) = daemon_runtime {
-                    rt.cadence.last_foundry_success_ms = Some(captured_utc_ms);
-                }
                 if let Some(tape_dir) = &args.record_l2_tape {
                     if let Some((_, ref mut rt)) = daemon_runtime {
                         revoke_unapproved_ontology_dead_ball_quotes_cached(
@@ -821,6 +814,18 @@ async fn execute_single_scan(
 
     if let (Some(receipt), Some(etl_receipt)) = (&foundry_push, &shadow_etl_receipt) {
         let armed_inplay_quotes = if let Some(tape_dir) = &args.record_l2_tape {
+            if !receipt.ontology_inplay_decisions.is_empty()
+                && tokio::time::Instant::now() >= decision_deadline
+            {
+                if let Some((_, ref mut rt)) = daemon_runtime {
+                    revoke_unapproved_ontology_dead_ball_quotes_cached(
+                        tape_dir, &[], captured_utc_ms, &mut rt.tape_watermark,
+                    )?;
+                } else {
+                    revoke_unapproved_ontology_dead_ball_quotes(tape_dir, &[], captured_utc_ms)?;
+                }
+                bail!("NBA quote approval expired during L2 persistence");
+            }
             if let Some((_, ref mut rt)) = daemon_runtime {
                 arm_ontology_adjudicated_dead_ball_quotes_cached(
                     tape_dir,
@@ -838,6 +843,9 @@ async fn execute_single_scan(
         } else {
             0
         };
+        if let Some((_, ref mut rt)) = daemon_runtime {
+            rt.cadence.last_foundry_success_ms = Some(captured_utc_ms);
+        }
         println!(
             "Foundry MondayV3 3.8.0 push ok: live_batches={} timeseries={} relate_chunks={} inplay_ontology_decisions={} armed_deadball_quotes={} | shadow_etl_sources={} digest={}",
             receipt.submitted_batches.len(),

@@ -1608,7 +1608,9 @@ pub async fn push_projection_to_foundry(
     cfg: &FoundryTargetConfig,
     built: &BuiltMondayV3Projection,
 ) -> Result<FoundryPushReceipt> {
-    push_projection_to_foundry_locked(cfg, built, None, None, 0).await
+    push_projection_to_foundry_locked(
+        cfg, built, None, None, 0, tokio::time::Instant::now() + Duration::from_secs(60),
+    ).await
 }
 
 /// Checkpoint submissions under the same writer lock as the local scan ledger.
@@ -1619,6 +1621,7 @@ pub async fn push_projection_to_foundry_locked(
     writer: Option<&super::ledger::StateDirWriterLock>,
     relate_cache: Option<&mut RelatePlanCache>,
     now_ms: i64,
+    decision_deadline: tokio::time::Instant,
 ) -> Result<FoundryPushReceipt> {
     assert_live_ontology_storage_boundary(built)?;
     let base_url = validate_foundry_base_url(&cfg.foundry_url)?;
@@ -1632,17 +1635,24 @@ pub async fn push_projection_to_foundry_locked(
         .context("failed to build Foundry HTTP client")?;
 
     let run_tag = &built.frame_sha256[0..12];
-    let (submitted_batches, time_series_ingested, relate_chunks_applied) = projection_queue::project(
-        &http,
-        &base_url,
-        cfg,
-        built,
-        writer.map(super::ledger::StateDirWriterLock::state_dir),
-        relate_cache,
-        now_ms,
-    )
-    .await?;
+    // Even a slow acquisition must make bounded progress on facts. Only the
+    // original scan window can authorize decisions, never this extra grace.
+    let facts_deadline = decision_deadline.max(tokio::time::Instant::now() + Duration::from_secs(5));
+    let (submitted_batches, time_series_ingested, relate_chunks_applied) =
+        tokio::time::timeout_at(facts_deadline, projection_queue::project(
+            &http,
+            &base_url,
+            cfg,
+            built,
+            writer.map(super::ledger::StateDirWriterLock::state_dir),
+            relate_cache,
+            now_ms,
+        ))
+        .await.context("NBA projection deadline exceeded, reconcile checkpoint before retry")??;
 
+    if tokio::time::Instant::now() >= decision_deadline {
+        bail!("NBA facts confirmed after the decision deadline, skipping reasoning");
+    }
     let scan_body = json!({
         "function": "ScanCrossVenuePredictionOpportunities",
         "input": {
@@ -1653,17 +1663,20 @@ pub async fn push_projection_to_foundry_locked(
         "organization": cfg.organization,
         "ontology": cfg.ontology,
     });
-    let live_engine_scan = foundry_post(
-        &http,
-        &base_url,
-        &cfg.bearer_token,
-        "/ontology/functions",
-        &scan_body,
-    )
-    .await?;
-
-    let ontology_inplay_decisions =
-        run_ontology_inplay_reasoning_pipeline(&http, &base_url, cfg, built, run_tag).await?;
+    let (live_engine_scan, ontology_inplay_decisions) =
+        tokio::time::timeout_at(decision_deadline, async {
+            let scan = foundry_post(
+                &http, &base_url, &cfg.bearer_token, "/ontology/functions", &scan_body,
+            ).await?;
+            let decisions = run_ontology_inplay_reasoning_pipeline(
+                &http, &base_url, cfg, built, run_tag,
+            ).await?;
+            Ok::<_, anyhow::Error>((scan, decisions))
+        })
+        .await.context("NBA reasoning exceeded the scan deadline")??;
+    if tokio::time::Instant::now() >= decision_deadline {
+        bail!("NBA decisions arrived after the scan deadline");
+    }
 
     Ok(FoundryPushReceipt {
         ontology: cfg.ontology.clone(),
@@ -1954,6 +1967,11 @@ async fn foundry_post(
             .text()
             .await
             .unwrap_or_else(|err| format!("<failed reading error body: {err}>"));
+        if path == "/ontology/services/submit_stream_batch" {
+            if let Some(rejection) = projection_queue::submission_rejection(status.as_u16(), &err_text) {
+                return Err(rejection.into());
+            }
+        }
         bail!(
             "Foundry POST {path} failed (HTTP {status}): {}",
             err_text.chars().take(320).collect::<String>()

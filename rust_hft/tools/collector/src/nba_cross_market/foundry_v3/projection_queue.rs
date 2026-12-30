@@ -5,11 +5,38 @@ use anyhow::ensure;
 use hft_fs_safety::ensure_not_symlink;
 use std::io::ErrorKind;
 
+#[derive(Debug, thiserror::Error)]
+#[error("Foundry rejected the batch before admission: {0}")]
+pub(super) struct Rejection(&'static str);
+
+// Only the gateway's explicit pre-insert validation errors prove a rejection.
+// A timeout, 5xx or idempotency conflict says nothing about acceptance.
+pub(super) fn submission_rejection(status: u16, text: &str) -> Option<Rejection> {
+    let body: Value = serde_json::from_str(text).ok()?;
+    if body["status"] != status || body["retryable"] != false {
+        return None;
+    }
+    match (status, body["code"].as_str()?, body["error"].as_str()?) {
+        (400, "INVALID_INPUT", _) => Some(Rejection("invalid input")),
+        (409, "CONFLICT", "A source transaction must contain each object once") => {
+            Some(Rejection("duplicate object"))
+        }
+        (409, "CONFLICT", "Datasource row requires its declared primary key") => {
+            Some(Rejection("missing primary key"))
+        }
+        (409, "CONFLICT", "Source transaction exceeds the payload limit") => {
+            Some(Rejection("payload limit"))
+        }
+        _ => None,
+    }
+}
+
 #[derive(Default, Serialize, Deserialize)]
 struct Journal {
     release: String,
     confirmed: BTreeMap<String, (String, i64)>,
     pending: Option<Frame>,
+    last_rejection: Option<Value>,
 }
 
 #[derive(Serialize, Deserialize)]
@@ -76,6 +103,7 @@ struct Transaction {
     id: String,
     offset: u64,
     digest: Option<String>,
+    release: Option<String>,
 }
 
 fn static_source(source: &str) -> bool {
@@ -123,18 +151,12 @@ struct Proxy<'a> {
 
 impl Proxy<'_> {
     async fn release(&self) -> Result<String> {
-        let health = self
-            .http
-            .get(format!("{}/health?strict=1", self.base_url))
-            .send()
-            .await?
-            .error_for_status()?
-            .json::<Value>()
-            .await?;
-        let release = health["ontologyRelease"].as_str().unwrap_or_default();
+        // /health describes the host default, which may not be this ontology.
+        let access = self.post("workbench_access", json!({})).await?;
+        let release = access["release"].as_str().unwrap_or_default();
         ensure!(
-            health["status"] == "ok" && is_hex64(release),
-            "missing active Foundry release"
+            access["ontology"] == self.cfg.ontology && is_hex64(release),
+            "invalid scoped Foundry ontology or release"
         );
         Ok(release.to_owned())
     }
@@ -154,7 +176,7 @@ impl Proxy<'_> {
 
     // Only a lost response may repeat the POST. The Stream Proxy returns the
     // original id and offset for the exact (owner, ontology, source, stream, batchId, payload).
-    async fn submit_intent(&self, journal: &mut Journal) -> Result<()> {
+    async fn submit_intent(&self, journal: &mut Journal, recovering: bool) -> Result<()> {
         let frame = journal.pending.as_mut().context("missing pending frame")?;
         let batch = frame
             .batches
@@ -173,10 +195,21 @@ impl Proxy<'_> {
             sha256_jcs_value(&json!([journal.release, frame.hash, body]))
         );
         body["batchId"] = json!(batch_id);
-        let reply = self
-            .post("submit_stream_batch", body)
-            .await
-            .with_context(|| format!("submit_stream_batch {} {batch_id}", batch.source))?;
+        let reply = match self.post("submit_stream_batch", body).await {
+            Ok(reply) => reply,
+            Err(error) => {
+                let source = batch.source.clone();
+                if let Some(reason) = error.downcast_ref::<Rejection>().filter(|_| !recovering) {
+                    journal.last_rejection = Some(json!({"frame":frame.hash, "source":source,
+                        "batchId":batch_id, "reason":reason.0, "release":journal.release}));
+                    // Reconcile the accepted prefix before the next frame. Its
+                    // expected count prevents it from authorizing downstream work.
+                    frame.batches.pop();
+                    journal.save(self.path.as_deref())?;
+                }
+                return Err(error.context(format!("submit_stream_batch {source} {batch_id}")));
+            }
+        };
         let id = reply["id"].as_str().unwrap_or_default();
         let offset = reply["offset"].as_u64().unwrap_or_default();
         ensure!(
@@ -188,6 +221,7 @@ impl Proxy<'_> {
             id: id.to_owned(),
             offset,
             digest: None,
+            release: None,
         });
         journal.save(self.path.as_deref())
     }
@@ -232,7 +266,7 @@ impl Proxy<'_> {
                 journal.release == release,
                 "unresolved NBA submission across publication change, inspect checkpoint"
             );
-            self.submit_intent(journal).await?;
+            self.submit_intent(journal, true).await?;
         }
         let frame = journal.pending.as_ref().context("missing pending frame")?;
         let mut receipts = Vec::new();
@@ -250,6 +284,7 @@ impl Proxy<'_> {
                     .post("index_status", json!({"id": tx.id, "includeStream": true}))
                     .await?;
                 let digest = status["digest"].as_str().unwrap_or_default();
+                let pinned = status["release"].as_str().unwrap_or_default();
                 ensure!(
                     status["id"] == tx.id
                         && status["source"] == batch.source
@@ -258,7 +293,12 @@ impl Proxy<'_> {
                             .as_str()
                             .and_then(|s| s.parse::<u64>().ok())
                             == Some(tx.offset)
-                        && status["release"] == journal.release
+                        && status["mode"] == "stream"
+                        && is_hex64(pinned)
+                        && tx
+                            .release
+                            .as_deref()
+                            .is_none_or(|previous| previous == pinned)
                         && is_hex64(digest)
                         && tx
                             .digest
@@ -268,6 +308,18 @@ impl Proxy<'_> {
                     batch.source,
                     tx.id
                 );
+                // A publication can switch between preflight and submit. Verify a
+                // different receipt release independently before retiring the wave.
+                if tx.release.is_none() && pinned != journal.release && pinned != release {
+                    ensure!(
+                        self.release().await? == pinned,
+                        "unverified release for {} id={}",
+                        batch.source,
+                        tx.id
+                    );
+                }
+                projected &= pinned == journal.release;
+                tx.release = Some(pinned.to_owned());
                 let first_read = tx.digest.is_none();
                 tx.digest = Some(digest.to_owned());
                 let source = batch.source.clone();
@@ -309,6 +361,9 @@ impl Proxy<'_> {
         }
         let frame = journal.pending.as_ref().context("missing pending frame")?;
         let complete = frame.batches.len() == frame.expected;
+        if projected && complete {
+            projected = self.release().await? == release;
+        }
         if projected && complete {
             for items in frame.points.chunks(200) {
                 ensure!(
@@ -430,6 +485,15 @@ pub(super) async fn project(
         .iter()
         .filter(|batch| !batch.rows.is_empty() && !journal.unchanged(batch, now_ms))
         .collect();
+    let mut market_keys = BTreeSet::new();
+    for batch in &built.ordered_batches {
+        if batch.source == "MarketSource" {
+            for row in &batch.rows {
+                let key = row["key"].as_str().context("missing market key")?;
+                ensure!(market_keys.insert(key), "ambiguous NBA market key {key}");
+            }
+        }
+    }
     let points: Vec<_> = built
         .time_series_points
         .iter()
@@ -474,7 +538,7 @@ pub(super) async fn project(
                 tx: None,
             });
         journal.save(path)?;
-        proxy.submit_intent(&mut journal).await?;
+        proxy.submit_intent(&mut journal, false).await?;
     }
     let receipts = proxy.settle(&mut journal, &release, relate).await?;
     ensure!(

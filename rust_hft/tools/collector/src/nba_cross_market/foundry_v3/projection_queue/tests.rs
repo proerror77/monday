@@ -60,6 +60,11 @@ struct Server {
     release: String,
     submits: Vec<Value>,
     records: Vec<Value>,
+    releases: Vec<String>,
+    switch_at: Option<usize>,
+    reject_at: Option<usize>,
+    wrong_ontology: bool,
+    slow_scan: bool,
     reads: Vec<usize>,
     scans: Vec<Value>,
     links: Vec<Value>,
@@ -73,15 +78,31 @@ struct Server {
 impl Server {
     fn reply(&mut self, path: &str, body: Value) -> Option<Value> {
         match path {
-            "/health?strict=1" => Some(json!({"status":"ok","ontologyRelease":self.release})),
+            "/ontology/services/workbench_access" => {
+                assert!(body["_organization"].is_string());
+                assert_eq!(body["_ontology"], "MondayV3");
+                Some(
+                    json!({"ontology": if self.wrong_ontology {"Default"} else {"MondayV3"}, "release":self.release}),
+                )
+            }
             "/ontology/services/submit_stream_batch" => {
                 self.submits.push(body.clone());
+                if self.reject_at == Some(self.records.len()) {
+                    self.reject_at = None;
+                    return Some(json!({"status":409, "code":"CONFLICT", "retryable":false,
+                        "error":"A source transaction must contain each object once"}));
+                }
+                if self.switch_at == Some(self.records.len()) {
+                    self.switch_at = None;
+                    self.release = "b".repeat(64);
+                }
                 let id = self
                     .records
                     .iter()
                     .position(|r| r["batchId"] == body["batchId"])
                     .unwrap_or_else(|| {
                         self.records.push(body.clone());
+                        self.releases.push(self.release.clone());
                         self.records.len() - 1
                     });
                 assert_eq!(self.records[id], body);
@@ -99,7 +120,7 @@ impl Server {
                 Some(json!({
                     "id":if self.wrong_id {"wrong".to_owned()} else {id.to_string()},
                     "source":batch["source"],"stream":STREAM_NAME,"state":self.state,
-                    "offset":(id+1).to_string(),"release":self.release,"digest":"d".repeat(64),
+                    "offset":(id+1).to_string(),"release":self.releases[id],"mode":"stream","digest":"d".repeat(64),
                     "applied_offset":(id+1).to_string(),
                     "streamStatus":{"projectedAtCursor":{"offset":(id+1).to_string(),
                         "observedAt": if self.wrong_proof { Value::Null } else {batch["observedAt"].clone()} }}
@@ -170,8 +191,12 @@ async fn loopback() -> (FoundryTargetConfig, Arc<Mutex<Server>>) {
             };
             let reply = shared.lock().unwrap().reply(path, body);
             if let Some(response) = reply {
+                if path == "/ontology/functions" && shared.lock().unwrap().slow_scan {
+                    tokio::time::sleep(Duration::from_secs(2)).await;
+                }
+                let status = response["status"].as_u64().unwrap_or(200);
                 let text = response.to_string();
-                let message = format!("HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nConnection: close\r\nContent-Length: {}\r\n\r\n{text}",text.len());
+                let message = format!("HTTP/1.1 {status} Response\r\nContent-Type: application/json\r\nConnection: close\r\nContent-Length: {}\r\n\r\n{text}",text.len());
                 let _ = stream.write_all(message.as_bytes()).await;
             }
         }
@@ -195,7 +220,15 @@ async fn push(
     // Reopen the state lock each time so no in-memory cache can hide a lost checkpoint.
     let writer = StateDirWriterLock::try_acquire(dir)?;
     let at = DateTime::parse_from_rfc3339(&built.observed_iso)?.timestamp_millis();
-    push_projection_to_foundry_locked(cfg, built, Some(&writer), None, at).await
+    push_projection_to_foundry_locked(
+        cfg,
+        built,
+        Some(&writer),
+        None,
+        at,
+        tokio::time::Instant::now() + Duration::from_secs(10),
+    )
+    .await
 }
 
 #[tokio::test]
@@ -343,4 +376,115 @@ async fn conflicting_market_points_are_rejected_before_any_submission() {
     assert!(error.to_string().contains("ambiguous"));
     let service = server.lock().unwrap();
     assert!(service.submits.is_empty() && service.points.is_empty() && service.scans.is_empty());
+}
+
+#[tokio::test]
+async fn scoped_release_rollover_retires_verified_mixed_wave_and_rebuilds_static_rows() {
+    let (cfg, server) = loopback().await;
+    let dir = tempdir().unwrap();
+    server.lock().unwrap().wrong_ontology = true;
+    assert!(push(&cfg, dir.path(), &projection(START)).await.is_err());
+    {
+        let mut service = server.lock().unwrap();
+        assert!(service.submits.is_empty());
+        service.wrong_ontology = false;
+        service.switch_at = Some(1);
+    }
+    let err = push(&cfg, dir.path(), &projection(START + 1))
+        .await
+        .unwrap_err();
+    assert!(err.to_string().contains("publication changed"), "{err:?}");
+    {
+        let service = server.lock().unwrap();
+        assert!(service.links.is_empty() && service.scans.is_empty() && service.points.is_empty());
+        assert_eq!(service.reads, vec![0, 1, 2]);
+    }
+    let fresh = projection(START + 2);
+    let result = push(&cfg, dir.path(), &fresh).await.unwrap();
+    assert_eq!(result.submitted_batches.len(), 3);
+    assert_eq!(
+        server.lock().unwrap().scans,
+        vec![json!(fresh.observed_iso)]
+    );
+}
+
+#[tokio::test]
+async fn explicit_validation_rejection_drains_prefix_but_never_retries_bad_input() {
+    let (cfg, server) = loopback().await;
+    let dir = tempdir().unwrap();
+    server.lock().unwrap().reject_at = Some(1);
+    let old = projection(START);
+    assert!(push(&cfg, dir.path(), &old).await.is_err());
+    let fresh = projection(START + 1);
+    push(&cfg, dir.path(), &fresh).await.unwrap();
+    let service = server.lock().unwrap();
+    assert_eq!(service.reads, vec![0, 1, 2, 3]);
+    assert_eq!(service.submits.len(), 5);
+    assert_eq!(service.submits[2]["observedAt"], fresh.observed_iso);
+    assert_eq!(service.links, vec![json!(fresh.observed_iso)]);
+    assert!(fs::read_dir(dir.path())
+        .unwrap()
+        .any(|entry| fs::read_to_string(entry.unwrap().path())
+            .unwrap()
+            .contains("duplicate object")));
+    assert!(submission_rejection(
+        500,
+        r#"{"status":500,"code":"INVALID_INPUT","retryable":false,"error":"Invalid request"}"#
+    )
+    .is_none());
+}
+
+#[tokio::test]
+async fn slow_acquisition_preserves_facts_but_late_reasoning_never_returns_a_decision() {
+    let (cfg, server) = loopback().await;
+    let dir = tempdir().unwrap();
+    let writer = StateDirWriterLock::try_acquire(dir.path()).unwrap();
+    let expired = tokio::time::Instant::now() - Duration::from_secs(1);
+    let result = push_projection_to_foundry_locked(
+        &cfg,
+        &projection(START),
+        Some(&writer),
+        None,
+        START,
+        expired,
+    )
+    .await;
+    assert!(result
+        .unwrap_err()
+        .to_string()
+        .contains("decision deadline"));
+    {
+        let mut service = server.lock().unwrap();
+        assert_eq!(service.points.len(), 1);
+        assert_eq!(service.links.len(), 1);
+        assert!(service.scans.is_empty());
+        service.slow_scan = true;
+    }
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(1);
+    let err = push_projection_to_foundry_locked(
+        &cfg,
+        &projection(START + 1),
+        Some(&writer),
+        None,
+        START + 1,
+        deadline,
+    )
+    .await
+    .unwrap_err();
+    assert!(err.to_string().contains("reasoning exceeded"), "{err:?}");
+    assert_eq!(server.lock().unwrap().scans.len(), 1);
+}
+
+#[tokio::test]
+async fn two_quotes_for_one_market_key_do_not_silently_replace_each_other() {
+    let (cfg, server) = loopback().await;
+    let dir = tempdir().unwrap();
+    let mut built = projection(START);
+    built.ordered_batches[2].rows = vec![
+        json!({"key":"x","properties":{"bid":0.41}}),
+        json!({"key":"x","properties":{"bid":0.43}}),
+    ];
+    let err = push(&cfg, dir.path(), &built).await.unwrap_err();
+    assert!(err.to_string().contains("ambiguous NBA market key"));
+    assert!(server.lock().unwrap().submits.is_empty());
 }
