@@ -1,74 +1,60 @@
 ---
 name: monday-research-evidence-audit
-description: Audit existing Monday scientific run evidence and its input, terminal publication and logs. Raw conversion/import alone uses the data contract; excludes implementation progress, collector health and delivery status.
+description: Verify completion of a specific Monday research run or audit its evidence and logs. Skip for strategy discussion, initial screening, individual ledger figures, imports and implementation progress.
 ---
 
-# Monday Research Evidence Audit
+# Monday research evidence audit
 
-Audit existing evidence only. Do not collect data, run evaluation, publish results, or touch production.
-This Skill reports an existing research result; it is not a workflow prerequisite
-for modifying research or collector code.
+Use retained evidence and authorized read-only access. Never launch jobs, restore
+data, open holdouts, publish, change runtime or risk settings, or place orders.
+Omit credentials, signed URLs, labels, holdout contents and raw market rows.
 
-For CEX cloud audits, use existing cloud read-only access and retained evidence.
-This audit does not launch verification Jobs or restore state; if that is needed to inspect missing
-content, report the observability gap and the required recovery work separately.
+## Choose the claim
 
-A raw-to-Parquet or CH/PG import question uses the
-[existing data contract](../../../docs/architecture/RESEARCH_FOUNDATION.md#数据ch-数值准备版本化出口bounded-共享).
-Check only the requested raw identity, typed Parquet content, CH publication or
-PG receipt/recovery. Do not add Campaign training, trial or holdout stages to a
-conversion-only request. A preparation/import receipt is not scientific terminal
-evidence. Never import or run recovery merely to improve this read-only report.
+For one metric, check its source, sample, units and calculation directly.
+For an import, check the requested data and receipt. Neither establishes run completion.
 
-## Workflow
+For completion, identify the run, contract version, market, window and expected output.
+Trace its inputs, execution and terminal result. Check all settlement, publication
+and independent readback required by that contract. A submission, preparation receipt, CI pass or
+completed job alone cannot establish the outcome.
 
-1. Name one research contract, venue/instrument, time window, canonical execution seam, and expected terminal artifact. The CEX cloud path is `mission campaign-freeze` -> `mission campaign-finalize` -> `mission dispatch submit` -> `mission campaign-execute`; Prediction uses `prediction execute`. Direct `mission execute`, low-level `mission run`, and legacy `loop run` are diagnostics, not alternate completion seams.
-2. Derive required stages from that run's contract and evidenced execution path. Use the following identity boundaries where applicable:
-   - authenticated input manifest and source digest;
-   - venue admission or verifier receipt plus cohort/partition and `ResearchSnapshot` digest;
-   - admitted typed Campaign and per-round Mission, policy/configuration digest, and evaluator repository/binary/OCI identity;
-   - pre-holdout terminal evidence: evaluator result, or for CEX a passing baseline Gate before subset MCTS; Campaign runs must bind declared total trials to every round and account for consumed trials;
-   - explicit final state: no candidate, selected pre-holdout, or finalized; verify round holdouts stayed closed and the selected sealed holdout opened at most once;
-   - immutable result bundle and checksum;
-   - independent OSS or artifact-store readback of the same bytes and checksum.
-   Mark a stage `not applicable` only when the contract and terminal evidence
-   justify its omission, such as replay after an evidenced no-candidate result.
-   Absent evidence alone never makes a stage optional. Preserve required terminal
-   publication and readback even when research ends without a candidate.
-3. Audit the process log independently from the immutable evidence chain. For
-   applicable stages, require `monday.research_event.v1` events, or the
-   shell-compatible equivalent, for:
-   - run identity and research scope: Campaign/Mission/round, venue, instrument,
-     horizon, hypothesis, input and policy identities;
-   - stage start, bounded progress where needed, and the actual completion or
-     failure outcome; stages may include validation, slicing, PIT materialization,
-     factor search, Factor Bank, the selected model family, OOS position
-     evaluation, L2 replay, result publication, and readback;
-   - factor formula plus screening verdict, model aggregate metrics plus equity
-     ledger identity, replay metrics plus Gate failures, Campaign termination,
-     and bounded LLM follow-up identity;
-   - no credentials, signed URLs, labels, holdout contents, or raw market rows.
-   Logs explain live progress but never replace a receipt, content digest,
-   terminal result, or independent readback. Mark a completed stage with no
-   corresponding process events `log_missing` even when its artifacts pass.
-4. At each boundary, compare both the referenced identity and the actual content. Record `passed`, `missing`, `mismatch`, `stale`, `unknown`, `log_missing`, or `not applicable`. Use `unknown` for authentication, network, permission, or other observability gaps; reserve `missing` for verified absence.
-5. Check that fixtures, synthetic substitutes, unrelated collector health, CI success, and preparation logs are not being used as terminal research evidence.
-6. The evidence audit passes only when every required identity boundary passes for the same contract and window. An evidenced no-candidate or negative-return result may pass this audit; it does not prove profitability or deployment readiness. Report log completeness separately so an observability failure cannot be mistaken for an artifact-integrity failure.
+## Follow the actual run
 
-## Safety boundaries
+- For MondayV3, check the [Foundry](../../../docs/architecture/ADR-0005-foundry-ontology.md)
+  study, frozen plan, split, authorization, compute lease and result identities.
+  Use the [GCS boundary](../../../docs/architecture/ADR-0009-gcs-cex-research-storage-boundary.md)
+  for current CEX research storage.
+- For [CEX replay](../../../docs/research/CEX_FORWARD_REPLAY.md), match the
+  request, tape and host receipt. Forward replay also requires the signed permit,
+  engine pin, frozen comparison, independent review and external authorization checks.
+  A replay receipt alone proves neither independent performance nor trading readiness.
+- For historical [Campaigns](../../../docs/research/CAMPAIGN_WORKFLOW.md#execution-and-recovery),
+  verify original admission, Mission and Job identities, baseline Gate before subset MCTS,
+  per-round trials against the declared total, and settlement. For historical Prediction,
+  verify the admitted cohort, snapshot and evaluator result. Reject diagnostic substitutes.
+- For local studies, check the original protocol, input hashes, ledger and results.
+  Label simulations and previously examined periods. Neither establishes live performance.
 
-- Never fabricate missing history or completeness. Mark verified absent or
-  unreconstructable data `missing` and state the excluded window. When access
-  prevents determining whether data exists, use `unknown` instead.
-- Never use research authority to start collectors, alter deployment, submit orders, change risk limits, or enable Paper/Shadow/Live.
-- Do not treat collector deployment, snapshot construction, evaluation, and publication as one rollout unit.
-- Do not expose credentials or secret material; record only authenticated status and immutable public identities.
+## Full audit
 
-## Stop conditions
+Check each stage required by the run contract against actual content. Verify authenticated
+input manifests, source hashes, point-in-time availability, partition, policy, evaluator
+and build digests. Check the grant and budget. Confirm round holdouts stayed closed
+and any authorized final holdout opened at most once. Verify immutable results and
+any required publication by independently reading back the same bytes and checksums,
+including negative and no-candidate outcomes. Reject fixtures as real-data evidence.
 
-Stop following a branch when an identity breaks or cannot be read back. Continue checking independent branches only if that helps locate multiple gaps; the terminal result remains incomplete.
+Check process logs separately. Match run and stage identities, start, progress,
+metrics, ledger, gate decisions, failures and completion to the contract.
+Where required, verify `monday.research_event.v1` or its shell equivalent.
+For applicable stages include factor and screening verdict, model and replay metrics,
+termination and any bounded follow-up. Report missing required events as `log_missing`.
+Logs cannot replace artifacts.
 
-## Output
-
-Return `Stage | Result | Expected identity | Observed identity | Evidence | Gap` for the run's identity boundaries, explaining any `not applicable` stages. Report applicable log stages separately.
-End with `Evidence audit: passed` or `Evidence audit: incomplete` and the research outcome separately. If incomplete, name the earliest broken boundary and the next read-only check; otherwise state that no evidence gap was found.
+Stop tracing a broken identity. Report the first gap and the next read-only check.
+Distinguish verified absence (`missing`) from unavailable access (`unknown`).
+For a full audit, show expected and observed identities, evidence and gaps by stage.
+Only the contract and terminal evidence can justify skipping a stage.
+Report evidence as passed only when all required identity checks pass.
+Report log completeness and the actual research outcome separately.
