@@ -80,6 +80,35 @@ flowchart LR
 
 The research plane exposes no order or trade command and has no execution-adapter dependency. Runtime hard limits always clamp proposed limits; unknown account or reconciliation state halts live execution.
 
+## Binance Prediction quotes
+
+Use the [Binance Wallet Prediction market-data API](https://developers.binance.com/en/docs/catalog/web3-wallet-prediction-trading/api/rest-api/market-data)
+to discover markets and read outcome books. Supply `BINANCE_PREDICTION_API_KEY`
+and `BINANCE_PREDICTION_API_SECRET` through your secret manager. The reader
+uses signed GETs only. It never uses ordinary spot or futures variables.
+Check [account eligibility and API access](https://www.binance.com/en/support/faq/detail/5d6f65bc34ff40799b17d84e3630d1f0)
+separately. Error `-2015` can indicate a key, IP restriction or permission issue.
+
+Run from the repository root. Select a `marketTopicId` from `list`, then a
+`marketId` from `detail`. Replace the example IDs with the returned IDs.
+
+```bash
+cargo build --manifest-path rust_hft/Cargo.toml --locked -p hft-data-adapter-binance-prediction --bin binance-prediction-quotes
+reader=rust_hft/target/debug/binance-prediction-quotes
+"$reader" list 0
+"$reader" detail 4229564
+"$reader" books 4229564 5567895
+```
+
+`list` reads one page of up to 20 topics at the given offset. `detail` shows
+each market's `tradingStatus` and full token IDs. `books` rechecks the topic
+and queries each selected Predict.fun outcome separately (maximum 16).
+The JSON contains bid and ask levels with exchange timestamps in microseconds.
+These sequential snapshots are not simultaneous. Missing sides or mismatched
+tokens fail the command. Copy `symbol_catalog` and `data_config.outcomes` into
+the [quotes-only example](rust_hft/config/dev/binance_prediction_quotes_only.yaml.example).
+Keep token IDs as strings. The command does not start a collector or enable trading.
+
 ## Focused Validation
 
 Run the affected checks from the repository root. Each example names the

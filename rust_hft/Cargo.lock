@@ -2448,13 +2448,16 @@ dependencies = [
 name = "hft-data-adapter-binance-prediction"
 version = "0.1.0"
 dependencies = [
+ "anyhow",
  "async-trait",
  "binance-sdk",
  "futures",
  "hft-core",
  "hft-ports",
+ "reqwest 0.12.28",
  "rust_decimal",
  "serde",
+ "serde_json",
  "tokio",
 ]
 

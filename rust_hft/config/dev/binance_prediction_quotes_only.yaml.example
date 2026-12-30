@@ -24,6 +24,8 @@ venues:
       private_ws_heartbeat: false
       use_incremental_books: false
     simulate_execution: false
+    # Use the symbol_catalog and data_config.outcomes from
+    # binance-prediction-quotes books TOPIC_ID MARKET_ID. Preserve quoted token IDs.
     symbol_catalog:
       - "REPLACE_WITH_OUTCOME_TOKEN_ID@BINANCE_PREDICTION"
     data_config:
