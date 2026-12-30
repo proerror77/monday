@@ -8,7 +8,7 @@
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::fs::{self, File, OpenOptions};
-use std::io::{BufRead, BufReader, Read, Seek, SeekFrom, Write};
+use std::io::{BufRead, BufReader, Seek, SeekFrom, Write};
 use std::path::{Path, PathBuf};
 use std::time::SystemTime;
 
@@ -16,8 +16,8 @@ use anyhow::{bail, Context, Result};
 use hft_fs_safety::{ensure_real_directory, write_json_atomic, WritePolicy};
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
-use sha2::{Digest, Sha256};
 
+use super::ledger::RawFileSha256;
 use super::market_data::{
     BookLevel, EspnGameAnchor, EspnLiveGameStatus, KalshiNbaGame, OutcomeOrderBook,
     PolymarketNbaGame,
@@ -1012,26 +1012,6 @@ impl TapeFileIdentityStamp {
     }
 }
 
-fn compute_tape_file_raw_sha256(path: &Path) -> Result<Option<(u64, Sha256, [u8; 32])>> {
-    if !path.exists() {
-        return Ok(None);
-    }
-    let mut file = File::open(path)?;
-    let mut hasher = Sha256::new();
-    let mut buf = [0u8; 65_536];
-    let mut total = 0u64;
-    loop {
-        let n = file.read(&mut buf)?;
-        if n == 0 {
-            break;
-        }
-        hasher.update(&buf[..n]);
-        total += n as u64;
-    }
-    let digest: [u8; 32] = hasher.clone().finalize().into();
-    Ok(Some((total, hasher, digest)))
-}
-
 /// In-process verified watermark for `l2_tape.jsonl` held by a single long-running daemon.
 /// Records both OS file identity/version (`dev`, `ino`, `len`, `mtime`, `ctime`) and a
 /// cryptographic raw-byte SHA-256 digest of the verified tape so steady-state appends skip O(N)
@@ -1040,15 +1020,13 @@ fn compute_tape_file_raw_sha256(path: &Path) -> Result<Option<(u64, Sha256, [u8;
 #[derive(Debug, Clone, Default)]
 pub struct VerifiedTapeWatermark {
     file_identity: Option<TapeFileIdentityStamp>,
-    file_hasher: Option<Sha256>,
-    file_raw_sha256: Option<[u8; 32]>,
+    file_raw_sha256: Option<RawFileSha256>,
     tail_frame_sha256: String,
 }
 
 impl VerifiedTapeWatermark {
     fn clear(&mut self) {
         self.file_identity = None;
-        self.file_hasher = None;
         self.file_raw_sha256 = None;
         self.tail_frame_sha256.clear();
     }
@@ -1062,7 +1040,7 @@ impl VerifiedTapeWatermark {
             self.clear();
             return;
         };
-        let Ok(Some((len, hasher, digest))) = compute_tape_file_raw_sha256(path) else {
+        let Ok(Some((len, digest))) = RawFileSha256::read(path) else {
             self.clear();
             return;
         };
@@ -1071,19 +1049,20 @@ impl VerifiedTapeWatermark {
             return;
         }
         self.file_identity = Some(identity);
-        self.file_hasher = Some(hasher);
         self.file_raw_sha256 = Some(digest);
         self.tail_frame_sha256 = tail_frame_sha256;
     }
 
-    fn advance_after_append(&mut self, path: &Path, appended_bytes: &[u8], new_tail_sha256: String) {
-        if let Some(mut hasher) = self.file_hasher.take() {
-            hasher.update(appended_bytes);
-            let digest: [u8; 32] = hasher.clone().finalize().into();
+    fn advance_after_append(
+        &mut self,
+        path: &Path,
+        appended_bytes: &[u8],
+        new_tail_sha256: String,
+    ) {
+        if let Some(digest) = &mut self.file_raw_sha256 {
+            digest.extend(appended_bytes);
             if let Some(identity) = TapeFileIdentityStamp::capture(path) {
                 self.file_identity = Some(identity);
-                self.file_hasher = Some(hasher);
-                self.file_raw_sha256 = Some(digest);
                 self.tail_frame_sha256 = new_tail_sha256;
                 return;
             }
@@ -1128,8 +1107,7 @@ fn try_load_caught_up_shadow_state_from_watermark(
     {
         return None;
     }
-    let (actual_len, _, actual_digest) = compute_tape_file_raw_sha256(&tape_path).ok()??;
-    if actual_len != expected_id.len || &actual_digest != expected_raw_sha {
+    if !expected_raw_sha.matches(&tape_path, expected_id.len) {
         return None;
     }
     Some((watermark.tail_frame_sha256.clone(), loaded))
@@ -1674,4 +1652,40 @@ pub fn arm_ontology_adjudicated_dead_ball_quotes_cached(
 
 fn round2(v: f64) -> f64 {
     (v * 100.0).round() / 100.0
+}
+
+#[cfg(test)]
+mod raw_file_tests {
+    use super::*;
+
+    #[test]
+    fn tape_digest_rejects_same_length_overwrite_even_when_identity_matches() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let path = dir.path().join("l2_tape.jsonl");
+        let mut file = File::create(&path)?;
+        file.write_all(b"first\n")?;
+        let mut watermark = VerifiedTapeWatermark::default();
+        watermark.record_from_disk(&path, "first".into());
+        file.write_all(b"last\n")?;
+        watermark.advance_after_append(&path, b"last\n", "last".into());
+        let state = InPlayShadowStateMachine {
+            last_frame_sha256: "last".into(),
+            frame_count: 2,
+            ..Default::default()
+        };
+        fs::write(
+            dir.path().join("inplay_shadow_state.json"),
+            serde_json::to_vec(&state)?,
+        )?;
+        let load = |wm: &VerifiedTapeWatermark| {
+            try_load_caught_up_shadow_state_from_watermark(dir.path(), &[], wm)
+        };
+        assert!(load(&watermark).is_some());
+        file.rewind()?;
+        file.write_all(b"other")?;
+        // Simulate an unchanged metadata stamp to exercise the digest guard alone.
+        watermark.file_identity = TapeFileIdentityStamp::capture(&path);
+        assert!(load(&watermark).is_none());
+        Ok(())
+    }
 }
