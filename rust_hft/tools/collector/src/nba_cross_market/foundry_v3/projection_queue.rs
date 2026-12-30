@@ -1,0 +1,574 @@
+//! Single-writer, one-frame admission for the NBA Stream Proxy. The writer lock
+//! covers both the checkpoint and the local scan ledger. Never store the bearer.
+use super::*;
+use anyhow::ensure;
+use hft_fs_safety::ensure_not_symlink;
+use std::io::ErrorKind;
+
+#[derive(Debug, thiserror::Error)]
+#[error("Foundry rejected the batch before admission: {0}")]
+pub(super) struct Rejection(&'static str);
+
+// Only the gateway's explicit pre-insert validation errors prove a rejection.
+// A timeout, 5xx or idempotency conflict says nothing about acceptance.
+pub(super) fn submission_rejection(status: u16, text: &str) -> Option<Rejection> {
+    let body: Value = serde_json::from_str(text).ok()?;
+    if body["status"] != status || body["retryable"] != false {
+        return None;
+    }
+    match (status, body["code"].as_str()?, body["error"].as_str()?) {
+        (400, "INVALID_INPUT", _) => Some(Rejection("invalid input")),
+        (413, "LIMIT_EXCEEDED", "Request body is too large") => {
+            Some(Rejection("request size limit"))
+        }
+        (409, "CONFLICT", "A source transaction must contain each object once") => {
+            Some(Rejection("duplicate object"))
+        }
+        (409, "CONFLICT", "Datasource row requires its declared primary key") => {
+            Some(Rejection("missing primary key"))
+        }
+        (409, "CONFLICT", "Source transaction exceeds the payload limit") => {
+            Some(Rejection("payload limit"))
+        }
+        _ => None,
+    }
+}
+
+#[derive(Default, Serialize, Deserialize)]
+struct Journal {
+    release: String,
+    confirmed: BTreeMap<String, (String, i64)>,
+    pending: Option<Frame>,
+    last_rejection: Option<Value>,
+}
+
+#[derive(Serialize, Deserialize)]
+struct Frame {
+    hash: String,
+    observed_at: String,
+    expected: usize,
+    batches: Vec<Batch>,
+    points: Vec<Value>,
+    relations: Vec<Relation>,
+    linked: usize,
+}
+
+// Replay only key-scoped relation writes. Never checkpoint a decision or a quote.
+#[derive(Serialize, Deserialize)]
+struct Relation {
+    key: (String, String, Vec<String>),
+    digest: String,
+    ids: Vec<String>,
+    request_id: String,
+}
+
+fn relation_chunks(
+    built: &BuiltMondayV3Projection,
+    cache: Option<&RelatePlanCache>,
+    now_ms: i64,
+) -> Vec<Relation> {
+    let mut chunks = Vec::new();
+    for plan in &built.relate_plans {
+        if plan.object_ids.is_empty()
+            || cache.is_some_and(|c| {
+                !c.should_apply(
+                    plan,
+                    &built.ordered_batches,
+                    now_ms,
+                    RelatePlanCache::DEFAULT_TTL_MS,
+                )
+            })
+        {
+            continue;
+        }
+        let digest = RelatePlanCache::plan_digest(plan, &built.ordered_batches);
+        for ids in plan.object_ids.chunks(RELATE_KEY_CHUNK_SIZE) {
+            chunks.push(Relation {
+                key: RelatePlanCache::plan_key(plan),
+                digest: digest.clone(),
+                ids: ids.to_vec(),
+                request_id: format!("nba-rust-v370-rel-{}", Uuid::new_v4()),
+            });
+        }
+    }
+    chunks
+}
+
+#[derive(Serialize, Deserialize)]
+struct Batch {
+    source: String,
+    rows: Vec<Value>,
+    tx: Option<Transaction>,
+}
+
+#[derive(Serialize, Deserialize)]
+struct Transaction {
+    id: String,
+    offset: u64,
+    digest: Option<String>,
+    release: Option<String>,
+}
+
+fn static_source(source: &str) -> bool {
+    matches!(source, "ExecutionVenueSource" | "SettlementUnitSource")
+}
+
+impl Journal {
+    fn open(path: Option<&Path>) -> Result<Self> {
+        let Some(path) = path else {
+            return Ok(Self::default());
+        };
+        ensure_not_symlink(path)?;
+        match fs::read(path) {
+            Ok(bytes) => {
+                serde_json::from_slice(&bytes).context("invalid NBA projection checkpoint")
+            }
+            Err(err) if err.kind() == ErrorKind::NotFound => Ok(Self::default()),
+            Err(err) => Err(err.into()),
+        }
+    }
+
+    fn save(&self, path: Option<&Path>) -> Result<()> {
+        if let Some(path) = path {
+            write_json_atomic(path, self, WritePolicy::default())?;
+        }
+        Ok(())
+    }
+
+    fn unchanged(&self, spec: &StreamBatchSpec, now_ms: i64) -> bool {
+        static_source(spec.source)
+            && self.confirmed.get(spec.source).is_some_and(|(hash, at)| {
+                now_ms >= *at
+                    && now_ms.saturating_sub(*at) < RelatePlanCache::DEFAULT_TTL_MS
+                    && *hash == sha256_jcs_value(&json!(spec.rows))
+            })
+    }
+}
+
+struct Proxy<'a> {
+    http: &'a Client,
+    base_url: &'a str,
+    cfg: &'a FoundryTargetConfig,
+    path: Option<PathBuf>,
+}
+
+impl Proxy<'_> {
+    async fn release(&self) -> Result<String> {
+        // /health describes the host default, which may not be this ontology.
+        let access = self.post("workbench_access", json!({})).await?;
+        let release = access["release"].as_str().unwrap_or_default();
+        ensure!(
+            access["ontology"] == self.cfg.ontology && is_hex64(release),
+            "invalid scoped Foundry ontology or release"
+        );
+        Ok(release.to_owned())
+    }
+
+    async fn post(&self, service: &str, mut body: Value) -> Result<Value> {
+        body["_organization"] = json!(self.cfg.organization);
+        body["_ontology"] = json!(self.cfg.ontology);
+        foundry_post(
+            self.http,
+            self.base_url,
+            &self.cfg.bearer_token,
+            &format!("/ontology/services/{service}"),
+            &body,
+        )
+        .await
+    }
+
+    // Only a lost response may repeat the POST. The Stream Proxy returns the
+    // original id and offset for the exact (owner, ontology, source, stream, batchId, payload).
+    async fn submit_intent(&self, journal: &mut Journal, recovering: bool) -> Result<()> {
+        let frame = journal.pending.as_mut().context("missing pending frame")?;
+        let batch = frame
+            .batches
+            .last_mut()
+            .context("missing submission intent")?;
+        ensure!(
+            batch.tx.is_none() && !FORBIDDEN_LIVE_SHADOW_SOURCES.contains(&batch.source.as_str()),
+            "invalid NBA stream intent"
+        );
+        let mut body = json!({
+            "source": batch.source, "stream": STREAM_NAME, "observedAt": frame.observed_at,
+            "mode": "stream", "rows": batch.rows, "deleted": [],
+        });
+        let batch_id = format!(
+            "nba-rust-v370-{}",
+            sha256_jcs_value(&json!([journal.release, frame.hash, body]))
+        );
+        body["batchId"] = json!(batch_id);
+        let reply = match self.post("submit_stream_batch", body).await {
+            Ok(reply) => reply,
+            Err(error) => {
+                let source = batch.source.clone();
+                if let Some(reason) = error.downcast_ref::<Rejection>().filter(|_| !recovering) {
+                    journal.last_rejection = Some(json!({"frame":frame.hash, "source":source,
+                        "batchId":batch_id, "reason":reason.0, "release":journal.release}));
+                    // Reconcile the accepted prefix before the next frame. Its
+                    // expected count prevents it from authorizing downstream work.
+                    frame.batches.pop();
+                    journal.save(self.path.as_deref())?;
+                }
+                return Err(error.context(format!("submit_stream_batch {source} {batch_id}")));
+            }
+        };
+        let id = reply["id"].as_str().unwrap_or_default();
+        let offset = reply["offset"].as_u64().unwrap_or_default();
+        ensure!(
+            reply["batchId"] == batch_id && !id.trim().is_empty() && offset > 0,
+            "invalid Stream Proxy receipt for {} {batch_id}",
+            batch.source
+        );
+        batch.tx = Some(Transaction {
+            id: id.to_owned(),
+            offset,
+            digest: None,
+            release: None,
+        });
+        journal.save(self.path.as_deref())
+    }
+
+    async fn link(&self, chunk: &Relation) -> Result<()> {
+        let (domain, object_type, names) = &chunk.key;
+        ensure!(
+            !FORBIDDEN_LIVE_SHADOW_OBJECT_TYPES.contains(&object_type.as_str()),
+            "invalid NBA relation in checkpoint"
+        );
+        let mut input =
+            json!({"domain":domain, "objectTypes":[object_type], "objectIds":chunk.ids});
+        if !names.is_empty() {
+            input["relationNames"] = json!(names);
+        }
+        let body = json!({
+            "action":"RelateV3DomainRecords", "input":input, "requestId":chunk.request_id,
+            "organization": self.cfg.organization, "ontology": self.cfg.ontology,
+        });
+        foundry_post(
+            self.http,
+            self.base_url,
+            &self.cfg.bearer_token,
+            "/ontology/actions",
+            &body,
+        )
+        .await
+        .with_context(|| format!("RelateV3DomainRecords failed for {object_type}"))?;
+        Ok(())
+    }
+
+    async fn settle(
+        &self,
+        journal: &mut Journal,
+        release: &str,
+        cache: Option<&mut RelatePlanCache>,
+    ) -> Result<Vec<SubmittedBatchReceipt>> {
+        let path = self.path.as_deref();
+        let frame = journal.pending.as_ref().context("missing pending frame")?;
+        if frame.batches.last().is_some_and(|batch| batch.tx.is_none()) {
+            ensure!(
+                journal.release == release,
+                "unresolved NBA submission across publication change, inspect checkpoint"
+            );
+            self.submit_intent(journal, true).await?;
+        }
+        let frame = journal.pending.as_ref().context("missing pending frame")?;
+        let mut receipts = Vec::new();
+        let mut projected = journal.release == release;
+        // Share one retry budget across all ids. Stop at the first unresolved receipt.
+        let mut delays = [250, 500, 1000, 2000]
+            .into_iter()
+            .chain(std::iter::repeat_n(4000, 10));
+        for index in 0..frame.batches.len() {
+            loop {
+                let frame = journal.pending.as_mut().context("missing pending frame")?;
+                let batch = &mut frame.batches[index];
+                let tx = batch.tx.as_mut().context("missing transaction id")?;
+                let status = self
+                    .post("index_status", json!({"id": tx.id, "includeStream": true}))
+                    .await?;
+                let digest = status["digest"].as_str().unwrap_or_default();
+                let pinned = status["release"].as_str().unwrap_or_default();
+                ensure!(
+                    status["id"] == tx.id
+                        && status["source"] == batch.source
+                        && status["stream"] == STREAM_NAME
+                        && status["offset"]
+                            .as_str()
+                            .and_then(|s| s.parse::<u64>().ok())
+                            == Some(tx.offset)
+                        && status["mode"] == "stream"
+                        && is_hex64(pinned)
+                        && tx
+                            .release
+                            .as_deref()
+                            .is_none_or(|previous| previous == pinned)
+                        && is_hex64(digest)
+                        && tx
+                            .digest
+                            .as_deref()
+                            .is_none_or(|previous| previous == digest),
+                    "index_status identity mismatch {} id={}",
+                    batch.source,
+                    tx.id
+                );
+                // A publication can switch between preflight and submit. Verify a
+                // different receipt release independently before retiring the wave.
+                if tx.release.is_none() && pinned != journal.release && pinned != release {
+                    ensure!(
+                        self.release().await? == pinned,
+                        "unverified release for {} id={}",
+                        batch.source,
+                        tx.id
+                    );
+                }
+                projected &= pinned == journal.release;
+                tx.release = Some(pinned.to_owned());
+                let first_read = tx.digest.is_none();
+                tx.digest = Some(digest.to_owned());
+                let source = batch.source.clone();
+                let tx_id = tx.id.clone();
+                let row_count = batch.rows.len();
+                let offset = tx.offset;
+                let at_cursor = status.pointer("/streamStatus/projectedAtCursor");
+                let matching_snapshot = at_cursor.is_some_and(|proof| {
+                    proof["offset"] == status["offset"] && proof["observedAt"] == frame.observed_at
+                });
+                if first_read {
+                    journal.save(path)?;
+                }
+                if status["state"] == "pending" {
+                    if let Some(delay) = delays.next() {
+                        tokio::time::sleep(Duration::from_millis(delay)).await;
+                        continue;
+                    }
+                }
+                let cursor = status["applied_offset"]
+                    .as_str()
+                    .and_then(|s| s.parse::<u64>().ok());
+                ensure!(
+                    matches!(status["state"].as_str(), Some("applied" | "canceled"))
+                        && cursor.is_some_and(|n| n >= offset),
+                    "Foundry batch {source} id={tx_id} state={} offset={offset} cursor={cursor:?}",
+                    status["state"]
+                );
+                projected &=
+                    status["state"] == "applied" && cursor == Some(offset) && matching_snapshot;
+                receipts.push(SubmittedBatchReceipt {
+                    source,
+                    row_count,
+                    tx_id,
+                    final_state: "applied".into(),
+                });
+                break;
+            }
+        }
+        let frame = journal.pending.as_ref().context("missing pending frame")?;
+        let complete = frame.batches.len() == frame.expected;
+        if projected && complete {
+            projected = self.release().await? == release;
+        }
+        if projected && complete {
+            for items in frame.points.chunks(200) {
+                ensure!(
+                    items
+                        .iter()
+                        .all(|item| item["datasource"] == "MarketSource"),
+                    "invalid live NBA time series in checkpoint"
+                );
+                let reply = self
+                    .post("ingest_time_series_batch", json!({"items":items}))
+                    .await?;
+                ensure!(
+                    reply["totalWritten"] == items.len()
+                        && reply["items"]
+                            .as_array()
+                            .is_some_and(|written| written.len() == items.len()
+                                && written
+                                    .iter()
+                                    .zip(items)
+                                    .all(|(ack, pt)| ack["sync"] == pt["sync"]
+                                        && ack["seriesId"] == pt["seriesId"]
+                                        && ack["written"] == 1)),
+                    "incomplete NBA time series receipt"
+                );
+            }
+            if !frame.points.is_empty() {
+                journal
+                    .pending
+                    .as_mut()
+                    .context("missing pending frame")?
+                    .points
+                    .clear();
+                journal.save(path)?;
+            }
+            loop {
+                let frame = journal.pending.as_mut().context("missing pending frame")?;
+                let Some(chunk) = frame.relations.get(frame.linked) else {
+                    break;
+                };
+                self.link(chunk).await?;
+                frame.linked += 1;
+                journal.save(path)?;
+            }
+            let frame = journal.pending.as_ref().context("missing pending frame")?;
+            let observed_ms = DateTime::parse_from_rfc3339(&frame.observed_at)?.timestamp_millis();
+            if let Some(cache) = cache {
+                for chunk in &frame.relations {
+                    cache
+                        .applied_at_ms
+                        .insert(chunk.key.clone(), (chunk.digest.clone(), observed_ms));
+                }
+            }
+            for batch in &frame.batches {
+                if static_source(&batch.source) {
+                    journal.confirmed.insert(
+                        batch.source.clone(),
+                        (sha256_jcs_value(&json!(batch.rows)), observed_ms),
+                    );
+                }
+            }
+        } else {
+            journal.confirmed.clear();
+        }
+        journal.pending = None;
+        journal.save(path)?;
+        ensure!(
+            projected,
+            "NBA stream canceled, superseded, or publication changed, no projection confirmed"
+        );
+        Ok(receipts)
+    }
+}
+
+pub(super) async fn verify_reasoning_release(
+    http: &Client,
+    base_url: &str,
+    cfg: &FoundryTargetConfig,
+    expected: &str,
+) -> Result<()> {
+    let proxy = Proxy {
+        http,
+        base_url,
+        cfg,
+        path: None,
+    };
+    ensure!(
+        proxy.release().await? == expected,
+        "Foundry release changed during NBA reasoning"
+    );
+    Ok(())
+}
+
+pub(super) async fn project(
+    http: &Client,
+    base_url: &str,
+    cfg: &FoundryTargetConfig,
+    built: &BuiltMondayV3Projection,
+    state_dir: Option<&Path>,
+    mut relate: Option<&mut RelatePlanCache>,
+    now_ms: i64,
+) -> Result<(Vec<SubmittedBatchReceipt>, usize, usize, String)> {
+    let target = sha256_jcs_value(&json!([
+        base_url,
+        cfg.organization,
+        cfg.ontology,
+        STREAM_NAME
+    ]));
+    let proxy = Proxy {
+        http,
+        base_url,
+        cfg,
+        path: state_dir.map(|dir| dir.join(format!("nba-projection-{target}.json"))),
+    };
+    let path = proxy.path.as_deref();
+    let mut journal = Journal::open(path)?;
+    let release = proxy.release().await?;
+    if let Some(cache) = relate.as_deref_mut() {
+        let scope = (target, release.clone());
+        if cache.scope.as_ref() != Some(&scope) {
+            cache.applied_at_ms.clear();
+            cache.scope = Some(scope);
+        }
+    }
+    if let Some(previous) = journal.pending.as_ref() {
+        let old = previous.hash.clone();
+        let expected = previous.expected;
+        let settled = proxy
+            .settle(&mut journal, &release, relate.as_deref_mut())
+            .await?;
+        eprintln!("Reconciled NBA frame {old}: {}/{expected} batches applied, skipping superseded decisions", settled.len());
+    }
+    if journal.release != release {
+        journal.confirmed.clear();
+        journal.release.clone_from(&release);
+    }
+    let planned: Vec<_> = built
+        .ordered_batches
+        .iter()
+        .filter(|batch| !batch.rows.is_empty() && !journal.unchanged(batch, now_ms))
+        .collect();
+    let mut market_keys = BTreeSet::new();
+    for batch in &built.ordered_batches {
+        if batch.source == "MarketSource" {
+            for row in &batch.rows {
+                let key = row["key"].as_str().context("missing market key")?;
+                ensure!(market_keys.insert(key), "ambiguous NBA market key {key}");
+            }
+        }
+    }
+    let points: Vec<_> = built
+        .time_series_points
+        .iter()
+        .filter(|pt| pt.value.is_finite())
+        .map(|pt| {
+            json!({"sync":pt.sync,"datasource":pt.datasource,"seriesId":pt.series_id,
+            "points":[{"ts":pt.ts,"observedAt":pt.ts,"value":pt.value}]})
+        })
+        .collect();
+    // Foundry keys points by (sync, seriesId, ts). Do not let an ambiguous
+    // same-instant price silently replace another one.
+    let mut seen = BTreeSet::new();
+    for pt in &built.time_series_points {
+        ensure!(
+            pt.value.is_finite() && seen.insert((pt.sync, &pt.series_id, &pt.ts)),
+            "ambiguous or non-finite NBA series {} at {}",
+            pt.series_id,
+            pt.ts
+        );
+    }
+    let count = points.len();
+    let relations = relation_chunks(built, relate.as_deref(), now_ms);
+    let link_count = relations.len();
+    journal.pending = Some(Frame {
+        hash: built.frame_sha256.clone(),
+        observed_at: built.observed_iso.clone(),
+        expected: planned.len(),
+        batches: Vec::new(),
+        points,
+        relations,
+        linked: 0,
+    });
+    for spec in planned {
+        journal
+            .pending
+            .as_mut()
+            .context("missing pending frame")?
+            .batches
+            .push(Batch {
+                source: spec.source.to_owned(),
+                rows: spec.rows.clone(),
+                tx: None,
+            });
+        journal.save(path)?;
+        proxy.submit_intent(&mut journal, false).await?;
+    }
+    let receipts = proxy.settle(&mut journal, &release, relate).await?;
+    ensure!(
+        proxy.release().await? == release,
+        "Foundry release changed before NBA reasoning"
+    );
+    Ok((receipts, count, link_count, release))
+}
+
+#[cfg(test)]
+mod tests;
