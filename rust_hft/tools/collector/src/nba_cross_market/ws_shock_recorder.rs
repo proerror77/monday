@@ -43,7 +43,7 @@ use super::market_data::{
     BookLevel, KalshiFastQuoteMap, NbaMarketDataClient, OutcomeOrderBook, PolymarketNbaGame,
 };
 use super::shock_foundry_v3::{
-    spawn_shock_foundry_pusher_task, ShockFoundryConfig, ShockFoundryPushEvent,
+    spawn_shock_foundry_pusher_task, InjurySignal, ShockFoundryConfig, ShockFoundryPushEvent,
     ShockFoundryTelemetry,
 };
 use super::spec::{
@@ -1313,10 +1313,16 @@ fn enqueue_foundry_event(
     ev: ShockFoundryPushEvent,
 ) {
     if let Some(tx) = tx_opt {
-        if tx.try_send(ev).is_err() {
+        if let Err(error) = tx.try_send(ev) {
+            let dropped = match error.into_inner() {
+                ShockFoundryPushEvent::BreakingInjurySignals { signals, .. } => {
+                    signals.len() as u64
+                }
+                _ => 1,
+            };
             telemetry
                 .events_dropped_total
-                .fetch_add(1, Ordering::Relaxed);
+                .fetch_add(dropped, Ordering::Relaxed);
         }
     }
 }
@@ -1522,6 +1528,7 @@ pub async fn run_subsecond_shock_watcher(
     );
 
     let mut fatal_persistence_err: Option<anyhow::Error> = None;
+    let mut last_injury_frame_ms = None;
 
     loop {
         let (loop_now_ms, _, _) = watcher_utc_now();
@@ -1567,7 +1574,10 @@ pub async fn run_subsecond_shock_watcher(
                     }
                 }
             }
-            Some(post) = social_rx.recv() => {
+            // A second post must observe a real new clock tick. Other feeds stay
+            // selectable and the original post receipt time remains on the tape.
+            _ = tokio::time::sleep(Duration::from_millis(1)), if last_injury_frame_ms == Some(loop_now_ms) => {}
+            Some(post) = social_rx.recv(), if last_injury_frame_ms != Some(loop_now_ms) => {
                 if !seen_post_set.insert(post.post_id.clone()) {
                     continue;
                 }
@@ -1579,6 +1589,7 @@ pub async fn run_subsecond_shock_watcher(
                 }
                 let (now_ms, _, _) = watcher_utc_now();
                 let parsed_events = parse_breaking_nba_post(&post, &rapm_table);
+                let mut injuries_by_game = std::collections::BTreeMap::<String, Vec<InjurySignal>>::new();
                 for ev in parsed_events {
                     injury_signals_detected_total += 1;
                     let matching_slug = select_matching_pregame_slug(
@@ -1718,24 +1729,12 @@ pub async fn run_subsecond_shock_watcher(
                         decision.as_ref(),
                         injury_ev_id_opt,
                     ) {
-                        if let Some(g) = games.get(slug) {
-                            enqueue_foundry_event(
-                                foundry_tx.as_ref(),
-                                &foundry_telemetry,
-                                ShockFoundryPushEvent::BreakingInjurySignal {
-                                    event_id: ev_id,
-                                    record_sha256: tape_rec.record_sha256,
-                                    observed_utc_ms: now_ms,
-                                    date_iso: g.date_iso.clone(),
-                                    poly_slug: g.poly_slug.clone(),
-                                    away_team: g.away_team.clone(),
-                                    home_team: g.home_team.clone(),
-                                    rapm_table_sha256: rapm_table.artifact_sha256.clone(),
-                                    event: Box::new(ev.clone()),
-                                    decision: Box::new(dec.clone()),
-                                },
-                            );
-                        }
+                        injuries_by_game.entry(slug.to_owned()).or_default().push(InjurySignal {
+                            event_id: ev_id,
+                            record_sha256: tape_rec.record_sha256,
+                            event: ev.clone(),
+                            decision: dec.clone(),
+                        });
                     }
                     println!(
                         "[INJURY] {} ({}) {:?} rapm={:+.2} shift={:.3} | slug={:?} | verdict={:?}",
@@ -1747,6 +1746,26 @@ pub async fn run_subsecond_shock_watcher(
                         matching_slug,
                         decision.as_ref().map(|d| d.verdict),
                     );
+                }
+                if !injuries_by_game.is_empty() {
+                    last_injury_frame_ms = Some(now_ms);
+                }
+                for (slug, signals) in injuries_by_game {
+                    if let Some(g) = games.get(&slug) {
+                        enqueue_foundry_event(
+                            foundry_tx.as_ref(),
+                            &foundry_telemetry,
+                            ShockFoundryPushEvent::BreakingInjurySignals {
+                                signals,
+                                observed_utc_ms: now_ms,
+                                date_iso: g.date_iso.clone(),
+                                poly_slug: g.poly_slug.clone(),
+                                away_team: g.away_team.clone(),
+                                home_team: g.home_team.clone(),
+                                rapm_table_sha256: rapm_table.artifact_sha256.clone(),
+                            },
+                        );
+                    }
                 }
                 if fatal_persistence_err.is_some() {
                     break;

@@ -69,6 +69,15 @@ pub struct ShockFoundryTelemetry {
     pub events_dropped_total: AtomicU64,
 }
 
+/// One independent tape record in a game observation.
+#[derive(Debug, Clone)]
+pub struct InjurySignal {
+    pub event_id: String,
+    pub record_sha256: String,
+    pub event: BreakingInjuryEvent,
+    pub decision: InjuryRepricingDecision,
+}
+
 /// Non-blocking events forwarded from the real-time shock loop to the background Foundry projector.
 #[derive(Debug, Clone)]
 pub enum ShockFoundryPushEvent {
@@ -80,17 +89,14 @@ pub enum ShockFoundryPushEvent {
         rapm_player_count: usize,
         tracked_underlyings: Vec<String>,
     },
-    BreakingInjurySignal {
-        event_id: String,
-        record_sha256: String,
+    BreakingInjurySignals {
+        signals: Vec<InjurySignal>,
         observed_utc_ms: i64,
         date_iso: String,
         poly_slug: String,
         away_team: String,
         home_team: String,
         rapm_table_sha256: String,
-        event: Box<BreakingInjuryEvent>,
-        decision: Box<InjuryRepricingDecision>,
     },
     CrossVenueShock {
         record_sha256: String,
@@ -121,7 +127,7 @@ pub struct BuiltShockFoundryBatch {
     pub batch_tag: String,
     pub batches: Vec<StreamBatchSpec>,
     pub relate_targets: Vec<RelateTargetSpec>,
-    pub cached_opportunity: Option<(String, Value)>,
+    pub cached_opportunities: Vec<(String, Value)>,
 }
 
 fn format_utc_iso(utc_ms: i64) -> Result<String> {
@@ -317,7 +323,7 @@ pub fn build_shock_program_batch(
             // Scope to addressedDirectives so tomorrow's not-yet-created Underlyings never 404.
             relation_names: &["addressedDirectives"],
         }],
-        cached_opportunity: None,
+        cached_opportunities: Vec::new(),
     };
     assert_shock_foundry_boundary(&built)?;
     Ok(built)
@@ -600,8 +606,84 @@ pub fn build_breaking_injury_foundry_batch(
         batch_tag: input.record_sha256[0..12].to_owned(),
         batches,
         relate_targets,
-        cached_opportunity: Some((input.event_id.to_owned(), opp_row)),
+        cached_opportunities: vec![(input.event_id.to_owned(), opp_row)],
     };
+    assert_shock_foundry_boundary(&built)?;
+    Ok(built)
+}
+
+/// Foundry permits only one value per source, object and observation time.
+/// Keep each player's opportunity and tape reference under one game checkpoint.
+fn build_game_injuries<'a>(
+    signals: impl IntoIterator<Item = InjuryProjectionInput<'a>>,
+) -> Result<BuiltShockFoundryBatch> {
+    let mut inputs = signals.into_iter();
+    let first = inputs.next().context("empty injury observation")?;
+    let mut built = build_breaking_injury_foundry_batch(&first)?;
+    let mut refs = vec![json!({"eventId": first.event_id, "evidenceDigest": first.record_sha256})];
+    let mut blocked = first.decision.verdict == ShadowSnipeVerdict::OvershootBlocked;
+
+    for input in inputs {
+        if input.observed_utc_ms != first.observed_utc_ms
+            || input.date_iso != first.date_iso
+            || input.away_team != first.away_team
+            || input.home_team != first.home_team
+            || input.poly_slug != first.poly_slug
+            || input.event.post_id != first.event.post_id
+            || built
+                .cached_opportunities
+                .iter()
+                .any(|(id, _)| id == input.event_id)
+        {
+            bail!("mixed game, observation or repeated injury event");
+        }
+        let next = build_breaking_injury_foundry_batch(&input)?;
+        refs.push(json!({"eventId": input.event_id, "evidenceDigest": input.record_sha256}));
+        blocked |= input.decision.verdict == ShadowSnipeVerdict::OvershootBlocked;
+        for batch in next.batches {
+            if batch.source == "UnderlyingSource" {
+                continue;
+            }
+            if let Some(existing) = built.batches.iter_mut().find(|b| b.source == batch.source) {
+                existing.rows.extend(batch.rows);
+            } else {
+                built.batches.push(batch);
+            }
+        }
+        for target in next.relate_targets {
+            if let Some(existing) = built
+                .relate_targets
+                .iter_mut()
+                .find(|t| t.object_type == target.object_type)
+            {
+                existing.object_ids.extend(target.object_ids);
+            } else {
+                built.relate_targets.push(target);
+            }
+        }
+        built.cached_opportunities.extend(next.cached_opportunities);
+    }
+
+    if refs.len() > 1 {
+        let context = json!({"signalKind":"breaking_injury_rapm", "events":refs});
+        let encoded = serde_json::to_string(&context)?;
+        if encoded.chars().count() > 8_000 {
+            bail!("injury checkpoint exceeds MondayV3 domainContextJson limit");
+        }
+        let checkpoint = &mut built.batches[0].rows[0]["properties"]["eventCheckpoint"];
+        checkpoint["domainContextJson"] = json!(encoded);
+        checkpoint["shockSummary"] = json!(format!(
+            "{} simultaneous injury signals for {} @ {}",
+            refs.len(),
+            first.away_team,
+            first.home_team
+        ));
+        checkpoint["invalidationShock"] = json!(blocked);
+        if blocked {
+            checkpoint["windowRegime"] = json!("frozen");
+        }
+        built.batch_tag = sha256_jcs_value(&context)[..12].to_owned();
+    }
     assert_shock_foundry_boundary(&built)?;
     Ok(built)
 }
@@ -842,7 +924,7 @@ pub fn build_cross_venue_shock_foundry_batch(
         batch_tag: record_sha256[0..12].to_owned(),
         batches,
         relate_targets,
-        cached_opportunity: Some((signal.event_id.clone(), opp_row)),
+        cached_opportunities: vec![(signal.event_id.clone(), opp_row)],
     };
     assert_shock_foundry_boundary(&built)?;
     Ok(built)
@@ -913,7 +995,7 @@ pub fn build_markout_decay_update_batch(
             object_ids: vec![opp_id],
             relation_names: &["program"],
         }],
-        cached_opportunity: Some((sample.parent_event_id.clone(), updated)),
+        cached_opportunities: vec![(sample.parent_event_id.clone(), updated)],
     };
     assert_shock_foundry_boundary(&built)?;
     Ok(built)
@@ -1135,31 +1217,28 @@ pub fn spawn_shock_foundry_pusher_task(
                     })
                     .map(Some)
                 }
-                ShockFoundryPushEvent::BreakingInjurySignal {
-                    event_id,
-                    record_sha256,
+                ShockFoundryPushEvent::BreakingInjurySignals {
+                    signals,
                     observed_utc_ms,
                     date_iso,
                     poly_slug,
                     away_team,
                     home_team,
                     rapm_table_sha256,
-                    event,
-                    decision,
                 } => {
                     rollover_obs_ms = Some(observed_utc_ms);
-                    build_breaking_injury_foundry_batch(&InjuryProjectionInput {
-                        event_id: &event_id,
-                        record_sha256: &record_sha256,
+                    build_game_injuries(signals.iter().map(|signal| InjuryProjectionInput {
+                        event_id: &signal.event_id,
+                        record_sha256: &signal.record_sha256,
                         observed_utc_ms,
                         date_iso: &date_iso,
                         poly_slug: &poly_slug,
                         away_team: &away_team,
                         home_team: &home_team,
                         rapm_table_sha256: &rapm_table_sha256,
-                        event: &event,
-                        decision: &decision,
-                    })
+                        event: &signal.event,
+                        decision: &signal.decision,
+                    }))
                     .map(Some)
                 }
                 ShockFoundryPushEvent::CrossVenueShock {
@@ -1189,8 +1268,8 @@ pub fn spawn_shock_foundry_pusher_task(
                         match build_markout_decay_update_batch(&parent_row, &record_sha256, &sample)
                         {
                             Ok(built) => {
-                                if let Some((ev_id, opp_row)) = built.cached_opportunity.clone() {
-                                    opp_cache.insert(ev_id, opp_row);
+                                for (ev_id, opp_row) in &built.cached_opportunities {
+                                    opp_cache.insert(ev_id.clone(), opp_row.clone());
                                 }
                                 if sample.horizon_secs == 30 || sample.horizon_secs >= 180 {
                                     Ok(Some(built))
@@ -1258,11 +1337,11 @@ pub fn spawn_shock_foundry_pusher_task(
 
             match built_res {
                 Ok(Some(built)) => {
-                    if let Some((ev_id, opp_row)) = built.cached_opportunity.clone() {
-                        if !opp_cache.contains_key(&ev_id) {
+                    for (ev_id, opp_row) in &built.cached_opportunities {
+                        if !opp_cache.contains_key(ev_id) {
                             opp_order.push_back(ev_id.clone());
                         }
-                        opp_cache.insert(ev_id, opp_row);
+                        opp_cache.insert(ev_id.clone(), opp_row.clone());
                         while opp_order.len() > 256 {
                             if let Some(old_id) = opp_order.pop_front() {
                                 opp_cache.remove(&old_id);
@@ -1293,3 +1372,6 @@ pub fn spawn_shock_foundry_pusher_task(
         }
     }))
 }
+
+#[cfg(test)]
+mod tests;
