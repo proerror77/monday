@@ -666,9 +666,17 @@ fn build_game_injuries<'a>(
 
     if refs.len() > 1 {
         let context = json!({"signalKind":"breaking_injury_rapm", "events":refs});
-        let encoded = serde_json::to_string(&context)?;
+        let digest = sha256_jcs_value(&context);
+        let mut encoded = serde_json::to_string(&context)?;
         if encoded.chars().count() > 8_000 {
-            bail!("injury checkpoint exceeds MondayV3 domainContextJson limit");
+            // Keep each digest on its Opportunity. Bind the complete ordered set
+            // in the bounded checkpoint without truncating events or tape IDs.
+            encoded = serde_json::to_string(&json!({
+                "signalKind": "breaking_injury_rapm", "eventCount": refs.len(),
+                "eventSetDigest": digest,
+                "firstEvidenceDigest": first.record_sha256,
+                "lastEvidenceDigest": refs[refs.len() - 1]["evidenceDigest"],
+            }))?;
         }
         let checkpoint = &mut built.batches[0].rows[0]["properties"]["eventCheckpoint"];
         checkpoint["domainContextJson"] = json!(encoded);
@@ -682,7 +690,7 @@ fn build_game_injuries<'a>(
         if blocked {
             checkpoint["windowRegime"] = json!("frozen");
         }
-        built.batch_tag = sha256_jcs_value(&context)[..12].to_owned();
+        built.batch_tag = digest[..12].to_owned();
     }
     assert_shock_foundry_boundary(&built)?;
     Ok(built)
@@ -1028,6 +1036,15 @@ async fn post_foundry_json(
         .with_context(|| format!("Invalid JSON response from Foundry {path}"))
 }
 
+// MondayV3 RelateV3DomainRecords accepts at most 32 IDs per request.
+fn relation_chunks(
+    targets: &[RelateTargetSpec],
+) -> impl Iterator<Item = (&RelateTargetSpec, &[String])> {
+    targets.iter().flat_map(|target| {
+        target.object_ids.chunks(32).map(move |ids| (target, ids))
+    })
+}
+
 async fn submit_built_shock_batch(
     http: &Client,
     base_url: &str,
@@ -1128,14 +1145,11 @@ async fn submit_built_shock_batch(
         item.final_state = state;
     }
 
-    for target in &built.relate_targets {
-        if target.object_ids.is_empty() {
-            continue;
-        }
+    for (target, object_ids) in relation_chunks(&built.relate_targets) {
         let mut input_map = Map::new();
         input_map.insert("domain".to_owned(), json!(target.domain));
         input_map.insert("objectTypes".to_owned(), json!([target.object_type]));
-        input_map.insert("objectIds".to_owned(), json!(target.object_ids));
+        input_map.insert("objectIds".to_owned(), json!(object_ids));
         if !target.relation_names.is_empty() {
             input_map.insert("relationNames".to_owned(), json!(target.relation_names));
         }

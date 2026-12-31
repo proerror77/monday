@@ -168,3 +168,47 @@ fn isolates_observations_and_keeps_single_event_unchanged() {
     second.event.post_id = "other-post".into();
     assert!(build_game_injuries([input(&first), input(&second)]).is_err());
 }
+
+#[test]
+fn relation_requests_preserve_all_ids_at_the_32_object_boundary() {
+    let signals = (0..65)
+        .map(|i| {
+            let mut s = signal(&format!("player {i}"), 'f', i == 64);
+            s.record_sha256 = format!("{i:064x}");
+            s
+        })
+        .collect::<Vec<_>>();
+    for n in [32, 33, 65] {
+        let group = build_game_injuries(signals[..n].iter().map(input)).unwrap();
+        let chunks = relation_chunks(&group.relate_targets).collect::<Vec<_>>();
+        assert_eq!(chunks.len(), 2 * n.div_ceil(32));
+        assert!(chunks.iter().all(|(_, ids)| (1..=32).contains(&ids.len())));
+        for (index, kind) in [(1, "Opportunity"), (2, "OpportunityLeg")] {
+            let ids = chunks
+                .iter()
+                .filter(|(target, _)| target.object_type == kind)
+                .flat_map(|(_, ids)| ids.iter().map(String::as_str))
+                .collect::<Vec<_>>();
+            assert_eq!(ids.len(), n);
+            assert!(ids
+                .iter()
+                .zip(&group.batches[index].rows)
+                .all(|(id, row)| row["key"] == *id));
+        }
+        let cp = &group.batches[0].rows[0]["properties"]["eventCheckpoint"];
+        let encoded = cp["domainContextJson"].as_str().unwrap();
+        assert!(encoded.chars().count() <= 8_000);
+        if n == 65 {
+            let context: Value = serde_json::from_str(encoded).unwrap();
+            assert_eq!(context["eventCount"], n);
+            assert_eq!(context["eventSetDigest"].as_str().unwrap().len(), 64);
+            assert_eq!(context["lastEvidenceDigest"], signals[n - 1].record_sha256);
+            assert_eq!(cp["windowRegime"], "frozen");
+            assert_eq!(group.cached_opportunities.len(), n);
+            assert_eq!(
+                group.batches[1].rows[n - 1]["properties"]["evidenceDigest"],
+                signals[n - 1].record_sha256
+            );
+        }
+    }
+}

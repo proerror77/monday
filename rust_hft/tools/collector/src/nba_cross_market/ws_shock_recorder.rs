@@ -1528,7 +1528,7 @@ pub async fn run_subsecond_shock_watcher(
     );
 
     let mut fatal_persistence_err: Option<anyhow::Error> = None;
-    let mut last_injury_frame_ms = None;
+    let mut last_game_frame_ms = None;
 
     loop {
         let (loop_now_ms, _, _) = watcher_utc_now();
@@ -1574,10 +1574,10 @@ pub async fn run_subsecond_shock_watcher(
                     }
                 }
             }
-            // A second post must observe a real new clock tick. Other feeds stay
+            // After a game checkpoint, wait for a new tick before dequeuing another post. Feeds stay
             // selectable and the original post receipt time remains on the tape.
-            _ = tokio::time::sleep(Duration::from_millis(1)), if last_injury_frame_ms == Some(loop_now_ms) => {}
-            Some(post) = social_rx.recv(), if last_injury_frame_ms != Some(loop_now_ms) => {
+            _ = tokio::time::sleep(Duration::from_millis(1)), if last_game_frame_ms == Some(loop_now_ms) => {}
+            Some(post) = social_rx.recv(), if last_game_frame_ms != Some(loop_now_ms) => {
                 if !seen_post_set.insert(post.post_id.clone()) {
                     continue;
                 }
@@ -1748,7 +1748,7 @@ pub async fn run_subsecond_shock_watcher(
                     );
                 }
                 if !injuries_by_game.is_empty() {
-                    last_injury_frame_ms = Some(now_ms);
+                    last_game_frame_ms = Some(now_ms);
                 }
                 for (slug, signals) in injuries_by_game {
                     if let Some(g) = games.get(&slug) {
@@ -1789,6 +1789,8 @@ pub async fn run_subsecond_shock_watcher(
                     }
                     if let Some(shock) = evaluate_cross_venue_shock(g, now_ms, &shock_params) {
                         g.last_shock_trigger_ms = Some(now_ms);
+                        // Kalshi carries its own acquisition timestamp, which may predate this loop.
+                        last_game_frame_ms = last_game_frame_ms.max(Some(now_ms));
                         shocks_detected_total += 1;
                         match shock.verdict {
                             ShadowSnipeVerdict::ActionableShadowSnipe => {
