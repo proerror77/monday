@@ -36,11 +36,15 @@ import concurrent.futures
 import datetime as dt
 import json
 import math
+import os
 import re
+import stat
 import sys
 import time
 import unicodedata
 from collections import Counter, defaultdict, deque
+from collections.abc import Iterator
+from contextlib import contextmanager, suppress
 from dataclasses import asdict, dataclass
 from pathlib import Path
 from typing import Any
@@ -2303,7 +2307,9 @@ def build_ncaa_monday_v3_projection(
     return projection
 
 
-def _write_ncaa_research_snapshot(path: Path, snapshot: dict[str, Any]) -> None:
+def _write_ncaa_research_snapshot(
+    path: Path, snapshot: dict[str, Any], *, state_dir: Path | None = None
+) -> None:
     tables = snapshot.get("research_tables")
     if (
         snapshot.get("schema_version") != NCAA_MONDAY_V3_PROJECTION_SCHEMA
@@ -2314,7 +2320,7 @@ def _write_ncaa_research_snapshot(path: Path, snapshot: dict[str, Any]) -> None:
         or any(name.endswith("Source") or f"{name}Source" in FORBIDDEN_LIVE_SHADOW_SOURCES for name in tables)
     ):
         raise ValueError("NCAA output requires a local research snapshot with Ontology writes blocked")
-    write_json_canonical(path, snapshot)
+    write_ncaa_export(path, snapshot, state_dir=state_dir)
 
 
 def false_bool() -> bool:
@@ -2860,6 +2866,60 @@ def check_ncaa_paths_unchanged(*paths: Path | None) -> None:
             raise ValueError(f"NCAA path changed after preflight: {path}")
 
 
+@contextmanager
+def _ncaa_export_parent(path: Path, state_dir: Path | None) -> Iterator[int]:
+    check_ncaa_paths_unchanged(path, state_dir)
+    state = state_dir.stat() if state_dir is not None and state_dir.exists() else None
+    # Open each component relative to its verified parent. A swapped ancestor must
+    # not redirect directory creation, clock checks, temporary files or replacement.
+    flags = os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW
+    parent = os.open(path.anchor, flags)
+    try:
+        for name in path.parent.parts[1:]:
+            try:
+                child = os.open(name, flags, dir_fd=parent)
+            except FileNotFoundError:
+                with suppress(FileExistsError):
+                    os.mkdir(name, dir_fd=parent)
+                child = os.open(name, flags, dir_fd=parent)
+            os.close(parent)
+            parent = child
+            if state is not None and os.path.samestat(os.fstat(parent), state):
+                raise ValueError(f"NCAA output path collision with --state-dir: {path}")
+        if not os.path.samestat(os.fstat(parent), path.parent.stat(follow_symlinks=False)):
+            raise ValueError(f"NCAA path changed after preflight: {path}")
+        yield parent
+    finally:
+        os.close(parent)
+
+
+def write_ncaa_export(path: Path, payload: dict[str, Any], *, state_dir: Path | None) -> None:
+    with _ncaa_export_parent(path, state_dir) as parent:
+        try:
+            fd = os.open(path.name, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK, dir_fd=parent)
+        except FileNotFoundError:
+            existing = None
+        else:
+            with os.fdopen(fd, encoding="utf-8") as fh:
+                info = os.fstat(fd)
+                if not stat.S_ISREG(info.st_mode):
+                    raise ValueError(f"NCAA output must be a regular file: {path}")
+                existing = json.load(fh) if info.st_size else None
+        if isinstance(existing, dict):
+            prev_replay, new_replay = existing.get("is_replay"), payload.get("is_replay")
+            prev_mode, new_mode = existing.get("clock_mode"), payload.get("clock_mode")
+            if (
+                prev_replay is not None
+                and new_replay is not None
+                and bool(prev_replay) != bool(new_replay)
+            ) or (prev_mode and new_mode and prev_mode != new_mode):
+                raise ValueError(
+                    f"Clock-mode mixing blocked on {path}: "
+                    f"existing is_replay={prev_replay} ({prev_mode!r}), new is_replay={new_replay} ({new_mode!r})"
+                )
+        write_json_canonical(path, payload, dir_fd=parent)
+
+
 def validate_ncaa_output_paths(
     state_dir: Path, *, output_json: Path | None, monday_v3_out: Path | None = None
 ) -> None:
@@ -3014,25 +3074,9 @@ def run_ncaa_live_schedule_prediction(
 
     v3_projection_sha: str | None = None
     if monday_v3_out is not None:
-        if monday_v3_out.is_file() and monday_v3_out.stat().st_size > 0:
-            existing_v3 = json.loads(monday_v3_out.read_text(encoding="utf-8"))
-            if isinstance(existing_v3, dict):
-                prev_v3_replay = existing_v3.get("is_replay")
-                prev_v3_mode = existing_v3.get("clock_mode")
-                if prev_v3_replay is not None and bool(prev_v3_replay) != is_replay:
-                    raise ValueError(
-                        f"Clock-mode mixing blocked on monday_v3_out {monday_v3_out}: "
-                        f"existing is_replay={prev_v3_replay} ({prev_v3_mode!r}), new is_replay={is_replay} ({clock_mode!r})"
-                    )
-                if prev_v3_mode and prev_v3_mode != clock_mode:
-                    raise ValueError(
-                        f"Clock-mode mixing blocked on monday_v3_out {monday_v3_out}: "
-                        f"existing clock_mode={prev_v3_mode!r}, new clock_mode={clock_mode!r}"
-                    )
         frames = verify_and_load_snapshots(state_dir / "snapshots.jsonl")
         proj = build_ncaa_monday_v3_projection(frames[-1], now_utc_ms=now_ms)
-        check_ncaa_paths_unchanged(monday_v3_out)
-        _write_ncaa_research_snapshot(monday_v3_out, proj)
+        _write_ncaa_research_snapshot(monday_v3_out, proj, state_dir=state_dir)
         v3_projection_sha = proj["projection_sha256"]
 
     summary = {

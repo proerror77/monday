@@ -1838,6 +1838,7 @@ pub async fn push_projection_to_foundry_locked(
         &base_url,
         cfg,
         writer.map(super::ledger::StateDirWriterLock::state_dir),
+        decision_deadline,
     );
     // Even a slow acquisition must make bounded progress on facts. Only the
     // original scan window can authorize decisions, never this extra grace.
@@ -1929,6 +1930,7 @@ pub async fn push_projection_to_foundry_locked(
                 if !makers.is_empty() {
                     let (games, evaluated): (Vec<_>, Vec<_>) = makers.into_iter().unzip();
                     dead_ball::set_candidates(&mut slate, &evaluated)?;
+                    // Publication confirms every parent's triage before admitting any legs.
                     publish(&slate, &games).await?;
                     decisions =
                         dead_ball::validate(&http, &base_url, cfg, built, evaluated).await?;

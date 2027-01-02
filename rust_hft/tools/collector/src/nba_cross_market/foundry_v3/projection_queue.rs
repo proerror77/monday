@@ -54,9 +54,37 @@ struct Frame {
     points: Vec<Value>,
     relations: Vec<Relation>,
     linked: usize,
+    // Each request ID binds a confirmed action to this exact parent and forecast.
+    #[serde(default)]
+    triaged: BTreeSet<String>,
 }
 
-// Replay only key-scoped relation writes. Never checkpoint a decision or a quote.
+impl Frame {
+    fn has_makers(&self) -> bool {
+        self.batches.first().is_some_and(|batch| {
+            batch.source == "OpportunitySource"
+                && batch
+                    .rows
+                    .iter()
+                    .any(|r| r["properties"].get("forecastAssessment").is_some())
+        })
+    }
+
+    fn check_intent(&self, batch: &Batch, options: ProjectionOptions) -> Result<()> {
+        let candidates = self
+            .batches
+            .iter()
+            .filter(|b| b.source == "OpportunitySource")
+            .flat_map(|b| &b.rows)
+            .filter(|row| bounded_candidate(&row["properties"]))
+            .filter_map(|row| row["key"].as_str())
+            .collect();
+        check_live_rows(&batch.source, &batch.rows, options, &candidates)
+            .context("unresolved NBA intent violates projection policy, inspect checkpoint")
+    }
+}
+
+// Replay only key-scoped relation writes. Never arm a quote from a checkpoint.
 #[derive(Serialize, Deserialize)]
 struct Relation {
     key: (String, String, Vec<String>),
@@ -275,6 +303,7 @@ pub(super) struct Proxy<'a> {
     cfg: &'a FoundryTargetConfig,
     path: Option<PathBuf>,
     target: String,
+    decision_deadline: tokio::time::Instant,
 }
 
 impl Proxy<'_> {
@@ -304,11 +333,16 @@ impl Proxy<'_> {
 
     // Only a lost response may repeat the POST. The Stream Proxy returns the
     // original id and offset for the exact (owner, ontology, source, stream, batchId, payload).
-    async fn submit_intent(&self, journal: &mut Journal, recovering: bool) -> Result<()> {
+    async fn submit_intent(
+        &self,
+        journal: &mut Journal,
+        index: usize,
+        recovering: bool,
+    ) -> Result<()> {
         let frame = journal.pending.as_mut().context("missing pending frame")?;
         let batch = frame
             .batches
-            .last_mut()
+            .get_mut(index)
             .context("missing submission intent")?;
         ensure!(
             batch.tx.is_none() && !FORBIDDEN_LIVE_SHADOW_SOURCES.contains(&batch.source.as_str()),
@@ -350,7 +384,7 @@ impl Proxy<'_> {
                         "batchId":batch_id, "reason":reason.0, "release":journal.release}));
                     // Reconcile the accepted prefix before the next frame. Its
                     // expected count prevents it from authorizing downstream work.
-                    frame.batches.pop();
+                    frame.batches.truncate(index);
                     journal.save(self.path.as_deref())?;
                 }
                 return Err(error.context(format!("submit_stream_batch {source} {batch_id}")));
@@ -399,35 +433,104 @@ impl Proxy<'_> {
         Ok(())
     }
 
+    async fn confirm_triage(&self, journal: &mut Journal, release: &str) -> Result<()> {
+        let path = self.path.as_deref();
+        let frame = journal.pending.as_ref().context("missing Q3 frame")?;
+        let [parents, legs] = frame.batches.as_slice() else {
+            bail!("missing Q3 maker batches");
+        };
+        let tx = parents.tx.as_ref().context("missing Q3 parent receipt")?;
+        ensure!(
+            legs.source == "OpportunityLegSource"
+                && legs.rows.len() == parents.rows.len()
+                && tx.release.as_deref() == Some(release)
+                && self.release().await? == release,
+            "unconfirmed Q3 parent batch or release"
+        );
+        let mut actions = FuturesUnordered::new();
+        for (parent, leg) in parents.rows.iter().zip(&legs.rows) {
+            let input = dead_ball::triage_input(parent, &frame.observed_at, &frame.hash)?;
+            ensure!(
+                leg["properties"]["entryAt"] == frame.observed_at
+                    && leg["properties"]["opportunityRef"] == parent["key"],
+                "Q3 leg does not match its parent and frame"
+            );
+            let digest = sha256_jcs_value(&json!([self.target, release, tx.id, frame.hash, input]));
+            let request_id = format!("nba-inplay-triage-{digest}");
+            if frame.triaged.contains(&request_id) {
+                continue;
+            }
+            actions.push(async move {
+                let body = json!({
+                    "action":"RecordOpportunityTriage", "input":input, "requestId":request_id,
+                    "organization":self.cfg.organization, "ontology":self.cfg.ontology
+                });
+                let receipt = foundry_post(
+                    self.http,
+                    self.base_url,
+                    &self.cfg.bearer_token,
+                    "/ontology/actions",
+                    &body,
+                )
+                .await
+                .with_context(|| {
+                    format!(
+                        "RecordOpportunityTriage failed for {}",
+                        input["opportunity"]["id"]
+                    )
+                })?;
+                ensure!(
+                    receipt["type"] == "Opportunity" && receipt["id"] == input["opportunity"]["id"],
+                    "RecordOpportunityTriage returned the wrong object for {}",
+                    input["opportunity"]["id"]
+                );
+                Ok::<_, anyhow::Error>(request_id)
+            });
+        }
+        let mut errors = Vec::new();
+        while let Some(result) = actions.next().await {
+            match result {
+                Ok(id) => {
+                    journal
+                        .pending
+                        .as_mut()
+                        .context("missing Q3 frame")?
+                        .triaged
+                        .insert(id);
+                    journal.save(path)?;
+                }
+                Err(err) => errors.push(format!("{err:#}")),
+            }
+        }
+        ensure!(errors.is_empty(), "{}", errors.join(", "));
+        ensure!(
+            self.release().await? == release,
+            "Foundry release changed during Q3 triage"
+        );
+        Ok(())
+    }
+
     async fn settle(
         &self,
         journal: &mut Journal,
         release: &str,
         mut cache: Option<&mut RelatePlanCache>,
         options: ProjectionOptions,
+        recovering: bool,
     ) -> Result<Vec<SubmittedBatchReceipt>> {
         let path = self.path.as_deref();
         let frame = journal.pending.as_ref().context("missing pending frame")?;
-        if let Some(intent) = frame.batches.last().filter(|batch| batch.tx.is_none()) {
-            // Replaying a lost response can create a write. Do not rewrite or
-            // discard an unresolved payload that the current policy forbids.
-            let candidates = frame
-                .batches
-                .iter()
-                .filter(|b| b.source == "OpportunitySource")
-                .flat_map(|b| &b.rows)
-                .filter(|row| bounded_candidate(&row["properties"]))
-                .filter_map(|row| row["key"].as_str())
-                .collect();
-            check_live_rows(&intent.source, &intent.rows, options, &candidates)
-                .context("unresolved NBA intent violates projection policy, inspect checkpoint")?;
+        let makers = frame.has_makers();
+        if makers {
             ensure!(
-                journal.release == release,
-                "unresolved NBA submission across publication change, inspect checkpoint"
+                options.event_checkpoints && options.market_quotes,
+                "pending Q3 maker requires dead-ball projection opt-ins, inspect checkpoint"
             );
-            self.submit_intent(journal, true).await?;
+            ensure!(
+                tokio::time::Instant::now() < self.decision_deadline,
+                "pending Q3 maker exceeded the decision deadline"
+            );
         }
-        let frame = journal.pending.as_ref().context("missing pending frame")?;
         let mut receipts = Vec::new();
         let observed_ms = DateTime::parse_from_rfc3339(&frame.observed_at)?.timestamp_millis();
         let mut projected = journal.release == release;
@@ -436,6 +539,38 @@ impl Proxy<'_> {
             .into_iter()
             .chain(std::iter::repeat_n(4000, 10));
         for index in 0..frame.batches.len() {
+            let frame = journal.pending.as_ref().context("missing pending frame")?;
+            let batch = &frame.batches[index];
+            let submit = batch.tx.is_none();
+            if submit {
+                // A lost response can repeat a write. Recheck the current policy.
+                frame.check_intent(batch, options)?;
+                ensure!(
+                    journal.release == release,
+                    "unresolved NBA submission across publication change, inspect checkpoint"
+                );
+            }
+            if makers && index == 1 {
+                if !projected && submit {
+                    break;
+                }
+                if projected {
+                    tokio::time::timeout_at(
+                        self.decision_deadline,
+                        self.confirm_triage(journal, release),
+                    )
+                    .await
+                    .context("Q3 triage exceeded the decision deadline")??;
+                }
+            }
+            if submit {
+                // A retry can run inside the extra grace period reserved for facts.
+                ensure!(
+                    !makers || tokio::time::Instant::now() < self.decision_deadline,
+                    "Q3 submission exceeded the decision deadline"
+                );
+                self.submit_intent(journal, index, recovering).await?;
+            }
             loop {
                 let frame = journal.pending.as_mut().context("missing pending frame")?;
                 let batch = &mut frame.batches[index];
@@ -643,6 +778,7 @@ impl<'a> Proxy<'a> {
         base_url: &'a str,
         cfg: &'a FoundryTargetConfig,
         state_dir: Option<&Path>,
+        decision_deadline: tokio::time::Instant,
     ) -> Self {
         let target = sha256_jcs_value(&json!([
             base_url,
@@ -656,6 +792,7 @@ impl<'a> Proxy<'a> {
             cfg,
             path: state_dir.map(|dir| dir.join(format!("nba-projection-{target}.json"))),
             target,
+            decision_deadline,
         }
     }
 
@@ -698,7 +835,13 @@ pub(super) async fn project(
         let old = previous.hash.clone();
         let expected = previous.expected;
         let settled = proxy
-            .settle(&mut journal, &release, relate.as_deref_mut(), built.options)
+            .settle(
+                &mut journal,
+                &release,
+                relate.as_deref_mut(),
+                built.options,
+                true,
+            )
             .await?;
         eprintln!("Reconciled NBA frame {old}: {}/{expected} batches applied, skipping superseded decisions", settled.len());
     }
@@ -731,7 +874,9 @@ pub(super) async fn project(
     let count = points.len();
     let relations = relation_chunks(built, relate.as_deref(), now_ms);
     let link_count = relations.len();
-    journal.pending = Some(Frame {
+    let makers =
+        matches!(wave, Wave::Adjudicated { .. }) && planned.iter().any(|b| !b.rows.is_empty());
+    let mut frame = Frame {
         hash: built.frame_sha256.clone(),
         observed_at: built.observed_iso.clone(),
         expected: planned.len(),
@@ -739,19 +884,34 @@ pub(super) async fn project(
         points,
         relations,
         linked: 0,
-    });
-    for batch in planned {
-        journal
-            .pending
-            .as_mut()
-            .context("missing pending frame")?
-            .batches
-            .push(batch);
+        triaged: BTreeSet::new(),
+    };
+    if makers {
+        // Keep both intents durable before the first POST. Only settle may admit the legs.
+        frame.batches = planned;
+        ensure!(
+            frame.has_makers()
+                && frame.batches.len() == 2
+                && frame.batches[1].source == "OpportunityLegSource",
+            "invalid Q3 maker batches"
+        );
+        journal.pending = Some(frame);
         journal.save(path)?;
-        proxy.submit_intent(&mut journal, false).await?;
+    } else {
+        journal.pending = Some(frame);
+        for (index, batch) in planned.into_iter().enumerate() {
+            journal
+                .pending
+                .as_mut()
+                .context("missing pending frame")?
+                .batches
+                .push(batch);
+            journal.save(path)?;
+            proxy.submit_intent(&mut journal, index, false).await?;
+        }
     }
     let receipts = proxy
-        .settle(&mut journal, &release, relate, built.options)
+        .settle(&mut journal, &release, relate, built.options, false)
         .await?;
     ensure!(
         proxy.release().await? == release,

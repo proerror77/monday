@@ -73,6 +73,11 @@ pub(in crate::nba_cross_market) struct Server {
     slow_scan: bool,
     failed_game: Option<String>,
     stalled_game: Option<String>,
+    triage_outages: usize,
+    stall_triage: bool,
+    wrong_triage_id: bool,
+    triage_attempts: Vec<Value>,
+    maker_steps: Vec<&'static str>,
     fail_validation: bool,
     pub(in crate::nba_cross_market) leg_outages: usize,
     switch_during_scan: bool,
@@ -101,6 +106,9 @@ impl Server {
             }
             "/ontology/services/submit_stream_batch" => {
                 self.submits.push(body.clone());
+                if body["source"] == "OpportunityLegSource" {
+                    self.maker_steps.push("submit legs");
+                }
                 if body["source"] == "OpportunityLegSource" && self.leg_outages > 0 {
                     self.leg_outages -= 1;
                     return Some(json!({"status":503, "retryable":true}));
@@ -135,6 +143,9 @@ impl Server {
                 self.reads.push(id);
                 assert_eq!(body["includeStream"], true);
                 let batch = &self.records[id];
+                if batch["source"] == "OpportunitySource" && self.state == "applied" {
+                    self.maker_steps.push("confirm parents");
+                }
                 Some(json!({
                     "id":if self.wrong_id {"wrong".to_owned()} else {id.to_string()},
                     "source":batch["source"],"stream":batch["stream"],"state":self.state,
@@ -158,8 +169,20 @@ impl Server {
             }
             "/ontology/actions" => {
                 if body["action"] == "RecordOpportunityTriage" {
+                    self.triage_attempts.push(body.clone());
+                    if self.stall_triage {
+                        return Some(json!({"stall":true}));
+                    }
+                    if self.triage_outages > 0 {
+                        self.triage_outages -= 1;
+                        return Some(json!({"status":503}));
+                    }
+                    if self.wrong_triage_id {
+                        return Some(json!({"type":"Opportunity","id":"wrong"}));
+                    }
+                    self.maker_steps.push("triage");
                     self.triages.push(body["input"].clone());
-                    return Some(json!({"ok":true}));
+                    return Some(body["input"]["opportunity"].clone());
                 }
                 assert_eq!(body["action"], "RelateV3DomainRecords");
                 self.links.push(body["input"]["objectIds"][0].clone());
@@ -1057,6 +1080,142 @@ async fn mixed_q3_failure_cannot_publish_new_legs_with_old_triage() -> Result<()
             .iter()
             .any(|b| b["source"] == source && b["observedAt"] == next.observed_iso));
     }
+    Ok(())
+}
+
+#[tokio::test]
+async fn failed_q3_triage_blocks_new_legs_and_recovers_the_original_frame() -> Result<()> {
+    let at = DateTime::parse_from_rfc3339("2026-12-23T23:55:00Z")?.timestamp_millis();
+    let dir = tempdir()?;
+    let (cfg, server) = loopback().await;
+    let first = two_q3_makers(dir.path(), at, &server)?;
+    push(&cfg, dir.path(), &first).await?;
+    let next = two_q3_makers(dir.path(), at + 1000, &server)?;
+    {
+        let mut service = server.lock().unwrap();
+        service.maker_steps.clear();
+        service.triage_attempts.clear();
+        service.triage_outages = 1;
+    }
+    let err = push(&cfg, dir.path(), &next).await.unwrap_err();
+    assert!(format!("{err:#}").contains("HTTP 503"), "{err:#}");
+    {
+        let mut service = server.lock().unwrap();
+        assert_eq!(service.triage_attempts.len(), 2);
+        assert!(
+            !service
+                .submits
+                .iter()
+                .any(|b| b["source"] == "OpportunityLegSource"
+                    && b["observedAt"] == next.observed_iso)
+        );
+        assert_eq!(service.maker_steps, ["confirm parents", "triage"]);
+        service.leg_outages = 1;
+    }
+    // Reopen the journal twice. The failed action must keep its request ID.
+    let mut fresh = projection(at + 2000);
+    let err = push(&cfg, dir.path(), &fresh).await.unwrap_err();
+    assert!(err.to_string().contains("opt-ins"), "{err:#}");
+    fresh.options = DEAD_BALL_OPTIONS;
+    let err = push(&cfg, dir.path(), &fresh).await.unwrap_err();
+    assert!(
+        format!("{err:#}").contains("OpportunityLegSource"),
+        "{err:#}"
+    );
+    let receipt = push(&cfg, dir.path(), &fresh).await?;
+    assert!(receipt.ontology_inplay_decisions.is_empty());
+    let service = server.lock().unwrap();
+    assert_eq!(service.triage_attempts.len(), 3);
+    assert_eq!(service.triage_attempts[0], service.triage_attempts[2]);
+    assert_eq!(service.triages.len(), 4);
+    let legs: Vec<_> = service
+        .records
+        .iter()
+        .filter(|b| b["source"] == "OpportunityLegSource")
+        .collect();
+    assert_eq!(legs.len(), 2);
+    assert_eq!(legs[1]["observedAt"], next.observed_iso);
+    for row in legs[1]["rows"].as_array().unwrap() {
+        assert!(service.triages.iter().any(|t| t["opportunity"]["id"]
+            == row["properties"]["opportunityRef"]
+            && t["forecastAssessment"]["assessedAt"] == row["properties"]["entryAt"]));
+    }
+    assert_eq!(
+        service.scans,
+        [json!(first.observed_iso), json!(fresh.observed_iso)]
+    );
+    Ok(())
+}
+
+#[tokio::test]
+async fn stalled_q3_triage_cannot_submit_legs_before_the_deadline() -> Result<()> {
+    let at = DateTime::parse_from_rfc3339("2026-12-23T23:55:00Z")?.timestamp_millis();
+    let dir = tempdir()?;
+    let (cfg, server) = loopback().await;
+    let frame = two_q3_makers(dir.path(), at, &server)?;
+    server.lock().unwrap().stall_triage = true;
+    let writer = StateDirWriterLock::try_acquire(dir.path())?;
+    let err = push_projection_to_foundry_locked(
+        &cfg,
+        &frame,
+        Some(&writer),
+        None,
+        at,
+        tokio::time::Instant::now() + Duration::from_secs(2),
+    )
+    .await
+    .unwrap_err();
+    assert!(err.to_string().contains("deadline"), "{err:#}");
+    let err = push_projection_to_foundry_locked(
+        &cfg,
+        &frame,
+        Some(&writer),
+        None,
+        at,
+        tokio::time::Instant::now(),
+    )
+    .await
+    .unwrap_err();
+    assert!(err.to_string().contains("deadline"), "{err:#}");
+    drop(writer);
+    {
+        let mut service = server.lock().unwrap();
+        assert_eq!(service.triage_attempts.len(), 2);
+        assert_eq!(service.maker_steps, ["confirm parents"]);
+        assert!(service.scans.is_empty());
+        service.stall_triage = false;
+    }
+    let mut fresh = projection(at + 1000);
+    fresh.options = DEAD_BALL_OPTIONS;
+    push(&cfg, dir.path(), &fresh).await?;
+    let service = server.lock().unwrap();
+    assert_eq!(
+        service.maker_steps,
+        [
+            "confirm parents",
+            "confirm parents",
+            "triage",
+            "triage",
+            "submit legs"
+        ]
+    );
+    Ok(())
+}
+
+#[tokio::test]
+async fn mismatched_q3_triage_receipts_do_not_unlock_legs() -> Result<()> {
+    let at = DateTime::parse_from_rfc3339("2026-12-23T23:55:00Z")?.timestamp_millis();
+    let dir = tempdir()?;
+    let (cfg, server) = loopback().await;
+    let frame = two_q3_makers(dir.path(), at, &server)?;
+    server.lock().unwrap().wrong_triage_id = true;
+    let result = push(&cfg, dir.path(), &frame).await;
+    let service = server.lock().unwrap();
+    assert_eq!(service.maker_steps, ["confirm parents"]);
+    assert!(result
+        .unwrap_err()
+        .to_string()
+        .contains("RecordOpportunityTriage"));
     Ok(())
 }
 

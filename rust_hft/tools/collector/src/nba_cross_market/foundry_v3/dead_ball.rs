@@ -225,6 +225,33 @@ pub(super) fn set_candidates(
     Ok(())
 }
 
+// Rebuild the action from the journaled parent, never from a later scan.
+pub(super) fn triage_input(row: &Value, observed_at: &str, hash: &str) -> Result<Value> {
+    let id = row["key"].as_str().context("missing Q3 maker key")?;
+    let props = &row["properties"];
+    let forecast = &props["forecastAssessment"];
+    ensure!(
+        id.starts_with("src:opp:nba:")
+            && bounded_candidate(props)
+            && props["detectedAt"] == observed_at
+            && props["evidenceDigest"] == hash
+            && forecast["domainArchetype"] == "sports_inplay"
+            && forecast["assessedAt"] == observed_at
+            && forecast["windowRegime"] == "quiescent_safe"
+            && forecast["recommendedExecutionTier"] == "maker_zero_fee_bid"
+            && props["estimatedEdgeBps"]
+                .as_f64()
+                .is_some_and(|edge| edge > 0.0),
+        "invalid Q3 maker checkpoint for {id}"
+    );
+    Ok(json!({
+        "opportunity":{"type":"Opportunity","id":id},
+        "riskState":"bounded","rejectionReason":"none",
+        "triageNotes":forecast["causalSummary"],"estimatedEdgeBps":props["estimatedEdgeBps"],
+        "totalCostBps":0.0,"forecastAssessment":forecast
+    }))
+}
+
 pub(super) async fn validate(
     http: &Client,
     base_url: &str,
@@ -232,30 +259,6 @@ pub(super) async fn validate(
     built: &BuiltMondayV3Projection,
     evaluated: Vec<Evaluated>,
 ) -> Result<Vec<OntologyAdjudicatedInPlayDecision>> {
-    // Dispatch every maker's triage before any validation can fail or stall.
-    let triages = evaluated.iter().map(|Evaluated { decision, forecast }| async move {
-        let opportunity = json!({"type":"Opportunity","id":decision.opportunity_id});
-        let triage = json!({
-            "action":"RecordOpportunityTriage",
-            "input":{"opportunity":opportunity,"riskState":"bounded","rejectionReason":"none",
-                "triageNotes":decision.causal_summary,"estimatedEdgeBps":decision.net_maker_edge_bps,
-                "totalCostBps":0.0,"forecastAssessment":forecast},
-            "requestId":format!("nba-inplay-triage-{}-{}", &built.frame_sha256[..12], Uuid::new_v4()),
-            "organization":cfg.organization, "ontology":cfg.ontology
-        });
-        foundry_post(
-            http,
-            base_url,
-            &cfg.bearer_token,
-            "/ontology/actions",
-            &triage,
-        )
-        .await
-        .with_context(|| format!("RecordOpportunityTriage failed for {}", decision.opportunity_id))
-    });
-    for result in futures::future::join_all(triages).await {
-        result?;
-    }
     let mut decisions = Vec::new();
     for Evaluated {
         mut decision,

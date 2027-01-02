@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import json
+import os
 import tempfile
 import unittest
 from pathlib import Path
@@ -43,6 +44,7 @@ from python.nba_backtest.ncaa import (
     update_ncaa_mov_elo,
     utc_ms_to_eastern_slate_date,
     validate_ncaa_output_paths,
+    write_ncaa_export,
 )
 from python.nba_backtest.settlement import (
     GameOutcome,
@@ -1284,6 +1286,77 @@ class TestRound1AdversarialRemediations(unittest.TestCase):
                         )
                 self.assertFalse((state / "manifest.json").exists())
                 self.assertFalse((state / "report.json").exists())
+
+    def test_ncaa_atomic_exports_stay_in_pinned_parent_during_write(self) -> None:
+        from unittest.mock import patch
+
+        real_open, real_replace = os.open, os.replace
+        for flag, filename in [("--monday-v3-out", "manifest.json"), ("--output-json", "report.json")]:
+            for phase in ("create", "replace"):
+                with self.subTest(flag=flag, phase=phase), tempfile.TemporaryDirectory() as td:
+                    root = Path(td).resolve()
+                    state = root / "state"
+                    parent = root / "exports"
+                    moved = root / "moved"
+                    parent.mkdir()
+
+                    def swap() -> None:
+                        parent.rename(moved)
+                        parent.symlink_to(state, target_is_directory=True)
+
+                    def open_file(path, flags, *args, **kwargs):
+                        fd = kwargs.get("dir_fd")
+                        if phase == "create" and flags & os.O_CREAT and (
+                            Path(path).parent == parent
+                            or (fd is not None and os.path.samestat(os.fstat(fd), parent.stat()))
+                        ):
+                            swap()
+                        return real_open(path, flags, *args, **kwargs)
+
+                    def replace_file(src, dst, **kwargs):
+                        if phase == "replace" and Path(dst).name == filename:
+                            swap()
+                        return real_replace(src, dst, **kwargs)
+
+                    with patch(
+                        "python.nba_backtest.ncaa.fetch_espn_ncaa_d1_team_registry",
+                        return_value=_build_registry("NCAAM", []),
+                    ), patch(
+                        "python.nba_backtest.ncaa.fetch_espn_ncaa_schedule_window", return_value=([], [])
+                    ), patch("os.open", open_file), patch("os.replace", replace_file), patch("builtins.print"):
+                        self.assertEqual(cli_main([
+                            "predict-ncaa", "--league", "NCAAM", "--date", "2026-12-27",
+                            "--known-at", "2026-12-27T18:55:00Z", "--state-dir", str(state),
+                            flag, str(parent / filename),
+                        ]), 0)
+                    self.assertTrue(parent.is_symlink())
+                    self.assertEqual(
+                        {p.name for p in state.iterdir()},
+                        {"snapshots.jsonl", "shadow_ledger.json", "predictions.json"},
+                    )
+                    self.assertEqual(list(moved.iterdir()), [moved / filename])
+                    self.assertTrue(json.loads((moved / filename).read_text())["is_replay"])
+
+    def test_ncaa_fsync_failure_cleans_up_in_the_original_directory(self) -> None:
+        from unittest.mock import patch
+
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td).resolve()
+            state, parent, moved = root / "state", root / "exports", root / "moved"
+            state.mkdir()
+            report = parent / "report.json"
+            write_ncaa_export(report, {"games": 1}, state_dir=state)
+
+            def fail_sync(fd: int) -> None:
+                parent.rename(moved)
+                parent.symlink_to(state, target_is_directory=True)
+                raise OSError("sync failed")
+
+            with patch("os.fsync", fail_sync), self.assertRaisesRegex(OSError, "sync failed"):
+                write_ncaa_export(report, {"games": 2}, state_dir=state)
+            self.assertEqual(list(state.iterdir()), [])
+            self.assertEqual(list(moved.iterdir()), [moved / report.name])
+            self.assertEqual(json.loads((moved / report.name).read_text()), {"games": 1})
 
     def test_ncaa_reports_cannot_overwrite_hardlinked_state(self) -> None:
         with tempfile.TemporaryDirectory() as td:
