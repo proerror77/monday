@@ -70,29 +70,24 @@ fn input(s: &InjurySignal) -> InjuryProjectionInput<'_> {
     }
 }
 
+fn checkpoints() -> ShockSlots {
+    ShockSlots {
+        event_checkpoints: true,
+        ..Default::default()
+    }
+}
+
 #[test]
-fn one_checkpoint_preserves_each_simultaneous_injury_and_any_veto() {
+fn one_opt_in_checkpoint_preserves_every_injury_and_veto_but_only_actionable_slots() {
     let signals = [
         signal("player a", 'a', false),
         signal("player b", 'b', true),
         signal("player c", 'c', false),
     ];
-    let singles = signals
-        .iter()
-        .map(|s| build_breaking_injury_foundry_batch(&input(s)).unwrap())
-        .collect::<Vec<_>>();
-    // Two independent writes previously conflicted under this same object key and time.
-    assert_eq!(singles[0].observed_iso, singles[1].observed_iso);
-    assert_eq!(
-        singles[0].batches[0].rows[0]["key"],
-        singles[1].batches[0].rows[0]["key"]
-    );
-    assert_ne!(
-        singles[0].batches[0].rows[0]["properties"],
-        singles[1].batches[0].rows[0]["properties"]
-    );
     for n in [2, 3] {
-        let group = build_game_injuries(signals[..n].iter().map(input)).unwrap();
+        let group = build_game_injuries(signals[..n].iter().map(input), &mut checkpoints())
+            .unwrap()
+            .unwrap();
         assert_eq!(group.observed_iso, "2026-12-31T00:05:05.427Z");
         assert_eq!(group.batches.len(), 3);
         assert_eq!(group.batches[0].source, "UnderlyingSource");
@@ -105,40 +100,70 @@ fn one_checkpoint_preserves_each_simultaneous_injury_and_any_veto() {
         let context: Value =
             serde_json::from_str(cp["domainContextJson"].as_str().unwrap()).unwrap();
         assert_eq!(context["events"].as_array().unwrap().len(), n);
-        assert_eq!(group.cached_opportunities.len(), n);
-        assert_eq!(group.relate_targets.len(), 2);
-        for target in &group.relate_targets {
-            assert_eq!(target.object_ids.len(), n);
+        for (i, signal) in signals[..n].iter().enumerate() {
+            assert_eq!(context["events"][i]["eventId"], signal.event_id);
+            assert_eq!(context["events"][i]["evidenceDigest"], signal.record_sha256);
         }
-        for i in 0..n {
-            assert_eq!(context["events"][i]["eventId"], signals[i].event_id);
+        assert_eq!(group.cached_opportunities.len(), n - 1);
+        assert_eq!(group.relate_targets.len(), 2);
+        for (i, target) in group.relate_targets.iter().enumerate() {
+            assert_eq!(target.object_ids.len(), n - 1);
+            assert!(target
+                .object_ids
+                .iter()
+                .zip(&group.batches[i + 1].rows)
+                .all(|(id, row)| row["key"] == *id));
+        }
+        for (i, (id, row)) in group.cached_opportunities.iter().enumerate() {
+            assert_eq!(id, &signals[i * 2].event_id);
             assert_eq!(
-                context["events"][i]["evidenceDigest"],
-                signals[i].record_sha256
+                row["properties"]["evidenceDigest"],
+                signals[i * 2].record_sha256
             );
-            assert_eq!(
-                group.cached_opportunities[i],
-                singles[i].cached_opportunities[0]
-            );
-            for source in [1, 2] {
-                let row = &group.batches[source].rows[i];
-                assert_eq!(row, &singles[i].batches[source].rows[0]);
-                assert_eq!(row["key"], group.relate_targets[source - 1].object_ids[i]);
-            }
-            assert_eq!(group.batches[1].rows[i]["properties"]["executable"], false);
+            assert_eq!(row["properties"]["executable"], false);
             assert_eq!(
                 group.batches[2].rows[i]["properties"]["opportunityRef"],
-                group.batches[1].rows[i]["key"]
+                row["key"]
             );
         }
-        assert_eq!(
-            group.batch_tag,
-            build_game_injuries(signals[..n].iter().map(input))
-                .unwrap()
-                .batch_tag
-        );
-        assert_ne!(group.batch_tag, singles[0].batch_tag);
     }
+}
+
+#[test]
+fn skips_rejected_injuries_and_never_reuses_a_slot_for_a_late_markout() {
+    let mut slots = ShockSlots::default();
+    let blocked = signal("blocked", 'f', true);
+    assert!(build_game_injuries([input(&blocked)], &mut slots)
+        .unwrap()
+        .is_none());
+    assert!(build_game_injuries([input(&blocked)], &mut checkpoints())
+        .unwrap()
+        .is_none());
+    let mut keys = BTreeSet::new();
+    for n in 0..17 {
+        let event = signal(&format!("player {n}"), 'a', false);
+        let mut current = input(&event);
+        current.observed_utc_ms += n;
+        let group = build_game_injuries([current], &mut slots).unwrap().unwrap();
+        assert_eq!(group.batches.len(), 2);
+        assert_eq!(group.batches[0].source, "OpportunitySource");
+        assert_eq!(group.batches[1].source, "OpportunityLegSource");
+        let key = format!("src:opp:nba-shock:slot-{:02}", n % 8 + 1);
+        assert_eq!(group.batches[0].rows[0]["key"], key);
+        assert_eq!(group.batches[1].rows[0]["key"], format!("{key}:0"));
+        assert_eq!(
+            group.batches[1].rows[0]["properties"]["opportunityRef"],
+            key
+        );
+        keys.insert(key);
+        if n >= 8 {
+            let old = signal(&format!("player {}", n - 8), 'a', false);
+            assert!(!slots.parents.contains_key(&old.event_id));
+        }
+        slots.parents.extend(group.cached_opportunities);
+        assert!(slots.parents.len() <= 8);
+    }
+    assert_eq!(keys.len(), 8);
 }
 
 #[test]
@@ -146,31 +171,37 @@ fn isolates_observations_and_keeps_single_event_unchanged() {
     let first = signal("player a", 'a', false);
     let mut second = signal("player b", 'b', false);
     second.decision.poly_best_ask = None;
-    let single = build_game_injuries([input(&first)]).unwrap();
-    let original = build_breaking_injury_foundry_batch(&input(&first)).unwrap();
+    let single = build_game_injuries([input(&first)], &mut checkpoints())
+        .unwrap()
+        .unwrap();
+    let original = build_breaking_injury_foundry_batch(&input(&first), &mut checkpoints())
+        .unwrap()
+        .unwrap();
     assert_eq!(single.batch_tag, original.batch_tag);
     assert_eq!(single.batches[0].rows, original.batches[0].rows);
-    let group = build_game_injuries([input(&second), input(&first)]).unwrap();
-    assert_eq!(group.batches[1].rows.len(), 2);
+    let group = build_game_injuries([input(&second), input(&first)], &mut checkpoints())
+        .unwrap()
+        .unwrap();
+    assert_eq!(group.batches[1].rows.len(), 1);
     assert_eq!(group.batches[2].rows.len(), 1);
     assert_eq!(group.relate_targets[1].object_ids.len(), 1);
     assert_eq!(
         group.batches[0].rows[0]["properties"]["eventCheckpoint"]["invalidationShock"],
         false
     );
-    assert!(build_game_injuries([input(&first), input(&first)]).is_err());
+    assert!(build_game_injuries([input(&first), input(&first)], &mut checkpoints()).is_err());
     let mut other = input(&second);
     other.observed_utc_ms += 1;
-    assert!(build_game_injuries([input(&first), other]).is_err());
+    assert!(build_game_injuries([input(&first), other], &mut checkpoints()).is_err());
     let mut other = input(&second);
     other.home_team = "LAL";
-    assert!(build_game_injuries([input(&first), other]).is_err());
+    assert!(build_game_injuries([input(&first), other], &mut checkpoints()).is_err());
     second.event.post_id = "other-post".into();
-    assert!(build_game_injuries([input(&first), input(&second)]).is_err());
+    assert!(build_game_injuries([input(&first), input(&second)], &mut checkpoints()).is_err());
 }
 
 #[test]
-fn relation_requests_preserve_all_ids_at_the_32_object_boundary() {
+fn simultaneous_overflow_stays_on_tape_and_checkpoint_commits_every_digest() {
     let signals = (0..65)
         .map(|i| {
             let mut s = signal(&format!("player {i}"), 'f', i == 64);
@@ -178,37 +209,240 @@ fn relation_requests_preserve_all_ids_at_the_32_object_boundary() {
             s
         })
         .collect::<Vec<_>>();
-    for n in [32, 33, 65] {
-        let group = build_game_injuries(signals[..n].iter().map(input)).unwrap();
-        let chunks = relation_chunks(&group.relate_targets).collect::<Vec<_>>();
-        assert_eq!(chunks.len(), 2 * n.div_ceil(32));
-        assert!(chunks.iter().all(|(_, ids)| (1..=32).contains(&ids.len())));
-        for (index, kind) in [(1, "Opportunity"), (2, "OpportunityLeg")] {
-            let ids = chunks
-                .iter()
-                .filter(|(target, _)| target.object_type == kind)
-                .flat_map(|(_, ids)| ids.iter().map(String::as_str))
-                .collect::<Vec<_>>();
-            assert_eq!(ids.len(), n);
-            assert!(ids
-                .iter()
-                .zip(&group.batches[index].rows)
-                .all(|(id, row)| row["key"] == *id));
-        }
-        let cp = &group.batches[0].rows[0]["properties"]["eventCheckpoint"];
-        let encoded = cp["domainContextJson"].as_str().unwrap();
-        assert!(encoded.chars().count() <= 8_000);
-        if n == 65 {
-            let context: Value = serde_json::from_str(encoded).unwrap();
-            assert_eq!(context["eventCount"], n);
-            assert_eq!(context["eventSetDigest"].as_str().unwrap().len(), 64);
-            assert_eq!(context["lastEvidenceDigest"], signals[n - 1].record_sha256);
-            assert_eq!(cp["windowRegime"], "frozen");
-            assert_eq!(group.cached_opportunities.len(), n);
-            assert_eq!(
-                group.batches[1].rows[n - 1]["properties"]["evidenceDigest"],
-                signals[n - 1].record_sha256
-            );
-        }
+    let mut slots = checkpoints();
+    let group = build_game_injuries(signals.iter().map(input), &mut slots)
+        .unwrap()
+        .unwrap();
+    assert_eq!(group.cached_opportunities.len(), 8);
+    for (i, target) in group.relate_targets.iter().enumerate() {
+        assert_eq!(target.object_ids.iter().collect::<BTreeSet<_>>().len(), 8);
+        assert_eq!(group.batches[i + 1].rows.len(), 8);
     }
+    let cp = &group.batches[0].rows[0]["properties"]["eventCheckpoint"];
+    let encoded = cp["domainContextJson"].as_str().unwrap();
+    assert!(encoded.chars().count() <= 8_000);
+    let context: Value = serde_json::from_str(encoded).unwrap();
+    assert_eq!(context["eventCount"], 65);
+    assert_eq!(context["eventSetDigest"].as_str().unwrap().len(), 64);
+    assert_eq!(context["lastEvidenceDigest"], signals[64].record_sha256);
+    assert_eq!(cp["windowRegime"], "frozen");
+    assert!(build_game_injuries([input(&signals[1])], &mut slots)
+        .unwrap()
+        .is_none());
+}
+
+fn markout(event: &str, seconds: i64) -> MarkoutSampleRecord {
+    use crate::nba_cross_market::ws_shock_recorder::{
+        build_fresh_markout_sample, MarkoutSampleInput,
+    };
+    build_fresh_markout_sample(
+        &MarkoutSampleInput {
+            session_id: "test",
+            parent_event_id: event,
+            parent_kind: "breaking_injury",
+            poly_slug: "nba-was-tor-2026-12-30",
+            beneficiary_team: "TOR",
+            trigger_utc_ms: RECEIVED,
+            captured_utc_ms: RECEIVED + seconds * 1000,
+            horizon_secs: seconds,
+            trigger_poly_ask: Some(0.72),
+            trigger_kalshi_mid: Some(0.715),
+        },
+        None,
+        1000,
+        1000,
+    )
+}
+
+#[test]
+fn markout_reserves_its_observation_before_slot_reuse() -> Result<()> {
+    for seconds in [30, 180] {
+        let mut slots = ShockSlots::default();
+        let signal = signal("first", 'a', false);
+        let first = build_game_injuries([input(&signal)], &mut slots)?.unwrap();
+        slots.parents.extend(first.cached_opportunities);
+        for _ in 1..SLOT_COUNT {
+            slots.reserve(RECEIVED).unwrap();
+        }
+        let sample = markout(&signal.event_id, seconds);
+        let at = sample.captured_utc_ms;
+        assert!(slots.markout(&"b".repeat(64), &sample)?.is_some());
+        assert!(slots.markout(&"c".repeat(64), &sample)?.is_none());
+        assert_eq!(slots.reserved_at[0], Some(at));
+        assert_eq!(slots.reserve(at), Some(slot_key(1)));
+        for _ in 2..SLOT_COUNT {
+            slots.reserve(at).unwrap();
+        }
+        assert!(slots.reserve(at - 1).is_none());
+        assert!(slots.reserve(at).is_none());
+        assert_eq!(slots.reserve(at + 1), Some(slot_key(0)));
+        assert!(slots
+            .markout(&"d".repeat(64), &markout(&signal.event_id, 180))?
+            .is_none());
+    }
+    Ok(())
+}
+
+fn test_projector(
+    dir: &Path,
+    target: crate::nba_cross_market::foundry_v3::FoundryTargetConfig,
+) -> Result<Projector> {
+    let token_file = dir.join("test-token");
+    fs::write(&token_file, &target.bearer_token)?;
+    let cfg = ShockFoundryConfig {
+        event_checkpoints: false,
+        foundry_url: target.foundry_url.clone(),
+        token_file,
+        organization: target.organization,
+        ontology: target.ontology,
+        code_digest: "a".repeat(64),
+    };
+    Ok(Projector::new(
+        Client::new(),
+        target.foundry_url,
+        cfg,
+        dir,
+        Arc::default(),
+    ))
+}
+
+#[tokio::test]
+async fn reused_slot_resumes_failed_leg_before_accepting_another_event() -> Result<()> {
+    let dir = tempfile::tempdir()?;
+    let (target, server) = crate::nba_cross_market::foundry_v3::loopback().await;
+    let writer = test_projector(dir.path(), target)?;
+    let mut slots = writer.open()?;
+    let events = (0..SLOT_COUNT)
+        .map(|n| signal(&format!("first {n}"), 'a', false))
+        .collect::<Vec<_>>();
+    let first = build_game_injuries(events.iter().map(input), &mut slots)?.unwrap();
+    writer.publish(&mut slots, &first).await?;
+    let mut next = signal("next", 'b', false);
+    next.decision.poly_best_ask = Some(0.73);
+    let mut obs = input(&next);
+    obs.observed_utc_ms += 100;
+    obs.poly_slug = "nba-was-tor-next";
+    let replacement = build_game_injuries([obs], &mut slots)?.unwrap();
+    let count = server.lock().unwrap().records.len();
+    server.lock().unwrap().reject_at = Some(count + 2);
+    assert!(writer.publish(&mut slots, &replacement).await.is_err());
+    let failed = {
+        let service = server.lock().unwrap();
+        assert_eq!(service.records.len(), count + 2);
+        assert_eq!(service.records[count]["source"], "OpportunityLegSource");
+        assert_eq!(
+            service.records[count]["deleted"],
+            json!(["src:opp:nba-shock:slot-01:0"])
+        );
+        assert_eq!(service.records[count + 1]["source"], "OpportunitySource");
+        service.submits.last().unwrap().clone()
+    };
+    assert_eq!(failed["source"], "OpportunityLegSource");
+    let mut restarted = writer.open()?;
+    assert!(restarted.reserve(RECEIVED + 200).is_none());
+    assert!(restarted
+        .markout(&"c".repeat(64), &markout(&events[0].event_id, 30))
+        .is_err());
+    writer.reconcile(&mut restarted).await?;
+    let mut recovered = writer.open()?;
+    assert!(recovered.pending.is_none());
+    assert!(!recovered.parents.contains_key(&events[0].event_id));
+    assert!(recovered.parents.contains_key(&next.event_id));
+    assert_eq!(recovered.reserve(RECEIVED + 200), Some(slot_key(1)));
+    let service = server.lock().unwrap();
+    assert_eq!(service.records.len(), count + 3);
+    assert_eq!(service.records[count + 2], failed);
+    let parent = &service.records[count + 1]["rows"][0];
+    let leg = &service.records[count + 2]["rows"][0];
+    assert_eq!(leg["key"], "src:opp:nba-shock:slot-01:1");
+    assert_eq!(parent["key"], leg["properties"]["opportunityRef"]);
+    assert_eq!(
+        parent["properties"]["detectedAt"],
+        leg["properties"]["entryAt"]
+    );
+    assert_eq!(
+        leg["properties"]["marketRef"],
+        "src:market:polymarket:nba-was-tor-next:TOR"
+    );
+    assert_eq!(leg["properties"]["entryPrice"], "0.73");
+    Ok(())
+}
+
+fn injury_event(injury: InjurySignal, at: i64) -> ShockFoundryPushEvent {
+    ShockFoundryPushEvent::BreakingInjurySignals {
+        signals: vec![injury],
+        observed_utc_ms: at,
+        date_iso: "2026-12-30".into(),
+        poly_slug: "nba-was-tor-2026-12-30".into(),
+        away_team: "WAS".into(),
+        home_team: "TOR".into(),
+        rapm_table_sha256: "e".repeat(64),
+    }
+}
+
+#[tokio::test]
+async fn projector_retries_persisted_leg_through_an_outage_before_next_signal() -> Result<()> {
+    let dir = tempfile::tempdir()?;
+    let (target, server) = crate::nba_cross_market::foundry_v3::loopback().await;
+    let writer = test_projector(dir.path(), target)?;
+    let mut slots = writer.open()?;
+    let first = signal("first", 'a', false);
+    let built = build_game_injuries([input(&first)], &mut slots)?.unwrap();
+    server.lock().unwrap().reject_at = Some(1);
+    assert!(writer.publish(&mut slots, &built).await.is_err());
+    server.lock().unwrap().leg_outages = 4;
+    assert!(writer.open()?.pending.is_some());
+
+    let (tx, rx) = mpsc::channel(1);
+    let telemetry = Arc::new(ShockFoundryTelemetry::default());
+    let handle =
+        spawn_shock_foundry_pusher_task(writer.cfg.clone(), dir.path(), rx, telemetry.clone())?;
+    let next = signal("next", 'b', false);
+    tx.send(injury_event(next.clone(), RECEIVED + 1000)).await?;
+    drop(tx);
+    tokio::time::timeout(Duration::from_secs(10), handle).await??;
+    assert_eq!(telemetry.pushes_failed_total.load(Ordering::Relaxed), 4);
+    assert!(!telemetry.retrying.load(Ordering::Relaxed));
+    assert!(!telemetry.unavailable.load(Ordering::Relaxed));
+    assert_eq!(telemetry.events_dropped_total.load(Ordering::Relaxed), 0);
+    let recovered = writer.open()?;
+    assert!(recovered.pending.is_none());
+    assert!(recovered.parents.contains_key(&first.event_id));
+    assert!(recovered.parents.contains_key(&next.event_id));
+    let service = server.lock().unwrap();
+    assert_eq!(service.records.len(), 4);
+    assert_eq!(service.records[1]["source"], "OpportunityLegSource");
+    assert!(service.submits[1..=6]
+        .iter()
+        .all(|b| b == &service.records[1]));
+    assert_eq!(service.records[2]["rows"][0]["key"], slot_key(1));
+    Ok(())
+}
+
+#[tokio::test]
+async fn unrecoverable_receipt_stops_admission_and_reports_unavailable() -> Result<()> {
+    let dir = tempfile::tempdir()?;
+    let (target, server) = crate::nba_cross_market::foundry_v3::loopback().await;
+    let writer = test_projector(dir.path(), target)?;
+    let (tx, rx) = mpsc::channel(2);
+    let telemetry = Arc::new(ShockFoundryTelemetry::default());
+    for n in 0..2 {
+        tx.send(injury_event(
+            signal(&format!("injury {n}"), 'a', false),
+            RECEIVED + n,
+        ))
+        .await?;
+    }
+    server.lock().unwrap().reject_at = Some(1);
+    let handle =
+        spawn_shock_foundry_pusher_task(writer.cfg.clone(), dir.path(), rx, telemetry.clone())?;
+    tokio::time::timeout(Duration::from_secs(5), handle).await??;
+    assert!(telemetry.unavailable.load(Ordering::Relaxed));
+    assert!(!telemetry.retrying.load(Ordering::Relaxed));
+    assert_eq!(telemetry.pushes_failed_total.load(Ordering::Relaxed), 1);
+    assert_eq!(telemetry.events_dropped_total.load(Ordering::Relaxed), 1);
+    assert!(tx.is_closed());
+    assert!(writer.open()?.pending.is_some());
+    assert_eq!(server.lock().unwrap().submits.len(), 2);
+    Ok(())
 }

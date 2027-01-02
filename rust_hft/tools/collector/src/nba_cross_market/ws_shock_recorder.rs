@@ -215,6 +215,7 @@ pub struct CrossVenueShockSignal {
 /// Scheduled post-event markout checkpoint recorded at `+5s / +15s / +30s / +60s / +180s`.
 #[derive(Debug, Clone)]
 struct PendingMarkout {
+    actionable: bool,
     parent_event_id: String,
     parent_kind: String,
     poly_slug: String,
@@ -395,6 +396,10 @@ pub struct ShockWatcherStatus {
     pub markouts_recorded_total: u64,
     pub pending_markouts: usize,
     pub foundry_push_enabled: bool,
+    #[serde(default)]
+    pub foundry_projection_retrying: bool,
+    #[serde(default)]
+    pub foundry_projection_unavailable: bool,
     pub foundry_pushes_ok_total: u64,
     pub foundry_pushes_failed_total: u64,
     pub foundry_events_dropped_total: u64,
@@ -1314,15 +1319,12 @@ fn enqueue_foundry_event(
 ) {
     if let Some(tx) = tx_opt {
         if let Err(error) = tx.try_send(ev) {
-            let dropped = match error.into_inner() {
-                ShockFoundryPushEvent::BreakingInjurySignals { signals, .. } => {
-                    signals.len() as u64
-                }
-                _ => 1,
-            };
-            telemetry
-                .events_dropped_total
-                .fetch_add(dropped, Ordering::Relaxed);
+            if matches!(error, mpsc::error::TrySendError::Closed(_))
+                && !telemetry.unavailable.swap(true, Ordering::Relaxed)
+            {
+                tracing::error!("Foundry shock projector channel closed. Tape recording continues.");
+            }
+            telemetry.record_drop(&error.into_inner());
         }
     }
 }
@@ -1402,8 +1404,12 @@ pub async fn run_subsecond_shock_watcher(
     let (foundry_tx, foundry_task) = match config.foundry_config.clone() {
         Some(fcfg) => {
             let (tx, rx) = mpsc::channel::<ShockFoundryPushEvent>(256);
-            let handle =
-                spawn_shock_foundry_pusher_task(fcfg, rx, Arc::clone(&foundry_telemetry))?;
+            let handle = spawn_shock_foundry_pusher_task(
+                fcfg,
+                &config.shock_dir,
+                rx,
+                Arc::clone(&foundry_telemetry),
+            )?;
             (Some(tx), Some(handle))
         }
         None => (None, None),
@@ -1482,6 +1488,7 @@ pub async fn run_subsecond_shock_watcher(
             .values()
             .filter(|g| g.is_pregame_eligible(now_ms, config.tipoff_freeze_secs))
             .count();
+        let unavailable = foundry_telemetry.unavailable.load(Ordering::Relaxed);
         ShockWatcherStatus {
             schema_version: SHOCK_TAPE_SCHEMA_VERSION.to_owned(),
             execution_mode: EXECUTION_MODE.to_owned(),
@@ -1506,7 +1513,10 @@ pub async fn run_subsecond_shock_watcher(
             overshoot_blocked_total: overshoots,
             markouts_recorded_total: markouts,
             pending_markouts: pending_cnt,
-            foundry_push_enabled,
+            foundry_push_enabled: foundry_push_enabled && !unavailable,
+            foundry_projection_retrying: !unavailable
+                && foundry_telemetry.retrying.load(Ordering::Relaxed),
+            foundry_projection_unavailable: unavailable,
             foundry_pushes_ok_total: foundry_telemetry.pushes_ok_total.load(Ordering::Relaxed),
             foundry_pushes_failed_total: foundry_telemetry
                 .pushes_failed_total
@@ -1692,6 +1702,7 @@ pub async fn run_subsecond_shock_watcher(
                                 injury_ev_id_opt = Some(ev_id.clone());
                                 for &h_secs in DEFAULT_MARKOUT_HORIZONS_SECS {
                                     pending_markouts.push(PendingMarkout {
+                                        actionable: dec.verdict == ShadowSnipeVerdict::ActionableShadowSnipe,
                                         parent_event_id: ev_id.clone(),
                                         parent_kind: "breaking_injury_rapm_signal".to_owned(),
                                         poly_slug: slug.clone(),
@@ -1751,6 +1762,10 @@ pub async fn run_subsecond_shock_watcher(
                     last_game_frame_ms = Some(now_ms);
                 }
                 for (slug, signals) in injuries_by_game {
+                    // All records are on tape. Retain mixed observations for the optional veto.
+                    if !signals.iter().any(|s| s.decision.verdict == ShadowSnipeVerdict::ActionableShadowSnipe) {
+                        continue;
+                    }
                     if let Some(g) = games.get(&slug) {
                         enqueue_foundry_event(
                             foundry_tx.as_ref(),
@@ -1803,6 +1818,7 @@ pub async fn run_subsecond_shock_watcher(
                         }
                         for &h_secs in DEFAULT_MARKOUT_HORIZONS_SECS {
                             pending_markouts.push(PendingMarkout {
+                                actionable: shock.verdict == ShadowSnipeVerdict::ActionableShadowSnipe,
                                 parent_event_id: shock.event_id.clone(),
                                 parent_kind: "cross_venue_shock".to_owned(),
                                 poly_slug: shock.poly_slug.clone(),
@@ -1838,17 +1854,19 @@ pub async fn run_subsecond_shock_watcher(
                                 break;
                             }
                         };
-                        enqueue_foundry_event(
-                            foundry_tx.as_ref(),
-                            &foundry_telemetry,
-                            ShockFoundryPushEvent::CrossVenueShock {
-                                record_sha256: shock_rec.record_sha256,
-                                observed_utc_ms: now_ms,
-                                date_iso: g.date_iso.clone(),
-                                rapm_table_sha256: rapm_table.artifact_sha256.clone(),
-                                signal: Box::new(shock.clone()),
-                            },
-                        );
+                        if shock.verdict == ShadowSnipeVerdict::ActionableShadowSnipe {
+                            enqueue_foundry_event(
+                                foundry_tx.as_ref(),
+                                &foundry_telemetry,
+                                ShockFoundryPushEvent::CrossVenueShock {
+                                    record_sha256: shock_rec.record_sha256,
+                                    observed_utc_ms: now_ms,
+                                    date_iso: g.date_iso.clone(),
+                                    rapm_table_sha256: rapm_table.artifact_sha256.clone(),
+                                    signal: Box::new(shock.clone()),
+                                },
+                            );
+                        }
                         println!(
                             "[SHOCK] {} rising={} kalshi_delta={:+.0}bps poly_ask={:?} net_edge={:?} verdict={:?}",
                             shock.poly_slug,
@@ -1913,14 +1931,16 @@ pub async fn run_subsecond_shock_watcher(
                             break;
                         }
                     };
-                    enqueue_foundry_event(
-                        foundry_tx.as_ref(),
-                        &foundry_telemetry,
-                        ShockFoundryPushEvent::MarkoutUpdate {
-                            record_sha256: mk_rec.record_sha256,
-                            sample: Box::new(sample),
-                        },
-                    );
+                    if pm.actionable {
+                        enqueue_foundry_event(
+                            foundry_tx.as_ref(),
+                            &foundry_telemetry,
+                            ShockFoundryPushEvent::MarkoutUpdate {
+                                record_sha256: mk_rec.record_sha256,
+                                sample: Box::new(sample),
+                            },
+                        );
+                    }
                     markouts_recorded_total += 1;
                     idx += 1;
                 }
@@ -2008,8 +2028,15 @@ pub async fn run_subsecond_shock_watcher(
     }
     // Gracefully drain queued Foundry Ontology pushes on clean shutdown (bounded 15s timeout)
     drop(foundry_tx);
-    if let Some(ft) = foundry_task {
-        let _ = tokio::time::timeout(Duration::from_secs(15), ft).await;
+    if let Some(mut ft) = foundry_task {
+        if tokio::time::timeout(Duration::from_secs(15), &mut ft)
+            .await
+            .is_err()
+        {
+            // Never detach a writer past the lifetime of the shock directory lock.
+            ft.abort();
+            let _ = ft.await;
+        }
     }
 
     if let Some(err) = fatal_persistence_err {

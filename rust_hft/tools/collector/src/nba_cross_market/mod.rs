@@ -1,9 +1,9 @@
-//! Pure-Rust NBA Cross-Market Prediction Parity Shadow Scanner & `MondayV3 3.5.9` Stream Pusher.
+//! Pure-Rust NBA Cross-Market Prediction Parity Shadow Scanner & `MondayV3` Stream Pusher.
 //!
 //! Combines Polymarket Protocol V2 CLOB order books, Kalshi CFTC (`KXNBAGAME`) midpoints,
 //! vig-free sportsbook moneyline consensus, and ESPN BPI / injury gates using Logit-Offset L2
-//! weak-signal shrinkage. Emits read-only shadow snapshots and pushes 15 typed stream batches
-//! plus native TimeSeries points into MDN Foundry `MondayV3 3.5.9` (`executable = false`).
+//! weak-signal shrinkage. Keeps quote frames local and projects changed market facts
+//! and non-executable, bounded research candidates into MondayV3.
 
 pub mod breaking_injury_stream;
 pub mod foundry_v3;
@@ -261,19 +261,7 @@ mod tests {
         assert!(taker_rep.recommended_usd > 50.0);
     }
 
-    #[test]
-    fn clock_freeze_rule_check_hash_chain_and_monday_v3_projection_preserve_invariants() {
-        let now_ms = 1_798_006_800_000_i64; // 2026-12-23T06:20:00Z
-        assert_eq!(
-            classify_clock_window(Some("pre"), Some(now_ms + 120_000), now_ms, 180),
-            ClockSafetyWindow::TipoffFreeze
-        );
-        let bad_rule = verify_rule_alignment(
-            "Market settles on regulation only (excludes overtime).",
-            None,
-        );
-        assert!(!bad_rule.passed);
-
+    fn projection_game(clock_window: ClockSafetyWindow) -> super::model::GameScanReport {
         let spec = NbaCrossMarketSpec::default();
         let rules = passing_rules();
         let away_book = OutcomeOrderBook {
@@ -304,7 +292,7 @@ mod tests {
                 volume_24h_usd: Some(25_000.0),
                 existing_side_filled_usd: 0.0,
                 poly_accepting_orders: true,
-                clock_window: ClockSafetyWindow::PreGameSafe,
+                clock_window,
                 rule_verdict: &rules,
             },
             &spec,
@@ -321,13 +309,13 @@ mod tests {
                 volume_24h_usd: Some(25_000.0),
                 existing_side_filled_usd: 0.0,
                 poly_accepting_orders: true,
-                clock_window: ClockSafetyWindow::PreGameSafe,
+                clock_window,
                 rule_verdict: &rules,
             },
             &spec,
         );
 
-        let game = super::model::GameScanReport {
+        super::model::GameScanReport {
             date_iso: "2026-12-23".to_owned(),
             away_team: "DET".to_owned(),
             home_team: "ATL".to_owned(),
@@ -336,7 +324,7 @@ mod tests {
             poly_rules_text: "Includes overtime.".to_owned(),
             kalshi_away_rules_text: Some("Includes overtime.".to_owned()),
             kalshi_home_rules_text: Some("Includes overtime.".to_owned()),
-            clock_window: ClockSafetyWindow::PreGameSafe,
+            clock_window,
             poly_venue_settled: false,
             poly_accepting_orders: true,
             rule_verdict: rules,
@@ -348,8 +336,139 @@ mod tests {
             event_checkpoint: None,
             away_report: away_rep,
             home_report: home_rep,
-        };
+        }
+    }
 
+    #[test]
+    fn routine_clock_windows_keep_quotes_and_rejected_candidates_local() {
+        use super::foundry_v3::ProjectionOptions;
+        use super::inplay_ontology::EventCheckpointPayload;
+        for (clock, quiet) in [
+            (ClockSafetyWindow::TipoffFreeze, false),
+            (ClockSafetyWindow::InPlayLive, false),
+            (ClockSafetyWindow::InPlayLive, true),
+        ] {
+            let mut game = projection_game(clock);
+            game.event_checkpoint = Some(EventCheckpointPayload {
+                domain_archetype: "sports_inplay".into(),
+                lifecycle_stage: "in_play".into(),
+                window_regime: if quiet { "quiescent_safe" } else { "frozen" }.into(),
+                checkpoint_code: "END_Q3".into(),
+                invalidation_shock: false,
+                shock_summary: None,
+                domain_context_json: None,
+                observed_at: "2026-12-23T06:20:00Z".into(),
+                known_at: None,
+            });
+            let dir = tempdir().unwrap();
+            let at = 1_798_006_800_000;
+            let (frame, ledger, frame_count) = persist_scan_frame_and_ledger(
+                dir.path(),
+                "2026-12-23",
+                &NbaCrossMarketSpec::default(),
+                vec![game],
+                at,
+            )
+            .unwrap();
+            let project = |options| {
+                build_monday_v3_batches(&ProjectionBuildInput {
+                    options,
+                    frame: &frame,
+                    ledger: &ledger,
+                    frame_count,
+                    code_digest: &"c".repeat(64),
+                    now_utc_ms: at,
+                    max_stale_ms: 900_000,
+                })
+                .unwrap()
+            };
+            let built = project(ProjectionOptions::default());
+            assert_live_ontology_storage_boundary(&built).unwrap();
+            for batch in &built.ordered_batches {
+                for row in &batch.rows {
+                    let props = &row["properties"];
+                    match batch.source {
+                        "MarketRegimeSource" => {
+                            let quoted = !row["key"].as_str().unwrap().ends_with(":DET")
+                                || !row["key"].as_str().unwrap().contains(":polymarket:");
+                            let expected = if quiet && quoted {
+                                "normal"
+                            } else {
+                                "illiquid"
+                            };
+                            assert_eq!(props["regimeState"], expected);
+                            for field in [
+                                "bidPrice",
+                                "askPrice",
+                                "midPrice",
+                                "spreadBps",
+                                "pricingSurface",
+                            ] {
+                                assert!(props.get(field).is_none());
+                            }
+                        }
+                        "UnderlyingSource" => assert!(props.get("eventCheckpoint").is_none()),
+                        "OpportunitySource" | "OpportunityLegSource" => {
+                            panic!("pregame gate bypassed")
+                        }
+                        _ => {}
+                    }
+                }
+            }
+            let debug = project(ProjectionOptions {
+                timeseries: true,
+                market_quotes: true,
+                event_checkpoints: true,
+            });
+            assert_live_ontology_storage_boundary(&debug).unwrap();
+            assert_eq!(debug.time_series_points.len(), 3);
+            assert!(debug
+                .time_series_points
+                .iter()
+                .all(|p| p.datasource == "MarketSource" && p.sync == "market-mid-price"));
+            assert!(debug
+                .ordered_batches
+                .iter()
+                .any(|b| b.source == "UnderlyingSource"
+                    && b.rows
+                        .iter()
+                        .any(|r| r["properties"]["eventCheckpoint"].is_object())));
+            let raw = debug
+                .ordered_batches
+                .iter()
+                .find(|b| b.source == "MarketRegimeSource")
+                .unwrap();
+            assert!(raw
+                .rows
+                .iter()
+                .any(|r| r["properties"]["bidPrice"].is_string()));
+            assert_eq!(
+                raw.rows,
+                built
+                    .shadow_etl_batches
+                    .iter()
+                    .find(|b| b.source == "MarketRegimeSource")
+                    .unwrap()
+                    .rows
+            );
+        }
+    }
+
+    #[test]
+    fn clock_freeze_rule_check_hash_chain_and_monday_v3_projection_preserve_invariants() {
+        let now_ms = 1_798_006_800_000_i64; // 2026-12-23T06:20:00Z
+        assert_eq!(
+            classify_clock_window(Some("pre"), Some(now_ms + 120_000), now_ms, 180),
+            ClockSafetyWindow::TipoffFreeze
+        );
+        let bad_rule = verify_rule_alignment(
+            "Market settles on regulation only (excludes overtime).",
+            None,
+        );
+        assert!(!bad_rule.passed);
+
+        let spec = NbaCrossMarketSpec::default();
+        let game = projection_game(ClockSafetyWindow::PreGameSafe);
         let dir = tempdir().expect("tempdir");
         let (frame1, ledger1, count1) = persist_scan_frame_and_ledger(
             dir.path(),
@@ -380,8 +499,9 @@ mod tests {
             "{\"a\":1,\"b\":0}"
         );
 
-        // Project into MondayV3 3.5.9 batches and verify strict airgap + missing-book preservation + datasource binding
+        // Check the live boundary and the local evidence for the missing book.
         let built = build_monday_v3_batches(&ProjectionBuildInput {
+            options: Default::default(),
             frame: &frame2,
             ledger: &ShadowLedger::default(),
             frame_count: count2,
@@ -391,7 +511,23 @@ mod tests {
         })
         .expect("valid MondayV3 projection");
 
+        let market_rows = &built
+            .ordered_batches
+            .iter()
+            .find(|b| b.source == "MarketSource")
+            .unwrap()
+            .rows;
+        assert_eq!(market_rows.len(), 6);
+        for row in market_rows {
+            assert!(row["properties"].get("spreadBpsSeries").is_none());
+            if row["properties"]["venueRef"] == "src:market:polymarket" {
+                assert!(row["properties"].get("feePpm").is_none());
+            }
+        }
+        assert!(built.time_series_points.is_empty());
         assert_eq!(built.ontology_version, ONTOLOGY_VERSION);
+        assert_eq!(ONTOLOGY_VERSION, "3.20.3");
+        assert_eq!(NBA_ADDRESSED_DIRECTIVES.len(), 7);
         assert_eq!(
             built.program_id,
             "src:program:nba-cross-market-l2-v1:2026-12"
@@ -401,15 +537,11 @@ mod tests {
             "src:mandate:nba-cross-market-shadow:2026-12"
         );
         assert_eq!(built.ordered_batches.len(), 9);
-        assert_eq!(built.shadow_etl_batches.len(), 6);
+        assert_eq!(built.shadow_etl_batches.len(), 9);
         assert!(built
             .ordered_batches
             .iter()
             .all(|b| !FORBIDDEN_LIVE_SHADOW_SOURCES.contains(&b.source)));
-        assert!(built
-            .time_series_points
-            .iter()
-            .all(|pt| pt.datasource == "MarketSource" && pt.sync == "market-mid-price"));
         assert_eq!(built.shadow_time_series_points.len(), 2);
         assert_eq!(built.relate_plans.len(), 8);
         let program_plans: Vec<_> = built
@@ -459,6 +591,42 @@ mod tests {
             .iter()
             .find(|b| b.source == "OpportunitySource")
             .expect("OpportunitySource");
+        assert_eq!(opp_batch.rows.len(), 1);
+        let eligible = &opp_batch.rows[0];
+        assert_eq!(eligible["properties"]["isBenchmark"], false);
+        assert_eq!(eligible["properties"]["riskState"], "bounded");
+        let legs = &built
+            .ordered_batches
+            .iter()
+            .find(|b| b.source == "OpportunityLegSource")
+            .unwrap()
+            .rows;
+        assert_eq!(legs.len(), 2);
+        assert!(legs
+            .iter()
+            .all(|row| row["properties"]["opportunityRef"] == eligible["key"]));
+        let local: serde_json::Value =
+            serde_json::from_slice(&fs::read(&etl_receipt.snapshot_path).unwrap()).unwrap();
+        let rejected = &local["batches"]["OpportunitySource"][0];
+        assert_eq!(rejected["properties"]["isBenchmark"], true);
+        assert_eq!(rejected["properties"]["riskState"], "rejected");
+        assert_eq!(
+            local["batches"]["OpportunityLegSource"][0]["properties"]["opportunityRef"],
+            rejected["key"]
+        );
+        for (field, value) in [
+            ("isBenchmark", json!(true)),
+            ("riskState", json!("rejected")),
+        ] {
+            let mut invalid = built.clone();
+            let opps = invalid
+                .ordered_batches
+                .iter_mut()
+                .find(|b| b.source == "OpportunitySource")
+                .unwrap();
+            opps.rows[0]["properties"][field] = value;
+            assert!(assert_live_ontology_storage_boundary(&invalid).is_err());
+        }
         assert!(opp_batch
             .rows
             .iter()
@@ -488,10 +656,6 @@ mod tests {
         assert!(empty_det_reg
             .pointer("/properties/pricingSurface/probabilitySum")
             .is_none());
-        assert!(built
-            .time_series_points
-            .iter()
-            .all(|pt| pt.series_id != "src:market:polymarket:nba-det-atl-2026-12-23:DET"));
         assert_eq!(
             empty_det_reg.pointer("/properties/regimeState"),
             Some(&json!("illiquid"))
@@ -1749,6 +1913,7 @@ mod tests {
         )
         .expect("persist post unsettled");
         let post_proj = build_monday_v3_batches(&ProjectionBuildInput {
+            options: Default::default(),
             frame: &post_frame,
             ledger: &post_ledger,
             frame_count: post_cnt,
@@ -1923,6 +2088,7 @@ mod tests {
         )
         .expect("persist rules a");
         let proj_a = build_monday_v3_batches(&ProjectionBuildInput {
+            options: Default::default(),
             frame: &fr_a,
             ledger: &lg_a,
             frame_count: cnt_a,
@@ -1942,6 +2108,7 @@ mod tests {
         )
         .expect("persist rules b");
         let proj_b = build_monday_v3_batches(&ProjectionBuildInput {
+            options: Default::default(),
             frame: &fr_b,
             ledger: &lg_b,
             frame_count: cnt_b,
@@ -2410,6 +2577,7 @@ mod tests {
         )
         .expect("persist empty frame");
         let built = build_monday_v3_batches(&ProjectionBuildInput {
+            options: Default::default(),
             frame: &empty_frame,
             ledger: &empty_ledger,
             frame_count: cnt,
@@ -2494,6 +2662,7 @@ mod tests {
         let mut fee_ledger = ShadowLedger::default();
         fee_ledger.filled_positions.push(unsettled_pos.clone());
         let unsettled_proj = build_monday_v3_batches(&ProjectionBuildInput {
+            options: Default::default(),
             frame: &fee_frame,
             ledger: &fee_ledger,
             frame_count: fee_cnt,
@@ -2525,6 +2694,7 @@ mod tests {
         assert_eq!(unsettled_pos.realized_pnl_usd, Some(97.5));
         fee_ledger.filled_positions[0] = unsettled_pos;
         let settled_proj = build_monday_v3_batches(&ProjectionBuildInput {
+            options: Default::default(),
             frame: &fee_frame,
             ledger: &fee_ledger,
             frame_count: fee_cnt,
@@ -4325,7 +4495,7 @@ mod tests {
         use super::shock_foundry_v3::{
             assert_shock_foundry_boundary, build_cross_venue_shock_foundry_batch,
             build_markout_decay_update_batch, build_shock_program_batch,
-            validate_shock_foundry_url, ShockProgramBatchInput, NBA_SHOCK_ADDRESSED_DIRECTIVES,
+            validate_shock_foundry_url, ShockProgramBatchInput, ShockSlots,
         };
         let rapm_sha = "a".repeat(64);
         let code_sha = "b".repeat(64);
@@ -4347,20 +4517,41 @@ mod tests {
         );
         assert_eq!(
             prog_built.batches[0].rows[0].pointer("/properties/addressedDirectiveRefs"),
-            Some(&json!(NBA_SHOCK_ADDRESSED_DIRECTIVES))
+            Some(&json!(NBA_ADDRESSED_DIRECTIVES))
         );
         assert_shock_foundry_boundary(&prog_built).expect("program boundary clean");
 
+        let mut slots = ShockSlots::default();
+        let mut rejected = shock.clone();
+        rejected.verdict = ShadowSnipeVerdict::InsufficientEdgeOrDepth;
+        assert!(build_cross_venue_shock_foundry_batch(
+            &rec_sha,
+            now_ms,
+            "2026-12-25",
+            &rapm_sha,
+            &rejected,
+            &mut slots,
+        )
+        .unwrap()
+        .is_none());
         let shock_built = build_cross_venue_shock_foundry_batch(
             &rec_sha,
             now_ms,
             "2026-12-25",
             &rapm_sha,
             &shock,
+            &mut slots,
         )
-        .expect("shock batch");
-        let opp_row = &shock_built.batches[1].rows[0];
-        assert_eq!(opp_row.pointer("/properties/executable"), Some(&json!(false)));
+        .expect("shock batch")
+        .expect("actionable");
+        assert_eq!(shock_built.batches.len(), 2);
+        assert_eq!(shock_built.batches[0].source, "OpportunitySource");
+        let opp_row = &shock_built.batches[0].rows[0];
+        assert_eq!(opp_row["key"], "src:opp:nba-shock:slot-01");
+        assert_eq!(
+            opp_row.pointer("/properties/executable"),
+            Some(&json!(false))
+        );
         assert_eq!(
             opp_row.pointer("/properties/horizonKind"),
             Some(&json!("sub_second"))
@@ -4375,8 +4566,11 @@ mod tests {
             "theoretical pre-trade edge must not pollute realized decayWindow.peakNetBps"
         );
         assert_eq!(
-            shock_built.batches[2].rows[0].pointer("/properties/marketRef"),
-            Some(&json!(format!("src:market:polymarket:{}:PHI", shock.poly_slug)))
+            shock_built.batches[1].rows[0].pointer("/properties/marketRef"),
+            Some(&json!(format!(
+                "src:market:polymarket:{}:PHI",
+                shock.poly_slug
+            )))
         );
 
         // Stale Poly quote with fresh Kalshi gross markout must NOT write un-fee-adjusted gross bps into peakNetBps

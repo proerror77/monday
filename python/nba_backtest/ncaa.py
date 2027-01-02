@@ -2,8 +2,8 @@
 
 Integrates NCAA Division I Men's and Women's Basketball into Monday's existing sports
 prediction, RFC-8785 JCS SHA-256 hash-chained `snapshots.jsonl` + `shadow_ledger.json`
-output channel, `settle` historical outcome backfill/reconciliation path, and read-only
-`MondayV3` Ontology batch projection (`SHADOW_ONLY_ZERO_REAL_MONEY`, `executable = false`).
+output channel, `settle` historical outcome backfill/reconciliation path, and local
+Research ETL snapshots (`SHADOW_ONLY_ZERO_REAL_MONEY`, `executable = false`).
 
 Key Engineering Invariants:
   1. Strict Men's (`NCAAM`) vs Women's (`NCAAW`) isolation:
@@ -36,9 +36,15 @@ import concurrent.futures
 import datetime as dt
 import json
 import math
+import os
 import re
+import stat
+import sys
 import time
+import unicodedata
 from collections import Counter, defaultdict, deque
+from collections.abc import Iterator
+from contextlib import contextmanager, suppress
 from dataclasses import asdict, dataclass
 from pathlib import Path
 from typing import Any
@@ -71,8 +77,7 @@ NCAA_SNAPSHOT_SPEC_VERSION = "monday.ncaa_d1_basketball.v1"
 NCAA_PREDICTION_REPORT_SCHEMA = "monday.ncaa_d1_prediction_report.v1"
 NCAA_BACKFILL_REPORT_SCHEMA = "monday.ncaa_d1_outcome_backfill_report.v1"
 NCAA_BACKTEST_REPORT_SCHEMA = "monday.ncaa_d1_walkforward_backtest_report.v1"
-NCAA_MONDAY_V3_PROJECTION_SCHEMA = "monday.ncaa_monday_v3_projection.v1"
-NCAA_ONTOLOGY_VERSION = "3.10.0"
+NCAA_MONDAY_V3_PROJECTION_SCHEMA = "monday.ncaa_research_etl_snapshot.v1"
 
 US_EASTERN_TZ = ZoneInfo("America/New_York")
 _SLUG_CLEAN_RE = re.compile(r"[^a-z0-9]+")
@@ -2015,18 +2020,13 @@ def build_ncaa_monday_v3_projection(
     *,
     now_utc_ms: int | None = None,
 ) -> dict[str, Any]:
-    """Project an NCAA `ScanFrame` into read-only `MondayV3 3.10.0` batches (`executable=false`).
-
-    Strictly honors Monday's live Ontology storage boundary: emits only real event/instrument/
-    market/regime/program/opportunity records (`executable = false`) and zero simulated Shadow
-    account/portfolio/mandate/receipt/telemetry batches.
-    """
+    """Build local research tables. The legacy CLI path never carries live stream batches."""
     league = str(frame.get("league") or "").upper()
     cfg = get_ncaa_league_spec(league)
     frame_sha = str(frame.get("frame_sha256") or "")
     spec_sha = str(frame.get("spec_sha256") or "")
-    if len(frame_sha) != 64 or len(spec_sha) != 64:
-        raise ValueError("Valid 64-hex frame_sha256 and spec_sha256 required for MondayV3 projection")
+    if not all(re.fullmatch(r"[0-9a-fA-F]{64}", value) for value in (frame_sha, spec_sha)):
+        raise ValueError("Valid 64-hex frame_sha256 and spec_sha256 required for NCAA research ETL")
 
     captured_ms = int(frame["captured_utc_ms"])
     obs_iso = format_utc_iso(captured_ms)
@@ -2274,22 +2274,18 @@ def build_ncaa_monday_v3_projection(
         }
     ]
 
-    ordered_batches = [
-        {"source": "ExecutionVenueSource", "rows": venues},
-        {"source": "UnderlyingSource", "rows": underlyings},
-        {"source": "InstrumentSource", "rows": instruments},
-        {"source": "MarketSource", "rows": markets},
-        {"source": "MarketRegimeSource", "rows": regimes},
-        {"source": "PlaybookProgramSource", "rows": programs},
-        {"source": "OpportunitySource", "rows": opportunities},
-    ]
-    for b in ordered_batches:
-        if b["source"] in FORBIDDEN_LIVE_SHADOW_SOURCES:
-            raise ValueError(f"Ontology storage boundary violation: {b['source']}")
-
+    tables = {
+        "ExecutionVenue": venues,
+        "Underlying": underlyings,
+        "Instrument": instruments,
+        "Market": markets,
+        "MarketRegime": regimes,
+        "PlaybookProgram": programs,
+        "Opportunity": opportunities,
+    }
     projection = {
         "schema_version": NCAA_MONDAY_V3_PROJECTION_SCHEMA,
-        "ontology_version": NCAA_ONTOLOGY_VERSION,
+        "ontology_write_blocked": True,
         "execution_mode": EXECUTION_MODE,
         "clock_mode": frame_clock_mode,
         "is_replay": frame_is_replay,
@@ -2303,10 +2299,28 @@ def build_ncaa_monday_v3_projection(
         "frame_sha256": frame_sha,
         "program_id": program_id,
         "game_count": len(frame.get("games") or []),
-        "ordered_batches": ordered_batches,
+        "spec_sha256": spec_sha,
+        "research_tables": tables,
+        "row_counts": {name: len(records) for name, records in tables.items()},
     }
     projection["projection_sha256"] = sha256_jcs_value(projection)
     return projection
+
+
+def _write_ncaa_research_snapshot(
+    path: Path, snapshot: dict[str, Any], *, state_dir: Path | None = None
+) -> None:
+    tables = snapshot.get("research_tables")
+    if (
+        snapshot.get("schema_version") != NCAA_MONDAY_V3_PROJECTION_SCHEMA
+        or snapshot.get("ontology_write_blocked") is not True
+        or snapshot.get("executable") is not False
+        or {"ordered_batches", "batches", "source", "stream", "rows", "submit_stream_batch"}.intersection(snapshot)
+        or not isinstance(tables, dict)
+        or any(name.endswith("Source") or f"{name}Source" in FORBIDDEN_LIVE_SHADOW_SOURCES for name in tables)
+    ):
+        raise ValueError("NCAA output requires a local research snapshot with Ontology writes blocked")
+    write_ncaa_export(path, snapshot, state_dir=state_dir)
 
 
 def false_bool() -> bool:
@@ -2826,6 +2840,105 @@ def _validate_ncaa_date_windows(
             )
 
 
+def _case_insensitive_parent(path: Path) -> bool:
+    # Probe an existing directory on the same volume without creating a file.
+    for parent in path.parents:
+        if not parent.exists():
+            continue
+        if parent.is_mount():
+            break
+        alternate = parent.name.swapcase()
+        if alternate != parent.name:
+            alias = parent.with_name(alternate)
+            return alias.exists() and parent.samefile(alias)
+    return sys.platform in {"darwin", "win32"}
+
+
+def _ncaa_path_key(resolved: Path) -> Path:
+    # Compare canonical spellings without changing the name used for I/O.
+    name = unicodedata.normalize("NFC", str(resolved))
+    return Path(name.casefold() if _case_insensitive_parent(resolved) else name)
+
+
+def check_ncaa_paths_unchanged(*paths: Path | None) -> None:
+    for path in paths:
+        if path is not None and path.resolve() != path:
+            raise ValueError(f"NCAA path changed after preflight: {path}")
+
+
+@contextmanager
+def _ncaa_export_parent(path: Path, state_dir: Path | None) -> Iterator[int]:
+    check_ncaa_paths_unchanged(path, state_dir)
+    state = state_dir.stat() if state_dir is not None and state_dir.exists() else None
+    # Open each component relative to its verified parent. A swapped ancestor must
+    # not redirect directory creation, clock checks, temporary files or replacement.
+    flags = os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW
+    parent = os.open(path.anchor, flags)
+    try:
+        for name in path.parent.parts[1:]:
+            try:
+                child = os.open(name, flags, dir_fd=parent)
+            except FileNotFoundError:
+                with suppress(FileExistsError):
+                    os.mkdir(name, dir_fd=parent)
+                child = os.open(name, flags, dir_fd=parent)
+            os.close(parent)
+            parent = child
+            if state is not None and os.path.samestat(os.fstat(parent), state):
+                raise ValueError(f"NCAA output path collision with --state-dir: {path}")
+        if not os.path.samestat(os.fstat(parent), path.parent.stat(follow_symlinks=False)):
+            raise ValueError(f"NCAA path changed after preflight: {path}")
+        yield parent
+    finally:
+        os.close(parent)
+
+
+def write_ncaa_export(path: Path, payload: dict[str, Any], *, state_dir: Path | None) -> None:
+    with _ncaa_export_parent(path, state_dir) as parent:
+        try:
+            fd = os.open(path.name, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK, dir_fd=parent)
+        except FileNotFoundError:
+            existing = None
+        else:
+            with os.fdopen(fd, encoding="utf-8") as fh:
+                info = os.fstat(fd)
+                if not stat.S_ISREG(info.st_mode):
+                    raise ValueError(f"NCAA output must be a regular file: {path}")
+                existing = json.load(fh) if info.st_size else None
+        if isinstance(existing, dict):
+            prev_replay, new_replay = existing.get("is_replay"), payload.get("is_replay")
+            prev_mode, new_mode = existing.get("clock_mode"), payload.get("clock_mode")
+            if (
+                prev_replay is not None
+                and new_replay is not None
+                and bool(prev_replay) != bool(new_replay)
+            ) or (prev_mode and new_mode and prev_mode != new_mode):
+                raise ValueError(
+                    f"Clock-mode mixing blocked on {path}: "
+                    f"existing is_replay={prev_replay} ({prev_mode!r}), new is_replay={new_replay} ({new_mode!r})"
+                )
+        write_json_canonical(path, payload, dir_fd=parent)
+
+
+def validate_ncaa_output_paths(
+    state_dir: Path, *, output_json: Path | None, monday_v3_out: Path | None = None
+) -> None:
+    state_key = _ncaa_path_key(state_dir.resolve())
+    paths: dict[str, tuple[Path, Path]] = {}
+    files = [(name, state_dir / name) for name in sorted(ALLOWED_NCAA_STATE_DIR_FILES)]
+    for label, path in [*files, ("--monday-v3-out", monday_v3_out), ("--output-json", output_json)]:
+        if path is None:
+            continue
+        resolved = path.resolve()
+        key = _ncaa_path_key(resolved)
+        if label not in ALLOWED_NCAA_STATE_DIR_FILES and key.is_relative_to(state_key):
+            raise ValueError(f"NCAA output path collision between {label} and --state-dir")
+        for other_label, (other, other_key) in paths.items():
+            if key == other_key or (resolved.exists() and other.exists() and resolved.samefile(other)):
+                raise ValueError(f"NCAA output path collision between {label} and {other_label}")
+        paths[label] = (resolved, key)
+
+
 def run_ncaa_live_schedule_prediction(
     league: str,
     *,
@@ -2836,6 +2949,7 @@ def run_ncaa_live_schedule_prediction(
     known_at_utc_ms: int | None = None,
     prior_season_range: tuple[str, str] | None = None,
     monday_v3_out: Path | None = None,
+    output_json: Path | None = None,
     max_workers: int = 8,
     fetch_fn: Any = fetch_json_https,
     clock_fn: Any = _default_wall_clock_utc_ms,
@@ -2851,8 +2965,14 @@ def run_ncaa_live_schedule_prediction(
         `known_at_not_before_tipoff`.
       - When `known_at_utc_ms` is explicitly supplied, outputs are stamped with
         `clock_mode = "explicit_replay_clock"`, `is_replay = True`, preventing silent mixing
-        with live wall-clock frames or `MondayV3` projections.
+        with live wall-clock frames or local research snapshots.
     """
+    state_dir = state_dir.resolve()
+    if monday_v3_out is not None:
+        monday_v3_out = monday_v3_out.resolve()
+    if output_json is not None:
+        output_json = output_json.resolve()
+    validate_ncaa_output_paths(state_dir, output_json=output_json, monday_v3_out=monday_v3_out)
     spec = get_ncaa_league_spec(league)
     _validate_ncaa_date_windows(
         season_start_date=season_start_date,
@@ -2943,6 +3063,7 @@ def run_ncaa_live_schedule_prediction(
         clock_mode=clock_mode,
         fetch_completed_at_utc_ms=recorded_fetch_ms,
     )
+    check_ncaa_paths_unchanged(state_dir, monday_v3_out, output_json)
     persist_receipt = persist_ncaa_prediction_state_dir(
         state_dir,
         pred_batch,
@@ -2953,24 +3074,9 @@ def run_ncaa_live_schedule_prediction(
 
     v3_projection_sha: str | None = None
     if monday_v3_out is not None:
-        if monday_v3_out.is_file() and monday_v3_out.stat().st_size > 0:
-            existing_v3 = json.loads(monday_v3_out.read_text(encoding="utf-8"))
-            if isinstance(existing_v3, dict):
-                prev_v3_replay = existing_v3.get("is_replay")
-                prev_v3_mode = existing_v3.get("clock_mode")
-                if prev_v3_replay is not None and bool(prev_v3_replay) != is_replay:
-                    raise ValueError(
-                        f"Clock-mode mixing blocked on monday_v3_out {monday_v3_out}: "
-                        f"existing is_replay={prev_v3_replay} ({prev_v3_mode!r}), new is_replay={is_replay} ({clock_mode!r})"
-                    )
-                if prev_v3_mode and prev_v3_mode != clock_mode:
-                    raise ValueError(
-                        f"Clock-mode mixing blocked on monday_v3_out {monday_v3_out}: "
-                        f"existing clock_mode={prev_v3_mode!r}, new clock_mode={clock_mode!r}"
-                    )
         frames = verify_and_load_snapshots(state_dir / "snapshots.jsonl")
         proj = build_ncaa_monday_v3_projection(frames[-1], now_utc_ms=now_ms)
-        write_json_canonical(monday_v3_out, proj)
+        _write_ncaa_research_snapshot(monday_v3_out, proj, state_dir=state_dir)
         v3_projection_sha = proj["projection_sha256"]
 
     summary = {

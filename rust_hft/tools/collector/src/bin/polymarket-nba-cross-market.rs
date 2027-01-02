@@ -10,8 +10,8 @@ use hft_collector::nba_cross_market::{
     breaking_injury_stream::DEFAULT_BLUESKY_HANDLES,
     foundry_v3::{
         build_monday_v3_batches, push_projection_to_foundry_locked, write_shadow_etl_snapshot,
-        FoundryPushReceipt, FoundryTargetConfig, ProjectionBuildInput, RelatePlanCache,
-        ShadowEtlReceipt, DEFAULT_MAX_STALE_MS,
+        FoundryPushReceipt, FoundryTargetConfig, ProjectionBuildInput, ProjectionOptions,
+        RelatePlanCache, ShadowEtlReceipt, DEFAULT_MAX_STALE_MS, ONTOLOGY_VERSION,
     },
     inplay_ontology::{build_event_checkpoint_for_game, BuildEventCheckpointInput},
     l2_inplay_tape::{
@@ -50,7 +50,7 @@ const BUILD_SOURCE_REVISION: &str = match option_env!("MONDAY_SOURCE_REVISION") 
 #[command(
     name = "polymarket-nba-cross-market",
     version = BUILD_SOURCE_REVISION,
-    about = "Read-only Polymarket x Kalshi x Vig-Free Sportsbook NBA Weak-Signal L2 Shadow Scanner & MondayV3 3.5.9 Pusher"
+    about = "Read-only Polymarket x Kalshi x Vig-Free Sportsbook NBA Weak-Signal L2 Shadow Scanner & MondayV3 Pusher"
 )]
 struct Cli {
     #[command(subcommand)]
@@ -59,7 +59,7 @@ struct Cli {
 
 #[derive(Debug, Subcommand)]
 enum Command {
-    /// Run a single read-only cross-market NBA scan and optionally push to MondayV3 3.7.0.
+    /// Run a single read-only cross-market NBA scan and optionally push to MondayV3.
     Scan(ScanArgs),
     /// Run periodic read-only cross-market NBA scans until SIGINT/SIGTERM or `--max-cycles`.
     Daemon(DaemonArgs),
@@ -135,10 +135,13 @@ struct WatchShocksArgs {
     #[arg(long, default_value_t = 0)]
     max_runtime_secs: u64,
 
-    /// Asynchronously push live shock PlaybookProgram, Underlying checkpoints, Opportunity
-    /// signals, and realized markout decayWindows into MDN Foundry `MondayV3` (`executable=false`).
+    /// Project actionable shadow signals into eight reusable MondayV3 slots.
     #[arg(long)]
     push_foundry: bool,
+
+    /// Include game checkpoints for shock observations.
+    #[arg(long, requires = "push_foundry")]
+    push_foundry_event_checkpoints: bool,
 
     /// MDN Foundry base URL (HTTPS or loopback HTTP).
     #[arg(long, default_value = "http://127.0.0.1:4780")]
@@ -167,10 +170,12 @@ struct ScanArgs {
     #[arg(long)]
     state_dir: PathBuf,
 
-    /// Push the 9 live market/program/opportunity batches & real TimeSeries to MDN Foundry `MondayV3 3.7.0`
-    /// while isolating the 6 simulated Shadow batches into `--etl-dir`.
+    /// Push changed market facts and actionable research candidates to MondayV3.
     #[arg(long)]
     push_foundry: bool,
+
+    #[command(flatten)]
+    projection: ProjectionOptions,
 
     /// Local directory for isolated Shadow Research ETL snapshots (`monday.shadow_etl_snapshot.v1`).
     /// Defaults to `<state_dir>/shadow-etl` when `--push-foundry` is enabled.
@@ -673,6 +678,7 @@ async fn execute_single_scan(
         let foundry_attempt: Result<(ShadowEtlReceipt, FoundryPushReceipt)> = async {
             let (projection_now_ms, _) = boundary_utc_now();
             let built = build_monday_v3_batches(&ProjectionBuildInput {
+                options: args.projection,
                 frame: &frame,
                 ledger: &ledger,
                 frame_count,
@@ -755,6 +761,7 @@ async fn execute_single_scan(
     } else if let Some(etl_target_dir) = &args.etl_dir {
         let (projection_now_ms, _) = boundary_utc_now();
         let built = build_monday_v3_batches(&ProjectionBuildInput {
+            options: args.projection,
             frame: &frame,
             ledger: &ledger,
             frame_count,
@@ -847,7 +854,7 @@ async fn execute_single_scan(
             rt.cadence.last_foundry_success_ms = Some(captured_utc_ms);
         }
         println!(
-            "Foundry MondayV3 3.8.0 push ok: live_batches={} timeseries={} relate_chunks={} inplay_ontology_decisions={} armed_deadball_quotes={} | shadow_etl_sources={} digest={}",
+            "Foundry MondayV3 {ONTOLOGY_VERSION} push ok: live_batches={} timeseries={} relate_chunks={} inplay_ontology_decisions={} armed_deadball_quotes={} | shadow_etl_sources={} digest={}",
             receipt.submitted_batches.len(),
             receipt.time_series_ingested,
             receipt.relate_chunks_applied,
@@ -1146,6 +1153,7 @@ async fn main() {
                     }
                 };
                 Some(ShockFoundryConfig {
+                    event_checkpoints: ws_args.push_foundry_event_checkpoints,
                     foundry_url: ws_args.foundry_url,
                     token_file,
                     organization: ws_args.org,
@@ -1355,6 +1363,42 @@ mod tests {
     }
 
     #[test]
+    fn nba_cross_market_projection_flags_require_explicit_opt_in() {
+        let cli = Cli::try_parse_from([
+            "collector",
+            "daemon",
+            "--state-dir",
+            "state",
+            "--push-foundry",
+            "--push-foundry-timeseries",
+            "--push-foundry-market-quotes",
+            "--push-foundry-event-checkpoints",
+        ])
+        .unwrap();
+        let Command::Daemon(args) = cli.command else {
+            panic!("expected daemon");
+        };
+        assert!(args.scan.projection.timeseries);
+        assert!(args.scan.projection.market_quotes);
+        assert!(args.scan.projection.event_checkpoints);
+        let cli = Cli::try_parse_from([
+            "collector",
+            "watch-shocks",
+            "--shock-dir",
+            "shock",
+            "--rapm-table",
+            "rapm.json",
+            "--push-foundry",
+            "--push-foundry-event-checkpoints",
+        ])
+        .unwrap();
+        let Command::WatchShocks(args) = cli.command else {
+            panic!("expected watcher");
+        };
+        assert!(args.push_foundry_event_checkpoints);
+    }
+
+    #[test]
     fn parses_scan_and_daemon_subcommands_and_enforces_bound_code_digest() {
         let cli = Cli::try_parse_from([
             "polymarket-nba-cross-market",
@@ -1376,6 +1420,9 @@ mod tests {
                 assert_eq!(args.state_dir, PathBuf::from("/tmp/nba-rust-shadow"));
                 assert_eq!(args.record_l2_tape, Some(PathBuf::from("/tmp/nba-l2-tape")));
                 assert!(args.push_foundry);
+                assert!(!args.projection.event_checkpoints);
+                assert!(!args.projection.timeseries);
+                assert!(!args.projection.market_quotes);
             }
             Command::Daemon(_)
             | Command::VerifyTape(_)
@@ -1429,6 +1476,7 @@ mod tests {
                 assert_eq!(args.kalshi_poll_secs, 2);
                 assert_eq!(args.max_runtime_secs, 30);
                 assert!(args.push_foundry);
+                assert!(!args.push_foundry_event_checkpoints);
                 assert_eq!(args.foundry_url, "http://127.0.0.1:4780");
                 assert_eq!(args.token_file, Some(PathBuf::from("/tmp/foundry.tok")));
                 assert_eq!(args.org, "monday");

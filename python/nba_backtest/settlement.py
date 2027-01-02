@@ -12,11 +12,14 @@ import datetime as dt
 import http.client
 import json
 import math
+import os
 import ssl
 import threading
 import urllib.error
 import urllib.parse
+import uuid
 from collections.abc import Iterator
+from contextlib import suppress
 from dataclasses import asdict, dataclass
 from pathlib import Path
 from typing import Any
@@ -1555,8 +1558,23 @@ def extract_games_meta_from_state_dir(state_dir: Path) -> list[dict[str, Any]]:
     return list(by_slug.values())
 
 
-def write_json_canonical(path: Path, payload: Any) -> None:
-    path.parent.mkdir(parents=True, exist_ok=True)
-    tmp = path.with_suffix(path.suffix + ".tmp")
-    tmp.write_text(json.dumps(payload, indent=2, sort_keys=True) + "\n", encoding="utf-8")
-    tmp.replace(path)
+def write_json_canonical(path: Path, payload: Any, *, dir_fd: int | None = None) -> None:
+    if dir_fd is None:
+        path.parent.mkdir(parents=True, exist_ok=True)
+    else:
+        # Absolute paths bypass dir_fd. Keep every operation relative to the pinned parent.
+        path = Path(path.name)
+    tmp = path.with_name(f".{uuid.uuid4().hex}.tmp")
+    fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600, dir_fd=dir_fd)
+    try:
+        with os.fdopen(fd, "w", encoding="utf-8") as fh:
+            json.dump(payload, fh, indent=2, sort_keys=True)
+            fh.write("\n")
+            if dir_fd is not None:
+                fh.flush()
+                os.fsync(fh.fileno())
+        os.replace(tmp, path, src_dir_fd=dir_fd, dst_dir_fd=dir_fd)
+    except BaseException:
+        with suppress(FileNotFoundError):
+            os.unlink(tmp, dir_fd=dir_fd)
+        raise
