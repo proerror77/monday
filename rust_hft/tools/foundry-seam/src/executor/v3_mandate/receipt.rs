@@ -8,7 +8,7 @@ use super::{
 use crate::executor::{
     lock_receipt_directory, types::MAX_FILE_BYTES, FoundryHttpClient, FoundryTargetConfig,
 };
-use crate::redact::{assert_no_secrets, assert_no_secrets_str};
+use crate::redact::{assert_no_secrets, assert_no_secrets_str, REDACTED};
 use crate::seam_schema::{is_sha256_hex, is_valid_ontology_key, sanitize_key_fragment};
 use crate::SeamError;
 use chrono::DateTime;
@@ -181,11 +181,13 @@ fn evidence_digest(evidence: &mut Value) -> Result<String, SeamError> {
 #[derive(Default)]
 pub(super) struct Diagnostics {
     previews: serde_json::Map<String, Value>,
+    stream_sizes: Vec<(&'static str, usize)>,
     oversized: bool,
 }
 
 impl Diagnostics {
-    pub(super) fn capture(&mut self, field: &str, bytes: &[u8]) -> String {
+    pub(super) fn capture(&mut self, field: &'static str, bytes: &[u8]) -> String {
+        self.stream_sizes.push((field, bytes.len()));
         // Four streams and one spawn error fit even with six-byte JSON escapes.
         const PREVIEW_BYTES: usize = 64 * 1024;
         let text = super::redact_host_output(&String::from_utf8_lossy(bytes));
@@ -223,6 +225,45 @@ fn checked_bytes(document: &impl Serialize) -> Result<Vec<u8>, SeamError> {
     Ok(encoded.into_bytes())
 }
 
+fn checkpoint_bytes(receipt_id: &str, local: &mut Value) -> Result<(Vec<u8>, String), SeamError> {
+    let digest = evidence_digest(local)?;
+    let checkpoint = json!({
+        "schemaVersion": "monday-v3-mandate-evidence/v1",
+        "receiptId": receipt_id,
+        "replayable": false,
+        "evidenceDigest": digest,
+        "evidence": local,
+    });
+    Ok((checked_bytes(&checkpoint)?, digest))
+}
+
+// Truncation or JSON escaping can introduce a new match at a preview boundary.
+// Keep the exit codes even if only a placeholder is safe for a particular stream.
+fn safe_diagnostics(mut local: Value, streams: &[(&str, usize)]) -> Value {
+    let mut safe = local.clone();
+    for &(field, _) in streams {
+        safe[field] = Value::Null;
+    }
+    if checked_bytes(&safe).is_err() {
+        // Even unsafe host metadata must not erase the process results.
+        safe = json!({
+            "commandExitCode": local["commandExitCode"],
+            "readbackExitCode": local["readbackExitCode"],
+        });
+    }
+    for &(field, bytes) in streams {
+        safe[field] = local[field].take();
+        if checked_bytes(&safe).is_err() {
+            // Abbreviated streams already carry both lengths and the full stream digest.
+            if safe[field].is_string() {
+                safe[field] = json!({"originalBytes": bytes, "truncated": false});
+            }
+            safe[field]["preview"] = Value::String(REDACTED.into());
+        }
+    }
+    safe
+}
+
 impl Receipt {
     pub(super) fn persist(
         evidence: Evidence,
@@ -244,15 +285,17 @@ impl Receipt {
         for (name, preview) in diagnostics.previews {
             local[name] = preview;
         }
-        let checkpoint_digest = evidence_digest(&mut local)?;
-        let checkpoint = json!({
-            "schemaVersion": "monday-v3-mandate-evidence/v1",
-            "receiptId": receipt_id,
-            "replayable": false,
-            "evidenceDigest": checkpoint_digest,
-            "evidence": local,
-        });
-        write_atomic_replace(pending, &checked_bytes(&checkpoint)?, policy)?;
+        let (bytes, checkpoint_digest) = match checkpoint_bytes(&receipt_id, &mut local) {
+            Ok(checkpoint) => checkpoint,
+            Err(error @ SeamError::RedactionViolation(_)) => {
+                let mut safe = safe_diagnostics(local, &diagnostics.stream_sizes);
+                let (bytes, _) = checkpoint_bytes(&receipt_id, &mut safe)?;
+                write_atomic_replace(pending, &bytes, policy)?;
+                return Err(readback_error.unwrap_or(error));
+            }
+            Err(error) => return Err(error),
+        };
+        write_atomic_replace(pending, &bytes, policy)?;
         if let Some(error) = readback_error {
             return Err(error);
         }

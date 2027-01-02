@@ -6,7 +6,7 @@ use serde_json::{Map, Value};
 use std::sync::OnceLock;
 use url::Url;
 
-const REDACTED: &str = "[REDACTED]";
+pub(crate) const REDACTED: &str = "[REDACTED]";
 
 fn forbidden_field_re() -> &'static Regex {
     static RE: OnceLock<Regex> = OnceLock::new();
@@ -184,7 +184,7 @@ pub fn is_forbidden_field(key: &str) -> bool {
 }
 
 /// Recursively strips forbidden secret keys, omits null/empty strings and empty arrays
-/// (preserving required classification arrays), and redacts all remaining string values.
+/// (preserving required classification arrays), and redacts sensitive text in keys and values.
 pub fn sanitize_json_value(value: &Value) -> Value {
     match value {
         Value::String(text) => Value::String(redact_text(text)),
@@ -209,7 +209,7 @@ pub fn sanitize_json_value(value: &Value) -> Value {
                         continue;
                     }
                 }
-                out.insert(key.clone(), cleaned);
+                out.insert(redact_text(key), cleaned);
             }
             Value::Object(out)
         }
