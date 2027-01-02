@@ -16,7 +16,7 @@ use super::client::FoundryHttpClient;
 use super::types::{
     validate_command_template, CommandAllowlist, CommandTemplate, FoundryTargetConfig,
 };
-use super::{lock_receipt_directory, require_vacant, types::MAX_FILE_BYTES};
+use super::{lock_receipt_directory, require_vacant};
 use crate::redact::{assert_no_secrets, redact_text, sanitize_json_value};
 use crate::seam_schema::{is_sha256_hex, is_valid_ontology_key, sanitize_key_fragment};
 use crate::SeamError;
@@ -837,7 +837,7 @@ pub async fn execute_v3_mandate(
         &fresh.compiled.rust_execution_archetype,
     )?;
 
-    let receipt = receipt::Receipt::new(receipt::Evidence {
+    let evidence = receipt::Evidence {
         mandate_id: m.mandate_id.clone(),
         revision: m.revision.clone(),
         kind,
@@ -861,15 +861,8 @@ pub async fn execute_v3_mandate(
         readback_exit_code: rb_code,
         readback_stdout: redact_host_output(&rb_stdout),
         readback_stderr: redact_host_output(&rb_stderr),
-    })?;
-    let bytes = serde_json::to_vec(&receipt)?;
-    if bytes.len() as u64 > MAX_FILE_BYTES {
-        return Err(SeamError::Validation(
-            "V3 receipt exceeds replay size limit".into(),
-        ));
-    }
-    write_atomic_noclobber(&receipt_path, &bytes, receipt_write)?;
-    std::fs::remove_file(pending).map_err(|e| SeamError::Io(e.to_string()))?;
+    };
+    let receipt = receipt::Receipt::persist(evidence, &pending, &receipt_path, receipt_write)?;
     receipt
         .submit(&client, &receipt_path, opts.allow_live)
         .await

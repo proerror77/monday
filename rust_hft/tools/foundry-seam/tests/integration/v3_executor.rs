@@ -357,6 +357,7 @@ async fn replay_verifies_evidence_and_recovers_each_write_without_host_rerun() {
     f.remote.lock().unwrap().fail = "RecordExecutionReceipt";
     rejected(f.poll(), "503");
     let original = fs::read(f.file()).unwrap();
+    assert!(!f.file().with_extension("pending").exists());
     assert!(!String::from_utf8_lossy(&original).contains("sensitive-test-value"));
     let doc: Value = serde_json::from_slice(&original).unwrap();
     let mut evidence = doc["evidence"].clone();
@@ -504,4 +505,86 @@ async fn stop_without_an_observed_digest_never_reports_the_intended_config() {
         fs::read_to_string(f.tmp.path().join("calls")).unwrap(),
         "retire\nreadback\n"
     );
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn failed_activation_keeps_redacted_evidence_without_a_submittable_observation() {
+    let missing_digest =
+        json!({"mandateId": MANDATE, "observedState":"unknown", "token":"sensitive-test-value"})
+            .to_string();
+    for (readback, error) in [
+        ("", "missing matching V3 host observation"),
+        (
+            "not JSON Bearer sensitive-test-value",
+            "missing matching V3 host observation",
+        ),
+        (missing_digest.as_str(), "observed configDigest"),
+    ] {
+        let f = Fixture::new().await;
+        fs::write(
+            f.tmp.path().join("hostctl"),
+            r#"#!/bin/sh
+echo "$1" >> "$2"
+if [ "$1" = activate ]; then
+  echo 'failed activation Bearer sensitive-test-value'
+  echo '{"error":"host refused","token":"sensitive-test-value"}' >&2
+  exit 19
+fi
+cat host-output
+echo 'readback unavailable Bearer sensitive-test-value' >&2
+exit 5
+"#,
+        )
+        .unwrap();
+        fs::write(f.tmp.path().join("host-output"), readback).unwrap();
+        rejected(f.poll(), error);
+        let pending = f.file().with_extension("pending");
+        assert!(!f.file().exists());
+        let bytes = fs::read(&pending).unwrap();
+        assert_eq!(
+            fs::metadata(&pending).unwrap().permissions().mode() & 0o777,
+            0o600
+        );
+        assert!(!String::from_utf8_lossy(&bytes).contains("sensitive-test-value"));
+        let doc: Value = serde_json::from_slice(&bytes).unwrap();
+        assert_eq!(doc["schemaVersion"], "monday-v3-mandate-evidence/v1");
+        assert!(doc.get("receiptInput").is_none());
+        assert!(doc.get("payloadDigest").is_none());
+        let mut evidence = doc["evidence"].clone();
+        evidence.sort_all_objects();
+        assert_eq!(
+            doc["evidenceDigest"],
+            sha256_bytes(&serde_json::to_vec(&evidence).unwrap())
+        );
+        assert_eq!(evidence["mandateId"], MANDATE);
+        assert_eq!(evidence["commandExitCode"], 19);
+        assert_eq!(evidence["commandStdout"], "failed activation [REDACTED]");
+        assert_eq!(evidence["commandStderr"], r#"{"error":"host refused"}"#);
+        assert_eq!(evidence["readbackExitCode"], 5);
+        assert_eq!(
+            evidence["readbackStderr"],
+            "readback unavailable [REDACTED]"
+        );
+        let expected = match readback {
+            "" => String::new(),
+            s if s.starts_with("not JSON") => "not JSON [REDACTED]".into(),
+            _ => json!({"mandateId": MANDATE, "observedState":"unknown"}).to_string(),
+        };
+        assert_eq!(evidence["readbackStdout"], expected);
+
+        let reads = f.remote.lock().unwrap().reads;
+        assert!(!f
+            .command("replay-v3-receipt")
+            .arg("--receipt-file")
+            .arg(&pending)
+            .output()
+            .unwrap()
+            .status
+            .success());
+        assert_eq!(f.remote.lock().unwrap().reads, reads);
+        rejected(f.poll(), "unresolved V3 host execution");
+        assert_eq!(fs::read(pending).unwrap(), bytes);
+        assert!(f.remote.lock().unwrap().actions.is_empty());
+        f.assert_once();
+    }
 }

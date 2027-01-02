@@ -2,8 +2,9 @@
 //! Keep exact decimal strings and the venue-scoped identifiers from integrations/seam-v3.mjs.
 
 use super::{market_id, source_slug, ExportLookupContext, VenueAccountKey, MAX_INPUT_FILE_BYTES};
-use crate::seam_schema::{validate_pipeline_key, DomainManifest, DomainName};
+use crate::seam_schema::{validate_pipeline_key, DomainManifest, DomainName, MAX_SAFE_INTEGER};
 use crate::SeamError;
+use chrono::DateTime;
 use hft_fs_safety::{read_regular_at, sha256_bytes};
 use hft_governance_contracts::account_ledger_projection::AccountLedgerProjectionV1;
 use hft_governance_contracts::runtime_bundle::canonical_hash;
@@ -21,6 +22,7 @@ pub(crate) fn ingest_ledger_projections_dir(
         BTreeMap::new();
     // Check every sequence, even when a newer file sorts before conflicting historical rows.
     let mut states = BTreeMap::new();
+    let mut owners = BTreeMap::new();
     for file in files {
         let (bytes, _) = read_regular_at(&bound, &file, MAX_INPUT_FILE_BYTES)?;
         let proj: AccountLedgerProjectionV1 = serde_json::from_slice(&bytes)?;
@@ -28,7 +30,21 @@ pub(crate) fn ingest_ledger_projections_dir(
             .map_err(|e| SeamError::Validation(e.to_string()))?;
         validate_pipeline_key("Portfolio", &proj.monday_v2_refs.portfolio_ref)?;
         validate_pipeline_key("MarginAccount", &proj.monday_v2_refs.trading_account_ref)?;
+        if proj.reconciliation.mismatch_count > MAX_SAFE_INTEGER {
+            return Err(SeamError::Validation(
+                "ledger mismatchCount exceeds JavaScript safe integer limit".into(),
+            ));
+        }
         let key = (proj.venue_id.clone(), proj.account_id.clone());
+        // Enforce one raw owner across all sequences, even for ledger-only exports.
+        let owner = owners
+            .entry(proj.monday_v2_refs.trading_account_ref.clone())
+            .or_insert_with(|| key.clone());
+        if owner != &key {
+            return Err(SeamError::Validation(
+                "multiple ledger owners for one trading_account_ref".into(),
+            ));
+        }
         let digest = ledger_state_digest(&proj)?;
         if let Some(previous) = states.insert((key.clone(), proj.ledger_sequence), digest.clone()) {
             if previous != digest {
@@ -96,6 +112,25 @@ fn emit_latest(
                     "MarginAccount.{field} conflicts with ledger"
                 )));
             }
+        }
+        let as_of = account["asOf"]
+            .as_str()
+            .and_then(|s| DateTime::parse_from_rfc3339(s).ok())
+            .ok_or_else(|| SeamError::Validation("invalid MarginAccount.asOf".into()))?;
+        if proj.projected_at < as_of {
+            return Err(SeamError::Validation(
+                "stale ledger projection predates MarginAccount.asOf".into(),
+            ));
+        }
+        if proj.projected_at == as_of
+            && (account["reconciliationStatus"] != status
+                || account
+                    .get("mismatchCount")
+                    .is_some_and(|n| n != proj.reconciliation.mismatch_count))
+        {
+            return Err(SeamError::Validation(
+                "conflicting MarginAccount reconciliation at the same asOf".into(),
+            ));
         }
         account["reconciliationStatus"] = json!(status);
         account["mismatchCount"] = json!(proj.reconciliation.mismatch_count);

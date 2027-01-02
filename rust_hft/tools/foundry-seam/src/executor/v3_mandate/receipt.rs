@@ -8,11 +8,14 @@ use super::{
 use crate::executor::{
     lock_receipt_directory, types::MAX_FILE_BYTES, FoundryHttpClient, FoundryTargetConfig,
 };
-use crate::redact::assert_no_secrets;
+use crate::redact::{assert_no_secrets, assert_no_secrets_str};
 use crate::seam_schema::{is_sha256_hex, is_valid_ontology_key, sanitize_key_fragment};
 use crate::SeamError;
 use chrono::DateTime;
-use hft_fs_safety::{ensure_real_directory, read_regular_at, sha256_bytes};
+use hft_fs_safety::{
+    ensure_real_directory, read_regular_at, sha256_bytes, write_atomic_noclobber,
+    write_atomic_replace, WritePolicy,
+};
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 use std::path::{Path, PathBuf};
@@ -173,20 +176,49 @@ impl Evidence {
     }
 }
 
+fn checked_bytes(document: &impl Serialize) -> Result<Vec<u8>, SeamError> {
+    let encoded = serde_json::to_string(document)?;
+    if encoded.len() as u64 > MAX_FILE_BYTES {
+        return Err(SeamError::Validation(
+            "V3 receipt exceeds replay size limit".into(),
+        ));
+    }
+    assert_no_secrets_str(&encoded, "V3 receipt")?;
+    Ok(encoded.into_bytes())
+}
+
 impl Receipt {
-    pub(super) fn new(evidence: Evidence) -> Result<Self, SeamError> {
+    pub(super) fn persist(
+        evidence: Evidence,
+        pending: &Path,
+        path: &Path,
+        policy: WritePolicy,
+    ) -> Result<Self, SeamError> {
+        let receipt_id = v3_receipt_id(&evidence.mandate_id, &evidence.revision, evidence.kind);
+        let evidence_digest = evidence.digest()?;
+        // Upgrade our exclusive marker before interpreting the readback. A failed observation
+        // leaves durable diagnostics, but never a replayable Foundry action or a vacant path.
+        let checkpoint = json!({
+            "schemaVersion": "monday-v3-mandate-evidence/v1",
+            "receiptId": receipt_id,
+            "evidenceDigest": evidence_digest,
+            "evidence": evidence,
+        });
+        write_atomic_replace(pending, &checked_bytes(&checkpoint)?, policy)?;
+
         let (_, action, _) = evidence.outcome()?;
         let receipt = Self {
             schema_version: V3_RECEIPT_SCHEMA.into(),
             mandate_id: evidence.mandate_id.clone(),
             revision: evidence.revision.clone(),
-            receipt_id: v3_receipt_id(&evidence.mandate_id, &evidence.revision, evidence.kind),
+            receipt_id,
             confirmation_action: action.into(),
-            evidence_digest: evidence.digest()?,
+            evidence_digest,
             receipt_input: evidence.input()?,
             evidence,
         };
-        assert_no_secrets(&serde_json::to_value(&receipt)?, "V3 receipt")?;
+        write_atomic_noclobber(path, &checked_bytes(&receipt)?, policy)?;
+        std::fs::remove_file(pending).map_err(|e| SeamError::Io(e.to_string()))?;
         Ok(receipt)
     }
 

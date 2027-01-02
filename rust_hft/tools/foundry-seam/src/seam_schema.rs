@@ -756,10 +756,12 @@ pub(crate) fn validate_pipeline_key(object_type: &str, primary_key: &str) -> Res
     Ok(())
 }
 
+/// Largest integer exactly representable as a safe count by the Solution's JavaScript validators.
+pub(crate) const MAX_SAFE_INTEGER: u64 = 9_007_199_254_740_991;
+
 /// Solution's PerformanceMetrics is a closed struct with one required count.
 fn validate_performance(value: &Value, context: &str) -> Result<(), SeamError> {
     use hft_governance_contracts::account_ledger_projection::is_valid_signed_decimal_str;
-    const MAX_SAFE_INTEGER: u64 = 9_007_199_254_740_991;
 
     let fields = value
         .as_object()
@@ -922,6 +924,15 @@ pub fn normalize_pipeline_record(
             validate_performance(&obj["performance"], "ExecutionTelemetry.performance")?
         }
         "EvaluationReport" => validate_performance(&obj["metrics"], "EvaluationReport.metrics")?,
+        "MarginAccount"
+            if obj
+                .get("mismatchCount")
+                .is_some_and(|count| count.as_u64().is_none_or(|n| n > MAX_SAFE_INTEGER)) =>
+        {
+            return Err(SeamError::Schema(
+                "invalid MarginAccount.mismatchCount".into(),
+            ));
+        }
         "MarginAccount"
             if !matches!(
                 obj["marginMode"].as_str(),

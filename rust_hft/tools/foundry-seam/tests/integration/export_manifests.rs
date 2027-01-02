@@ -1740,3 +1740,117 @@ fn ledger_rejects_margin_account_identity_conflicts() {
         assert!(domain.errors[0].contains(field), "{:?}", domain.errors);
     }
 }
+
+#[test]
+fn ledger_rejects_stale_or_conflicting_account_observations() {
+    let snapshot = ledger_snapshot("desk:spot", 7);
+    for (as_of, status, count, reason) in [
+        ("2026-12-07T12:05:00Z", "mismatch", 2, "stale ledger"),
+        ("2026-12-07T20:00:00+08:00", "pending", 0, "same asOf"),
+        ("2026-12-07T12:00:00Z", "reconciled", 1, "same asOf"),
+        (
+            "invalid-time",
+            "reconciled",
+            0,
+            "invalid MarginAccount.asOf",
+        ),
+    ] {
+        let mut source = margin_account("spot_cash");
+        source["asOf"] = json!(as_of);
+        source["reconciliationStatus"] = json!(status);
+        source["mismatchCount"] = json!(count);
+        let trading = export_snapshots(std::slice::from_ref(&snapshot), Some(source), None);
+        assert!(
+            !trading.complete && trading.records.is_empty(),
+            "{as_of} {status} {count}"
+        );
+        assert!(trading.errors[0].contains(reason), "{:?}", trading.errors);
+    }
+
+    let mut matching = margin_account("spot_cash");
+    matching["asOf"] = json!("2026-12-07T20:00:00+08:00");
+    matching["reconciliationStatus"] = json!("reconciled");
+    matching["mismatchCount"] = json!(0);
+    for omit_count in [false, true] {
+        if omit_count {
+            matching.as_object_mut().unwrap().remove("mismatchCount");
+        }
+        let trading = export_snapshots(
+            std::slice::from_ref(&snapshot),
+            Some(matching.clone()),
+            None,
+        );
+        assert!(trading.complete, "{:?}", trading.errors);
+        let account = &trading.records["MarginAccount"][0];
+        assert_eq!(account["asOf"], json!(fixed_time()));
+        assert_eq!(account["mismatchCount"], 0);
+    }
+}
+
+#[test]
+fn a_trading_account_ref_has_one_raw_ledger_owner() {
+    let mut first = ledger_snapshot("desk:spot", 7);
+    first.venue_id = "BINANCE".into();
+    let first = first.finalize().unwrap();
+    for (venue, account) in [
+        ("binance_usdm", "same-account"),
+        ("BINANCE", "other-account"),
+    ] {
+        let mut second = first.clone();
+        second.venue_id = venue.into();
+        second.account_id = account.into();
+        second.ledger_sequence += 1;
+        let second = second.finalize().unwrap();
+        for (snapshots, source) in [
+            ([first.clone(), second.clone()], None),
+            ([second, first.clone()], Some(margin_account("spot_cash"))),
+        ] {
+            let trading = export_snapshots(&snapshots, source, Some(sample_system_yaml()));
+            assert!(
+                !trading.complete && trading.records.is_empty(),
+                "{venue} {account}"
+            );
+            assert!(
+                trading.errors[0].contains("multiple ledger owners"),
+                "{:?}",
+                trading.errors
+            );
+        }
+    }
+}
+
+#[test]
+fn reconciliation_counts_must_fit_javascript_safe_integers() {
+    let max = 9_007_199_254_740_991_u64;
+    let mut snapshot = ledger_snapshot("desk:spot", 7);
+    snapshot.reconciliation.exchange_reconciled = false;
+    snapshot.reconciliation.mismatch_count = max;
+    let snapshot = snapshot.finalize().unwrap();
+    let source = margin_account("isolated_margin");
+    let trading = export_snapshots(std::slice::from_ref(&snapshot), Some(source.clone()), None);
+    assert!(trading.complete, "{:?}", trading.errors);
+    assert_eq!(trading.records["MarginAccount"][0]["mismatchCount"], max);
+
+    let mut too_many = snapshot.clone();
+    too_many.reconciliation.mismatch_count += 1;
+    let too_many = too_many.finalize().unwrap();
+    let mut invalid_source = source.clone();
+    invalid_source["mismatchCount"] = json!(max + 1);
+    // Source-only exports must enforce the same bound even without a ledger to reconcile.
+    assert!(
+        normalize_pipeline_record(DomainName::Trading, "MarginAccount", &invalid_source).is_err()
+    );
+    for (ledger, source) in [
+        (too_many.clone(), Some(source)),
+        (too_many, None),
+        (snapshot, Some(invalid_source)),
+    ] {
+        let trading = export_snapshots(&[ledger], source, None);
+        assert!(!trading.complete && trading.records.is_empty());
+        assert!(
+            trading.errors[0].contains("mismatchCount"),
+            "{:?}",
+            trading.errors
+        );
+    }
+}
