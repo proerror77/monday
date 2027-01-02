@@ -834,6 +834,16 @@ pub fn normalize_pipeline_record(
         )));
     }
     reject_raw_holdout_fields(raw, object_type)?;
+    // Only omission is optional. Sanitization prunes explicit null, "" and [].
+    if object_type == "MarginAccount"
+        && raw
+            .get("mismatchCount")
+            .is_some_and(|count| count.as_u64().is_none_or(|n| n > MAX_SAFE_INTEGER))
+    {
+        return Err(SeamError::Schema(
+            "invalid MarginAccount.mismatchCount".into(),
+        ));
+    }
     let sanitized = sanitize_json_value(raw);
     let obj = sanitized
         .as_object()
@@ -924,15 +934,6 @@ pub fn normalize_pipeline_record(
             validate_performance(&obj["performance"], "ExecutionTelemetry.performance")?
         }
         "EvaluationReport" => validate_performance(&obj["metrics"], "EvaluationReport.metrics")?,
-        "MarginAccount"
-            if obj
-                .get("mismatchCount")
-                .is_some_and(|count| count.as_u64().is_none_or(|n| n > MAX_SAFE_INTEGER)) =>
-        {
-            return Err(SeamError::Schema(
-                "invalid MarginAccount.mismatchCount".into(),
-            ));
-        }
         "MarginAccount"
             if !matches!(
                 obj["marginMode"].as_str(),

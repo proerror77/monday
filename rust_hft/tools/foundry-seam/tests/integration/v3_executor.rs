@@ -296,6 +296,45 @@ impl Fixture {
             .unwrap()
     }
 
+    fn assert_diagnostic(&self) -> Value {
+        let pending = self.file().with_extension("pending");
+        assert!(!self.file().exists());
+        let bytes = fs::read(&pending).unwrap();
+        assert!(bytes.len() < 4 * 1024 * 1024);
+        assert_eq!(
+            fs::metadata(&pending).unwrap().permissions().mode() & 0o777,
+            0o600
+        );
+        assert!(!String::from_utf8_lossy(&bytes).contains("sensitive-test-value"));
+        let doc: Value = serde_json::from_slice(&bytes).unwrap();
+        assert_eq!(doc["schemaVersion"], "monday-v3-mandate-evidence/v1");
+        assert_eq!(doc["replayable"], false);
+        assert!(doc.get("receiptInput").is_none());
+        assert!(doc.get("payloadDigest").is_none());
+        let mut evidence = doc["evidence"].clone();
+        evidence.sort_all_objects();
+        assert_eq!(
+            doc["evidenceDigest"],
+            sha256_bytes(&serde_json::to_vec(&evidence).unwrap())
+        );
+        assert_eq!(evidence["mandateId"], MANDATE);
+        assert_eq!(evidence["commandExitCode"], 19);
+        let reads = self.remote.lock().unwrap().reads;
+        assert!(!self
+            .command("replay-v3-receipt")
+            .arg("--receipt-file")
+            .arg(&pending)
+            .output()
+            .unwrap()
+            .status
+            .success());
+        assert_eq!(self.remote.lock().unwrap().reads, reads);
+        rejected(self.poll(), "unresolved V3 host execution");
+        assert_eq!(fs::read(pending).unwrap(), bytes);
+        assert!(self.remote.lock().unwrap().actions.is_empty());
+        evidence
+    }
+
     fn assert_once(&self) {
         assert_eq!(
             fs::read_to_string(self.tmp.path().join("calls")).unwrap(),
@@ -538,26 +577,7 @@ exit 5
         .unwrap();
         fs::write(f.tmp.path().join("host-output"), readback).unwrap();
         rejected(f.poll(), error);
-        let pending = f.file().with_extension("pending");
-        assert!(!f.file().exists());
-        let bytes = fs::read(&pending).unwrap();
-        assert_eq!(
-            fs::metadata(&pending).unwrap().permissions().mode() & 0o777,
-            0o600
-        );
-        assert!(!String::from_utf8_lossy(&bytes).contains("sensitive-test-value"));
-        let doc: Value = serde_json::from_slice(&bytes).unwrap();
-        assert_eq!(doc["schemaVersion"], "monday-v3-mandate-evidence/v1");
-        assert!(doc.get("receiptInput").is_none());
-        assert!(doc.get("payloadDigest").is_none());
-        let mut evidence = doc["evidence"].clone();
-        evidence.sort_all_objects();
-        assert_eq!(
-            doc["evidenceDigest"],
-            sha256_bytes(&serde_json::to_vec(&evidence).unwrap())
-        );
-        assert_eq!(evidence["mandateId"], MANDATE);
-        assert_eq!(evidence["commandExitCode"], 19);
+        let evidence = f.assert_diagnostic();
         assert_eq!(evidence["commandStdout"], "failed activation [REDACTED]");
         assert_eq!(evidence["commandStderr"], r#"{"error":"host refused"}"#);
         assert_eq!(evidence["readbackExitCode"], 5);
@@ -572,19 +592,96 @@ exit 5
         };
         assert_eq!(evidence["readbackStdout"], expected);
 
-        let reads = f.remote.lock().unwrap().reads;
-        assert!(!f
-            .command("replay-v3-receipt")
-            .arg("--receipt-file")
-            .arg(&pending)
-            .output()
-            .unwrap()
-            .status
-            .success());
-        assert_eq!(f.remote.lock().unwrap().reads, reads);
-        rejected(f.poll(), "unresolved V3 host execution");
-        assert_eq!(fs::read(pending).unwrap(), bytes);
-        assert!(f.remote.lock().unwrap().actions.is_empty());
         f.assert_once();
     }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn readback_spawn_failure_preserves_the_primary_result() {
+    let f = Fixture::new().await;
+    let path = f.tmp.path().join("allowlist");
+    let mut allowlist: Value = serde_json::from_slice(&fs::read(&path).unwrap()).unwrap();
+    allowlist["readback"]["program"] = json!(f.tmp.path().join("missing-readback"));
+    fs::write(path, serde_json::to_vec(&allowlist).unwrap()).unwrap();
+    fs::write(
+        f.tmp.path().join("hostctl"),
+        r#"#!/bin/sh
+echo "$1" >> "$2"
+echo 'failed activation Bearer sensitive-test-value'
+echo '{"error":"host refused","token":"sensitive-test-value"}' >&2
+exit 19
+"#,
+    )
+    .unwrap();
+
+    rejected(f.poll(), "failed to spawn allowlisted command");
+    let evidence = f.assert_diagnostic();
+    assert_eq!(evidence["commandStdout"], "failed activation [REDACTED]");
+    assert_eq!(evidence["commandStderr"], r#"{"error":"host refused"}"#);
+    assert!(evidence["readbackExitCode"].is_null());
+    let error = evidence["readbackSpawnError"].as_str().unwrap();
+    assert!(
+        error.contains("failed to spawn allowlisted command") && error.contains("missing-readback")
+    );
+    assert_eq!(
+        fs::read_to_string(f.tmp.path().join("calls")).unwrap(),
+        "activate\n"
+    );
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn oversized_output_preserves_bounded_redacted_diagnostics() {
+    let f = Fixture::new().await;
+    let body = "证".repeat(1_400_000);
+    let original = format!("out Bearer sensitive-test-value {body} tail\n");
+    let redacted = format!("out [REDACTED] {body} tail\n");
+    fs::write(f.tmp.path().join("large"), &original).unwrap();
+    fs::write(
+        f.tmp.path().join("hostctl"),
+        r#"#!/bin/sh
+echo "$1" >> "$2"
+if [ "$1" = activate ]; then
+  cat large
+  cat large >&2
+  exit 19
+fi
+cat host-output
+"#,
+    )
+    .unwrap();
+
+    rejected(f.poll(), "V3 receipt exceeds replay size limit");
+    let evidence = f.assert_diagnostic();
+    for name in ["commandStdout", "commandStderr"] {
+        let stream = &evidence[name];
+        assert_eq!(stream["truncated"], true);
+        assert_eq!(stream["originalBytes"], original.len());
+        assert_eq!(stream["redactedBytes"], redacted.len());
+        assert_eq!(stream["sha256"], sha256_bytes(redacted.as_bytes()));
+        let preview = stream["preview"].as_str().unwrap();
+        assert!(preview.starts_with("out [REDACTED] ") && redacted.starts_with(preview));
+        assert!(preview.len() <= 64 * 1024);
+    }
+    assert_eq!(evidence["readbackExitCode"], 0);
+    f.assert_once();
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_replayable_receipt_keeps_the_complete_stream_above_the_preview_limit() {
+    let f = Fixture::new().await;
+    let output = "diagnostic line\n".repeat(5_000);
+    fs::write(f.tmp.path().join("details"), &output).unwrap();
+    fs::write(
+        f.tmp.path().join("hostctl"),
+        r#"#!/bin/sh
+echo "$1" >> "$2"
+if [ "$1" = activate ]; then cat details; else cat host-output; fi
+"#,
+    )
+    .unwrap();
+    success(f.poll());
+    let doc: Value = serde_json::from_slice(&fs::read(f.file()).unwrap()).unwrap();
+    assert_eq!(doc["evidence"]["commandStdout"], output.trim());
+    success(f.replay());
+    f.assert_once();
 }

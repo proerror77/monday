@@ -37,7 +37,7 @@ pub(super) struct Evidence {
     pub command_exit_code: i32,
     pub command_stdout: String,
     pub command_stderr: String,
-    pub readback_exit_code: i32,
+    pub readback_exit_code: Option<i32>,
     pub readback_stdout: String,
     pub readback_stderr: String,
 }
@@ -79,9 +79,12 @@ impl Evidence {
     }
 
     fn outcome(&self) -> Result<(&'static str, &'static str, &'static str), SeamError> {
+        let readback_code = self.readback_exit_code.ok_or_else(|| {
+            SeamError::Validation("V3 receipt requires a completed readback".into())
+        })?;
         let observation = self.observation();
         let success = self.command_exit_code == 0
-            && self.readback_exit_code == 0
+            && readback_code == 0
             && observation
                 .as_ref()
                 .is_some_and(|o| o.mandate_id == self.mandate_id);
@@ -131,13 +134,6 @@ impl Evidence {
         }
     }
 
-    fn digest(&self) -> Result<String, SeamError> {
-        // The local digest covers every redacted field, including both command results.
-        let mut evidence = serde_json::to_value(self)?;
-        evidence.sort_all_objects();
-        Ok(sha256_bytes(&serde_json::to_vec(&evidence)?))
-    }
-
     fn input(&self) -> Result<Value, SeamError> {
         let (status, _, _) = self.outcome()?;
         DateTime::parse_from_rfc3339(&self.observed_at)
@@ -176,6 +172,46 @@ impl Evidence {
     }
 }
 
+fn evidence_digest(evidence: &mut Value) -> Result<String, SeamError> {
+    evidence.sort_all_objects();
+    Ok(sha256_bytes(&serde_json::to_vec(evidence)?))
+}
+
+// The pending checkpoint may abbreviate streams. A replayable receipt never does.
+#[derive(Default)]
+pub(super) struct Diagnostics {
+    previews: serde_json::Map<String, Value>,
+    oversized: bool,
+}
+
+impl Diagnostics {
+    pub(super) fn capture(&mut self, field: &str, bytes: &[u8]) -> String {
+        // Four streams and one spawn error fit even with six-byte JSON escapes.
+        const PREVIEW_BYTES: usize = 64 * 1024;
+        let text = super::redact_host_output(&String::from_utf8_lossy(bytes));
+        let oversized = bytes.len() as u64 > MAX_FILE_BYTES || text.len() as u64 > MAX_FILE_BYTES;
+        if text.len() > PREVIEW_BYTES || oversized {
+            let preview = &text[..text.floor_char_boundary(PREVIEW_BYTES)];
+            self.previews.insert(
+                field.into(),
+                json!({
+                    "truncated": true,
+                    "originalBytes": bytes.len(),
+                    "redactedBytes": text.len(),
+                    "sha256": sha256_bytes(text.as_bytes()),
+                    "preview": preview,
+                }),
+            );
+            if oversized {
+                // Never copy an oversized stream into the serialized evidence.
+                self.oversized = true;
+                return preview.to_owned();
+            }
+        }
+        text.trim().to_owned()
+    }
+}
+
 fn checked_bytes(document: &impl Serialize) -> Result<Vec<u8>, SeamError> {
     let encoded = serde_json::to_string(document)?;
     if encoded.len() as u64 > MAX_FILE_BYTES {
@@ -193,18 +229,38 @@ impl Receipt {
         pending: &Path,
         path: &Path,
         policy: WritePolicy,
+        mut diagnostics: Diagnostics,
+        readback_error: Option<SeamError>,
     ) -> Result<Self, SeamError> {
         let receipt_id = v3_receipt_id(&evidence.mandate_id, &evidence.revision, evidence.kind);
-        let evidence_digest = evidence.digest()?;
-        // Upgrade our exclusive marker before interpreting the readback. A failed observation
-        // leaves durable diagnostics, but never a replayable Foundry action or a vacant path.
+        // Replace the exclusive marker before returning any readback or size error.
+        let mut local = serde_json::to_value(&evidence)?;
+        if let Some(error) = &readback_error {
+            local["readbackSpawnError"] = Value::String(
+                diagnostics.capture("readbackSpawnError", error.to_string().as_bytes()),
+            );
+        }
+        let abbreviated = !diagnostics.previews.is_empty();
+        for (name, preview) in diagnostics.previews {
+            local[name] = preview;
+        }
+        let checkpoint_digest = evidence_digest(&mut local)?;
         let checkpoint = json!({
             "schemaVersion": "monday-v3-mandate-evidence/v1",
             "receiptId": receipt_id,
-            "evidenceDigest": evidence_digest,
-            "evidence": evidence,
+            "replayable": false,
+            "evidenceDigest": checkpoint_digest,
+            "evidence": local,
         });
         write_atomic_replace(pending, &checked_bytes(&checkpoint)?, policy)?;
+        if let Some(error) = readback_error {
+            return Err(error);
+        }
+        if diagnostics.oversized {
+            return Err(SeamError::Validation(
+                "V3 receipt exceeds replay size limit".into(),
+            ));
+        }
 
         let (_, action, _) = evidence.outcome()?;
         let receipt = Self {
@@ -213,7 +269,11 @@ impl Receipt {
             revision: evidence.revision.clone(),
             receipt_id,
             confirmation_action: action.into(),
-            evidence_digest,
+            evidence_digest: if abbreviated {
+                evidence_digest(&mut serde_json::to_value(&evidence)?)?
+            } else {
+                checkpoint_digest
+            },
             receipt_input: evidence.input()?,
             evidence,
         };
@@ -234,7 +294,7 @@ impl Receipt {
             || self.mandate_id != e.mandate_id
             || self.revision != e.revision
             || self.receipt_id != v3_receipt_id(&e.mandate_id, &e.revision, e.kind)
-            || self.evidence_digest != e.digest()?
+            || self.evidence_digest != evidence_digest(&mut serde_json::to_value(e)?)?
             || self.confirmation_action != e.outcome()?.1
             || self.receipt_input != e.input()?
             || path.file_name().and_then(|s| s.to_str())

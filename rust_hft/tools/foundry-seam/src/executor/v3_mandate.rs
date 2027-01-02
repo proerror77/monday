@@ -29,7 +29,7 @@ use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 use std::collections::HashSet;
 use std::path::{Path, PathBuf};
-use std::process::Command;
+use std::process::{Command, Output};
 
 const V3_RECEIPT_SCHEMA: &str = "monday-v3-mandate-receipt/v1";
 const V3_HEARTBEAT_EVIDENCE_SCHEMA: &str = "monday-v3-mandate-heartbeat-evidence/v1";
@@ -526,7 +526,7 @@ pub async fn heartbeat_v3_mandate(
     let external_id = v3_external_id(&mandate.mandate_id, &mandate.revision);
     let idempotency_key = v3_heartbeat_idempotency_key(&mandate.mandate_id, opts.now);
 
-    let (rb_code, rb_stdout, rb_stderr) = run_v3_allowlisted(
+    let readback = run_v3_allowlisted(
         &opts.allowlist.readback,
         mandate,
         &bundle_path,
@@ -535,8 +535,11 @@ pub async fn heartbeat_v3_mandate(
         "",
     )?;
 
+    let rb_code = readback.status.code().unwrap_or(-1);
+    let rb_stdout = String::from_utf8_lossy(&readback.stdout);
+    let rb_stderr = String::from_utf8_lossy(&readback.stderr);
     let parsed_rb = if rb_code == 0 {
-        serde_json::from_str::<HostReadbackObservation>(&rb_stdout)
+        serde_json::from_str::<HostReadbackObservation>(rb_stdout.trim())
             .ok()
             .filter(|o| o.mandate_id == mandate.mandate_id)
     } else {
@@ -571,8 +574,8 @@ pub async fn heartbeat_v3_mandate(
         "operationId": V3_HEARTBEAT_OPERATION_ID,
         "idempotencyKey": idempotency_key,
         "readbackExitCode": rb_code,
-        "readbackStdout": redact_host_output(&rb_stdout),
-        "readbackStderr": redact_host_output(&rb_stderr),
+        "readbackStdout": redact_host_output(rb_stdout.trim()),
+        "readbackStderr": redact_host_output(rb_stderr.trim()),
         "observedState": observed_state,
         "observedDigest": observed_digest,
         "observedAt": observed_at,
@@ -674,7 +677,7 @@ async fn hydrate_v3_mandate_intent(
 
 // Host commands can return JSON with arbitrary credentials under otherwise ordinary fields.
 fn redact_host_output(output: &str) -> String {
-    match serde_json::from_str::<Value>(output) {
+    match serde_json::from_str::<Value>(output.trim()) {
         Ok(value) => sanitize_json_value(&value).to_string(),
         Err(_) => redact_text(output),
     }
@@ -687,7 +690,7 @@ fn run_v3_allowlisted(
     external_id: &str,
     idempotency_key: &str,
     archetype: &str,
-) -> Result<(i32, String, String), SeamError> {
+) -> Result<Output, SeamError> {
     validate_command_template("v3-runtime", tpl)?;
     let bundle_str = bundle_path.to_string_lossy();
     let args: Vec<String> = tpl
@@ -708,7 +711,7 @@ fn run_v3_allowlisted(
         })
         .collect();
 
-    let output = Command::new(&tpl.program)
+    Command::new(&tpl.program)
         .args(&args)
         .output()
         .map_err(|error| {
@@ -716,12 +719,7 @@ fn run_v3_allowlisted(
                 "failed to spawn allowlisted command '{}': {error}",
                 redact_text(&tpl.program)
             ))
-        })?;
-    Ok((
-        output.status.code().unwrap_or(-1),
-        String::from_utf8_lossy(&output.stdout).trim().to_string(),
-        String::from_utf8_lossy(&output.stderr).trim().to_string(),
-    ))
+        })
 }
 
 pub async fn execute_v3_mandate(
@@ -820,7 +818,7 @@ pub async fn execute_v3_mandate(
         .with_mode(0o600)
         .with_sync_parent(true);
     write_atomic_noclobber(&pending, receipt_id.as_bytes(), receipt_write)?;
-    let (cmd_code, cmd_stdout, cmd_stderr) = run_v3_allowlisted(
+    let command = run_v3_allowlisted(
         action_tpl,
         m,
         &bundle_path,
@@ -828,15 +826,16 @@ pub async fn execute_v3_mandate(
         &receipt_id,
         &fresh.compiled.rust_execution_archetype,
     )?;
-    let (rb_code, rb_stdout, rb_stderr) = run_v3_allowlisted(
+    let readback = run_v3_allowlisted(
         &opts.allowlist.readback,
         m,
         &bundle_path,
         &external_id,
         &receipt_id,
         &fresh.compiled.rust_execution_archetype,
-    )?;
-
+    );
+    let rb = readback.as_ref().ok();
+    let mut diagnostics = receipt::Diagnostics::default();
     let evidence = receipt::Evidence {
         mandate_id: m.mandate_id.clone(),
         revision: m.revision.clone(),
@@ -855,14 +854,25 @@ pub async fn execute_v3_mandate(
         ),
         observed_at: opts.now.to_rfc3339(),
         bundle_path,
-        command_exit_code: cmd_code,
-        command_stdout: redact_host_output(&cmd_stdout),
-        command_stderr: redact_host_output(&cmd_stderr),
-        readback_exit_code: rb_code,
-        readback_stdout: redact_host_output(&rb_stdout),
-        readback_stderr: redact_host_output(&rb_stderr),
+        command_exit_code: command.status.code().unwrap_or(-1),
+        command_stdout: diagnostics.capture("commandStdout", &command.stdout),
+        command_stderr: diagnostics.capture("commandStderr", &command.stderr),
+        readback_exit_code: rb.map(|o| o.status.code().unwrap_or(-1)),
+        readback_stdout: rb
+            .map(|o| diagnostics.capture("readbackStdout", &o.stdout))
+            .unwrap_or_default(),
+        readback_stderr: rb
+            .map(|o| diagnostics.capture("readbackStderr", &o.stderr))
+            .unwrap_or_default(),
     };
-    let receipt = receipt::Receipt::persist(evidence, &pending, &receipt_path, receipt_write)?;
+    let receipt = receipt::Receipt::persist(
+        evidence,
+        &pending,
+        &receipt_path,
+        receipt_write,
+        diagnostics,
+        readback.err(),
+    )?;
     receipt
         .submit(&client, &receipt_path, opts.allow_live)
         .await

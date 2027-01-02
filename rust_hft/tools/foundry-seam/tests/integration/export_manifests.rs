@@ -1854,3 +1854,26 @@ fn reconciliation_counts_must_fit_javascript_safe_integers() {
         );
     }
 }
+
+#[test]
+fn omitted_mismatch_count_is_valid_but_explicit_invalid_counts_are_not() {
+    let mut source = margin_account("spot_cash");
+    source.as_object_mut().unwrap().remove("mismatchCount");
+    let normalize = |row: &serde_json::Value| {
+        normalize_pipeline_record(DomainName::Trading, "MarginAccount", row)
+    };
+    assert!(normalize(&source).unwrap().get("mismatchCount").is_none());
+    for count in [
+        json!(null),
+        json!(""),
+        json!([]),
+        json!(-1),
+        json!(0.5),
+        json!("1"),
+        json!(9_007_199_254_740_992_u64),
+    ] {
+        source["mismatchCount"] = count;
+        let error = normalize(&source).unwrap_err();
+        assert!(error.to_string().contains("mismatchCount"), "{error}");
+    }
+}
