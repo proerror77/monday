@@ -210,15 +210,98 @@ pub struct V3HeartbeatReport {
     pub submitted: bool,
 }
 
-#[derive(Debug, Clone, Deserialize)]
+// A missing field can select a wire format. An explicit null must not do so.
+fn present_string<'de, D: serde::Deserializer<'de>>(d: D) -> Result<Option<String>, D::Error> {
+    String::deserialize(d).map(Some)
+}
+
+#[derive(Deserialize)]
 #[serde(rename_all = "camelCase")]
+struct HostReadbackFields {
+    #[serde(default, deserialize_with = "present_string")]
+    mandate_id: Option<String>,
+    #[serde(default, deserialize_with = "present_string")]
+    observed_state: Option<String>,
+    #[serde(default, deserialize_with = "present_string")]
+    config_digest: Option<String>,
+    external_id: Option<String>,
+    #[serde(default, deserialize_with = "present_string")]
+    schema: Option<String>,
+    #[serde(default, deserialize_with = "present_string")]
+    result: Option<String>,
+    #[serde(default, rename = "bundle_hash", deserialize_with = "present_string")]
+    bundle_hash: Option<String>,
+    #[serde(default, deserialize_with = "present_string")]
+    mode: Option<String>,
+}
+
 struct HostReadbackObservation {
     observed_state: String,
-    mandate_id: String,
-    #[serde(default)]
-    config_digest: Option<String>,
-    #[serde(default)]
+    config_digest: String,
     external_id: Option<String>,
+}
+
+impl HostReadbackObservation {
+    fn parse(
+        stdout: &str,
+        mandate_id: &str,
+        expected_digest: &str,
+        environment: &str,
+    ) -> Result<Self, SeamError> {
+        let invalid = || SeamError::Validation("missing matching V3 host observation".into());
+        let fields: HostReadbackFields = serde_json::from_str(stdout).map_err(|_| invalid())?;
+        if fields
+            .mandate_id
+            .as_deref()
+            .is_some_and(|id| id != mandate_id)
+        {
+            return Err(invalid());
+        }
+        let (observed_state, config_digest) = match fields.schema.as_deref() {
+            Some("monday.hft_trading_ecs_readback.v1") => {
+                let digest = fields.bundle_hash.ok_or_else(invalid)?;
+                let state = match fields.result.as_deref() {
+                    Some("active_governed") => "active",
+                    Some("stopped" | "inactive") => "stopped",
+                    // rolled_back_stopped belongs to a separate rollback document.
+                    _ => return Err(invalid()),
+                };
+                if !is_sha256_hex(&digest)
+                    || digest != expected_digest
+                    || !matches!(environment, "paper" | "shadow")
+                    || fields
+                        .mode
+                        .is_some_and(|mode| !mode.eq_ignore_ascii_case(environment))
+                    || fields.observed_state.is_some_and(|s| s != state)
+                    || fields.config_digest.is_some_and(|d| d != digest)
+                {
+                    return Err(invalid());
+                }
+                (state.to_owned(), digest)
+            }
+            None if fields.bundle_hash.is_none() && fields.result.is_none() => {
+                let state = fields.observed_state.ok_or_else(invalid)?;
+                let digest = fields
+                    .config_digest
+                    .filter(|d| is_sha256_hex(d))
+                    .ok_or_else(|| {
+                        SeamError::Validation("missing or invalid observed configDigest".into())
+                    })?;
+                // A two-field observation has only the digest to identify its target.
+                // An explicit mandateId can also report drift, including during a stop.
+                if fields.mandate_id.is_none() && digest != expected_digest {
+                    return Err(invalid());
+                }
+                (state.to_ascii_lowercase(), digest)
+            }
+            _ => return Err(invalid()),
+        };
+        Ok(Self {
+            observed_state,
+            config_digest,
+            external_id: fields.external_id,
+        })
+    }
 }
 
 fn parse_mandate(item: Value) -> Result<TradingMandateRecord, SeamError> {
@@ -539,18 +622,18 @@ pub async fn heartbeat_v3_mandate(
     let rb_stdout = String::from_utf8_lossy(&readback.stdout);
     let rb_stderr = String::from_utf8_lossy(&readback.stderr);
     let parsed_rb = if rb_code == 0 {
-        serde_json::from_str::<HostReadbackObservation>(rb_stdout.trim())
-            .ok()
-            .filter(|o| o.mandate_id == mandate.mandate_id)
+        HostReadbackObservation::parse(
+            &rb_stdout,
+            &mandate.mandate_id,
+            &mandate.config_digest,
+            &mandate.environment,
+        )
+        .ok()
     } else {
         None
     };
 
-    let observed_state = match parsed_rb
-        .as_ref()
-        .map(|o| o.observed_state.trim().to_ascii_lowercase())
-        .as_deref()
-    {
+    let observed_state = match parsed_rb.as_ref().map(|o| o.observed_state.as_str()) {
         Some("active" | "running" | "ok") => "active".to_string(),
         Some("suspended" | "paused" | "stopped") => "suspended".to_string(),
         Some("retired" | "absent") => "retired".to_string(),
@@ -559,11 +642,7 @@ pub async fn heartbeat_v3_mandate(
     let observed_digest = if observed_state == "unknown" {
         None
     } else {
-        parsed_rb
-            .as_ref()
-            .and_then(|o| o.config_digest.as_deref())
-            .filter(|d| is_sha256_hex(d))
-            .map(str::to_string)
+        parsed_rb.map(|o| o.config_digest)
     };
 
     let observed_at = opts.now.to_rfc3339();
@@ -871,7 +950,7 @@ pub async fn execute_v3_mandate(
         &receipt_path,
         receipt_write,
         diagnostics,
-        readback.err(),
+        readback.map(|output| output.stdout),
     )?;
     receipt
         .submit(&client, &receipt_path, opts.allow_live)
@@ -881,6 +960,33 @@ pub async fn execute_v3_mandate(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn ecs_readback_requires_an_unambiguous_paper_or_shadow_bundle() {
+        let digest = "a".repeat(64);
+        let mut doc = json!({
+            "schema":"monday.hft_trading_ecs_readback.v1", "result":"active_governed",
+            "bundle_hash":digest, "mode":"Paper"
+        });
+        let parse = |text: &str, expected: &str, env: &str| {
+            HostReadbackObservation::parse(text, "gov:m", expected, env)
+        };
+        let text = doc.to_string();
+        assert_eq!(
+            parse(&text, &digest, "paper").unwrap().observed_state,
+            "active"
+        );
+        assert!(parse(&text, &digest, "live").is_err());
+        let duplicate = text.replacen('{', r#"{"result":"unexpected","#, 1);
+        assert!(parse(&duplicate, &digest, "paper").is_err());
+        doc["configDigest"] = Value::Null;
+        assert!(parse(&doc.to_string(), &digest, "paper").is_err());
+        doc.as_object_mut().unwrap().remove("configDigest");
+        for malformed in ["a".repeat(63), "A".repeat(64), "g".repeat(64)] {
+            doc["bundle_hash"] = json!(malformed);
+            assert!(parse(&doc.to_string(), &malformed, "paper").is_err());
+        }
+    }
 
     fn sample_intent(env: &str, allow_live_exec: bool, compatible: bool) -> V3MandateIntent {
         let digest = "a".repeat(64);

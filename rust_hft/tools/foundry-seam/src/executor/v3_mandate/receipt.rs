@@ -74,31 +74,25 @@ pub(super) fn sequence(revision: &str) -> Result<u64, SeamError> {
 }
 
 impl Evidence {
-    fn observation(&self) -> Option<HostReadbackObservation> {
-        serde_json::from_str(&self.readback_stdout).ok()
+    fn observation(&self, stdout: &str) -> Result<HostReadbackObservation, SeamError> {
+        HostReadbackObservation::parse(
+            stdout,
+            &self.mandate_id,
+            &self.config_digest,
+            &self.environment,
+        )
     }
 
     fn outcome(&self) -> Result<(&'static str, &'static str, &'static str), SeamError> {
         let readback_code = self.readback_exit_code.ok_or_else(|| {
             SeamError::Validation("V3 receipt requires a completed readback".into())
         })?;
-        let observation = self.observation();
-        let success = self.command_exit_code == 0
-            && readback_code == 0
-            && observation
-                .as_ref()
-                .is_some_and(|o| o.mandate_id == self.mandate_id);
-        let state = observation
-            .as_ref()
-            .map(|o| o.observed_state.to_ascii_lowercase())
-            .unwrap_or_default();
+        let observation = self.observation(&self.readback_stdout)?;
+        let success = self.command_exit_code == 0 && readback_code == 0;
+        let state = observation.observed_state.as_str();
         match self.kind {
             MandateIntentKind::Activating => {
-                if success
-                    && state == "active"
-                    && observation.as_ref().and_then(|o| o.config_digest.as_ref())
-                        == Some(&self.config_digest)
-                {
+                if success && state == "active" && observation.config_digest == self.config_digest {
                     let terminal = match self.environment.as_str() {
                         "shadow" => "ShadowProbing",
                         "paper" => "PaperSimulating",
@@ -119,12 +113,12 @@ impl Evidence {
                 }
             }
             MandateIntentKind::SuspensionRequested
-                if success && matches!(state.as_str(), "suspended" | "paused" | "stopped") =>
+                if success && matches!(state, "suspended" | "paused" | "stopped") =>
             {
                 Ok(("suspended", "RecordMandateSuspended", "Suspended"))
             }
             MandateIntentKind::RetirementRequested
-                if success && matches!(state.as_str(), "retired" | "absent" | "stopped") =>
+                if success && matches!(state, "retired" | "absent" | "stopped") =>
             {
                 Ok(("retired", "RecordMandateRetired", "Retired"))
             }
@@ -140,17 +134,7 @@ impl Evidence {
             .map_err(|_| SeamError::Validation("invalid V3 evidence timestamp".into()))?;
         let operation = format!("monday-executor:{}", self.kind.operation_name());
         // Solution copies payloadDigest to observedDigest, including on suspend and retire.
-        let observation = self
-            .observation()
-            .filter(|o| o.mandate_id == self.mandate_id)
-            .ok_or_else(|| SeamError::Validation("missing matching V3 host observation".into()))?;
-        let observed_digest = observation
-            .config_digest
-            .as_deref()
-            .filter(|d| is_sha256_hex(d))
-            .ok_or_else(|| {
-                SeamError::Validation("missing or invalid observed configDigest".into())
-            })?;
+        let observation = self.observation(&self.readback_stdout)?;
         let external = observation
             .external_id
             .filter(|s| !s.trim().is_empty())
@@ -166,7 +150,7 @@ impl Evidence {
             "status": status,
             "sequence": sequence(&self.revision)?,
             "observedAt": self.observed_at,
-            "payloadDigest": observed_digest,
+            "payloadDigest": observation.config_digest,
             "verifiedSource": self.verified_source,
         }))
     }
@@ -271,12 +255,12 @@ impl Receipt {
         path: &Path,
         policy: WritePolicy,
         mut diagnostics: Diagnostics,
-        readback_error: Option<SeamError>,
+        readback: Result<Vec<u8>, SeamError>,
     ) -> Result<Self, SeamError> {
         let receipt_id = v3_receipt_id(&evidence.mandate_id, &evidence.revision, evidence.kind);
         // Replace the exclusive marker before returning any readback or size error.
         let mut local = serde_json::to_value(&evidence)?;
-        if let Some(error) = &readback_error {
+        if let Err(error) = &readback {
             local["readbackSpawnError"] = Value::String(
                 diagnostics.capture("readbackSpawnError", error.to_string().as_bytes()),
             );
@@ -291,20 +275,21 @@ impl Receipt {
                 let mut safe = safe_diagnostics(local, &diagnostics.stream_sizes);
                 let (bytes, _) = checkpoint_bytes(&receipt_id, &mut safe)?;
                 write_atomic_replace(pending, &bytes, policy)?;
-                return Err(readback_error.unwrap_or(error));
+                return Err(readback.err().unwrap_or(error));
             }
             Err(error) => return Err(error),
         };
         write_atomic_replace(pending, &bytes, policy)?;
-        if let Some(error) = readback_error {
-            return Err(error);
-        }
+        let readback = readback?;
         if diagnostics.oversized {
             return Err(SeamError::Validation(
                 "V3 receipt exceeds replay size limit".into(),
             ));
         }
 
+        // Redaction can drop empty fields and collapse duplicate keys. Validate the
+        // original observation before authorizing any receipt from the redacted copy.
+        evidence.observation(&String::from_utf8_lossy(&readback))?;
         let (_, action, _) = evidence.outcome()?;
         let receipt = Self {
             schema_version: V3_RECEIPT_SCHEMA.into(),
@@ -472,10 +457,7 @@ impl Receipt {
             bundle_path: e.bundle_path.clone(),
             receipt_path: path.to_owned(),
             status: e.outcome()?.0.into(),
-            observed_state: e
-                .observation()
-                .map(|o| o.observed_state.to_ascii_lowercase())
-                .unwrap_or_else(|| "unknown".into()),
+            observed_state: e.observation(&e.readback_stdout)?.observed_state,
             confirmation_action: self.confirmation_action.clone(),
             submitted: true,
         })
