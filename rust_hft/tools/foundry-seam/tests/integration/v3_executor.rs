@@ -779,3 +779,40 @@ async fn unsafe_preview_replaces_only_that_stream_and_never_authorizes_a_receipt
     assert_eq!(evidence["readbackExitCode"], 0);
     f.assert_once();
 }
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn colliding_redacted_keys_survive_in_non_replayable_diagnostics() {
+    let mut stream_digests = Vec::new();
+    let mut evidence_digests = Vec::new();
+    for (input, expected) in [
+        (
+            json!({"10.0.0.1":"timeout","10.0.0.2":"healthy"}),
+            json!({"[REDACTED]":"timeout","[REDACTED]#2":"healthy"}),
+        ),
+        (
+            json!({"10.0.0.1":"refused","10.0.0.2":"healthy"}),
+            json!({"[REDACTED]":"refused","[REDACTED]#2":"healthy"}),
+        ),
+        (
+            json!({"10.0.0.1":"timeout","[REDACTED]":"literal"}),
+            json!({"[REDACTED]":"literal","[REDACTED]#2":"timeout"}),
+        ),
+    ] {
+        let f = Fixture::new().await;
+        f.fail_activation_with(&input.to_string());
+        f.disable_readback();
+        rejected(f.poll(), "failed to spawn allowlisted command");
+        let evidence = f.assert_diagnostic();
+        let stdout = evidence["commandStdout"].as_str().unwrap();
+        assert_eq!(serde_json::from_str::<Value>(stdout).unwrap(), expected);
+        assert_eq!(
+            fs::read_to_string(f.tmp.path().join("calls")).unwrap(),
+            "activate\n"
+        );
+        // Isolate the stream from the timestamp and loopback target in each checkpoint.
+        stream_digests.push(sha256_bytes(stdout.as_bytes()));
+        evidence_digests.push(sha256_bytes(&serde_json::to_vec(&evidence).unwrap()));
+    }
+    assert_ne!(stream_digests[0], stream_digests[1]);
+    assert_ne!(evidence_digests[0], evidence_digests[1]);
+}
