@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import json
+import os
 import tempfile
 import unittest
 from pathlib import Path
@@ -13,7 +14,6 @@ from python.nba_backtest.ncaa import (
     CLOCK_MODE_EXPLICIT_REPLAY,
     CLOCK_MODE_LIVE_WALL,
     CLOCK_MODE_WALKFORWARD_REPLAY,
-    FORBIDDEN_LIVE_SHADOW_SOURCES,
     NCAAM_SPEC,
     NCAAW_SPEC,
     NCAA_BACKFILL_REPORT_SCHEMA,
@@ -24,6 +24,7 @@ from python.nba_backtest.ncaa import (
     NcaaTeamRecord,
     NcaaTeamRegistry,
     NcaaVenueInfo,
+    _write_ncaa_research_snapshot,
     backfill_ncaa_outcomes_for_state_dir,
     build_ncaa_monday_v3_projection,
     compute_ncaa_elo_win_prob,
@@ -42,6 +43,8 @@ from python.nba_backtest.ncaa import (
     run_ncaa_walkforward_backtest_and_backfill,
     update_ncaa_mov_elo,
     utc_ms_to_eastern_slate_date,
+    validate_ncaa_output_paths,
+    write_ncaa_export,
 )
 from python.nba_backtest.settlement import (
     GameOutcome,
@@ -586,13 +589,31 @@ class TestPersistenceBackfillSettlementAndMondayV3Projection(unittest.TestCase):
             frames = verify_and_load_snapshots(sdir / "snapshots.jsonl")
             self.assertEqual(len(frames), 1)
 
-            # Verify MondayV3 read-only Ontology projection airgap & schema keys
+            # Even a full slate produces local tables without a live stream envelope.
             proj = build_ncaa_monday_v3_projection(frames[0], now_utc_ms=known_ms)
+            self.assertEqual(proj["schema_version"], "monday.ncaa_research_etl_snapshot.v1")
+            self.assertIs(proj["ontology_write_blocked"], True)
+            self.assertNotIn("ordered_batches", proj)
             self.assertEqual(proj["schema_version"], NCAA_MONDAY_V3_PROJECTION_SCHEMA)
             self.assertFalse(proj["executable"])
-            sources = {b["source"] for b in proj["ordered_batches"]}
-            self.assertTrue(sources.isdisjoint(FORBIDDEN_LIVE_SHADOW_SOURCES))
-            opps = next(b["rows"] for b in proj["ordered_batches"] if b["source"] == "OpportunitySource")
+            self.assertNotIn("submit_stream_batch", json.dumps(proj))
+            for table in ("Market", "MarketRegime", "Opportunity"):
+                self.assertEqual(proj["row_counts"][table], 4)
+                self.assertEqual(len(proj["research_tables"][table]), 4)
+            self.assertEqual(proj["projection_sha256"], sha256_jcs_value(
+                {k: v for k, v in proj.items() if k != "projection_sha256"}
+            ))
+            for change in (
+                {"ontology_write_blocked": False},
+                {"ordered_batches": []},
+                {"submit_stream_batch": {}},
+                {"source": "MarketSource", "rows": []},
+                {"schema_version": "legacy"},
+            ):
+                with self.assertRaisesRegex(ValueError, "Ontology writes blocked"):
+                    _write_ncaa_research_snapshot(sdir / "unsafe.json", {**proj, **change})
+                self.assertFalse((sdir / "unsafe.json").exists())
+            opps = proj["research_tables"]["Opportunity"]
             self.assertEqual(len(opps), 4)
             self.assertTrue(all(o["properties"]["executable"] is False for o in opps))
             self.assertTrue(all(o["key"].startswith("src:opp:ncaaw:") for o in opps))
@@ -1148,6 +1169,228 @@ class TestRound1AdversarialRemediations(unittest.TestCase):
             ),
             1e-12,
         )
+
+    def test_ncaa_output_collisions_fail_before_fetch_or_writes(self) -> None:
+        from unittest.mock import patch
+
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            state = root / "state"
+            tape = state / "snapshots.jsonl"
+            manifest = root / "manifest.json"
+            alias = root / "alias.json"
+            alias.symlink_to(tape)
+            for export, report in [
+                (manifest, root / "child" / ".." / manifest.name),
+                (tape, manifest),
+                (alias, manifest),
+                (manifest, alias),
+                (state / "predictions.json", manifest),
+                (manifest, state / "predictions.json"),
+                (state / "shadow_ledger.json", manifest),
+                (manifest, state / "shadow_ledger.json"),
+            ]:
+                with self.subTest(export=export, report=report), patch(
+                    "python.nba_backtest.ncaa.fetch_espn_ncaa_d1_team_registry",
+                    side_effect=AssertionError("unexpected fetch"),
+                ), self.assertRaisesRegex(ValueError, "output path collision"):
+                    cli_main([
+                        "predict-ncaa", "--league", "NCAAM", "--date", "2026-12-27",
+                        "--state-dir", str(state), "--monday-v3-out", str(export),
+                        "--output-json", str(report),
+                    ])
+                self.assertFalse(state.exists())
+                self.assertFalse(manifest.exists())
+
+    def test_ncaa_case_aliases_fail_before_any_file_exists(self) -> None:
+        from unittest.mock import patch
+
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            state = root / "state"
+            report = root / "report.json"
+            # Exercise the native volume on macOS and simulate it on case-sensitive CI.
+            if not root.with_name(root.name.swapcase()).exists():
+                validate_ncaa_output_paths(
+                    state, output_json=report, monday_v3_out=root / "REPORT.json"
+                )
+                probe = patch("python.nba_backtest.ncaa._case_insensitive_parent", return_value=True)
+                probe.start()
+                self.addCleanup(probe.stop)
+            for export, output in [
+                (state / "SNAPSHOTS.JSONL", report),
+                (root / "STATE" / "Shadow_Ledger.json", report),
+                (state / "PREDICTIONS.JSON", report),
+                (root / "REPORT.json", report),
+                (root / "Café.json", root / "Cafe\u0301.json"),
+                (root / "sTAtE" / "Events.Jsonl", report),
+                (root / "manifest.json", root / "sTAtE" / "State.Json"),
+                (state / "nested" / "manifest.json", report),
+                (root / "sTAtE", report),
+            ]:
+                with self.subTest(export=export, output=output), patch(
+                    "python.nba_backtest.ncaa.fetch_espn_ncaa_d1_team_registry",
+                    side_effect=AssertionError("unexpected fetch"),
+                ), self.assertRaisesRegex(ValueError, "output path collision"):
+                    cli_main([
+                        "predict-ncaa", "--league", "NCAAM", "--date", "2026-12-27",
+                        "--state-dir", str(state), "--monday-v3-out", str(export),
+                        "--output-json", str(output),
+                    ])
+                self.assertEqual(list(root.iterdir()), [])
+
+    def test_ncaa_exports_pin_the_preflight_parent_during_acquisition(self) -> None:
+        from unittest.mock import patch
+
+        for swap_target in (False, True):
+            with self.subTest(swap_target=swap_target), tempfile.TemporaryDirectory() as td:
+                root = Path(td)
+                state = root / "state"
+                target = root / "exports"
+                target.mkdir()
+                alias = root / "current"
+                alias.symlink_to(target, target_is_directory=True)
+
+                def swap_parent(*args: Any, **kwargs: Any) -> NcaaTeamRegistry:
+                    if swap_target:
+                        target.rename(root / "moved")
+                        target.symlink_to(state, target_is_directory=True)
+                    else:
+                        alias.unlink()
+                        alias.symlink_to(state, target_is_directory=True)
+                    return _build_registry("NCAAM", [])
+
+                command = [
+                    "predict-ncaa", "--league", "NCAAM", "--date", "2026-12-27",
+                    "--known-at", "2026-12-27T18:55:00Z", "--state-dir", str(state),
+                    "--monday-v3-out", str(alias / "manifest.json"),
+                    "--output-json", str(alias / "report.json"),
+                ]
+                with patch(
+                    "python.nba_backtest.ncaa.fetch_espn_ncaa_d1_team_registry",
+                    side_effect=swap_parent,
+                ), patch(
+                    "python.nba_backtest.ncaa.fetch_espn_ncaa_schedule_window", return_value=([], [])
+                ), patch("builtins.print"):
+                    if swap_target:
+                        with self.assertRaisesRegex(ValueError, "path changed after preflight"):
+                            cli_main(command)
+                        self.assertFalse(state.exists())
+                    else:
+                        self.assertEqual(cli_main(command), 0)
+                        snapshot = json.loads((target / "manifest.json").read_text())
+                        report = json.loads((target / "report.json").read_text())
+                        self.assertTrue(snapshot["ontology_write_blocked"])
+                        self.assertEqual(
+                            report["monday_v3_projection_sha256"], snapshot["projection_sha256"]
+                        )
+                self.assertFalse((state / "manifest.json").exists())
+                self.assertFalse((state / "report.json").exists())
+
+    def test_ncaa_atomic_exports_stay_in_pinned_parent_during_write(self) -> None:
+        from unittest.mock import patch
+
+        real_open, real_replace = os.open, os.replace
+        for flag, filename in [("--monday-v3-out", "manifest.json"), ("--output-json", "report.json")]:
+            for phase in ("create", "replace"):
+                with self.subTest(flag=flag, phase=phase), tempfile.TemporaryDirectory() as td:
+                    root = Path(td).resolve()
+                    state = root / "state"
+                    parent = root / "exports"
+                    moved = root / "moved"
+                    parent.mkdir()
+
+                    def swap() -> None:
+                        parent.rename(moved)
+                        parent.symlink_to(state, target_is_directory=True)
+
+                    def open_file(path, flags, *args, **kwargs):
+                        fd = kwargs.get("dir_fd")
+                        if phase == "create" and flags & os.O_CREAT and (
+                            Path(path).parent == parent
+                            or (fd is not None and os.path.samestat(os.fstat(fd), parent.stat()))
+                        ):
+                            swap()
+                        return real_open(path, flags, *args, **kwargs)
+
+                    def replace_file(src, dst, **kwargs):
+                        if phase == "replace" and Path(dst).name == filename:
+                            swap()
+                        return real_replace(src, dst, **kwargs)
+
+                    with patch(
+                        "python.nba_backtest.ncaa.fetch_espn_ncaa_d1_team_registry",
+                        return_value=_build_registry("NCAAM", []),
+                    ), patch(
+                        "python.nba_backtest.ncaa.fetch_espn_ncaa_schedule_window", return_value=([], [])
+                    ), patch("os.open", open_file), patch("os.replace", replace_file), patch("builtins.print"):
+                        self.assertEqual(cli_main([
+                            "predict-ncaa", "--league", "NCAAM", "--date", "2026-12-27",
+                            "--known-at", "2026-12-27T18:55:00Z", "--state-dir", str(state),
+                            flag, str(parent / filename),
+                        ]), 0)
+                    self.assertTrue(parent.is_symlink())
+                    self.assertEqual(
+                        {p.name for p in state.iterdir()},
+                        {"snapshots.jsonl", "shadow_ledger.json", "predictions.json"},
+                    )
+                    self.assertEqual(list(moved.iterdir()), [moved / filename])
+                    self.assertTrue(json.loads((moved / filename).read_text())["is_replay"])
+
+    def test_ncaa_fsync_failure_cleans_up_in_the_original_directory(self) -> None:
+        from unittest.mock import patch
+
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td).resolve()
+            state, parent, moved = root / "state", root / "exports", root / "moved"
+            state.mkdir()
+            report = parent / "report.json"
+            write_ncaa_export(report, {"games": 1}, state_dir=state)
+
+            def fail_sync(fd: int) -> None:
+                parent.rename(moved)
+                parent.symlink_to(state, target_is_directory=True)
+                raise OSError("sync failed")
+
+            with patch("os.fsync", fail_sync), self.assertRaisesRegex(OSError, "sync failed"):
+                write_ncaa_export(report, {"games": 2}, state_dir=state)
+            self.assertEqual(list(state.iterdir()), [])
+            self.assertEqual(list(moved.iterdir()), [moved / report.name])
+            self.assertEqual(json.loads((moved / report.name).read_text()), {"games": 1})
+
+    def test_ncaa_reports_cannot_overwrite_hardlinked_state(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            state = Path(td) / "state"
+            state.mkdir()
+            ledger = state / "shadow_ledger.json"
+            ledger.write_text("existing ledger", encoding="utf-8")
+            report = Path(td) / "report.json"
+            report.hardlink_to(ledger)
+            for command in [
+                ["predict-ncaa", "--league", "NCAAM", "--date", "2026-12-27"],
+                ["backfill-ncaa", "--fetch-live-outcomes"],
+                ["backtest-ncaa", "--league", "NCAAM", "--eval-start-date", "2026-12-01",
+                 "--end-date", "2026-12-27"],
+            ]:
+                with self.subTest(command=command[0]), self.assertRaisesRegex(
+                    ValueError, "output path collision"
+                ):
+                    cli_main([*command, "--state-dir", str(state), "--output-json", str(report)])
+                self.assertTrue(report.samefile(ledger))
+                self.assertEqual(ledger.read_text(encoding="utf-8"), "existing ledger")
+
+    def test_ncaa_atomic_report_preserves_manifest_at_tmp_sibling(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            report = Path(td) / "report.json"
+            manifest = Path(td) / "report.json.tmp"
+            write_json_canonical(manifest, {"ontology_write_blocked": True})
+            write_json_canonical(report, {"games": 2})
+            self.assertEqual(json.loads(manifest.read_text()), {"ontology_write_blocked": True})
+            self.assertEqual(json.loads(report.read_text()), {"games": 2})
+            with self.assertRaises(TypeError):
+                write_json_canonical(report, {"invalid": object()})
+            self.assertEqual(set(report.parent.iterdir()), {manifest, report})
+            self.assertEqual(json.loads(report.read_text()), {"games": 2})
 
     def test_cli_and_runner_date_season_validation_fails_closed(self) -> None:
         # P2-1: Invalid date ranges and partial prior-season/target flags MUST raise ValueError
@@ -2360,11 +2603,9 @@ class TestRound3CoordinatorReviewRemediations(unittest.TestCase):
                     live_v3_obj = json.loads(live_v3.read_text(encoding="utf-8"))
                     self.assertEqual(live_v3_obj["clock_mode"], CLOCK_MODE_LIVE_WALL)
                     self.assertFalse(live_v3_obj["is_replay"])
-                    live_opps = next(
-                        b["rows"]
-                        for b in live_v3_obj["ordered_batches"]
-                        if b["source"] == "OpportunitySource"
-                    )
+                    self.assertIs(live_v3_obj["ontology_write_blocked"], True)
+                    self.assertNotIn("ordered_batches", live_v3_obj)
+                    live_opps = live_v3_obj["research_tables"]["Opportunity"]
                     self.assertTrue(
                         all(o["properties"]["sourceSystem"].endswith(":live") for o in live_opps)
                     )
@@ -2393,11 +2634,9 @@ class TestRound3CoordinatorReviewRemediations(unittest.TestCase):
                     replay_v3_obj = json.loads(replay_v3.read_text(encoding="utf-8"))
                     self.assertEqual(replay_v3_obj["clock_mode"], CLOCK_MODE_EXPLICIT_REPLAY)
                     self.assertTrue(replay_v3_obj["is_replay"])
-                    replay_opps = next(
-                        b["rows"]
-                        for b in replay_v3_obj["ordered_batches"]
-                        if b["source"] == "OpportunitySource"
-                    )
+                    self.assertIs(replay_v3_obj["ontology_write_blocked"], True)
+                    self.assertNotIn("ordered_batches", replay_v3_obj)
+                    replay_opps = replay_v3_obj["research_tables"]["Opportunity"]
                     self.assertTrue(
                         all(o["properties"]["sourceSystem"].endswith(":replay") for o in replay_opps)
                     )

@@ -1,4 +1,4 @@
-//! Pure-Rust `MondayV3 3.8.0` stream projector, Research ETL Shadow boundary isolator,
+//! Pure-Rust `MondayV3` stream projector, Research ETL Shadow boundary isolator,
 //! TimeSeries sync, key-scoped chunked `RelateV3DomainRecords` linker, and live
 //! `ScanCrossVenuePredictionOpportunities` + `EvaluateSportsInPlayReversal` Ontology reasoning.
 
@@ -8,8 +8,9 @@ use std::io::Write;
 use std::path::{Path, PathBuf};
 use std::time::Duration;
 
-use anyhow::{bail, Context, Result};
+use anyhow::{bail, ensure, Context, Result};
 use chrono::{DateTime, Utc};
+use futures::{stream::FuturesUnordered, StreamExt};
 use hft_fs_safety::{write_json_atomic, WritePolicy};
 use reqwest::{redirect, Client, Url};
 use serde::{Deserialize, Serialize};
@@ -20,10 +21,14 @@ use super::inplay_ontology::OntologyAdjudicatedInPlayDecision;
 use super::ledger::{FilledShadowPosition, ScanFrame, ShadowLedger};
 use super::spec::{sha256_jcs_value, ClockSafetyWindow, ExecutionAction, SPEC_VERSION};
 
+mod dead_ball;
 mod projection_queue;
+#[cfg(test)]
+pub(super) use projection_queue::tests::loopback;
+use projection_queue::Wave;
 
 pub const DEFAULT_MAX_STALE_MS: i64 = 15 * 60 * 1_000;
-pub const ONTOLOGY_VERSION: &str = "3.8.0";
+pub const ONTOLOGY_VERSION: &str = "3.20.3";
 pub const SHADOW_ETL_SCHEMA_VERSION: &str = "monday.shadow_etl_snapshot.v1";
 pub const STREAM_NAME: &str = "nba-cross-market-rust-v370";
 const RELATE_KEY_CHUNK_SIZE: usize = 16;
@@ -54,6 +59,8 @@ pub const NBA_ADDRESSED_DIRECTIVES: &[&str] = &[
     "gov:dir:cancel-passive-prediction-makers-60s-before-tipoff",
     "gov:dir:nba-pregame-t3m-static-taker-falsified",
     "gov:dir:nba-inplay-halftime-stern-taker-falsified",
+    "gov:dir:nba-nba-player-injury-report-v1-falsified-10fe74997516",
+    "gov:dir:nba-nba-cross-season-rapm-report-v1-falsified-77d0d761a7bd",
 ];
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -79,8 +86,38 @@ pub struct RelateTypePlan {
     pub relation_names: Option<Vec<&'static str>>,
 }
 
+#[derive(Debug, Clone, Copy, Default, Serialize, Deserialize, clap::Args)]
+pub struct ProjectionOptions {
+    /// Attach game checkpoints to Underlying updates.
+    #[arg(long = "push-foundry-event-checkpoints", requires = "push_foundry")]
+    pub event_checkpoints: bool,
+    /// Send market-mid-price points to Foundry.
+    #[arg(long = "push-foundry-timeseries", requires = "push_foundry")]
+    pub timeseries: bool,
+    /// Include L1 quotes on transitions and on opted-in dead-ball evaluations.
+    #[arg(long = "push-foundry-market-quotes", requires = "push_foundry")]
+    pub market_quotes: bool,
+}
+
+/// Local inputs to the Q4 model. These are not pregame trade recommendations.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+struct DeadBallCandidate {
+    underlying: String,
+    instrument: String,
+    opportunity: String,
+    team: String,
+    slug: String,
+    token: String,
+    markets: Vec<String>,
+    bid: f64,
+    ask: f64,
+    budget: f64,
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct BuiltMondayV3Projection {
+    pub options: ProjectionOptions,
+    dead_ball_candidates: Vec<DeadBallCandidate>,
     pub ontology_version: &'static str,
     pub observed_iso: String,
     pub now_iso: String,
@@ -94,9 +131,9 @@ pub struct BuiltMondayV3Projection {
     pub actionable_signals: usize,
     pub open_makers_count: usize,
     pub filled_count: usize,
-    /// Live `MondayV3 3.7.0` Ontology batches ONLY (9 real market/program/opportunity sources).
+    /// Eligible live rows before journal deduplication.
     pub ordered_batches: Vec<StreamBatchSpec>,
-    /// Isolated Shadow/Paper Research ETL batches ONLY (6 simulated account/balance/mandate/telemetry sources).
+    /// Local simulation, raw quotes and non-actionable signals.
     pub shadow_etl_batches: Vec<StreamBatchSpec>,
     /// Real market `TimeSeries` points (`market-mid-price` on `MarketSource`).
     pub time_series_points: Vec<TimeSeriesPointSpec>,
@@ -150,6 +187,7 @@ pub struct FoundryPushReceipt {
 }
 
 pub struct ProjectionBuildInput<'a> {
+    pub options: ProjectionOptions,
     pub frame: &'a ScanFrame,
     pub ledger: &'a ShadowLedger,
     pub frame_count: usize,
@@ -191,7 +229,7 @@ fn is_hex64(s: &str) -> bool {
     s.len() == 64 && s.bytes().all(|b| b.is_ascii_hexdigit())
 }
 
-/// Projects a verified `ScanFrame` + `ShadowLedger` into `MondayV3 3.5.9` stream batches,
+/// Projects a verified `ScanFrame` + `ShadowLedger` into `MondayV3` stream batches,
 /// native TimeSeries points, and key-scoped `RelateV3DomainRecords` plans.
 pub fn build_monday_v3_batches(
     input: &ProjectionBuildInput<'_>,
@@ -361,9 +399,10 @@ pub fn build_monday_v3_batches(
     let mut regimes = Vec::new();
     let mut regime_ids = Vec::new();
     let mut opportunities = Vec::new();
-    let mut opportunity_ids = Vec::new();
+    let mut dead_ball_candidates = Vec::new();
+    let mut local_opportunities = Vec::new();
     let mut opportunity_legs = Vec::new();
-    let mut opportunity_leg_ids = Vec::new();
+    let mut local_legs = Vec::new();
     let mut target_market_refs = Vec::new();
     let mut target_underlying_refs = Vec::new();
     let mut time_series_points = Vec::new();
@@ -394,7 +433,11 @@ pub fn build_monday_v3_batches(
             "eventOutcomeSpace".to_owned(),
             json!([g.away_team, g.home_team]),
         );
-        if let Some(ref cp) = g.event_checkpoint {
+        if let Some(cp) = g
+            .event_checkpoint
+            .as_ref()
+            .filter(|_| input.options.event_checkpoints)
+        {
             underlying_props.insert("eventCheckpoint".to_owned(), serde_json::to_value(cp)?);
         }
         underlyings.push(json!({
@@ -517,12 +560,6 @@ pub fn build_monday_v3_batches(
                     side.token_id.as_str()
                 }),
             );
-            if let Some(poly_mid) = valid_poly_mid {
-                let poly_v2_fee_ppm = ((0.05 * poly_mid * (1.0 - poly_mid) * 1_000_000.0).round()
-                    as i64)
-                    .clamp(0, 1_000_000);
-                poly_mkt_props.insert("feePpm".to_owned(), json!(poly_v2_fee_ppm));
-            }
             poly_mkt_props.insert(
                 "precisionSpec".to_owned(),
                 json!({
@@ -536,10 +573,10 @@ pub fn build_monday_v3_batches(
             );
             poly_mkt_props.insert(
                 "status".to_owned(),
-                json!(if is_venue_settled || !g.poly_accepting_orders {
-                    "halted"
+                json!(if is_venue_settled {
+                    "delisted"
                 } else {
-                    "trading"
+                    inst_status
                 }),
             );
             poly_mkt_props.insert(
@@ -551,15 +588,9 @@ pub fn build_monday_v3_batches(
                     "unit": "quote_price"
                 }),
             );
-            if let Some(sp) = poly_spread_bps {
-                poly_mkt_props.insert(
-                    "spreadBpsSeries".to_owned(),
-                    json!([{ "t": observed_iso, "v": sp }]),
-                );
-            }
             market_ids.push(poly_mkt_id.clone());
             markets.push(json!({ "key": poly_mkt_id, "properties": poly_mkt_props }));
-            if let Some(poly_mid) = valid_poly_mid {
+            if let Some(poly_mid) = valid_poly_mid.filter(|_| input.options.timeseries) {
                 time_series_points.push(TimeSeriesPointSpec {
                     sync: "market-mid-price",
                     datasource: "MarketSource",
@@ -569,18 +600,22 @@ pub fn build_monday_v3_batches(
                 });
             }
 
-            let is_quiescent_inplay = has_two_sided
-                && g.event_checkpoint.as_ref().is_some_and(|cp| {
-                    cp.domain_archetype == "sports_inplay" && cp.window_regime == "quiescent_safe"
-                });
-            let poly_regime_state = match g.clock_window {
-                ClockSafetyWindow::PreGameSafe if has_two_sided => "normal",
-                ClockSafetyWindow::PreGameSafe
+            let quiet = match g.clock_window {
+                ClockSafetyWindow::PreGameSafe => true,
+                ClockSafetyWindow::InPlayLive => g.event_checkpoint.as_ref().is_some_and(|cp| {
+                    cp.domain_archetype == "sports_inplay"
+                        && cp.window_regime == "quiescent_safe"
+                        && !cp.invalidation_shock
+                }),
+                ClockSafetyWindow::TipoffFreeze
                 | ClockSafetyWindow::PostGame
-                | ClockSafetyWindow::UnknownClock => "illiquid",
-                ClockSafetyWindow::TipoffFreeze => "pre_resolution_jump",
-                ClockSafetyWindow::InPlayLive if is_quiescent_inplay => "normal",
-                ClockSafetyWindow::InPlayLive => "toxic_flow_spike",
+                | ClockSafetyWindow::UnknownClock => false,
+            };
+            let anchor_state = if quiet { "normal" } else { "illiquid" };
+            let poly_regime_state = if has_two_sided && inst_status == "trading" {
+                anchor_state
+            } else {
+                "illiquid"
             };
             let poly_regime_id = format!("src:regime:polymarket:{}:{team}", g.poly_slug);
             let mut poly_reg_props = Map::new();
@@ -659,13 +694,15 @@ pub fn build_monday_v3_batches(
                         }
                     }
                 }));
-                time_series_points.push(TimeSeriesPointSpec {
-                    sync: "market-mid-price",
-                    datasource: "MarketSource",
-                    series_id: k_id.clone(),
-                    ts: observed_iso.clone(),
-                    value: k_mid,
-                });
+                if input.options.timeseries {
+                    time_series_points.push(TimeSeriesPointSpec {
+                        sync: "market-mid-price",
+                        datasource: "MarketSource",
+                        series_id: k_id.clone(),
+                        ts: observed_iso.clone(),
+                        value: k_mid,
+                    });
+                }
 
                 let k_reg_id = format!("src:regime:kalshi:{k_ev}-{team}");
                 regime_ids.push(k_reg_id.clone());
@@ -678,7 +715,7 @@ pub fn build_monday_v3_batches(
                         "knownAt": observed_iso,
                         "evidenceDigest": frame.frame_sha256,
                         "sourceSystem": "monday:rust-nba-cross-market",
-                        "regimeState": "normal",
+                        "regimeState": anchor_state,
                         "midPrice": dec_unsigned(k_mid),
                         "pricingSurface": { "markPrice": dec_unsigned(k_mid) }
                     }
@@ -714,7 +751,7 @@ pub fn build_monday_v3_batches(
                         "knownAt": observed_iso,
                         "evidenceDigest": frame.frame_sha256,
                         "sourceSystem": "monday:rust-nba-cross-market",
-                        "regimeState": "normal",
+                        "regimeState": anchor_state,
                         "midPrice": dec_unsigned(sb_prob),
                         "pricingSurface": { "markPrice": dec_unsigned(sb_prob) }
                     }
@@ -724,7 +761,15 @@ pub fn build_monday_v3_batches(
 
             let is_maker = has_two_sided && side.action == ExecutionAction::MakerZeroFeeBid;
             let is_taker = has_two_sided && side.action == ExecutionAction::TakerShockSnipe;
-            let is_actionable = is_maker || is_taker;
+            let verified = poly_regime_state == "normal"
+                && g.rule_verdict.passed
+                && g.injuries_verified
+                && g.volume_24h_usd.is_some_and(|v| v >= 2_000.0);
+            let is_actionable = verified
+                && g.clock_window == ClockSafetyWindow::PreGameSafe
+                && (is_maker || is_taker)
+                && side.recommended_usd.is_finite()
+                && side.recommended_usd > 0.0;
             if is_actionable {
                 actionable_signals += 1;
             }
@@ -815,8 +860,50 @@ pub fn build_monday_v3_batches(
                 cost_breakdown.insert("slippageBps".to_owned(), json!(slippage_bps));
             }
             let opp_id = format!("src:opp:nba:{date_iso}:{pair_key}:{team}");
-            opportunity_ids.push(opp_id.clone());
-            opportunities.push(json!({
+            // The pregame model must return NoTrade during play. Let the Q4
+            // model adjudicate only a verified intermission on this exact book.
+            if verified
+                && input.options.event_checkpoints
+                && input.options.market_quotes
+                && g.clock_window == ClockSafetyWindow::InPlayLive
+                && !side.token_id.is_empty()
+                && g.event_checkpoint.as_ref().is_some_and(|cp| {
+                    cp.checkpoint_code == "END_Q3"
+                        && cp.observed_at == observed_iso
+                        && cp.known_at.as_deref() == Some(&observed_iso)
+                        && cp.domain_context_json.is_some()
+                })
+            {
+                let budget = g.max_per_game_usd
+                    - input.ledger.game_committed_excluding_key(&g.poly_slug, "");
+                if budget.is_finite() && budget > 0.0 {
+                    dead_ball_candidates.push(DeadBallCandidate {
+                        underlying: underlying_id.clone(),
+                        instrument: inst_id.clone(),
+                        opportunity: opp_id.clone(),
+                        team: team.clone(),
+                        slug: g.poly_slug.clone(),
+                        token: side.token_id.clone(),
+                        markets: [
+                            Some(poly_mkt_id.clone()),
+                            kalshi_mkt_id.clone(),
+                            sb_mkt_id.clone(),
+                        ]
+                        .into_iter()
+                        .flatten()
+                        .collect(),
+                        bid: side.poly_best_bid.context("missing dead-ball bid")?,
+                        ask: side.poly_best_ask.context("missing dead-ball ask")?,
+                        budget,
+                    });
+                }
+            }
+            let (opps, legs) = if is_actionable {
+                (&mut opportunities, &mut opportunity_legs)
+            } else {
+                (&mut local_opportunities, &mut local_legs)
+            };
+            opps.push(json!({
                 "key": opp_id,
                 "properties": {
                     "title": opp_title,
@@ -861,8 +948,7 @@ pub fn build_monday_v3_batches(
 
             if let Some(entry_px) = entry_px_opt {
                 let leg0_id = format!("src:oppleg:nba:{date_iso}:{pair_key}:{team}:0");
-                opportunity_leg_ids.push(leg0_id.clone());
-                opportunity_legs.push(json!({
+                legs.push(json!({
                     "key": leg0_id,
                     "properties": {
                         "title": format!("Leg 0 Polymarket {} {team}", if is_maker { "Zero-Fee Maker Bid" } else { "CLOB V2 Taker" }),
@@ -890,8 +976,7 @@ pub fn build_monday_v3_batches(
                 let anchor_leg_idx = usize::from(entry_px_opt.is_some());
                 let leg1_id =
                     format!("src:oppleg:nba:{date_iso}:{pair_key}:{team}:{anchor_leg_idx}");
-                opportunity_leg_ids.push(leg1_id.clone());
-                opportunity_legs.push(json!({
+                legs.push(json!({
                     "key": leg1_id,
                     "properties": {
                         "title": format!("Leg {anchor_leg_idx} Institutional Pricing Anchor {team}"),
@@ -1188,9 +1273,20 @@ pub fn build_monday_v3_batches(
         },
     ];
 
-    // Live MondayV3 Ontology receives ONLY real cross-venue market/regime observations,
-    // PlaybookProgram metadata, and non-executable research Opportunity records (9 sources).
-    // Simulated Shadow accounts/balances/mandates/receipts/telemetry stay strictly in Research ETL (6 sources).
+    let opportunity_ids = row_keys(&opportunities)?;
+    let opportunity_leg_ids = row_keys(&opportunity_legs)?;
+    let raw_regimes = regimes.clone();
+    if !input.options.market_quotes {
+        for row in &mut regimes {
+            let props = row["properties"]
+                .as_object_mut()
+                .context("invalid regime")?;
+            for name in QUOTE_FIELDS {
+                props.remove(name);
+            }
+        }
+    }
+
     let ordered_batches = vec![
         StreamBatchSpec {
             source: "ExecutionVenueSource",
@@ -1255,6 +1351,18 @@ pub fn build_monday_v3_batches(
             source: "ExecutionTelemetrySource",
             rows: telemetry,
         },
+        StreamBatchSpec {
+            source: "MarketRegimeSource",
+            rows: raw_regimes,
+        },
+        StreamBatchSpec {
+            source: "OpportunitySource",
+            rows: local_opportunities,
+        },
+        StreamBatchSpec {
+            source: "OpportunityLegSource",
+            rows: local_legs,
+        },
     ];
 
     let relate_plans = vec![
@@ -1309,6 +1417,8 @@ pub fn build_monday_v3_batches(
     ];
 
     Ok(BuiltMondayV3Projection {
+        options: input.options,
+        dead_ball_candidates,
         ontology_version: ONTOLOGY_VERSION,
         observed_iso,
         now_iso,
@@ -1330,10 +1440,93 @@ pub fn build_monday_v3_batches(
     })
 }
 
-/// Fail-closed runtime boundary check refusing to emit simulated Shadow sources, Shadow TimeSeries,
-/// or Shadow object relations into live `MondayV3` Ontology.
+const QUOTE_FIELDS: [&str; 5] = [
+    "bidPrice",
+    "askPrice",
+    "midPrice",
+    "spreadBps",
+    "pricingSurface",
+];
+
+fn row_keys(rows: &[Value]) -> Result<Vec<String>> {
+    rows.iter()
+        .map(|row| {
+            row["key"]
+                .as_str()
+                .map(str::to_owned)
+                .context("missing NBA row key")
+        })
+        .collect()
+}
+
+pub(super) fn bounded_candidate(props: &Value) -> bool {
+    props["isBenchmark"] == false
+        && props["riskState"] == "bounded"
+        && props["rejectionReason"] == "none"
+        && props["executable"] == false
+        && props.get("mandateRef").is_none()
+}
+
+fn candidate_ids(batches: &[StreamBatchSpec]) -> BTreeSet<&str> {
+    batches
+        .iter()
+        .filter(|b| b.source == "OpportunitySource")
+        .flat_map(|b| &b.rows)
+        .filter_map(|row| row["key"].as_str())
+        .collect()
+}
+
+fn check_live_rows(
+    source: &str,
+    rows: &[Value],
+    options: ProjectionOptions,
+    candidates: &BTreeSet<&str>,
+) -> Result<()> {
+    for row in rows {
+        let props = &row["properties"];
+        match source {
+            "OpportunitySource" if !bounded_candidate(props) => bail!("invalid NBA opportunity"),
+            "OpportunityLegSource"
+                if !props["opportunityRef"]
+                    .as_str()
+                    .is_some_and(|id| candidates.contains(id)) =>
+            {
+                bail!("orphan NBA leg")
+            }
+            "UnderlyingSource"
+                if !options.event_checkpoints && props.get("eventCheckpoint").is_some() =>
+            {
+                bail!("NBA checkpoints disabled")
+            }
+            "MarketSource"
+                if props.get("spreadBpsSeries").is_some()
+                    || (props["venueRef"] == "src:market:polymarket"
+                        && props.get("feePpm").is_some()) =>
+            {
+                bail!("dynamic NBA market fields")
+            }
+            "MarketRegimeSource"
+                if !options.market_quotes
+                    && QUOTE_FIELDS.iter().any(|name| props.get(*name).is_some()) =>
+            {
+                bail!("NBA market quotes disabled")
+            }
+            "MarketRegimeSource"
+                if !matches!(props["regimeState"].as_str(), Some("normal" | "illiquid")) =>
+            {
+                bail!("invalid NBA clock regime")
+            }
+            _ => {}
+        }
+    }
+    Ok(())
+}
+
+/// Reject unapproved live facts and simulated shadow data before submission.
 pub fn assert_live_ontology_storage_boundary(built: &BuiltMondayV3Projection) -> Result<()> {
+    let candidates = candidate_ids(&built.ordered_batches);
     for batch in &built.ordered_batches {
+        check_live_rows(batch.source, &batch.rows, built.options, &candidates)?;
         if !batch.rows.is_empty() && FORBIDDEN_LIVE_SHADOW_SOURCES.contains(&batch.source) {
             bail!(
                 "Ontology storage boundary violation [{STREAM_NAME}]: refusing to write simulated shadow source {}({}) into live MondayV3 Ontology; use write_shadow_etl_snapshot",
@@ -1364,7 +1557,7 @@ pub fn assert_live_ontology_storage_boundary(built: &BuiltMondayV3Projection) ->
     Ok(())
 }
 
-/// Writes the 6 isolated simulated Shadow/Paper Research ETL batches and Shadow TimeSeries points
+/// Writes isolated simulation records, raw regimes, rejected signals and Shadow TimeSeries points
 /// into local append-only Research ETL storage (`monday.shadow_etl_snapshot.v1`), matching
 /// `monday-foundry-solution/research-pipeline/paper_engine/shadow_etl_boundary.mjs`.
 pub fn write_shadow_etl_snapshot(
@@ -1600,7 +1793,7 @@ impl RelatePlanCache {
     }
 }
 
-/// Pushes the 9 live `MondayV3 3.7.0` market/program/opportunity batches & real `market-mid-price`
+/// Pushes changed market facts, eligible candidates and optional `market-mid-price`
 /// TimeSeries to Foundry (`submit_stream_batch` -> `index_status` -> `ingest_time_series_batch` ->
 /// key-scoped chunked `RelateV3DomainRecords` -> `ScanCrossVenuePredictionOpportunities`),
 /// failing closed if any simulated Shadow source/series/relation is present.
@@ -1625,7 +1818,7 @@ pub async fn push_projection_to_foundry_locked(
     cfg: &FoundryTargetConfig,
     built: &BuiltMondayV3Projection,
     writer: Option<&super::ledger::StateDirWriterLock>,
-    relate_cache: Option<&mut RelatePlanCache>,
+    mut relate_cache: Option<&mut RelatePlanCache>,
     now_ms: i64,
     decision_deadline: tokio::time::Instant,
 ) -> Result<FoundryPushReceipt> {
@@ -1640,22 +1833,26 @@ pub async fn push_projection_to_foundry_locked(
         .build()
         .context("failed to build Foundry HTTP client")?;
 
-    let run_tag = &built.frame_sha256[0..12];
+    let proxy = projection_queue::Proxy::new(
+        &http,
+        &base_url,
+        cfg,
+        writer.map(super::ledger::StateDirWriterLock::state_dir),
+        decision_deadline,
+    );
     // Even a slow acquisition must make bounded progress on facts. Only the
     // original scan window can authorize decisions, never this extra grace.
     let facts_deadline =
         decision_deadline.max(tokio::time::Instant::now() + Duration::from_secs(5));
-    let (submitted_batches, time_series_ingested, relate_chunks_applied, release) =
+    let (mut submitted_batches, time_series_ingested, mut relate_chunks_applied, release) =
         tokio::time::timeout_at(
             facts_deadline,
             projection_queue::project(
-                &http,
-                &base_url,
-                cfg,
+                &proxy,
                 built,
-                writer.map(super::ledger::StateDirWriterLock::state_dir),
-                relate_cache,
+                relate_cache.as_deref_mut(),
                 now_ms,
+                Wave::Facts,
             ),
         )
         .await
@@ -1674,8 +1871,71 @@ pub async fn push_projection_to_foundry_locked(
         "organization": cfg.organization,
         "ontology": cfg.ontology,
     });
+    let mut pending_games: BTreeSet<_> = built
+        .dead_ball_candidates
+        .iter()
+        .map(|c| c.underlying.as_str())
+        .collect();
     let (live_engine_scan, ontology_inplay_decisions) =
         tokio::time::timeout_at(decision_deadline, async {
+            let mut decisions = Vec::new();
+            if !pending_games.is_empty() {
+                // Read games independently. Keep one writer for the shared journal.
+                let mut queries: FuturesUnordered<_> = pending_games
+                    .iter()
+                    .copied()
+                    .map(|game| {
+                        let query = dead_ball::evaluate(&http, &base_url, cfg, built, game);
+                        async move { (game, query.await) }
+                    })
+                    .collect();
+                let mut publish =
+                    async |slate: &BuiltMondayV3Projection, games: &[&str]| -> Result<()> {
+                        assert_live_ontology_storage_boundary(slate)?;
+                        let (published, _, links, _) = projection_queue::project(
+                            &proxy,
+                            slate,
+                            relate_cache.as_deref_mut(),
+                            now_ms,
+                            Wave::Adjudicated {
+                                release: &release,
+                                games,
+                            },
+                        )
+                        .await?;
+                        submitted_batches.extend(published);
+                        relate_chunks_applied += links;
+                        Ok(())
+                    };
+                let mut slate = dead_ball::candidate_slate(built);
+                let mut makers = BTreeMap::new();
+                let mut failures = Vec::new();
+                while let Some((game, result)) = queries.next().await {
+                    pending_games.remove(game);
+                    match result {
+                        Ok(Some(maker)) => {
+                            makers.insert(game, maker);
+                        }
+                        // Retire only this game's previous keys without waiting for other queries.
+                        Ok(None) => publish(&slate, &[game]).await?,
+                        Err(err) => failures.push(format!("{game} ({err:#})")),
+                    }
+                }
+                ensure!(
+                    failures.is_empty(),
+                    "EvaluateSportsInPlayReversal failed for {}",
+                    failures.join(", ")
+                );
+                // A failed query must never leave fresh legs under last frame's triage.
+                if !makers.is_empty() {
+                    let (games, evaluated): (Vec<_>, Vec<_>) = makers.into_iter().unzip();
+                    dead_ball::set_candidates(&mut slate, &evaluated)?;
+                    // Publication confirms every parent's triage before admitting any legs.
+                    publish(&slate, &games).await?;
+                    decisions =
+                        dead_ball::validate(&http, &base_url, cfg, built, evaluated).await?;
+                }
+            }
             let scan = foundry_post(
                 &http,
                 &base_url,
@@ -1684,14 +1944,19 @@ pub async fn push_projection_to_foundry_locked(
                 &scan_body,
             )
             .await?;
-            let decisions =
-                run_ontology_inplay_reasoning_pipeline(&http, &base_url, cfg, built, run_tag)
-                    .await?;
-            projection_queue::verify_reasoning_release(&http, &base_url, cfg, &release).await?;
+            proxy.verify_reasoning_release(&release).await?;
             Ok::<_, anyhow::Error>((scan, decisions))
         })
         .await
-        .context("NBA reasoning exceeded the scan deadline")??;
+        .with_context(|| {
+            if pending_games.is_empty() {
+                "NBA reasoning exceeded the scan deadline".to_owned()
+            } else {
+                format!(
+                    "EvaluateSportsInPlayReversal exceeded the scan deadline for {pending_games:?}"
+                )
+            }
+        })??;
     if tokio::time::Instant::now() >= decision_deadline {
         bail!("NBA decisions arrived after the scan deadline");
     }
@@ -1707,261 +1972,6 @@ pub async fn push_projection_to_foundry_locked(
         live_engine_scan,
         ontology_inplay_decisions,
     })
-}
-
-/// Runs `EvaluateSportsInPlayReversal` -> `RecordOpportunityTriage` ->
-/// `ValidatePredictionOpportunityTriage` inside `MondayV3 3.8.0` whenever any NBA `Underlying`
-/// enters a quiescent dead-ball intermission (`domainArchetype == "sports_inplay"`,
-/// `windowRegime == "quiescent_safe"`), returning ONLY Ontology-validated dead-ball decisions.
-async fn run_ontology_inplay_reasoning_pipeline(
-    http: &Client,
-    base_url: &str,
-    cfg: &FoundryTargetConfig,
-    built: &BuiltMondayV3Projection,
-    run_tag: &str,
-) -> Result<Vec<OntologyAdjudicatedInPlayDecision>> {
-    let mut quiescent_underlyings = Vec::new();
-    let mut opp_lookup: std::collections::HashMap<(String, String), (String, String, String)> =
-        std::collections::HashMap::new();
-
-    for batch in &built.ordered_batches {
-        if batch.source == "UnderlyingSource" {
-            for row in &batch.rows {
-                let Some(u_id) = row.get("key").and_then(Value::as_str) else {
-                    continue;
-                };
-                let is_quiescent_sports = row
-                    .pointer("/properties/eventCheckpoint/domainArchetype")
-                    .and_then(Value::as_str)
-                    == Some("sports_inplay")
-                    && row
-                        .pointer("/properties/eventCheckpoint/windowRegime")
-                        .and_then(Value::as_str)
-                        == Some("quiescent_safe");
-                if is_quiescent_sports {
-                    quiescent_underlyings.push(u_id.to_owned());
-                }
-            }
-        } else if batch.source == "InstrumentSource" {
-            for row in &batch.rows {
-                let Some(u_id) = row
-                    .pointer("/properties/underlyingRef")
-                    .and_then(Value::as_str)
-                else {
-                    continue;
-                };
-                let Some(outcome_team) = row
-                    .pointer("/properties/predictionSpec/outcomeId")
-                    .and_then(Value::as_str)
-                else {
-                    continue;
-                };
-                let Some(poly_slug) = row
-                    .pointer("/properties/predictionSpec/eventId")
-                    .and_then(Value::as_str)
-                else {
-                    continue;
-                };
-                let token_id = row
-                    .pointer("/properties/predictionSpec/tokenId")
-                    .and_then(Value::as_str)
-                    .unwrap_or_default()
-                    .to_owned();
-                // Opportunity ID pattern matches `src:opp:nba:{date_iso}:{away}-{home}:{team}`
-                if let Some(rest) = u_id.strip_prefix("src:underlying:nba:") {
-                    let opp_id = format!("src:opp:nba:{rest}:{outcome_team}");
-                    opp_lookup.insert(
-                        (u_id.to_owned(), outcome_team.to_owned()),
-                        (opp_id, poly_slug.to_owned(), token_id),
-                    );
-                }
-            }
-        }
-    }
-
-    if quiescent_underlyings.is_empty() {
-        return Ok(Vec::new());
-    }
-
-    let mut adjudicated = Vec::new();
-    for u_id in quiescent_underlyings {
-        let eval_body = json!({
-            "function": "EvaluateSportsInPlayReversal",
-            "input": {
-                "underlying": { "type": "Underlying", "id": u_id },
-                "asOf": built.observed_iso,
-            },
-            "organization": cfg.organization,
-            "ontology": cfg.ontology,
-        });
-        let eval_resp = foundry_post(
-            http,
-            base_url,
-            &cfg.bearer_token,
-            "/ontology/functions",
-            &eval_body,
-        )
-        .await
-        .with_context(|| format!("EvaluateSportsInPlayReversal failed for {u_id}"))?;
-
-        let Some(assessments) = eval_resp.get("assessments").and_then(Value::as_array) else {
-            continue;
-        };
-
-        for item in assessments {
-            let Some(outcome_team) = item.get("outcomeCode").and_then(Value::as_str) else {
-                continue;
-            };
-            let Some((opp_id, poly_slug, token_id)) =
-                opp_lookup.get(&(u_id.clone(), outcome_team.to_owned()))
-            else {
-                continue;
-            };
-            let risk_state = item
-                .get("riskState")
-                .and_then(Value::as_str)
-                .unwrap_or("rejected");
-            let rejection_reason = item
-                .get("rejectionReason")
-                .and_then(Value::as_str)
-                .unwrap_or("cost_exceeds_edge");
-            let Some(forecast_assessment) = item.get("forecastAssessment") else {
-                continue;
-            };
-            let causal_summary = forecast_assessment
-                .get("causalSummary")
-                .and_then(Value::as_str)
-                .unwrap_or("EvaluateSportsInPlayReversal")
-                .to_owned();
-
-            let net_maker_edge_bps = item
-                .get("netMakerEdgeBps")
-                .and_then(Value::as_f64)
-                .unwrap_or(0.0);
-            let net_taker_edge_bps = item
-                .get("netTakerEdgeBps")
-                .and_then(Value::as_f64)
-                .unwrap_or(0.0);
-            let tier_for_edge = forecast_assessment
-                .get("recommendedExecutionTier")
-                .and_then(Value::as_str)
-                .unwrap_or("no_trade");
-            let effective_edge_bps = if tier_for_edge == "taker_shock_snipe" {
-                net_taker_edge_bps
-            } else {
-                net_maker_edge_bps
-            };
-
-            // Persist the Ontology forecast assessment & triage onto the Opportunity
-            let triage_req = json!({
-                "action": "RecordOpportunityTriage",
-                "input": {
-                    "opportunity": { "type": "Opportunity", "id": opp_id },
-                    "riskState": risk_state,
-                    "rejectionReason": rejection_reason,
-                    "triageNotes": causal_summary,
-                    "estimatedEdgeBps": effective_edge_bps,
-                    "totalCostBps": 0.0,
-                    "forecastAssessment": forecast_assessment,
-                },
-                "requestId": format!("nba-inplay-triage-{run_tag}-{}", &Uuid::new_v4().to_string()[0..8]),
-                "organization": cfg.organization,
-                "ontology": cfg.ontology,
-            });
-            foundry_post(
-                http,
-                base_url,
-                &cfg.bearer_token,
-                "/ontology/actions",
-                &triage_req,
-            )
-            .await
-            .with_context(|| format!("RecordOpportunityTriage failed for {opp_id}"))?;
-
-            // Validate through the domain-agnostic Ontology triage gate
-            let val_req = json!({
-                "function": "ValidatePredictionOpportunityTriage",
-                "input": {
-                    "opportunity": { "type": "Opportunity", "id": opp_id },
-                    "asOf": built.observed_iso,
-                },
-                "organization": cfg.organization,
-                "ontology": cfg.ontology,
-            });
-            let val_resp = foundry_post(
-                http,
-                base_url,
-                &cfg.bearer_token,
-                "/ontology/functions",
-                &val_req,
-            )
-            .await
-            .with_context(|| format!("ValidatePredictionOpportunityTriage failed for {opp_id}"))?;
-
-            let valid = val_resp
-                .get("valid")
-                .and_then(Value::as_bool)
-                .unwrap_or(false);
-            let disposition = val_resp
-                .get("recommendedDisposition")
-                .and_then(Value::as_str)
-                .unwrap_or("reject_validation_gate")
-                .to_owned();
-            let tier = forecast_assessment
-                .get("recommendedExecutionTier")
-                .and_then(Value::as_str)
-                .unwrap_or("no_trade")
-                .to_owned();
-            let cancel_before_live = forecast_assessment
-                .get("cancelBeforeLiveResume")
-                .and_then(Value::as_bool)
-                .unwrap_or(true);
-            let posterior_prob = forecast_assessment
-                .get("posteriorProb")
-                .and_then(Value::as_f64)
-                .unwrap_or(0.0);
-            let market_anchor_prob = forecast_assessment
-                .get("marketAnchorProb")
-                .and_then(Value::as_f64)
-                .unwrap_or(0.0);
-            let maker_bid_quote = item
-                .get("makerBidQuote")
-                .and_then(Value::as_f64)
-                .unwrap_or(0.0);
-            let net_maker_edge_bps = item
-                .get("netMakerEdgeBps")
-                .and_then(Value::as_f64)
-                .unwrap_or(0.0);
-            let recommended_usd = item
-                .get("recommendedUsd")
-                .and_then(Value::as_f64)
-                .unwrap_or(0.0);
-
-            let is_approved = valid
-                && disposition == "shadow_candidate"
-                && tier == "maker_zero_fee_bid"
-                && recommended_usd > 0.0;
-            adjudicated.push(OntologyAdjudicatedInPlayDecision {
-                opportunity_id: opp_id.clone(),
-                underlying_id: u_id.clone(),
-                poly_slug: poly_slug.clone(),
-                outcome_team: outcome_team.to_owned(),
-                token_id: token_id.clone(),
-                maker_bid_quote,
-                recommended_usd,
-                posterior_prob,
-                market_anchor_prob,
-                net_maker_edge_bps,
-                recommended_execution_tier: tier,
-                cancel_before_live_resume: cancel_before_live,
-                validation_passed: is_approved,
-                recommended_disposition: disposition,
-                causal_summary,
-            });
-        }
-    }
-
-    Ok(adjudicated)
 }
 
 async fn foundry_post(

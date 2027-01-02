@@ -44,6 +44,8 @@ from .ncaa import (
     parse_iso_utc_strict,
     run_ncaa_live_schedule_prediction,
     run_ncaa_walkforward_backtest_and_backfill,
+    validate_ncaa_output_paths,
+    write_ncaa_export,
 )
 from .q4_surge_study import (
     Q4L2ReplaySpec,
@@ -58,31 +60,6 @@ from .settlement import (
     write_json_canonical,
 )
 from .spec import NbaBacktestSpec
-
-
-def _write_ncaa_report_no_clock_mix(path: Path, report: dict) -> None:
-    if path.is_file() and path.stat().st_size > 0:
-        existing = json.loads(path.read_text(encoding="utf-8"))
-        if isinstance(existing, dict):
-            prev_replay = existing.get("is_replay")
-            prev_mode = existing.get("clock_mode")
-            new_replay = report.get("is_replay")
-            new_mode = report.get("clock_mode")
-            if (
-                prev_replay is not None
-                and new_replay is not None
-                and bool(prev_replay) != bool(new_replay)
-            ):
-                raise ValueError(
-                    f"Clock-mode mixing blocked on output_json {path}: "
-                    f"existing is_replay={prev_replay} ({prev_mode!r}), new is_replay={new_replay} ({new_mode!r})"
-                )
-            if prev_mode and new_mode and prev_mode != new_mode:
-                raise ValueError(
-                    f"Clock-mode mixing blocked on output_json {path}: "
-                    f"existing clock_mode={prev_mode!r}, new clock_mode={new_mode!r}"
-                )
-    write_json_canonical(path, report)
 
 
 def _parse_slippage_bps(raw: str) -> tuple[int, ...]:
@@ -337,7 +314,7 @@ def main(argv: list[str] | None = None) -> int:
     p_ncaa_pred.add_argument("--prior-season-end", help="Optional prior season end YYYY-MM-DD")
     p_ncaa_pred.add_argument("--known-at", help="Explicit UTC ISO-8601 knownAt timestamp (default: current UTC)")
     p_ncaa_pred.add_argument("--state-dir", required=True, type=Path)
-    p_ncaa_pred.add_argument("--monday-v3-out", type=Path, help="Optional MondayV3 read-only projection JSON path")
+    p_ncaa_pred.add_argument("--monday-v3-out", type=Path, help="Local NCAA Research ETL snapshot path. Ontology writes are blocked.")
     p_ncaa_pred.add_argument("--output-json", type=Path)
     p_ncaa_pred.add_argument("--print-table", action="store_true", help="Print ASCII summary table before JSON")
     p_ncaa_pred.add_argument("--max-workers", type=int, default=8)
@@ -643,6 +620,12 @@ def main(argv: list[str] | None = None) -> int:
         print(json.dumps(report, indent=2, sort_keys=True))
         return 0
 
+    if args.command in {"predict-ncaa", "backfill-ncaa", "backtest-ncaa"}:
+        if args.state_dir is not None:
+            args.state_dir = args.state_dir.resolve()
+        if args.output_json is not None:
+            args.output_json = args.output_json.resolve()
+
     if args.command == "predict-ncaa":
         if args.date and (args.start_date or args.end_date):
             raise ValueError(
@@ -684,16 +667,18 @@ def main(argv: list[str] | None = None) -> int:
             known_at_utc_ms=known_ms,
             prior_season_range=prior_range,
             monday_v3_out=args.monday_v3_out,
+            output_json=args.output_json,
             max_workers=args.max_workers,
         )
         if args.output_json is not None:
-            _write_ncaa_report_no_clock_mix(args.output_json, report)
+            write_ncaa_export(args.output_json, report, state_dir=args.state_dir)
         if args.print_table:
             print(format_ncaa_prediction_table(report), file=sys.stderr)
         print(json.dumps(report, indent=2, sort_keys=True))
         return 0
 
     if args.command == "backfill-ncaa":
+        validate_ncaa_output_paths(args.state_dir, output_json=args.output_json)
         loaded_outcomes = (
             load_outcomes_json(args.outcomes_json) if args.outcomes_json is not None else None
         )
@@ -704,11 +689,13 @@ def main(argv: list[str] | None = None) -> int:
             max_workers=args.max_workers,
         )
         if args.output_json is not None:
-            _write_ncaa_report_no_clock_mix(args.output_json, report)
+            write_ncaa_export(args.output_json, report, state_dir=args.state_dir)
         print(json.dumps(report, indent=2, sort_keys=True))
         return 0
 
     if args.command == "backtest-ncaa":
+        if args.state_dir is not None:
+            validate_ncaa_output_paths(args.state_dir, output_json=args.output_json)
         if bool(args.prior_season_start) != bool(args.prior_season_end):
             raise ValueError(
                 "backtest-ncaa requires both --prior-season-start and --prior-season-end or neither"
@@ -729,7 +716,7 @@ def main(argv: list[str] | None = None) -> int:
             max_workers=args.max_workers,
         )
         if args.output_json is not None:
-            _write_ncaa_report_no_clock_mix(args.output_json, report)
+            write_ncaa_export(args.output_json, report, state_dir=args.state_dir)
         print(json.dumps(report, indent=2, sort_keys=True))
         return 0
 

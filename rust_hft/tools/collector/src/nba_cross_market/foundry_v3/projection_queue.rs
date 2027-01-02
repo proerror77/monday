@@ -38,6 +38,9 @@ pub(super) fn submission_rejection(status: u16, text: &str) -> Option<Rejection>
 struct Journal {
     release: String,
     confirmed: BTreeMap<String, (String, i64)>,
+    // Each stream owns its current slate. Keep this proof across release changes.
+    #[serde(default)]
+    active: BTreeMap<String, (BTreeSet<String>, i64)>,
     pending: Option<Frame>,
     last_rejection: Option<Value>,
 }
@@ -51,9 +54,57 @@ struct Frame {
     points: Vec<Value>,
     relations: Vec<Relation>,
     linked: usize,
+    // Each request ID binds a confirmed action to this exact parent and forecast.
+    #[serde(default)]
+    triaged: BTreeSet<String>,
 }
 
-// Replay only key-scoped relation writes. Never checkpoint a decision or a quote.
+impl Frame {
+    fn has_unverified_attempt(&self) -> bool {
+        self.batches
+            .iter()
+            .any(|b| b.stage == BatchStage::AttemptedUnverified)
+    }
+
+    fn only_unsent_work_remains(&self) -> bool {
+        self.batches
+            .last()
+            .is_some_and(|b| b.stage == BatchStage::NotSubmitted)
+            && self.batches.iter().all(|b| match b.stage {
+                BatchStage::NotSubmitted => b.tx.is_none(),
+                BatchStage::AttemptedUnverified => false,
+                BatchStage::Confirmed => {
+                    b.tx.as_ref()
+                        .is_some_and(|tx| tx.digest.is_some() && tx.release.is_some())
+                }
+            })
+    }
+
+    fn has_makers(&self) -> bool {
+        self.batches.first().is_some_and(|batch| {
+            batch.source == "OpportunitySource"
+                && batch
+                    .rows
+                    .iter()
+                    .any(|r| r["properties"].get("forecastAssessment").is_some())
+        })
+    }
+
+    fn check_intent(&self, batch: &Batch, options: ProjectionOptions) -> Result<()> {
+        let candidates = self
+            .batches
+            .iter()
+            .filter(|b| b.source == "OpportunitySource")
+            .flat_map(|b| &b.rows)
+            .filter(|row| bounded_candidate(&row["properties"]))
+            .filter_map(|row| row["key"].as_str())
+            .collect();
+        check_live_rows(&batch.source, &batch.rows, options, &candidates)
+            .context("unresolved NBA intent violates projection policy, inspect checkpoint")
+    }
+}
+
+// Replay only key-scoped relation writes. Never arm a quote from a checkpoint.
 #[derive(Serialize, Deserialize)]
 struct Relation {
     key: (String, String, Vec<String>),
@@ -94,10 +145,23 @@ fn relation_chunks(
     chunks
 }
 
+#[derive(Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+enum BatchStage {
+    NotSubmitted,
+    // Old checkpoints did not distinguish a lost response from an unsent intent.
+    #[default]
+    AttemptedUnverified,
+    Confirmed,
+}
+
 #[derive(Serialize, Deserialize)]
 struct Batch {
     source: String,
     rows: Vec<Value>,
+    #[serde(default)]
+    deleted: Vec<String>,
+    #[serde(default)]
+    stage: BatchStage,
     tx: Option<Transaction>,
 }
 
@@ -109,8 +173,38 @@ struct Transaction {
     release: Option<String>,
 }
 
-fn static_source(source: &str) -> bool {
-    matches!(source, "ExecutionVenueSource" | "SettlementUnitSource")
+#[derive(Clone, Copy)]
+pub(super) enum Wave<'a> {
+    Facts,
+    Adjudicated {
+        release: &'a str,
+        games: &'a [&'a str],
+    },
+}
+
+// Compare each object separately. A new game must not refresh the whole slate.
+fn row_proof(source: &str, row: &Value) -> Result<Option<(String, String)>> {
+    let props = &row["properties"];
+    let proof = match source {
+        "MarketSource" => {
+            props["status"].as_str().context("missing market status")?;
+            sha256_jcs_value(row)
+        }
+        "MarketRegimeSource" => props["regimeState"]
+            .as_str()
+            .context("missing regime state")?
+            .to_owned(),
+        "UnderlyingSource" => props
+            .get("eventCheckpoint")
+            .map(sha256_jcs_value)
+            .unwrap_or_default(),
+        "InstrumentSource" | "ExecutionVenueSource" | "SettlementUnitSource" => {
+            sha256_jcs_value(row)
+        }
+        _ => return Ok(None),
+    };
+    let key = row["key"].as_str().context("missing NBA object key")?;
+    Ok(Some((format!("{source}/{key}"), proof)))
 }
 
 impl Journal {
@@ -135,21 +229,113 @@ impl Journal {
         Ok(())
     }
 
-    fn unchanged(&self, spec: &StreamBatchSpec, now_ms: i64) -> bool {
-        static_source(spec.source)
-            && self.confirmed.get(spec.source).is_some_and(|(hash, at)| {
-                now_ms >= *at
-                    && now_ms.saturating_sub(*at) < RelatePlanCache::DEFAULT_TTL_MS
-                    && *hash == sha256_jcs_value(&json!(spec.rows))
+    fn plan(
+        &self,
+        built: &BuiltMondayV3Projection,
+        now_ms: i64,
+        wave: Wave<'_>,
+    ) -> Result<Vec<Batch>> {
+        let mut planned = Vec::new();
+        let mut seen = BTreeSet::new();
+        let active_markets: BTreeSet<_> = built
+            .ordered_batches
+            .iter()
+            .filter(|b| b.source == "OpportunityLegSource")
+            .flat_map(|b| &b.rows)
+            .filter_map(|r| r["properties"]["marketRef"].as_str())
+            .collect();
+        let current_quotes: BTreeSet<_> = built
+            .dead_ball_candidates
+            .iter()
+            .flat_map(|candidate| candidate.markets.iter().map(String::as_str))
+            .collect();
+        // Facts defer all Q3 games. A retirement owns one game. The maker
+        // batch owns only the games that passed adjudication.
+        let pending: BTreeSet<_> = built
+            .dead_ball_candidates
+            .iter()
+            .filter(|c| match wave {
+                Wave::Facts => true,
+                Wave::Adjudicated { games, .. } => games.contains(&c.underlying.as_str()),
             })
+            .flat_map(|c| {
+                [
+                    c.opportunity.clone(),
+                    dead_ball::maker_leg_key(&c.opportunity),
+                ]
+            })
+            .collect();
+        let owns = |key: &String| match wave {
+            Wave::Facts => !pending.contains(key),
+            Wave::Adjudicated { .. } => pending.contains(key),
+        };
+        for spec in &built.ordered_batches {
+            let opportunity = matches!(spec.source, "OpportunitySource" | "OpportunityLegSource");
+            let mut deleted = Vec::new();
+            if opportunity {
+                let current: BTreeSet<_> = row_keys(&spec.rows)?.into_iter().collect();
+                ensure!(
+                    current.len() == spec.rows.len(),
+                    "duplicate NBA candidate key"
+                );
+                ensure!(
+                    current.iter().all(owns),
+                    "NBA candidate outside projection wave"
+                );
+                if let Some((active, at)) = self.active.get(spec.source) {
+                    ensure!(now_ms >= *at, "regressive NBA candidate frame");
+                    deleted.extend(active.difference(&current).filter(|key| owns(key)).cloned());
+                }
+            }
+            let mut rows = Vec::new();
+            for row in &spec.rows {
+                if let Some((id, proof)) = row_proof(spec.source, row)? {
+                    ensure!(seen.insert(id.clone()), "ambiguous NBA object key {id}");
+                    if let Some((confirmed, at)) = self.confirmed.get(&id) {
+                        let expired = now_ms.saturating_sub(*at) >= RelatePlanCache::DEFAULT_TTL_MS;
+                        let refresh = match spec.source {
+                            "ExecutionVenueSource" | "SettlementUnitSource" => expired,
+                            "MarketRegimeSource" => row["properties"]["marketRef"]
+                                .as_str()
+                                .is_some_and(|market| {
+                                    (expired
+                                        && proof == "normal"
+                                        && active_markets.contains(market))
+                                        || (now_ms > *at && current_quotes.contains(market))
+                                }),
+                            _ => false,
+                        };
+                        // Disabling checkpoints must not overwrite the last observation.
+                        let static_underlying =
+                            spec.source == "UnderlyingSource" && proof.is_empty();
+                        if now_ms >= *at && !refresh && (static_underlying || *confirmed == proof) {
+                            continue;
+                        }
+                    }
+                }
+                rows.push(row.clone());
+            }
+            if !rows.is_empty() || !deleted.is_empty() {
+                planned.push(Batch {
+                    deleted,
+                    source: spec.source.to_owned(),
+                    rows,
+                    stage: BatchStage::NotSubmitted,
+                    tx: None,
+                });
+            }
+        }
+        Ok(planned)
     }
 }
 
-struct Proxy<'a> {
+pub(super) struct Proxy<'a> {
     http: &'a Client,
     base_url: &'a str,
     cfg: &'a FoundryTargetConfig,
     path: Option<PathBuf>,
+    target: String,
+    decision_deadline: tokio::time::Instant,
 }
 
 impl Proxy<'_> {
@@ -179,35 +365,71 @@ impl Proxy<'_> {
 
     // Only a lost response may repeat the POST. The Stream Proxy returns the
     // original id and offset for the exact (owner, ontology, source, stream, batchId, payload).
-    async fn submit_intent(&self, journal: &mut Journal, recovering: bool) -> Result<()> {
+    async fn submit_intent(&self, journal: &mut Journal, index: usize) -> Result<()> {
         let frame = journal.pending.as_mut().context("missing pending frame")?;
         let batch = frame
             .batches
-            .last_mut()
+            .get_mut(index)
             .context("missing submission intent")?;
         ensure!(
-            batch.tx.is_none() && !FORBIDDEN_LIVE_SHADOW_SOURCES.contains(&batch.source.as_str()),
+            batch.tx.is_none()
+                && batch.stage != BatchStage::Confirmed
+                && !FORBIDDEN_LIVE_SHADOW_SOURCES.contains(&batch.source.as_str()),
             "invalid NBA stream intent"
         );
+        if !batch.deleted.is_empty() {
+            let prefix = match batch.source.as_str() {
+                "OpportunitySource" => "src:opp:nba:",
+                "OpportunityLegSource" => "src:oppleg:nba:",
+                _ => bail!("invalid NBA deletion source"),
+            };
+            let (active, _) = journal
+                .active
+                .get(&batch.source)
+                .context("missing NBA active slate")?;
+            ensure!(
+                batch
+                    .deleted
+                    .iter()
+                    .all(|key| key.starts_with(prefix) && active.contains(key)),
+                "refusing to delete an unconfirmed NBA object"
+            );
+        }
         let mut body = json!({
             "source": batch.source, "stream": STREAM_NAME, "observedAt": frame.observed_at,
-            "mode": "stream", "rows": batch.rows, "deleted": [],
+            "mode": "stream", "rows": batch.rows, "deleted": batch.deleted,
         });
         let batch_id = format!(
             "nba-rust-v370-{}",
             sha256_jcs_value(&json!([journal.release, frame.hash, body]))
         );
         body["batchId"] = json!(batch_id);
-        let reply = match self.post("submit_stream_batch", body).await {
+        let first_attempt = batch.stage == BatchStage::NotSubmitted;
+        if first_attempt {
+            // A crash at any point after this save must be treated as a possible admission.
+            batch.stage = BatchStage::AttemptedUnverified;
+            journal.save(self.path.as_deref())?;
+        }
+        let result = self.post("submit_stream_batch", body).await;
+        let frame = journal.pending.as_mut().context("missing pending frame")?;
+        let batch = &mut frame.batches[index];
+        let reply = match result {
             Ok(reply) => reply,
             Err(error) => {
                 let source = batch.source.clone();
-                if let Some(reason) = error.downcast_ref::<Rejection>().filter(|_| !recovering) {
+                if let Some(reason) = error.downcast_ref::<Rejection>().filter(|_| first_attempt) {
                     journal.last_rejection = Some(json!({"frame":frame.hash, "source":source,
                         "batchId":batch_id, "reason":reason.0, "release":journal.release}));
                     // Reconcile the accepted prefix before the next frame. Its
                     // expected count prevents it from authorizing downstream work.
-                    frame.batches.pop();
+                    frame.batches.truncate(index);
+                    if frame
+                        .batches
+                        .iter()
+                        .all(|b| b.stage == BatchStage::Confirmed)
+                    {
+                        journal.pending = None;
+                    }
                     journal.save(self.path.as_deref())?;
                 }
                 return Err(error.context(format!("submit_stream_batch {source} {batch_id}")));
@@ -226,7 +448,8 @@ impl Proxy<'_> {
             digest: None,
             release: None,
         });
-        journal.save(self.path.as_deref())
+        // The caller saves the receipt before its next await.
+        Ok(())
     }
 
     async fn link(&self, chunk: &Relation) -> Result<()> {
@@ -256,29 +479,165 @@ impl Proxy<'_> {
         Ok(())
     }
 
+    async fn confirm_triage(&self, journal: &mut Journal, release: &str) -> Result<()> {
+        let path = self.path.as_deref();
+        let frame = journal.pending.as_ref().context("missing Q3 frame")?;
+        let [parents, legs] = frame.batches.as_slice() else {
+            bail!("missing Q3 maker batches");
+        };
+        let tx = parents.tx.as_ref().context("missing Q3 parent receipt")?;
+        ensure!(
+            legs.source == "OpportunityLegSource"
+                && legs.rows.len() == parents.rows.len()
+                && tx.release.as_deref() == Some(release)
+                && self.release().await? == release,
+            "unconfirmed Q3 parent batch or release"
+        );
+        let mut actions = FuturesUnordered::new();
+        for (parent, leg) in parents.rows.iter().zip(&legs.rows) {
+            let input = dead_ball::triage_input(parent, &frame.observed_at, &frame.hash)?;
+            ensure!(
+                leg["properties"]["entryAt"] == frame.observed_at
+                    && leg["properties"]["opportunityRef"] == parent["key"],
+                "Q3 leg does not match its parent and frame"
+            );
+            let digest = sha256_jcs_value(&json!([self.target, release, tx.id, frame.hash, input]));
+            let request_id = format!("nba-inplay-triage-{digest}");
+            if frame.triaged.contains(&request_id) {
+                continue;
+            }
+            actions.push(async move {
+                let body = json!({
+                    "action":"RecordOpportunityTriage", "input":input, "requestId":request_id,
+                    "organization":self.cfg.organization, "ontology":self.cfg.ontology
+                });
+                let receipt = foundry_post(
+                    self.http,
+                    self.base_url,
+                    &self.cfg.bearer_token,
+                    "/ontology/actions",
+                    &body,
+                )
+                .await
+                .with_context(|| {
+                    format!(
+                        "RecordOpportunityTriage failed for {}",
+                        input["opportunity"]["id"]
+                    )
+                })?;
+                ensure!(
+                    receipt["type"] == "Opportunity" && receipt["id"] == input["opportunity"]["id"],
+                    "RecordOpportunityTriage returned the wrong object for {}",
+                    input["opportunity"]["id"]
+                );
+                Ok::<_, anyhow::Error>(request_id)
+            });
+        }
+        let mut errors = Vec::new();
+        while let Some(result) = actions.next().await {
+            match result {
+                Ok(id) => {
+                    journal
+                        .pending
+                        .as_mut()
+                        .context("missing Q3 frame")?
+                        .triaged
+                        .insert(id);
+                    journal.save(path)?;
+                }
+                Err(err) => errors.push(format!("{err:#}")),
+            }
+        }
+        ensure!(errors.is_empty(), "{}", errors.join(", "));
+        ensure!(
+            self.release().await? == release,
+            "Foundry release changed during Q3 triage"
+        );
+        Ok(())
+    }
+
     async fn settle(
         &self,
         journal: &mut Journal,
         release: &str,
-        cache: Option<&mut RelatePlanCache>,
+        mut cache: Option<&mut RelatePlanCache>,
+        options: ProjectionOptions,
     ) -> Result<Vec<SubmittedBatchReceipt>> {
         let path = self.path.as_deref();
         let frame = journal.pending.as_ref().context("missing pending frame")?;
-        if frame.batches.last().is_some_and(|batch| batch.tx.is_none()) {
-            ensure!(
-                journal.release == release,
-                "unresolved NBA submission across publication change, inspect checkpoint"
-            );
-            self.submit_intent(journal, true).await?;
+        // Confirmed keys and their active-set updates were saved together. An unsent
+        // suffix belongs to the old release and cannot authorize a write on the new one.
+        if journal.release != release && frame.only_unsent_work_remains() {
+            journal.pending = None;
+            journal.confirmed.clear();
+            journal.save(path)?;
+            return Ok(Vec::new());
         }
-        let frame = journal.pending.as_ref().context("missing pending frame")?;
+        let makers = frame.has_makers();
+        let opted_in = options.event_checkpoints && options.market_quotes;
+        // A saved transaction can still prove admission after write authority ends.
+        let verify_only =
+            makers && (journal.release != release || !opted_in) && frame.has_unverified_attempt();
+        if makers && !verify_only {
+            ensure!(
+                opted_in,
+                "pending Q3 maker requires dead-ball projection opt-ins, inspect checkpoint"
+            );
+            ensure!(
+                tokio::time::Instant::now() < self.decision_deadline,
+                "pending Q3 maker exceeded the decision deadline"
+            );
+        }
         let mut receipts = Vec::new();
-        let mut projected = journal.release == release;
+        let observed_ms = DateTime::parse_from_rfc3339(&frame.observed_at)?.timestamp_millis();
+        let mut projected = !verify_only && journal.release == release;
         // Share one retry budget across all ids. Stop at the first unresolved receipt.
         let mut delays = [250, 500, 1000, 2000]
             .into_iter()
             .chain(std::iter::repeat_n(4000, 10));
         for index in 0..frame.batches.len() {
+            let frame = journal.pending.as_ref().context("missing pending frame")?;
+            let batch = &frame.batches[index];
+            let submit = batch.tx.is_none();
+            if submit {
+                // A superseded prefix cannot authorize its unsent suffix.
+                if !projected && batch.stage == BatchStage::NotSubmitted {
+                    break;
+                }
+                ensure!(
+                    !verify_only,
+                    "unverified Q3 submission without transaction id, retained checkpoint"
+                );
+                // A lost response can repeat a write. Recheck the current policy.
+                frame.check_intent(batch, options)?;
+                ensure!(
+                    journal.release == release,
+                    "unresolved NBA submission across publication change, inspect checkpoint"
+                );
+            }
+            if makers && index == 1 {
+                ensure!(
+                    projected || !submit,
+                    "unverified Q3 legs require current parent proof, retained checkpoint"
+                );
+                if projected {
+                    tokio::time::timeout_at(
+                        self.decision_deadline,
+                        self.confirm_triage(journal, release),
+                    )
+                    .await
+                    .context("Q3 triage exceeded the decision deadline")??;
+                }
+            }
+            if submit {
+                // A retry can run inside the extra grace period reserved for facts.
+                ensure!(
+                    !makers || tokio::time::Instant::now() < self.decision_deadline,
+                    "Q3 submission exceeded the decision deadline"
+                );
+                self.submit_intent(journal, index).await?;
+                journal.save(path)?;
+            }
             loop {
                 let frame = journal.pending.as_mut().context("missing pending frame")?;
                 let batch = &mut frame.batches[index];
@@ -333,7 +692,12 @@ impl Proxy<'_> {
                 let matching_snapshot = at_cursor.is_some_and(|proof| {
                     proof["offset"] == status["offset"] && proof["observedAt"] == frame.observed_at
                 });
-                if first_read {
+                let cursor = status["applied_offset"]
+                    .as_str()
+                    .and_then(|s| s.parse::<u64>().ok());
+                let applied =
+                    status["state"] == "applied" && cursor == Some(offset) && matching_snapshot;
+                if first_read && !applied {
                     journal.save(path)?;
                 }
                 if status["state"] == "pending" {
@@ -342,23 +706,60 @@ impl Proxy<'_> {
                         continue;
                     }
                 }
-                let cursor = status["applied_offset"]
-                    .as_str()
-                    .and_then(|s| s.parse::<u64>().ok());
                 ensure!(
                     matches!(status["state"].as_str(), Some("applied" | "canceled"))
                         && cursor.is_some_and(|n| n >= offset),
                     "Foundry batch {source} id={tx_id} state={} offset={offset} cursor={cursor:?}",
                     status["state"]
                 );
-                projected &=
-                    status["state"] == "applied" && cursor == Some(offset) && matching_snapshot;
+                projected &= applied;
+                let candidate = matches!(
+                    source.as_str(),
+                    "OpportunitySource" | "OpportunityLegSource"
+                );
+                let frame = journal.pending.as_mut().context("missing frame")?;
+                let batch = &mut frame.batches[index];
+                if candidate
+                    && status["state"] == "applied"
+                    && !applied
+                    && batch.stage == BatchStage::AttemptedUnverified
+                {
+                    bail!("unverified NBA {source} cursor proof, retained checkpoint");
+                }
+                // Record an applied prefix even when a later source fails admission.
+                if applied && candidate {
+                    if !batch.deleted.is_empty() {
+                        if let Some(cache) = cache.as_deref_mut() {
+                            cache
+                                .applied_at_ms
+                                .retain(|(domain, _, _), _| domain != "Opportunity");
+                        }
+                    }
+                    let active = journal.active.entry(source.clone()).or_default();
+                    if observed_ms >= active.1 {
+                        active.0.extend(row_keys(&batch.rows)?);
+                        for key in &batch.deleted {
+                            active.0.remove(key);
+                        }
+                        active.1 = observed_ms;
+                    }
+                }
                 receipts.push(SubmittedBatchReceipt {
                     source,
                     row_count,
                     tx_id,
                     final_state: "applied".into(),
                 });
+                if applied && batch.stage != BatchStage::Confirmed {
+                    batch.stage = BatchStage::Confirmed;
+                    if verify_only && !frame.has_unverified_attempt() {
+                        // Save active keys and retire the unsent suffix atomically.
+                        journal.pending = None;
+                        journal.save(path)?;
+                        return Ok(receipts);
+                    }
+                    journal.save(path)?;
+                }
                 break;
             }
         }
@@ -368,11 +769,16 @@ impl Proxy<'_> {
             projected = self.release().await? == release;
         }
         if projected && complete {
-            for items in frame.points.chunks(200) {
+            // A restart without the opt-in must also suppress pending time series.
+            let points = if options.timeseries {
+                frame.points.as_slice()
+            } else {
+                &[]
+            };
+            for items in points.chunks(200) {
                 ensure!(
-                    items
-                        .iter()
-                        .all(|item| item["datasource"] == "MarketSource"),
+                    items.iter().all(|item| item["datasource"] == "MarketSource"
+                        && item["sync"] == "market-mid-price"),
                     "invalid live NBA time series in checkpoint"
                 );
                 let reply = self
@@ -411,20 +817,30 @@ impl Proxy<'_> {
                 journal.save(path)?;
             }
             let frame = journal.pending.as_ref().context("missing pending frame")?;
-            let observed_ms = DateTime::parse_from_rfc3339(&frame.observed_at)?.timestamp_millis();
             if let Some(cache) = cache {
                 for chunk in &frame.relations {
-                    cache
+                    if cache
                         .applied_at_ms
-                        .insert(chunk.key.clone(), (chunk.digest.clone(), observed_ms));
+                        .get(&chunk.key)
+                        .is_none_or(|(_, at)| observed_ms >= *at)
+                    {
+                        cache
+                            .applied_at_ms
+                            .insert(chunk.key.clone(), (chunk.digest.clone(), observed_ms));
+                    }
                 }
             }
             for batch in &frame.batches {
-                if static_source(&batch.source) {
-                    journal.confirmed.insert(
-                        batch.source.clone(),
-                        (sha256_jcs_value(&json!(batch.rows)), observed_ms),
-                    );
+                for row in &batch.rows {
+                    if let Some((id, proof)) = row_proof(&batch.source, row)? {
+                        if journal
+                            .confirmed
+                            .get(&id)
+                            .is_none_or(|(_, at)| observed_ms >= *at)
+                        {
+                            journal.confirmed.insert(id, (proof, observed_ms));
+                        }
+                    }
                 }
             }
         } else {
@@ -440,51 +856,60 @@ impl Proxy<'_> {
     }
 }
 
-pub(super) async fn verify_reasoning_release(
-    http: &Client,
-    base_url: &str,
-    cfg: &FoundryTargetConfig,
-    expected: &str,
-) -> Result<()> {
-    let proxy = Proxy {
-        http,
-        base_url,
-        cfg,
-        path: None,
-    };
-    ensure!(
-        proxy.release().await? == expected,
-        "Foundry release changed during NBA reasoning"
-    );
-    Ok(())
+impl<'a> Proxy<'a> {
+    pub(super) fn new(
+        http: &'a Client,
+        base_url: &'a str,
+        cfg: &'a FoundryTargetConfig,
+        state_dir: Option<&Path>,
+        decision_deadline: tokio::time::Instant,
+    ) -> Self {
+        let target = sha256_jcs_value(&json!([
+            base_url,
+            cfg.organization,
+            cfg.ontology,
+            STREAM_NAME
+        ]));
+        Self {
+            http,
+            base_url,
+            cfg,
+            path: state_dir.map(|dir| dir.join(format!("nba-projection-{target}.json"))),
+            target,
+            decision_deadline,
+        }
+    }
+
+    pub(super) async fn verify_reasoning_release(&self, expected: &str) -> Result<()> {
+        ensure!(
+            self.release().await? == expected,
+            "Foundry release changed during NBA reasoning"
+        );
+        Ok(())
+    }
 }
 
 pub(super) async fn project(
-    http: &Client,
-    base_url: &str,
-    cfg: &FoundryTargetConfig,
+    proxy: &Proxy<'_>,
     built: &BuiltMondayV3Projection,
-    state_dir: Option<&Path>,
     mut relate: Option<&mut RelatePlanCache>,
     now_ms: i64,
+    wave: Wave<'_>,
 ) -> Result<(Vec<SubmittedBatchReceipt>, usize, usize, String)> {
-    let target = sha256_jcs_value(&json!([
-        base_url,
-        cfg.organization,
-        cfg.ontology,
-        STREAM_NAME
-    ]));
-    let proxy = Proxy {
-        http,
-        base_url,
-        cfg,
-        path: state_dir.map(|dir| dir.join(format!("nba-projection-{target}.json"))),
-    };
     let path = proxy.path.as_deref();
     let mut journal = Journal::open(path)?;
     let release = proxy.release().await?;
+    if let Wave::Adjudicated {
+        release: expected, ..
+    } = wave
+    {
+        ensure!(
+            expected == release,
+            "Foundry release changed before candidate publication"
+        );
+    }
     if let Some(cache) = relate.as_deref_mut() {
-        let scope = (target, release.clone());
+        let scope = (proxy.target.clone(), release.clone());
         if cache.scope.as_ref() != Some(&scope) {
             cache.applied_at_ms.clear();
             cache.scope = Some(scope);
@@ -494,7 +919,7 @@ pub(super) async fn project(
         let old = previous.hash.clone();
         let expected = previous.expected;
         let settled = proxy
-            .settle(&mut journal, &release, relate.as_deref_mut())
+            .settle(&mut journal, &release, relate.as_deref_mut(), built.options)
             .await?;
         eprintln!("Reconciled NBA frame {old}: {}/{expected} batches applied, skipping superseded decisions", settled.len());
     }
@@ -502,24 +927,12 @@ pub(super) async fn project(
         journal.confirmed.clear();
         journal.release.clone_from(&release);
     }
-    let planned: Vec<_> = built
-        .ordered_batches
-        .iter()
-        .filter(|batch| !batch.rows.is_empty() && !journal.unchanged(batch, now_ms))
-        .collect();
-    let mut market_keys = BTreeSet::new();
-    for batch in &built.ordered_batches {
-        if batch.source == "MarketSource" {
-            for row in &batch.rows {
-                let key = row["key"].as_str().context("missing market key")?;
-                ensure!(market_keys.insert(key), "ambiguous NBA market key {key}");
-            }
-        }
-    }
+    let observed_ms = DateTime::parse_from_rfc3339(&built.observed_iso)?.timestamp_millis();
+    let planned = journal.plan(built, observed_ms, wave)?;
     let points: Vec<_> = built
         .time_series_points
         .iter()
-        .filter(|pt| pt.value.is_finite())
+        .filter(|_| built.options.timeseries)
         .map(|pt| {
             json!({"sync":pt.sync,"datasource":pt.datasource,"seriesId":pt.series_id,
             "points":[{"ts":pt.ts,"observedAt":pt.ts,"value":pt.value}]})
@@ -539,7 +952,9 @@ pub(super) async fn project(
     let count = points.len();
     let relations = relation_chunks(built, relate.as_deref(), now_ms);
     let link_count = relations.len();
-    journal.pending = Some(Frame {
+    let makers =
+        matches!(wave, Wave::Adjudicated { .. }) && planned.iter().any(|b| !b.rows.is_empty());
+    let mut frame = Frame {
         hash: built.frame_sha256.clone(),
         observed_at: built.observed_iso.clone(),
         expected: planned.len(),
@@ -547,22 +962,40 @@ pub(super) async fn project(
         points,
         relations,
         linked: 0,
-    });
-    for spec in planned {
-        journal
-            .pending
-            .as_mut()
-            .context("missing pending frame")?
-            .batches
-            .push(Batch {
-                source: spec.source.to_owned(),
-                rows: spec.rows.clone(),
-                tx: None,
-            });
+        triaged: BTreeSet::new(),
+    };
+    if makers {
+        // Keep both intents durable before the first POST. Only settle may admit the legs.
+        frame.batches = planned;
+        ensure!(
+            frame.has_makers()
+                && frame.batches.len() == 2
+                && frame.batches[1].source == "OpportunityLegSource",
+            "invalid Q3 maker batches"
+        );
+        journal.pending = Some(frame);
         journal.save(path)?;
-        proxy.submit_intent(&mut journal, false).await?;
+    } else {
+        let has_batches = !planned.is_empty();
+        journal.pending = Some(frame);
+        for (index, batch) in planned.into_iter().enumerate() {
+            journal
+                .pending
+                .as_mut()
+                .context("missing pending frame")?
+                .batches
+                .push(batch);
+            // Persist the preceding receipt and the next unsent intent in one write.
+            journal.save(path)?;
+            proxy.submit_intent(&mut journal, index).await?;
+        }
+        if has_batches {
+            journal.save(path)?;
+        }
     }
-    let receipts = proxy.settle(&mut journal, &release, relate).await?;
+    let receipts = proxy
+        .settle(&mut journal, &release, relate, built.options)
+        .await?;
     ensure!(
         proxy.release().await? == release,
         "Foundry release changed before NBA reasoning"
@@ -571,4 +1004,4 @@ pub(super) async fn project(
 }
 
 #[cfg(test)]
-mod tests;
+pub(super) mod tests;
