@@ -60,6 +60,20 @@ struct Frame {
 }
 
 impl Frame {
+    fn only_unsent_work_remains(&self) -> bool {
+        self.batches
+            .last()
+            .is_some_and(|b| b.stage == BatchStage::NotSubmitted)
+            && self.batches.iter().all(|b| match b.stage {
+                BatchStage::NotSubmitted => b.tx.is_none(),
+                BatchStage::AttemptedUnverified => false,
+                BatchStage::Confirmed => {
+                    b.tx.as_ref()
+                        .is_some_and(|tx| tx.digest.is_some() && tx.release.is_some())
+                }
+            })
+    }
+
     fn has_makers(&self) -> bool {
         self.batches.first().is_some_and(|batch| {
             batch.source == "OpportunitySource"
@@ -125,12 +139,23 @@ fn relation_chunks(
     chunks
 }
 
+#[derive(Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+enum BatchStage {
+    NotSubmitted,
+    // Old checkpoints did not distinguish a lost response from an unsent intent.
+    #[default]
+    AttemptedUnverified,
+    Confirmed,
+}
+
 #[derive(Serialize, Deserialize)]
 struct Batch {
     source: String,
     rows: Vec<Value>,
     #[serde(default)]
     deleted: Vec<String>,
+    #[serde(default)]
+    stage: BatchStage,
     tx: Option<Transaction>,
 }
 
@@ -289,6 +314,7 @@ impl Journal {
                     deleted,
                     source: spec.source.to_owned(),
                     rows,
+                    stage: BatchStage::NotSubmitted,
                     tx: None,
                 });
             }
@@ -333,19 +359,16 @@ impl Proxy<'_> {
 
     // Only a lost response may repeat the POST. The Stream Proxy returns the
     // original id and offset for the exact (owner, ontology, source, stream, batchId, payload).
-    async fn submit_intent(
-        &self,
-        journal: &mut Journal,
-        index: usize,
-        recovering: bool,
-    ) -> Result<()> {
+    async fn submit_intent(&self, journal: &mut Journal, index: usize) -> Result<()> {
         let frame = journal.pending.as_mut().context("missing pending frame")?;
         let batch = frame
             .batches
             .get_mut(index)
             .context("missing submission intent")?;
         ensure!(
-            batch.tx.is_none() && !FORBIDDEN_LIVE_SHADOW_SOURCES.contains(&batch.source.as_str()),
+            batch.tx.is_none()
+                && batch.stage != BatchStage::Confirmed
+                && !FORBIDDEN_LIVE_SHADOW_SOURCES.contains(&batch.source.as_str()),
             "invalid NBA stream intent"
         );
         if !batch.deleted.is_empty() {
@@ -375,16 +398,32 @@ impl Proxy<'_> {
             sha256_jcs_value(&json!([journal.release, frame.hash, body]))
         );
         body["batchId"] = json!(batch_id);
-        let reply = match self.post("submit_stream_batch", body).await {
+        let first_attempt = batch.stage == BatchStage::NotSubmitted;
+        if first_attempt {
+            // A crash at any point after this save must be treated as a possible admission.
+            batch.stage = BatchStage::AttemptedUnverified;
+            journal.save(self.path.as_deref())?;
+        }
+        let result = self.post("submit_stream_batch", body).await;
+        let frame = journal.pending.as_mut().context("missing pending frame")?;
+        let batch = &mut frame.batches[index];
+        let reply = match result {
             Ok(reply) => reply,
             Err(error) => {
                 let source = batch.source.clone();
-                if let Some(reason) = error.downcast_ref::<Rejection>().filter(|_| !recovering) {
+                if let Some(reason) = error.downcast_ref::<Rejection>().filter(|_| first_attempt) {
                     journal.last_rejection = Some(json!({"frame":frame.hash, "source":source,
                         "batchId":batch_id, "reason":reason.0, "release":journal.release}));
                     // Reconcile the accepted prefix before the next frame. Its
                     // expected count prevents it from authorizing downstream work.
                     frame.batches.truncate(index);
+                    if frame
+                        .batches
+                        .iter()
+                        .all(|b| b.stage == BatchStage::Confirmed)
+                    {
+                        journal.pending = None;
+                    }
                     journal.save(self.path.as_deref())?;
                 }
                 return Err(error.context(format!("submit_stream_batch {source} {batch_id}")));
@@ -403,7 +442,8 @@ impl Proxy<'_> {
             digest: None,
             release: None,
         });
-        journal.save(self.path.as_deref())
+        // The caller saves the receipt before its next await.
+        Ok(())
     }
 
     async fn link(&self, chunk: &Relation) -> Result<()> {
@@ -516,10 +556,17 @@ impl Proxy<'_> {
         release: &str,
         mut cache: Option<&mut RelatePlanCache>,
         options: ProjectionOptions,
-        recovering: bool,
     ) -> Result<Vec<SubmittedBatchReceipt>> {
         let path = self.path.as_deref();
         let frame = journal.pending.as_ref().context("missing pending frame")?;
+        // Confirmed keys and their active-set updates were saved together. An unsent
+        // suffix belongs to the old release and cannot authorize a write on the new one.
+        if journal.release != release && frame.only_unsent_work_remains() {
+            journal.pending = None;
+            journal.confirmed.clear();
+            journal.save(path)?;
+            return Ok(Vec::new());
+        }
         let makers = frame.has_makers();
         if makers {
             ensure!(
@@ -543,6 +590,10 @@ impl Proxy<'_> {
             let batch = &frame.batches[index];
             let submit = batch.tx.is_none();
             if submit {
+                // A superseded prefix cannot authorize its unsent suffix.
+                if !projected && batch.stage == BatchStage::NotSubmitted {
+                    break;
+                }
                 // A lost response can repeat a write. Recheck the current policy.
                 frame.check_intent(batch, options)?;
                 ensure!(
@@ -551,9 +602,10 @@ impl Proxy<'_> {
                 );
             }
             if makers && index == 1 {
-                if !projected && submit {
-                    break;
-                }
+                ensure!(
+                    projected || !submit,
+                    "unverified Q3 legs require current parent proof, retained checkpoint"
+                );
                 if projected {
                     tokio::time::timeout_at(
                         self.decision_deadline,
@@ -569,7 +621,8 @@ impl Proxy<'_> {
                     !makers || tokio::time::Instant::now() < self.decision_deadline,
                     "Q3 submission exceeded the decision deadline"
                 );
-                self.submit_intent(journal, index, recovering).await?;
+                self.submit_intent(journal, index).await?;
+                journal.save(path)?;
             }
             loop {
                 let frame = journal.pending.as_mut().context("missing pending frame")?;
@@ -625,7 +678,12 @@ impl Proxy<'_> {
                 let matching_snapshot = at_cursor.is_some_and(|proof| {
                     proof["offset"] == status["offset"] && proof["observedAt"] == frame.observed_at
                 });
-                if first_read {
+                let cursor = status["applied_offset"]
+                    .as_str()
+                    .and_then(|s| s.parse::<u64>().ok());
+                let applied =
+                    status["state"] == "applied" && cursor == Some(offset) && matching_snapshot;
+                if first_read && !applied {
                     journal.save(path)?;
                 }
                 if status["state"] == "pending" {
@@ -634,26 +692,27 @@ impl Proxy<'_> {
                         continue;
                     }
                 }
-                let cursor = status["applied_offset"]
-                    .as_str()
-                    .and_then(|s| s.parse::<u64>().ok());
                 ensure!(
                     matches!(status["state"].as_str(), Some("applied" | "canceled"))
                         && cursor.is_some_and(|n| n >= offset),
                     "Foundry batch {source} id={tx_id} state={} offset={offset} cursor={cursor:?}",
                     status["state"]
                 );
-                let applied =
-                    status["state"] == "applied" && cursor == Some(offset) && matching_snapshot;
                 projected &= applied;
-                // Record an applied prefix even when a later source fails admission.
-                if applied
-                    && matches!(
-                        source.as_str(),
-                        "OpportunitySource" | "OpportunityLegSource"
-                    )
+                let candidate = matches!(
+                    source.as_str(),
+                    "OpportunitySource" | "OpportunityLegSource"
+                );
+                let batch = &mut journal.pending.as_mut().context("missing frame")?.batches[index];
+                if candidate
+                    && status["state"] == "applied"
+                    && !applied
+                    && batch.stage == BatchStage::AttemptedUnverified
                 {
-                    let batch = &journal.pending.as_ref().context("missing frame")?.batches[index];
+                    bail!("unverified NBA {source} cursor proof, retained checkpoint");
+                }
+                // Record an applied prefix even when a later source fails admission.
+                if applied && candidate {
                     if !batch.deleted.is_empty() {
                         if let Some(cache) = cache.as_deref_mut() {
                             cache
@@ -669,6 +728,10 @@ impl Proxy<'_> {
                         }
                         active.1 = observed_ms;
                     }
+                }
+                if applied && batch.stage != BatchStage::Confirmed {
+                    batch.stage = BatchStage::Confirmed;
+                    journal.save(path)?;
                 }
                 receipts.push(SubmittedBatchReceipt {
                     source,
@@ -835,13 +898,7 @@ pub(super) async fn project(
         let old = previous.hash.clone();
         let expected = previous.expected;
         let settled = proxy
-            .settle(
-                &mut journal,
-                &release,
-                relate.as_deref_mut(),
-                built.options,
-                true,
-            )
+            .settle(&mut journal, &release, relate.as_deref_mut(), built.options)
             .await?;
         eprintln!("Reconciled NBA frame {old}: {}/{expected} batches applied, skipping superseded decisions", settled.len());
     }
@@ -898,6 +955,7 @@ pub(super) async fn project(
         journal.pending = Some(frame);
         journal.save(path)?;
     } else {
+        let has_batches = !planned.is_empty();
         journal.pending = Some(frame);
         for (index, batch) in planned.into_iter().enumerate() {
             journal
@@ -906,12 +964,16 @@ pub(super) async fn project(
                 .context("missing pending frame")?
                 .batches
                 .push(batch);
+            // Persist the preceding receipt and the next unsent intent in one write.
             journal.save(path)?;
-            proxy.submit_intent(&mut journal, index, false).await?;
+            proxy.submit_intent(&mut journal, index).await?;
+        }
+        if has_batches {
+            journal.save(path)?;
         }
     }
     let receipts = proxy
-        .settle(&mut journal, &release, relate, built.options, false)
+        .settle(&mut journal, &release, relate, built.options)
         .await?;
     ensure!(
         proxy.release().await? == release,

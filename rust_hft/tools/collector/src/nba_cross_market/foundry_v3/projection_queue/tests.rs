@@ -90,6 +90,10 @@ pub(in crate::nba_cross_market) struct Server {
     points: Vec<Value>,
     state: &'static str,
     lose_response: Option<usize>,
+    lose_leg_response: bool,
+    reject_legs: bool,
+    supersede_parent: bool,
+    missing_leg_proof: bool,
     wrong_id: bool,
     wrong_proof: bool,
 }
@@ -108,6 +112,12 @@ impl Server {
                 self.submits.push(body.clone());
                 if body["source"] == "OpportunityLegSource" {
                     self.maker_steps.push("submit legs");
+                    if self.reject_legs {
+                        return Some(
+                            json!({"status":400,"code":"INVALID_INPUT","retryable":false,
+                            "error":"Invalid request"}),
+                        );
+                    }
                 }
                 if body["source"] == "OpportunityLegSource" && self.leg_outages > 0 {
                     self.leg_outages -= 1;
@@ -132,6 +142,10 @@ impl Server {
                         self.records.len() - 1
                     });
                 assert_eq!(self.records[id], body);
+                if body["source"] == "OpportunityLegSource" && self.lose_leg_response {
+                    self.lose_leg_response = false;
+                    return None;
+                }
                 if self.lose_response == Some(id) {
                     self.lose_response = None;
                     return None;
@@ -146,13 +160,20 @@ impl Server {
                 if batch["source"] == "OpportunitySource" && self.state == "applied" {
                     self.maker_steps.push("confirm parents");
                 }
+                let cursor = if self.supersede_parent && batch["source"] == "OpportunitySource" {
+                    id + 2
+                } else {
+                    id + 1
+                };
+                let missing = self.wrong_proof
+                    || (self.missing_leg_proof && batch["source"] == "OpportunityLegSource");
                 Some(json!({
                     "id":if self.wrong_id {"wrong".to_owned()} else {id.to_string()},
                     "source":batch["source"],"stream":batch["stream"],"state":self.state,
                     "offset":(id+1).to_string(),"release":self.releases[id],"mode":"stream","digest":"d".repeat(64),
-                    "applied_offset":(id+1).to_string(),
-                    "streamStatus":{"projectedAtCursor":{"offset":(id+1).to_string(),
-                        "observedAt": if self.wrong_proof { Value::Null } else {batch["observedAt"].clone()} }}
+                    "applied_offset":cursor.to_string(),
+                    "streamStatus":{"projectedAtCursor":{"offset":cursor.to_string(),
+                        "observedAt": if missing { Value::Null } else {batch["observedAt"].clone()} }}
                 }))
             }
             "/ontology/services/ingest_time_series_batch" => {
@@ -1083,6 +1104,142 @@ async fn mixed_q3_failure_cannot_publish_new_legs_with_old_triage() -> Result<()
     Ok(())
 }
 
+fn checkpoint(dir: &Path) -> Result<Value> {
+    let entry = fs::read_dir(dir)?
+        .filter_map(Result::ok)
+        .find(|e| {
+            e.file_name()
+                .to_string_lossy()
+                .starts_with("nba-projection-")
+        })
+        .context("missing NBA projection checkpoint")?;
+    Ok(serde_json::from_slice(&fs::read(entry.path())?)?)
+}
+
+#[tokio::test]
+async fn lost_q3_leg_receipt_survives_missing_or_superseded_parent_proof() -> Result<()> {
+    let at = DateTime::parse_from_rfc3339("2026-12-23T23:55:00Z")?.timestamp_millis();
+    let dir = tempdir()?;
+    let (cfg, server) = loopback().await;
+    let frame = two_q3_makers(dir.path(), at, &server)?;
+    server.lock().unwrap().lose_leg_response = true;
+    let err = push(&cfg, dir.path(), &frame).await.unwrap_err();
+    assert!(format!("{err:#}").contains("OpportunityLegSource"));
+    let original = server.lock().unwrap().records.last().unwrap().clone();
+    assert_eq!(original["source"], "OpportunityLegSource");
+    let mut fresh = candidate_frame(at + 1000, false);
+    fresh.options = DEAD_BALL_OPTIONS;
+    for superseded in [false, true] {
+        {
+            let mut service = server.lock().unwrap();
+            service.wrong_proof = !superseded;
+            service.supersede_parent = superseded;
+        }
+        assert!(push(&cfg, dir.path(), &fresh).await.is_err());
+        let pending = &checkpoint(dir.path())?["pending"];
+        assert_eq!(pending["hash"], frame.frame_sha256);
+        assert_eq!(pending["batches"][0]["stage"], "Confirmed");
+        assert_eq!(pending["batches"][1]["stage"], "AttemptedUnverified");
+        assert_eq!(pending["batches"][1]["rows"], original["rows"]);
+        assert_eq!(server.lock().unwrap().submits.last(), Some(&original));
+    }
+    // A rejection of a replay cannot disprove the original admission.
+    {
+        let mut service = server.lock().unwrap();
+        service.supersede_parent = false;
+        service.reject_legs = true;
+    }
+    assert!(push(&cfg, dir.path(), &fresh).await.is_err());
+    assert_eq!(
+        checkpoint(dir.path())?["pending"]["batches"][1]["stage"],
+        "AttemptedUnverified"
+    );
+    {
+        let mut service = server.lock().unwrap();
+        service.reject_legs = false;
+        service.missing_leg_proof = true;
+    }
+    assert!(push(&cfg, dir.path(), &fresh).await.is_err());
+    let received = &checkpoint(dir.path())?["pending"]["batches"][1];
+    assert!(received["tx"]["id"].is_string());
+    assert_eq!(received["stage"], "AttemptedUnverified");
+    server.lock().unwrap().missing_leg_proof = false;
+    push(&cfg, dir.path(), &fresh).await?;
+    assert!(checkpoint(dir.path())?["pending"].is_null());
+    let service = server.lock().unwrap();
+    let legs: Vec<_> = service
+        .submits
+        .iter()
+        .filter(|b| b["source"] == "OpportunityLegSource")
+        .collect();
+    assert_eq!(legs.len(), 4);
+    assert!(legs[..3].iter().all(|b| **b == original));
+    assert_eq!(
+        legs[3]["deleted"],
+        json!(row_keys(original["rows"].as_array().unwrap())?)
+    );
+    assert_eq!(service.scans, [json!(fresh.observed_iso)]);
+    Ok(())
+}
+
+#[test]
+fn missing_batch_stage_never_proves_an_intent_was_unsent() -> Result<()> {
+    let legacy: Batch = serde_json::from_value(json!({
+        "source":"OpportunityLegSource", "rows":[], "tx":null
+    }))?;
+    assert!(legacy.stage == BatchStage::AttemptedUnverified);
+    Ok(())
+}
+
+#[tokio::test]
+async fn unsent_q3_legs_retire_on_release_change_or_first_submit_rejection() -> Result<()> {
+    let at = DateTime::parse_from_rfc3339("2026-12-23T23:55:00Z")?.timestamp_millis();
+    for rollover in [true, false] {
+        let dir = tempdir()?;
+        let (cfg, server) = loopback().await;
+        let frame = two_q3_makers(dir.path(), at, &server)?;
+        server.lock().unwrap().triage_outages = 1;
+        let err = push(&cfg, dir.path(), &frame).await.unwrap_err();
+        assert!(format!("{err:#}").contains("RecordOpportunityTriage"));
+        let before = checkpoint(dir.path())?;
+        let mut fresh = candidate_frame(at + 1000, false);
+        fresh.options = DEAD_BALL_OPTIONS;
+        if rollover {
+            server.lock().unwrap().release = "b".repeat(64);
+        } else {
+            server.lock().unwrap().reject_legs = true;
+            let err = push(&cfg, dir.path(), &fresh).await.unwrap_err();
+            assert!(format!("{err:#}").contains("invalid input"), "{err:#}");
+        }
+        fresh.options = ProjectionOptions::default();
+        push(&cfg, dir.path(), &fresh).await?;
+        assert_eq!(before["pending"]["batches"][0]["stage"], "Confirmed");
+        assert_eq!(before["pending"]["batches"][1]["stage"], "NotSubmitted");
+        let after = checkpoint(dir.path())?;
+        assert!(after["pending"].is_null());
+        if !rollover {
+            assert_eq!(after["last_rejection"]["source"], "OpportunityLegSource");
+        }
+        let service = server.lock().unwrap();
+        assert_eq!(
+            service
+                .submits
+                .iter()
+                .filter(|b| b["source"] == "OpportunityLegSource")
+                .count(),
+            usize::from(!rollover)
+        );
+        assert_eq!(service.scans, [json!(fresh.observed_iso)]);
+        assert!(service
+            .records
+            .iter()
+            .any(|b| b["source"] == "OpportunitySource"
+                && b["observedAt"] == fresh.observed_iso
+                && b["deleted"].as_array().unwrap().len() == 2));
+    }
+    Ok(())
+}
+
 #[tokio::test]
 async fn failed_q3_triage_blocks_new_legs_and_recovers_the_original_frame() -> Result<()> {
     let at = DateTime::parse_from_rfc3339("2026-12-23T23:55:00Z")?.timestamp_millis();
@@ -1155,11 +1312,22 @@ async fn stalled_q3_triage_cannot_submit_legs_before_the_deadline() -> Result<()
     let frame = two_q3_makers(dir.path(), at, &server)?;
     server.lock().unwrap().stall_triage = true;
     let writer = StateDirWriterLock::try_acquire(dir.path())?;
+    // Confirm the static slate before starting the deadline for the stalled action.
+    let http = Client::new();
+    let proxy = Proxy::new(
+        &http,
+        &cfg.foundry_url,
+        &cfg,
+        Some(writer.state_dir()),
+        tokio::time::Instant::now() + Duration::from_secs(10),
+    );
+    let mut cache = RelatePlanCache::default();
+    project(&proxy, &frame, Some(&mut cache), at, Wave::Facts).await?;
     let err = push_projection_to_foundry_locked(
         &cfg,
         &frame,
         Some(&writer),
-        None,
+        Some(&mut cache),
         at,
         tokio::time::Instant::now() + Duration::from_secs(2),
     )
