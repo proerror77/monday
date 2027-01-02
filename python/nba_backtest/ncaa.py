@@ -2832,6 +2832,21 @@ def _validate_ncaa_date_windows(
             )
 
 
+def validate_ncaa_output_paths(
+    state_dir: Path, *, output_json: Path | None, monday_v3_out: Path | None = None
+) -> None:
+    paths: dict[str, Path] = {}
+    files = [(name, state_dir / name) for name in sorted(ALLOWED_NCAA_STATE_DIR_FILES)]
+    for label, path in [*files, ("--monday-v3-out", monday_v3_out), ("--output-json", output_json)]:
+        if path is None:
+            continue
+        resolved = path.resolve()
+        for other_label, other in paths.items():
+            if resolved == other or (resolved.exists() and other.exists() and resolved.samefile(other)):
+                raise ValueError(f"NCAA output path collision between {label} and {other_label}")
+        paths[label] = resolved
+
+
 def run_ncaa_live_schedule_prediction(
     league: str,
     *,
@@ -2860,16 +2875,7 @@ def run_ncaa_live_schedule_prediction(
         `clock_mode = "explicit_replay_clock"`, `is_replay = True`, preventing silent mixing
         with live wall-clock frames or local research snapshots.
     """
-    outputs = {"snapshots.jsonl": (state_dir / "snapshots.jsonl").resolve()}
-    for label, path in (("--monday-v3-out", monday_v3_out), ("--output-json", output_json)):
-        if path is None:
-            continue
-        resolved = path.resolve()
-        for other_label, other in outputs.items():
-            if resolved == other or (resolved.exists() and other.exists() and resolved.samefile(other)):
-                raise ValueError(f"NCAA output path collision between {label} and {other_label}")
-        outputs[label] = resolved
-
+    validate_ncaa_output_paths(state_dir, output_json=output_json, monday_v3_out=monday_v3_out)
     spec = get_ncaa_league_spec(league)
     _validate_ncaa_date_windows(
         season_start_date=season_start_date,

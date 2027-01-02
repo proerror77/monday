@@ -44,6 +44,7 @@ from .ncaa import (
     parse_iso_utc_strict,
     run_ncaa_live_schedule_prediction,
     run_ncaa_walkforward_backtest_and_backfill,
+    validate_ncaa_output_paths,
 )
 from .q4_surge_study import (
     Q4L2ReplaySpec,
@@ -695,6 +696,7 @@ def main(argv: list[str] | None = None) -> int:
         return 0
 
     if args.command == "backfill-ncaa":
+        validate_ncaa_output_paths(args.state_dir, output_json=args.output_json)
         loaded_outcomes = (
             load_outcomes_json(args.outcomes_json) if args.outcomes_json is not None else None
         )
@@ -710,6 +712,8 @@ def main(argv: list[str] | None = None) -> int:
         return 0
 
     if args.command == "backtest-ncaa":
+        if args.state_dir is not None:
+            validate_ncaa_output_paths(args.state_dir, output_json=args.output_json)
         if bool(args.prior_season_start) != bool(args.prior_season_end):
             raise ValueError(
                 "backtest-ncaa requires both --prior-season-start and --prior-season-end or neither"

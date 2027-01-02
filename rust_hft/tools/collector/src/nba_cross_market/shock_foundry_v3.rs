@@ -14,7 +14,7 @@
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::fs;
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -126,9 +126,33 @@ pub struct ShockFoundryConfig {
 /// Telemetry counters exposed in `shock_watcher_status.json`.
 #[derive(Debug, Default)]
 pub struct ShockFoundryTelemetry {
+    pub retrying: AtomicBool,
+    pub unavailable: AtomicBool,
     pub pushes_ok_total: AtomicU64,
     pub pushes_failed_total: AtomicU64,
     pub events_dropped_total: AtomicU64,
+}
+
+impl ShockFoundryTelemetry {
+    pub(super) fn record_drop(&self, event: &ShockFoundryPushEvent) {
+        let count = match event {
+            ShockFoundryPushEvent::BreakingInjurySignals { signals, .. } => signals.len() as u64,
+            _ => 1,
+        };
+        self.events_dropped_total
+            .fetch_add(count, Ordering::Relaxed);
+    }
+
+    fn stop(&self, rx: &mut mpsc::Receiver<ShockFoundryPushEvent>, err: &anyhow::Error) {
+        self.unavailable.store(true, Ordering::Relaxed);
+        self.retrying.store(false, Ordering::Relaxed);
+        self.pushes_failed_total.fetch_add(1, Ordering::Relaxed);
+        rx.close();
+        while let Ok(event) = rx.try_recv() {
+            self.record_drop(&event);
+        }
+        tracing::error!(error = %err, "Foundry shock projection unavailable. Tape recording continues.");
+    }
 }
 
 /// One independent tape record in a game observation.
@@ -1041,14 +1065,12 @@ async fn post_foundry_json(
         .send()
         .await
         .with_context(|| format!("Foundry POST failed: {path}"))?;
-    let status = resp.status();
-    let text = resp.text().await.unwrap_or_default();
-    if !status.is_success() {
-        bail!(
-            "Foundry POST {path} returned HTTP {status}: {}",
-            text.chars().take(320).collect::<String>()
-        );
-    }
+    let resp = resp.error_for_status()?;
+    ensure!(
+        resp.status().is_success(),
+        "Unexpected Foundry status for {path}"
+    );
+    let text = resp.text().await?;
     serde_json::from_str::<Value>(&text)
         .with_context(|| format!("Invalid JSON response from Foundry {path}"))
 }
@@ -1079,22 +1101,18 @@ pub fn spawn_shock_foundry_pusher_task(
         .build()
         .context("failed building Foundry shock HTTP client")?;
 
-    let writer = Projector::new(http, base_url, cfg, shock_dir);
+    let writer = Projector::new(http, base_url, cfg, shock_dir, telemetry.clone());
     let mut slots = writer.open()?;
     Ok(tokio::spawn(async move {
         let mut registered_program_ym: Option<String> = None;
         let mut last_program_meta: Option<(String, String, String, usize, Vec<String>)> = None;
 
-        loop {
-            // Finish the exact previous write before dequeuing another signal.
-            if let Err(err) = writer.reconcile(&mut slots).await {
-                telemetry
-                    .pushes_failed_total
-                    .fetch_add(1, Ordering::Relaxed);
-                tracing::error!(error = %err, "Shock projection paused with a pending slot. Tape recording continues.");
-                break;
-            }
-            let Some(ev) = rx.recv().await else { break };
+        // Finish the previous session's write before dequeuing another signal.
+        if let Err(err) = writer.reconcile(&mut slots).await {
+            telemetry.stop(&mut rx, &err);
+            return;
+        }
+        while let Some(ev) = rx.recv().await {
             let mut rollover_obs_ms: Option<i64> = None;
             let mut explicit_program_ym: Option<String> = None;
             let built_res: Result<Option<BuiltShockFoundryBatch>> = match ev {
@@ -1211,14 +1229,8 @@ pub fn spawn_shock_foundry_pusher_task(
                                     telemetry.pushes_ok_total.fetch_add(1, Ordering::Relaxed);
                                 }
                                 Err(err) => {
-                                    telemetry
-                                        .pushes_failed_total
-                                        .fetch_add(1, Ordering::Relaxed);
-                                    eprintln!(
-                                        "[FOUNDRY-WARN] Failed registering rolled-over month PlaybookProgramSource: {err:#}"
-                                    );
-                                    tracing::warn!(error = %err, "Failed registering rolled-over month PlaybookProgramSource");
-                                    continue;
+                                    telemetry.stop(&mut rx, &err);
+                                    break;
                                 }
                             },
                             Err(err) => {
@@ -1244,11 +1256,8 @@ pub fn spawn_shock_foundry_pusher_task(
                     telemetry.pushes_ok_total.fetch_add(1, Ordering::Relaxed);
                 }
                 Err(err) => {
-                    telemetry
-                        .pushes_failed_total
-                        .fetch_add(1, Ordering::Relaxed);
-                    eprintln!("[FOUNDRY-WARN] Async Foundry shock push failed: {err:#}");
-                    tracing::warn!(error = %err, "Async Foundry shock push failed");
+                    telemetry.stop(&mut rx, &err);
+                    break;
                 }
             }
         }

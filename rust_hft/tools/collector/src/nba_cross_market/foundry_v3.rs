@@ -24,6 +24,7 @@ mod dead_ball;
 mod projection_queue;
 #[cfg(test)]
 pub(super) use projection_queue::tests::loopback;
+use projection_queue::Wave;
 
 pub const DEFAULT_MAX_STALE_MS: i64 = 15 * 60 * 1_000;
 pub const ONTOLOGY_VERSION: &str = "3.20.3";
@@ -1844,7 +1845,13 @@ pub async fn push_projection_to_foundry_locked(
     let (mut submitted_batches, time_series_ingested, mut relate_chunks_applied, release) =
         tokio::time::timeout_at(
             facts_deadline,
-            projection_queue::project(&proxy, built, relate_cache.as_deref_mut(), now_ms, None),
+            projection_queue::project(
+                &proxy,
+                built,
+                relate_cache.as_deref_mut(),
+                now_ms,
+                Wave::Facts,
+            ),
         )
         .await
         .context("NBA projection deadline exceeded, reconcile checkpoint before retry")??;
@@ -1868,9 +1875,14 @@ pub async fn push_projection_to_foundry_locked(
             if !built.dead_ball_candidates.is_empty() {
                 let (slate, evaluated) = dead_ball::evaluate(&http, &base_url, cfg, built).await?;
                 assert_live_ontology_storage_boundary(&slate)?;
-                let (published, _, links, _) =
-                    projection_queue::project(&proxy, &slate, relate_cache, now_ms, Some(&release))
-                        .await?;
+                let (published, _, links, _) = projection_queue::project(
+                    &proxy,
+                    &slate,
+                    relate_cache,
+                    now_ms,
+                    Wave::Adjudicated(&release),
+                )
+                .await?;
                 submitted_batches.extend(published);
                 relate_chunks_applied += links;
                 decisions = dead_ball::validate(&http, &base_url, cfg, built, evaluated).await?;

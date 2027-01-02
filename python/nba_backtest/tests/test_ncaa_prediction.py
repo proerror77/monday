@@ -1182,6 +1182,10 @@ class TestRound1AdversarialRemediations(unittest.TestCase):
                 (tape, manifest),
                 (alias, manifest),
                 (manifest, alias),
+                (state / "predictions.json", manifest),
+                (manifest, state / "predictions.json"),
+                (state / "shadow_ledger.json", manifest),
+                (manifest, state / "shadow_ledger.json"),
             ]:
                 with self.subTest(export=export, report=report), patch(
                     "python.nba_backtest.ncaa.fetch_espn_ncaa_d1_team_registry",
@@ -1194,6 +1198,40 @@ class TestRound1AdversarialRemediations(unittest.TestCase):
                     ])
                 self.assertFalse(state.exists())
                 self.assertFalse(manifest.exists())
+
+    def test_ncaa_reports_cannot_overwrite_hardlinked_state(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            state = Path(td) / "state"
+            state.mkdir()
+            ledger = state / "shadow_ledger.json"
+            ledger.write_text("existing ledger", encoding="utf-8")
+            report = Path(td) / "report.json"
+            report.hardlink_to(ledger)
+            for command in [
+                ["predict-ncaa", "--league", "NCAAM", "--date", "2026-12-27"],
+                ["backfill-ncaa", "--fetch-live-outcomes"],
+                ["backtest-ncaa", "--league", "NCAAM", "--eval-start-date", "2026-12-01",
+                 "--end-date", "2026-12-27"],
+            ]:
+                with self.subTest(command=command[0]), self.assertRaisesRegex(
+                    ValueError, "output path collision"
+                ):
+                    cli_main([*command, "--state-dir", str(state), "--output-json", str(report)])
+                self.assertTrue(report.samefile(ledger))
+                self.assertEqual(ledger.read_text(encoding="utf-8"), "existing ledger")
+
+    def test_ncaa_atomic_report_preserves_manifest_at_tmp_sibling(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            report = Path(td) / "report.json"
+            manifest = Path(td) / "report.json.tmp"
+            write_json_canonical(manifest, {"ontology_write_blocked": True})
+            write_json_canonical(report, {"games": 2})
+            self.assertEqual(json.loads(manifest.read_text()), {"ontology_write_blocked": True})
+            self.assertEqual(json.loads(report.read_text()), {"games": 2})
+            with self.assertRaises(TypeError):
+                write_json_canonical(report, {"invalid": object()})
+            self.assertEqual(set(report.parent.iterdir()), {manifest, report})
+            self.assertEqual(json.loads(report.read_text()), {"games": 2})
 
     def test_cli_and_runner_date_season_validation_fails_closed(self) -> None:
         # P2-1: Invalid date ranges and partial prior-season/target flags MUST raise ValueError

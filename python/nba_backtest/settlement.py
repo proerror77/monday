@@ -13,6 +13,7 @@ import http.client
 import json
 import math
 import ssl
+import tempfile
 import threading
 import urllib.error
 import urllib.parse
@@ -1557,6 +1558,12 @@ def extract_games_meta_from_state_dir(state_dir: Path) -> list[dict[str, Any]]:
 
 def write_json_canonical(path: Path, payload: Any) -> None:
     path.parent.mkdir(parents=True, exist_ok=True)
-    tmp = path.with_suffix(path.suffix + ".tmp")
-    tmp.write_text(json.dumps(payload, indent=2, sort_keys=True) + "\n", encoding="utf-8")
-    tmp.replace(path)
+    tmp = tempfile.NamedTemporaryFile(mode="w", encoding="utf-8", dir=path.parent, delete=False)
+    try:
+        with tmp:
+            json.dump(payload, tmp, indent=2, sort_keys=True)
+            tmp.write("\n")
+        Path(tmp.name).replace(path)
+    except BaseException:
+        Path(tmp.name).unlink(missing_ok=True)
+        raise

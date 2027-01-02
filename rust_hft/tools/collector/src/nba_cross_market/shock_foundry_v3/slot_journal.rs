@@ -25,10 +25,29 @@ pub(super) struct Projector {
     base_url: String,
     pub(super) cfg: ShockFoundryConfig,
     path: PathBuf,
+    telemetry: Arc<ShockFoundryTelemetry>,
 }
 
+fn transient(err: &anyhow::Error) -> bool {
+    err.downcast_ref::<reqwest::Error>().is_some_and(|e| {
+        if let Some(status) = e.status() {
+            status.is_server_error() || matches!(status.as_u16(), 408 | 429)
+        } else {
+            e.is_timeout() || e.is_connect() || e.is_body() || e.is_request() || e.is_decode()
+        }
+    })
+}
+
+const MAX_BACKOFF: Duration = Duration::from_secs(30);
+
 impl Projector {
-    pub(super) fn new(http: Client, base_url: String, cfg: ShockFoundryConfig, dir: &Path) -> Self {
+    pub(super) fn new(
+        http: Client,
+        base_url: String,
+        cfg: ShockFoundryConfig,
+        dir: &Path,
+        telemetry: Arc<ShockFoundryTelemetry>,
+    ) -> Self {
         let target = sha256_jcs_value(&json!([
             base_url,
             cfg.organization,
@@ -40,6 +59,7 @@ impl Projector {
             base_url,
             cfg,
             path: dir.join(format!("shock-slots-{target}.json")),
+            telemetry,
         }
     }
 
@@ -60,10 +80,29 @@ impl Projector {
     }
 
     async fn post(&self, path: &str, body: Value) -> Result<Value> {
-        let token = fs::read_to_string(&self.cfg.token_file)
-            .context("cannot read shock projector token")?;
-        ensure!(!token.trim().is_empty(), "empty shock projector token");
-        post_foundry_json(&self.http, &self.base_url, token.trim(), path, &body).await
+        // Retry the identical batch, receipt read or relation request. The slot
+        // journal stays at the current stage until the request succeeds.
+        let mut delay = Duration::from_millis(100);
+        loop {
+            let token = fs::read_to_string(&self.cfg.token_file)
+                .context("cannot read shock projector token")?;
+            ensure!(!token.trim().is_empty(), "empty shock projector token");
+            match post_foundry_json(&self.http, &self.base_url, token.trim(), path, &body).await {
+                Err(err) if transient(&err) => {
+                    self.telemetry.retrying.store(true, Ordering::Relaxed);
+                    self.telemetry
+                        .pushes_failed_total
+                        .fetch_add(1, Ordering::Relaxed);
+                    tracing::warn!(error = %err, ?delay, "Retrying Foundry shock projection");
+                    tokio::time::sleep(delay).await;
+                    delay = (delay * 2).min(MAX_BACKOFF);
+                }
+                result => {
+                    self.telemetry.retrying.store(false, Ordering::Relaxed);
+                    return result;
+                }
+            }
+        }
     }
 
     async fn submit(
@@ -108,7 +147,8 @@ impl Projector {
             .as_u64()
             .context("missing shock offset")?
             .to_string();
-        for _ in 0..120 {
+        let mut poll_delay = Duration::from_millis(500);
+        loop {
             let status = self
                 .post(
                     "/ontology/services/index_status",
@@ -136,11 +176,14 @@ impl Projector {
                     );
                     return Ok(());
                 }
-                Some("pending") => tokio::time::sleep(Duration::from_millis(500)).await,
+                Some("pending") => {
+                    self.telemetry.retrying.store(true, Ordering::Relaxed);
+                    tokio::time::sleep(poll_delay).await;
+                    poll_delay = (poll_delay * 2).min(MAX_BACKOFF);
+                }
                 _ => bail!("shock batch {id} not applied"),
             }
         }
-        bail!("shock batch {id} still pending")
     }
 
     async fn relate(&self, targets: &[RelateTargetSpec], at: &str) -> Result<()> {
@@ -204,11 +247,7 @@ impl Projector {
     }
 
     pub(super) async fn reconcile(&self, slots: &mut ShockSlots) -> Result<()> {
-        if slots.pending.is_none() {
-            return Ok(());
-        }
-        if self.resume(slots).await.is_err() {
-            tokio::time::sleep(Duration::from_millis(500)).await;
+        if slots.pending.is_some() {
             self.resume(slots).await?;
         }
         Ok(())

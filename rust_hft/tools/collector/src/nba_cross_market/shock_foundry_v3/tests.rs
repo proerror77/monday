@@ -283,11 +283,11 @@ fn markout_reserves_its_observation_before_slot_reuse() -> Result<()> {
     Ok(())
 }
 
-#[tokio::test]
-async fn reused_slot_resumes_failed_leg_before_accepting_another_event() -> Result<()> {
-    let dir = tempfile::tempdir()?;
-    let (target, server) = crate::nba_cross_market::foundry_v3::loopback().await;
-    let token_file = dir.path().join("test-token");
+fn test_projector(
+    dir: &Path,
+    target: crate::nba_cross_market::foundry_v3::FoundryTargetConfig,
+) -> Result<Projector> {
+    let token_file = dir.join("test-token");
     fs::write(&token_file, &target.bearer_token)?;
     let cfg = ShockFoundryConfig {
         event_checkpoints: false,
@@ -297,7 +297,20 @@ async fn reused_slot_resumes_failed_leg_before_accepting_another_event() -> Resu
         ontology: target.ontology,
         code_digest: "a".repeat(64),
     };
-    let writer = Projector::new(Client::new(), target.foundry_url, cfg, dir.path());
+    Ok(Projector::new(
+        Client::new(),
+        target.foundry_url,
+        cfg,
+        dir,
+        Arc::default(),
+    ))
+}
+
+#[tokio::test]
+async fn reused_slot_resumes_failed_leg_before_accepting_another_event() -> Result<()> {
+    let dir = tempfile::tempdir()?;
+    let (target, server) = crate::nba_cross_market::foundry_v3::loopback().await;
+    let writer = test_projector(dir.path(), target)?;
     let mut slots = writer.open()?;
     let events = (0..SLOT_COUNT)
         .map(|n| signal(&format!("first {n}"), 'a', false))
@@ -352,5 +365,84 @@ async fn reused_slot_resumes_failed_leg_before_accepting_another_event() -> Resu
         "src:market:polymarket:nba-was-tor-next:TOR"
     );
     assert_eq!(leg["properties"]["entryPrice"], "0.73");
+    Ok(())
+}
+
+fn injury_event(injury: InjurySignal, at: i64) -> ShockFoundryPushEvent {
+    ShockFoundryPushEvent::BreakingInjurySignals {
+        signals: vec![injury],
+        observed_utc_ms: at,
+        date_iso: "2026-12-30".into(),
+        poly_slug: "nba-was-tor-2026-12-30".into(),
+        away_team: "WAS".into(),
+        home_team: "TOR".into(),
+        rapm_table_sha256: "e".repeat(64),
+    }
+}
+
+#[tokio::test]
+async fn projector_retries_persisted_leg_through_an_outage_before_next_signal() -> Result<()> {
+    let dir = tempfile::tempdir()?;
+    let (target, server) = crate::nba_cross_market::foundry_v3::loopback().await;
+    let writer = test_projector(dir.path(), target)?;
+    let mut slots = writer.open()?;
+    let first = signal("first", 'a', false);
+    let built = build_game_injuries([input(&first)], &mut slots)?.unwrap();
+    server.lock().unwrap().reject_at = Some(1);
+    assert!(writer.publish(&mut slots, &built).await.is_err());
+    server.lock().unwrap().leg_outages = 4;
+    assert!(writer.open()?.pending.is_some());
+
+    let (tx, rx) = mpsc::channel(1);
+    let telemetry = Arc::new(ShockFoundryTelemetry::default());
+    let handle =
+        spawn_shock_foundry_pusher_task(writer.cfg.clone(), dir.path(), rx, telemetry.clone())?;
+    let next = signal("next", 'b', false);
+    tx.send(injury_event(next.clone(), RECEIVED + 1000)).await?;
+    drop(tx);
+    tokio::time::timeout(Duration::from_secs(10), handle).await??;
+    assert_eq!(telemetry.pushes_failed_total.load(Ordering::Relaxed), 4);
+    assert!(!telemetry.retrying.load(Ordering::Relaxed));
+    assert!(!telemetry.unavailable.load(Ordering::Relaxed));
+    assert_eq!(telemetry.events_dropped_total.load(Ordering::Relaxed), 0);
+    let recovered = writer.open()?;
+    assert!(recovered.pending.is_none());
+    assert!(recovered.parents.contains_key(&first.event_id));
+    assert!(recovered.parents.contains_key(&next.event_id));
+    let service = server.lock().unwrap();
+    assert_eq!(service.records.len(), 4);
+    assert_eq!(service.records[1]["source"], "OpportunityLegSource");
+    assert!(service.submits[1..=6]
+        .iter()
+        .all(|b| b == &service.records[1]));
+    assert_eq!(service.records[2]["rows"][0]["key"], slot_key(1));
+    Ok(())
+}
+
+#[tokio::test]
+async fn unrecoverable_receipt_stops_admission_and_reports_unavailable() -> Result<()> {
+    let dir = tempfile::tempdir()?;
+    let (target, server) = crate::nba_cross_market::foundry_v3::loopback().await;
+    let writer = test_projector(dir.path(), target)?;
+    let (tx, rx) = mpsc::channel(2);
+    let telemetry = Arc::new(ShockFoundryTelemetry::default());
+    for n in 0..2 {
+        tx.send(injury_event(
+            signal(&format!("injury {n}"), 'a', false),
+            RECEIVED + n,
+        ))
+        .await?;
+    }
+    server.lock().unwrap().reject_at = Some(1);
+    let handle =
+        spawn_shock_foundry_pusher_task(writer.cfg.clone(), dir.path(), rx, telemetry.clone())?;
+    tokio::time::timeout(Duration::from_secs(5), handle).await??;
+    assert!(telemetry.unavailable.load(Ordering::Relaxed));
+    assert!(!telemetry.retrying.load(Ordering::Relaxed));
+    assert_eq!(telemetry.pushes_failed_total.load(Ordering::Relaxed), 1);
+    assert_eq!(telemetry.events_dropped_total.load(Ordering::Relaxed), 1);
+    assert!(tx.is_closed());
+    assert!(writer.open()?.pending.is_some());
+    assert_eq!(server.lock().unwrap().submits.len(), 2);
     Ok(())
 }

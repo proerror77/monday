@@ -1,6 +1,7 @@
 //! The pregame model cannot authorize a Q4 quote. Publish the current book first,
 //! then project only bounded maker assessments from that book and validate them.
 use super::*;
+use crate::nba_cross_market::model::{is_valid_live_anchor_prob, logit, sigmoid};
 
 pub(super) struct Evaluated {
     decision: OntologyAdjudicatedInPlayDecision,
@@ -8,7 +9,44 @@ pub(super) struct Evaluated {
 }
 
 impl DeadBallCandidate {
-    fn assess(&self, item: &Value, at: &str) -> Option<Evaluated> {
+    // MondayV3 3.20.3 can join hour-old regimes by underlying. Recompute only
+    // the anchor from the submitted book and the preferred current venue.
+    fn frame_anchor(&self, built: &BuiltMondayV3Projection) -> Option<f64> {
+        let regimes = &built
+            .ordered_batches
+            .iter()
+            .find(|b| b.source == "MarketRegimeSource")?
+            .rows;
+        let quote = |id: &str| {
+            regimes.iter().map(|r| &r["properties"]).find(|p| {
+                p["marketRef"] == id
+                    && p["eventAt"] == built.observed_iso
+                    && p["knownAt"] == built.observed_iso
+                    && p["evidenceDigest"] == built.frame_sha256
+                    && p["regimeState"] == "normal"
+            })
+        };
+        let poly = quote(self.markets.first()?)?;
+        let bid = poly["bidPrice"].as_str()?.parse::<f64>().ok()?;
+        let ask = poly["askPrice"].as_str()?.parse::<f64>().ok()?;
+        if !(0.0 < bid && bid < ask && ask < 1.0) {
+            return None;
+        }
+        let poly_logit = logit((bid + ask) / 2.0);
+        // The builder orders venues as Poly, then Kalshi, then sportsbook.
+        let mixed = if let Some(id) = self.markets.get(1) {
+            let mid = quote(id)?["midPrice"].as_str()?.parse::<f64>().ok()?;
+            if !is_valid_live_anchor_prob(mid) {
+                return None;
+            }
+            0.60 * logit(mid) + 0.40 * poly_logit
+        } else {
+            poly_logit
+        };
+        Some((sigmoid(mixed) * 1_000_000.0).round() / 1_000_000.0)
+    }
+
+    fn assess(&self, item: &Value, built: &BuiltMondayV3Projection) -> Option<Evaluated> {
         let forecast = &item["forecastAssessment"];
         let price = item["makerBidQuote"].as_f64()?;
         let amount = item["recommendedUsd"].as_f64()?;
@@ -22,7 +60,8 @@ impl DeadBallCandidate {
             || item["riskState"] != "bounded"
             || item["rejectionReason"] != "none"
             || item["executable"] != false
-            || forecast["assessedAt"] != at
+            || forecast["assessedAt"] != built.observed_iso
+            || (anchor - self.frame_anchor(built)?).abs() > 1e-9
             || forecast["domainArchetype"] != "sports_inplay"
             || forecast["windowRegime"] != "quiescent_safe"
             || forecast["invalidationShockVeto"] != false
@@ -64,13 +103,14 @@ impl DeadBallCandidate {
     }
 }
 
+pub(super) fn maker_leg_key(opportunity: &str) -> String {
+    format!("{}:0", opportunity.replacen("src:opp:", "src:oppleg:", 1))
+}
+
 fn append_candidate(slate: &mut BuiltMondayV3Projection, evaluated: &Evaluated) -> Result<()> {
     let d = &evaluated.decision;
     let amount = json!({"assetId":"USDC","amount":dec_unsigned(d.recommended_usd)});
-    let leg_id = format!(
-        "{}:0",
-        d.opportunity_id.replacen("src:opp:", "src:oppleg:", 1)
-    );
+    let leg_id = maker_leg_key(&d.opportunity_id);
     let parent = json!({"key": d.opportunity_id, "properties": {
         "title": format!("NBA END_Q3 {} maker", d.outcome_team),
         "programRef":slate.program_id, "paradigm":"prediction_parity",
@@ -114,11 +154,14 @@ pub(super) async fn evaluate(
         "dead-ball projection disabled"
     );
     let mut slate = built.clone();
-    slate.dead_ball_candidates.clear();
     slate.time_series_points.clear();
     slate
         .ordered_batches
         .retain(|b| matches!(b.source, "OpportunitySource" | "OpportunityLegSource"));
+    // Pregame rows were already submitted in the facts wave.
+    for batch in &mut slate.ordered_batches {
+        batch.rows.clear();
+    }
     slate
         .relate_plans
         .retain(|plan| plan.domain == "Opportunity");
@@ -153,7 +196,7 @@ pub(super) async fn evaluate(
                     .dead_ball_candidates
                     .iter()
                     .find(|c| c.underlying == *game && item["outcomeCode"] == c.team)?;
-                candidate.assess(item, &built.observed_iso)
+                candidate.assess(item, built)
             })
             .max_by(|a, b| {
                 a.decision

@@ -72,9 +72,6 @@ fn relation_chunks(
 ) -> Vec<Relation> {
     let mut chunks = Vec::new();
     for plan in &built.relate_plans {
-        if !built.dead_ball_candidates.is_empty() && plan.domain == "Opportunity" {
-            continue;
-        }
         if plan.object_ids.is_empty()
             || cache.is_some_and(|c| {
                 !c.should_apply(
@@ -115,6 +112,12 @@ struct Transaction {
     offset: u64,
     digest: Option<String>,
     release: Option<String>,
+}
+
+#[derive(Clone, Copy)]
+pub(super) enum Wave<'a> {
+    Facts,
+    Adjudicated(&'a str),
 }
 
 // Compare each object separately. A new game must not refresh the whole slate.
@@ -164,7 +167,12 @@ impl Journal {
         Ok(())
     }
 
-    fn plan(&self, built: &BuiltMondayV3Projection, now_ms: i64) -> Result<Vec<Batch>> {
+    fn plan(
+        &self,
+        built: &BuiltMondayV3Projection,
+        now_ms: i64,
+        wave: Wave<'_>,
+    ) -> Result<Vec<Batch>> {
         let mut planned = Vec::new();
         let mut seen = BTreeSet::new();
         let active_markets: BTreeSet<_> = built
@@ -179,12 +187,24 @@ impl Journal {
             .iter()
             .flat_map(|candidate| candidate.markets.iter().map(String::as_str))
             .collect();
+        // A Q3 evaluation owns only its potential maker and leg. Retire all
+        // other invalidated keys before the first reasoning request.
+        let pending: BTreeSet<_> = built
+            .dead_ball_candidates
+            .iter()
+            .flat_map(|c| {
+                [
+                    c.opportunity.clone(),
+                    dead_ball::maker_leg_key(&c.opportunity),
+                ]
+            })
+            .collect();
+        let owns = |key: &String| match wave {
+            Wave::Facts => !pending.contains(key),
+            Wave::Adjudicated(_) => pending.contains(key),
+        };
         for spec in &built.ordered_batches {
-            // Wait for the in-play evaluation before replacing the current slate.
             let opportunity = matches!(spec.source, "OpportunitySource" | "OpportunityLegSource");
-            if opportunity && !built.dead_ball_candidates.is_empty() {
-                continue;
-            }
             let mut deleted = Vec::new();
             if opportunity {
                 let current: BTreeSet<_> = row_keys(&spec.rows)?.into_iter().collect();
@@ -192,9 +212,13 @@ impl Journal {
                     current.len() == spec.rows.len(),
                     "duplicate NBA candidate key"
                 );
+                ensure!(
+                    current.iter().all(owns),
+                    "NBA candidate outside projection wave"
+                );
                 if let Some((active, at)) = self.active.get(spec.source) {
                     ensure!(now_ms >= *at, "regressive NBA candidate frame");
-                    deleted.extend(active.difference(&current).cloned());
+                    deleted.extend(active.difference(&current).filter(|key| owns(key)).cloned());
                 }
             }
             let mut rows = Vec::new();
@@ -372,7 +396,7 @@ impl Proxy<'_> {
         &self,
         journal: &mut Journal,
         release: &str,
-        cache: Option<&mut RelatePlanCache>,
+        mut cache: Option<&mut RelatePlanCache>,
         options: ProjectionOptions,
     ) -> Result<Vec<SubmittedBatchReceipt>> {
         let path = self.path.as_deref();
@@ -488,6 +512,13 @@ impl Proxy<'_> {
                     )
                 {
                     let batch = &journal.pending.as_ref().context("missing frame")?.batches[index];
+                    if !batch.deleted.is_empty() {
+                        if let Some(cache) = cache.as_deref_mut() {
+                            cache
+                                .applied_at_ms
+                                .retain(|(domain, _, _), _| domain != "Opportunity");
+                        }
+                    }
                     let active = journal.active.entry(source.clone()).or_default();
                     if observed_ms >= active.1 {
                         active.0.extend(row_keys(&batch.rows)?);
@@ -561,11 +592,6 @@ impl Proxy<'_> {
             }
             let frame = journal.pending.as_ref().context("missing pending frame")?;
             if let Some(cache) = cache {
-                if frame.batches.iter().any(|b| !b.deleted.is_empty()) {
-                    cache
-                        .applied_at_ms
-                        .retain(|(domain, _, _), _| domain != "Opportunity");
-                }
                 for chunk in &frame.relations {
                     if cache
                         .applied_at_ms
@@ -640,15 +666,17 @@ pub(super) async fn project(
     built: &BuiltMondayV3Projection,
     mut relate: Option<&mut RelatePlanCache>,
     now_ms: i64,
-    expected_release: Option<&str>,
+    wave: Wave<'_>,
 ) -> Result<(Vec<SubmittedBatchReceipt>, usize, usize, String)> {
     let path = proxy.path.as_deref();
     let mut journal = Journal::open(path)?;
     let release = proxy.release().await?;
-    ensure!(
-        expected_release.is_none_or(|expected| expected == release),
-        "Foundry release changed before candidate publication"
-    );
+    if let Wave::Adjudicated(expected) = wave {
+        ensure!(
+            expected == release,
+            "Foundry release changed before candidate publication"
+        );
+    }
     if let Some(cache) = relate.as_deref_mut() {
         let scope = (proxy.target.clone(), release.clone());
         if cache.scope.as_ref() != Some(&scope) {
@@ -669,7 +697,7 @@ pub(super) async fn project(
         journal.release.clone_from(&release);
     }
     let observed_ms = DateTime::parse_from_rfc3339(&built.observed_iso)?.timestamp_millis();
-    let planned = journal.plan(built, observed_ms)?;
+    let planned = journal.plan(built, observed_ms, wave)?;
     let points: Vec<_> = built
         .time_series_points
         .iter()

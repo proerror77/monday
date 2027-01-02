@@ -396,6 +396,10 @@ pub struct ShockWatcherStatus {
     pub markouts_recorded_total: u64,
     pub pending_markouts: usize,
     pub foundry_push_enabled: bool,
+    #[serde(default)]
+    pub foundry_projection_retrying: bool,
+    #[serde(default)]
+    pub foundry_projection_unavailable: bool,
     pub foundry_pushes_ok_total: u64,
     pub foundry_pushes_failed_total: u64,
     pub foundry_events_dropped_total: u64,
@@ -1315,15 +1319,12 @@ fn enqueue_foundry_event(
 ) {
     if let Some(tx) = tx_opt {
         if let Err(error) = tx.try_send(ev) {
-            let dropped = match error.into_inner() {
-                ShockFoundryPushEvent::BreakingInjurySignals { signals, .. } => {
-                    signals.len() as u64
-                }
-                _ => 1,
-            };
-            telemetry
-                .events_dropped_total
-                .fetch_add(dropped, Ordering::Relaxed);
+            if matches!(error, mpsc::error::TrySendError::Closed(_))
+                && !telemetry.unavailable.swap(true, Ordering::Relaxed)
+            {
+                tracing::error!("Foundry shock projector channel closed. Tape recording continues.");
+            }
+            telemetry.record_drop(&error.into_inner());
         }
     }
 }
@@ -1487,6 +1488,7 @@ pub async fn run_subsecond_shock_watcher(
             .values()
             .filter(|g| g.is_pregame_eligible(now_ms, config.tipoff_freeze_secs))
             .count();
+        let unavailable = foundry_telemetry.unavailable.load(Ordering::Relaxed);
         ShockWatcherStatus {
             schema_version: SHOCK_TAPE_SCHEMA_VERSION.to_owned(),
             execution_mode: EXECUTION_MODE.to_owned(),
@@ -1511,7 +1513,10 @@ pub async fn run_subsecond_shock_watcher(
             overshoot_blocked_total: overshoots,
             markouts_recorded_total: markouts,
             pending_markouts: pending_cnt,
-            foundry_push_enabled,
+            foundry_push_enabled: foundry_push_enabled && !unavailable,
+            foundry_projection_retrying: !unavailable
+                && foundry_telemetry.retrying.load(Ordering::Relaxed),
+            foundry_projection_unavailable: unavailable,
             foundry_pushes_ok_total: foundry_telemetry.pushes_ok_total.load(Ordering::Relaxed),
             foundry_pushes_failed_total: foundry_telemetry
                 .pushes_failed_total

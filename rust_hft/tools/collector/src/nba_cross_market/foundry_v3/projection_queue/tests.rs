@@ -69,6 +69,8 @@ pub(in crate::nba_cross_market) struct Server {
     pub(in crate::nba_cross_market) reject_at: Option<usize>,
     wrong_ontology: bool,
     slow_scan: bool,
+    fail_evaluation: bool,
+    pub(in crate::nba_cross_market) leg_outages: usize,
     switch_during_scan: bool,
     reads: Vec<usize>,
     scans: Vec<Value>,
@@ -95,6 +97,10 @@ impl Server {
             }
             "/ontology/services/submit_stream_batch" => {
                 self.submits.push(body.clone());
+                if body["source"] == "OpportunityLegSource" && self.leg_outages > 0 {
+                    self.leg_outages -= 1;
+                    return Some(json!({"status":503, "retryable":true}));
+                }
                 if self.reject_at == Some(self.records.len()) {
                     self.reject_at = None;
                     return Some(json!({"status":409, "code":"CONFLICT", "retryable":false,
@@ -161,6 +167,9 @@ impl Server {
                 }
                 if body["function"] == "EvaluateSportsInPlayReversal" {
                     self.evaluations.push(body["input"].clone());
+                    if self.fail_evaluation {
+                        return Some(json!({"status":503}));
+                    }
                     let quotes = self
                         .records
                         .iter()
@@ -254,6 +263,15 @@ async fn push(
     dir: &Path,
     built: &BuiltMondayV3Projection,
 ) -> Result<FoundryPushReceipt> {
+    push_cached(cfg, dir, built, None).await
+}
+
+async fn push_cached(
+    cfg: &FoundryTargetConfig,
+    dir: &Path,
+    built: &BuiltMondayV3Projection,
+    cache: Option<&mut RelatePlanCache>,
+) -> Result<FoundryPushReceipt> {
     // Reopen the state lock each time so no in-memory cache can hide a lost checkpoint.
     let writer = StateDirWriterLock::try_acquire(dir)?;
     let at = DateTime::parse_from_rfc3339(&built.observed_iso)?.timestamp_millis();
@@ -261,7 +279,7 @@ async fn push(
         cfg,
         built,
         Some(&writer),
-        None,
+        cache,
         at,
         tokio::time::Instant::now() + Duration::from_secs(10),
     )
@@ -792,25 +810,28 @@ async fn static_market_metadata_and_actionable_regime_freshness_are_independent(
     assert_eq!(refresh["rows"][0]["key"], "reg");
 }
 
-#[tokio::test]
-async fn end_q3_model_to_ontology_to_cached_dead_ball_quote() -> Result<()> {
+fn end_q3_frame(
+    dir: &Path,
+    time: i64,
+    options: ProjectionOptions,
+    margin: f64,
+    with_kalshi: bool,
+) -> Result<(
+    BuiltMondayV3Projection,
+    crate::nba_cross_market::l2_inplay_tape::NbaL2GameTapeRecord,
+)> {
     use crate::nba_cross_market::{
         inplay_ontology::{
             build_event_checkpoint_for_game, BuildEventCheckpointInput, InPlayPlayerSubgraph,
             TeamPitQ4Prior,
         },
-        l2_inplay_tape::{
-            arm_ontology_adjudicated_dead_ball_quotes_cached, persist_l2_tape_frame,
-            NbaL2GameTapeRecord, VerifiedTapeWatermark,
-        },
+        l2_inplay_tape::NbaL2GameTapeRecord,
         market_data::{
-            BookLevel, EspnGameAnchor, EspnLiveGameStatus, OutcomeOrderBook, PolymarketNbaGame,
+            BookLevel, EspnGameAnchor, EspnLiveGameStatus, KalshiNbaGame, OutcomeOrderBook,
+            PolymarketNbaGame,
         },
         model::{evaluate_aligned_game, AlignedGameInput},
     };
-    let dir = tempdir()?;
-    let tape = tempdir()?;
-    let (cfg, server) = loopback().await;
     let at = DateTime::parse_from_rfc3339("2026-12-23T23:55:00Z")?.timestamp_millis();
     let spec = NbaCrossMarketSpec::default();
     let book = |tok: &str, bid, ask| {
@@ -858,75 +879,104 @@ async fn end_q3_model_to_ontology_to_cached_dead_ball_quote() -> Result<()> {
         }),
         ..Default::default()
     };
-    let build = |time, options| -> Result<_> {
-        let mut game = evaluate_aligned_game(
-            &AlignedGameInput {
-                poly: &poly,
-                kalshi: None,
-                espn: Some(&espn),
-                away_out_count: Some(0),
-                home_out_count: Some(0),
-                existing_filled_game_usd: 0.0,
-                existing_away_filled_usd: 0.0,
-                existing_home_filled_usd: 0.0,
-                existing_away_open_usd: 0.0,
-                existing_home_open_usd: 0.0,
-                now_utc_ms: time,
-            },
-            &spec,
-        );
-        assert_eq!(game.clock_window, ClockSafetyWindow::InPlayLive);
-        assert_eq!(game.away_report.action, ExecutionAction::NoTrade);
-        assert_eq!(game.away_report.recommended_usd, 0.0);
-        let cp = build_event_checkpoint_for_game(&BuildEventCheckpointInput {
-            away_team: &game.away_team,
-            home_team: &game.home_team,
-            clock_window: game.clock_window,
-            poly_venue_settled: game.poly_venue_settled,
+    let kalshi = with_kalshi.then(|| KalshiNbaGame {
+        event_ticker: "KXNBAGAME-26DEC23BOSNYK".into(),
+        away_team: poly.away_team.clone(),
+        home_team: poly.home_team.clone(),
+        away_mid: Some(0.39),
+        home_mid: Some(0.61),
+        away_rules_text: Some(poly.description.clone()),
+        home_rules_text: Some(poly.description.clone()),
+    });
+    let mut game = evaluate_aligned_game(
+        &AlignedGameInput {
+            poly: &poly,
+            kalshi: kalshi.as_ref(),
             espn: Some(&espn),
-            inplay_subgraph: Some(&InPlayPlayerSubgraph {
-                q3_end_confirmed: true,
-                max_period_seen: 3,
-                away_score: 76,
-                home_score: 82,
-                score_diff: -6,
-                ..Default::default()
-            }),
-            pit_priors_verified: true,
-            away_prior: Some(&TeamPitQ4Prior {
-                prior_games: 8,
-                q4_margin_shrunk: 2.0,
-                is_b2b: false,
-            }),
-            home_prior: None,
-            observed_iso: &utc_ms_to_rfc3339_millis(time)?,
-        });
-        assert_eq!(cp.window_regime, "quiescent_safe");
-        game.event_checkpoint = Some(cp);
-        let (frame, ledger, count) =
-            persist_scan_frame_and_ledger(dir.path(), &poly.date_iso, &spec, vec![game], time)?;
-        build_monday_v3_batches(&ProjectionBuildInput {
-            options,
-            frame: &frame,
-            ledger: &ledger,
-            frame_count: count,
-            code_digest: &"c".repeat(64),
+            away_out_count: Some(0),
+            home_out_count: Some(0),
+            existing_filled_game_usd: 0.0,
+            existing_away_filled_usd: 0.0,
+            existing_home_filled_usd: 0.0,
+            existing_away_open_usd: 0.0,
+            existing_home_open_usd: 0.0,
             now_utc_ms: time,
-            max_stale_ms: DEFAULT_MAX_STALE_MS,
-        })
+        },
+        &spec,
+    );
+    assert_eq!(game.clock_window, ClockSafetyWindow::InPlayLive);
+    assert_eq!(game.away_report.action, ExecutionAction::NoTrade);
+    assert_eq!(game.away_report.recommended_usd, 0.0);
+    let cp = build_event_checkpoint_for_game(&BuildEventCheckpointInput {
+        away_team: &game.away_team,
+        home_team: &game.home_team,
+        clock_window: game.clock_window,
+        poly_venue_settled: game.poly_venue_settled,
+        espn: Some(&espn),
+        inplay_subgraph: Some(&InPlayPlayerSubgraph {
+            q3_end_confirmed: true,
+            max_period_seen: 3,
+            away_score: 76,
+            home_score: 82,
+            score_diff: -6,
+            ..Default::default()
+        }),
+        pit_priors_verified: true,
+        away_prior: Some(&TeamPitQ4Prior {
+            prior_games: 8,
+            q4_margin_shrunk: margin,
+            is_b2b: false,
+        }),
+        home_prior: None,
+        observed_iso: &utc_ms_to_rfc3339_millis(time)?,
+    });
+    assert_eq!(cp.window_regime, "quiescent_safe");
+    game.event_checkpoint = Some(cp);
+    let (frame, ledger, count) =
+        persist_scan_frame_and_ledger(dir, &poly.date_iso, &spec, vec![game], time)?;
+    let built = build_monday_v3_batches(&ProjectionBuildInput {
+        options,
+        frame: &frame,
+        ledger: &ledger,
+        frame_count: count,
+        code_digest: &"c".repeat(64),
+        now_utc_ms: time,
+        max_stale_ms: DEFAULT_MAX_STALE_MS,
+    })?;
+    let record = NbaL2GameTapeRecord::build(
+        &poly,
+        kalshi.as_ref(),
+        Some(&espn),
+        time,
+        spec.tipoff_freeze_seconds,
+        5,
+    );
+    Ok((built, record))
+}
+
+#[tokio::test]
+async fn end_q3_model_to_ontology_to_cached_dead_ball_quote() -> Result<()> {
+    use crate::nba_cross_market::l2_inplay_tape::{
+        arm_ontology_adjudicated_dead_ball_quotes_cached, persist_l2_tape_frame,
+        VerifiedTapeWatermark,
     };
+    let dir = tempdir()?;
+    let tape = tempdir()?;
+    let (cfg, server) = loopback().await;
+    let at = DateTime::parse_from_rfc3339("2026-12-23T23:55:00Z")?.timestamp_millis();
+    let build = |time, options| end_q3_frame(dir.path(), time, options, 2.0, false);
     let mut options = ProjectionOptions {
         event_checkpoints: true,
         ..Default::default()
     };
-    let without_quotes = build(at - 1000, options)?;
+    let (without_quotes, _) = build(at - 1000, options)?;
     assert!(push(&cfg, dir.path(), &without_quotes)
         .await?
         .ontology_inplay_decisions
         .is_empty());
     assert!(server.lock().unwrap().evaluations.is_empty());
     options.market_quotes = true;
-    let current = build(at, options)?;
+    let (current, tape_game) = build(at, options)?;
     assert!(candidate_ids(&current.ordered_batches).is_empty());
     // MondayV3 3.20.3 EvaluateSportsInPlayReversal result for this Q3 context and book.
     let assessment = json!({
@@ -945,9 +995,7 @@ async fn end_q3_model_to_ontology_to_cached_dead_ball_quote() -> Result<()> {
     let receipt = push(&cfg, dir.path(), &current).await?;
     assert_eq!(receipt.ontology_inplay_decisions.len(), 1);
     assert_eq!(receipt.ontology_inplay_decisions[0].token_id, "bos");
-    let tape_game =
-        NbaL2GameTapeRecord::build(&poly, None, Some(&espn), at, spec.tipoff_freeze_seconds, 5);
-    persist_l2_tape_frame(tape.path(), &poly.date_iso, at, vec![tape_game])?;
+    persist_l2_tape_frame(tape.path(), "2026-12-23", at, vec![tape_game])?;
     assert_eq!(
         arm_ontology_adjudicated_dead_ball_quotes_cached(
             tape.path(),
@@ -969,7 +1017,7 @@ async fn end_q3_model_to_ontology_to_cached_dead_ball_quote() -> Result<()> {
         assert_eq!(service.triages.len(), 1);
     }
     // Returning the old assessment for the next book cannot renew the quote.
-    let later = build(at + 1000, options)?;
+    let (later, _) = build(at + 1000, options)?;
     assert!(push(&cfg, dir.path(), &later)
         .await?
         .ontology_inplay_decisions
@@ -984,5 +1032,191 @@ async fn end_q3_model_to_ontology_to_cached_dead_ball_quote() -> Result<()> {
             .len(),
         1
     );
+    Ok(())
+}
+
+const DEAD_BALL_OPTIONS: ProjectionOptions = ProjectionOptions {
+    event_checkpoints: true,
+    market_quotes: true,
+    timeseries: false,
+};
+
+#[tokio::test]
+async fn missing_kalshi_quote_rejects_graph_anchor_until_it_returns() -> Result<()> {
+    let dir = tempdir()?;
+    let (cfg, server) = loopback().await;
+    let at = DateTime::parse_from_rfc3339("2026-12-23T23:55:00Z")?.timestamp_millis();
+    let build = |t, kalshi| end_q3_frame(dir.path(), t, DEAD_BALL_OPTIONS, 0.3, kalshi);
+    let (old, _) = build(at - 1_800_000, true)?;
+    push(&cfg, dir.path(), &old).await?;
+    let (missing, _) = build(at, false)?;
+    assert!(missing
+        .dead_ball_candidates
+        .iter()
+        .all(|c| c.markets.len() == 1));
+    // MondayV3 3.20.3 returns this maker for either a 30-minute-old or a current
+    // Kalshi 0.39. With only the current Poly 0.37/0.38 it returns rejected.
+    let assessment = json!({
+        "underlyingId":"src:underlying:nba:2026-12-23:BOS-NYK","instrumentId":"src:instrument:nba:2026-12-23:BOS-NYK:BOS",
+        "executionMarketId":"src:market:polymarket:nba-bos-nyk-2026-12-23:BOS",
+        "outcomeCode":"BOS","polyBid":0.37,"polyAsk":0.38,"makerBidQuote":0.37,"netMakerEdgeBps":189.43,
+        "recommendedUsd":37.59,"riskState":"bounded","rejectionReason":"none","executable":false,
+        "forecastAssessment":{"domainArchetype":"sports_inplay","modelId":"monday.nba_q4_ontology_l2_model.v2",
+            "modelArtifactDigest":"a9c50522057d1efc25ef4d3b423e8f679582767017e5e3b0e59145879a5ed4e9",
+            "marketAnchorProb":0.383973,"posteriorProb":0.388943,"uncertaintyProb":0.039001,"posteriorShiftBps":49.7,
+            "windowRegime":"quiescent_safe","invalidationShockVeto":false,"recommendedExecutionTier":"maker_zero_fee_bid",
+            "cancelBeforeLiveResume":true,"causalSummary":"[END_Q3|BOS] q4MarginDiff=0.3 b2bDiff=0 lateQ3RestDiff=0 oppFoul4PlusDiff=0 dead_ball_zero_fee_maker_net_bps=189.43",
+            "assessedAt":missing.observed_iso}
+    });
+    server.lock().unwrap().assessments = vec![assessment];
+    let rejected = push(&cfg, dir.path(), &missing).await?;
+    assert!(rejected.ontology_inplay_decisions.is_empty());
+    {
+        let service = server.lock().unwrap();
+        assert!(service.triages.is_empty());
+        assert!(!service
+            .records
+            .iter()
+            .any(|b| b["source"] == "OpportunitySource"));
+        let kalshi = service
+            .records
+            .iter()
+            .filter(|b| b["source"] == "MarketRegimeSource")
+            .flat_map(|b| b["rows"].as_array().unwrap())
+            .find(|r| r["properties"]["midPrice"] == "0.39")
+            .unwrap();
+        assert_eq!(kalshi["properties"]["eventAt"], old.observed_iso);
+    }
+    let (fresh, _) = build(at + 1000, true)?;
+    server.lock().unwrap().assessments[0]["forecastAssessment"]["assessedAt"] =
+        json!(fresh.observed_iso);
+    let approved = push(&cfg, dir.path(), &fresh).await?;
+    assert_eq!(approved.ontology_inplay_decisions.len(), 1);
+    assert_eq!(approved.ontology_inplay_decisions[0].recommended_usd, 37.59);
+    Ok(())
+}
+
+#[tokio::test]
+async fn failed_q3_evaluation_defers_only_its_own_game() -> Result<()> {
+    let dir = tempdir()?;
+    let (cfg, server) = loopback().await;
+    let at = DateTime::parse_from_rfc3339("2026-12-23T23:55:00Z")?.timestamp_millis();
+    let (current, _) = end_q3_frame(dir.path(), at, DEAD_BALL_OPTIONS, 2.0, false)?;
+    let pending = &current.dead_ball_candidates[0].opportunity;
+    let mut prior = candidate_frame(at - 1000, true);
+    for batch in &mut prior.ordered_batches {
+        if batch.source == "OpportunitySource" {
+            let mut parent = batch.rows[0].clone();
+            parent["key"] = json!(pending);
+            batch.rows.push(parent);
+        } else if batch.source == "OpportunityLegSource" {
+            let mut leg = batch.rows[0].clone();
+            leg["key"] = json!(format!(
+                "{}:0",
+                pending.replacen("src:opp:", "src:oppleg:", 1)
+            ));
+            leg["properties"]["opportunityRef"] = json!(pending);
+            batch.rows.push(leg);
+        }
+    }
+    push(&cfg, dir.path(), &prior).await?;
+    server.lock().unwrap().fail_evaluation = true;
+    let err = push(&cfg, dir.path(), &current).await.unwrap_err();
+    assert!(err.to_string().contains("EvaluateSportsInPlayReversal"));
+    {
+        let service = server.lock().unwrap();
+        assert_eq!(service.evaluations.len(), 1);
+        for (source, key) in [
+            ("OpportunitySource", "src:opp:nba:one"),
+            ("OpportunityLegSource", "src:oppleg:nba:one:0"),
+        ] {
+            let batch = service
+                .records
+                .iter()
+                .find(|b| b["source"] == source && b["observedAt"] == current.observed_iso)
+                .unwrap();
+            assert_eq!(batch["deleted"], json!([key]));
+            assert_eq!(batch["rows"], json!([]));
+        }
+    }
+    // The next successful evaluation rejects B while A returns. Submit A
+    // once and retire B without replaying or deleting the new A rows.
+    server.lock().unwrap().fail_evaluation = false;
+    let (mut mixed, _) = end_q3_frame(dir.path(), at + 1000, DEAD_BALL_OPTIONS, 2.0, false)?;
+    let pregame = candidate_frame(at + 1000, true);
+    for batch in &mut mixed.ordered_batches {
+        if matches!(batch.source, "OpportunitySource" | "OpportunityLegSource") {
+            *batch = pregame
+                .ordered_batches
+                .iter()
+                .find(|b| b.source == batch.source)
+                .unwrap()
+                .clone();
+        }
+    }
+    push(&cfg, dir.path(), &mixed).await?;
+    let service = server.lock().unwrap();
+    for (source, returning, retired) in [
+        ("OpportunitySource", "src:opp:nba:one", pending.clone()),
+        (
+            "OpportunityLegSource",
+            "src:oppleg:nba:one:0",
+            dead_ball::maker_leg_key(pending),
+        ),
+    ] {
+        let waves: Vec<_> = service
+            .records
+            .iter()
+            .filter(|b| b["source"] == source && b["observedAt"] == mixed.observed_iso)
+            .collect();
+        assert_eq!(waves.len(), 2);
+        assert_eq!(waves[0]["rows"][0]["key"], returning);
+        assert_eq!(waves[0]["deleted"], json!([]));
+        assert_eq!(waves[1]["rows"], json!([]));
+        assert_eq!(waves[1]["deleted"], json!([retired]));
+    }
+    Ok(())
+}
+
+#[tokio::test]
+async fn applied_parent_deletion_invalidates_links_even_if_leg_submission_fails() -> Result<()> {
+    let dir = tempdir()?;
+    let (cfg, server) = loopback().await;
+    let mut cache = RelatePlanCache::default();
+    let linked = |at| {
+        let mut frame = candidate_frame(at, true);
+        for (object_type, key) in [
+            ("Opportunity", "src:opp:nba:one"),
+            ("OpportunityLeg", "src:oppleg:nba:one:0"),
+        ] {
+            frame.relate_plans.push(RelateTypePlan {
+                domain: "Opportunity",
+                object_type,
+                object_ids: vec![key.into()],
+                relation_names: None,
+            });
+        }
+        frame
+    };
+    push_cached(&cfg, dir.path(), &linked(START), Some(&mut cache)).await?;
+    let count = server.lock().unwrap().records.len();
+    server.lock().unwrap().reject_at = Some(count + 1);
+    assert!(push_cached(
+        &cfg,
+        dir.path(),
+        &candidate_frame(START + 1000, false),
+        Some(&mut cache)
+    )
+    .await
+    .is_err());
+    push_cached(&cfg, dir.path(), &linked(START + 2000), Some(&mut cache)).await?;
+    let service = server.lock().unwrap();
+    assert_eq!(
+        service.records[count]["deleted"],
+        json!(["src:opp:nba:one"])
+    );
+    for key in ["src:opp:nba:one", "src:oppleg:nba:one:0"] {
+        assert_eq!(service.links.iter().filter(|k| *k == key).count(), 2);
+    }
     Ok(())
 }
