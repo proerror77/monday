@@ -2,7 +2,7 @@
 
 use super::{
     hydrate_v3_mandate_intent, is_source_mirror_key, parse_mandate, v3_external_id, v3_receipt_id,
-    verify_v3_mandate_before_execution, HostReadbackObservation, MandateIntentKind,
+    verify_v3_mandate_before_execution, HostReadbackObservation, HostState, MandateIntentKind,
     V3ExecuteMandateReport, V3_RECEIPT_SCHEMA,
 };
 use crate::executor::{
@@ -89,10 +89,13 @@ impl Evidence {
         })?;
         let observation = self.observation(&self.readback_stdout)?;
         let success = self.command_exit_code == 0 && readback_code == 0;
-        let state = observation.observed_state.as_str();
+        let state = observation.observed_state;
         match self.kind {
             MandateIntentKind::Activating => {
-                if success && state == "active" && observation.config_digest == self.config_digest {
+                if success
+                    && state == HostState::Active
+                    && observation.config_digest == self.config_digest
+                {
                     let terminal = match self.environment.as_str() {
                         "shadow" => "ShadowProbing",
                         "paper" => "PaperSimulating",
@@ -113,12 +116,12 @@ impl Evidence {
                 }
             }
             MandateIntentKind::SuspensionRequested
-                if success && matches!(state, "suspended" | "paused" | "stopped") =>
+                if success && matches!(state, HostState::Suspended | HostState::Stopped) =>
             {
                 Ok(("suspended", "RecordMandateSuspended", "Suspended"))
             }
             MandateIntentKind::RetirementRequested
-                if success && matches!(state, "retired" | "absent" | "stopped") =>
+                if success && matches!(state, HostState::Retired | HostState::Stopped) =>
             {
                 Ok(("retired", "RecordMandateRetired", "Retired"))
             }
@@ -457,7 +460,11 @@ impl Receipt {
             bundle_path: e.bundle_path.clone(),
             receipt_path: path.to_owned(),
             status: e.outcome()?.0.into(),
-            observed_state: e.observation(&e.readback_stdout)?.observed_state,
+            observed_state: e
+                .observation(&e.readback_stdout)?
+                .observed_state
+                .as_str()
+                .to_owned(),
             confirmation_action: self.confirmation_action.clone(),
             submitted: true,
         })

@@ -894,8 +894,8 @@ fn sign_pb_doc(mut doc: serde_json::Value) -> serde_json::Value {
     doc
 }
 
-/// Compile and verify a Shadow bundle. Return the signed envelope bytes read by hostctl.
-pub(super) fn compile_signed_xs_bundle(root: &Path, mandate_id: &str) -> Vec<u8> {
+/// Return the verified bundle hash and the signed envelope bytes read by hostctl.
+pub(super) fn compile_signed_xs_bundle(root: &Path, mandate_id: &str) -> (String, Vec<u8>) {
     let priv_key_path = root.join("xs-signer.hex");
     let pub_keys_path = root.join("trusted-keys.json");
     generate_keypair("xs-key-1", &priv_key_path, Some(&pub_keys_path)).expect("keygen");
@@ -1061,7 +1061,7 @@ pub(super) fn compile_signed_xs_bundle(root: &Path, mandate_id: &str) -> Vec<u8>
     assert!(verified_mat.verified && verified_mat.bundle_checked);
     let output: serde_json::Value = serde_json::from_slice(&cli_out.stdout).unwrap();
     assert_eq!(output["bundle_hash"], verified_mat.bundle_hash);
-    fs::read(mat_env_out).unwrap()
+    (bundle.bundle_hash, fs::read(mat_env_out).unwrap())
 }
 
 #[test]

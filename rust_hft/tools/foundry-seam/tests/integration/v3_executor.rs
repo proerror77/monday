@@ -182,13 +182,17 @@ struct Fixture {
 
 impl Fixture {
     async fn new() -> Self {
+        Self::with_digest(&"a".repeat(64)).await
+    }
+
+    async fn with_digest(digest: &str) -> Self {
         let tmp = tempfile::tempdir().unwrap();
         let receipts_dir = tmp.path().join("receipts");
         fs::create_dir(&receipts_dir).unwrap();
         let remote = Arc::new(Mutex::new(Remote {
             receipts_dir,
             state: "Activating",
-            config_digest: "a".repeat(64),
+            config_digest: digest.to_owned(),
             ..Remote::default()
         }));
         let app = Router::new()
@@ -224,7 +228,7 @@ impl Fixture {
         .unwrap();
         fs::write(tmp.path().join("token"), "test-only").unwrap();
         let f = Self { tmp, remote, url };
-        f.host_observation("active", &"a".repeat(64));
+        f.host_observation("active", digest);
         f
     }
 
@@ -325,6 +329,24 @@ impl Fixture {
             .unwrap()
     }
 
+    fn reject_replay_with(&self, payload: &Value) {
+        let path = self.file();
+        let original = fs::read(&path).unwrap();
+        let mut receipt: Value = serde_json::from_slice(&original).unwrap();
+        // Recompute the evidence hash so replay must validate the observation itself.
+        let evidence = &mut receipt["evidence"];
+        evidence["readbackStdout"] = json!(payload.to_string());
+        evidence.sort_all_objects();
+        receipt["evidenceDigest"] = json!(sha256_bytes(&serde_json::to_vec(evidence).unwrap()));
+        fs::write(&path, serde_json::to_vec(&receipt).unwrap()).unwrap();
+        let reads = self.remote.lock().unwrap().reads;
+        rejected(self.replay(), "missing matching V3 host observation");
+        let remote = self.remote.lock().unwrap();
+        assert_eq!(remote.reads, reads);
+        assert_eq!(remote.actions.len(), 2);
+        fs::write(path, original).unwrap();
+    }
+
     fn fail_activation_with(&self, output: &str) {
         fs::write(self.tmp.path().join("details"), output).unwrap();
         fs::write(
@@ -408,17 +430,29 @@ fn success(output: Output) {
 
 fn rejected(output: Output, reason: &str) {
     let err = String::from_utf8_lossy(&output.stderr);
-    assert!(!output.status.success() && err.contains(reason), "{err}");
+    assert!(
+        !output.status.success() && err.contains(reason),
+        "expected {reason}, got {}: {err}",
+        output.status
+    );
 }
 
-fn signed_ecs_readback() -> Value {
+fn report(output: Output) -> Value {
+    let json = serde_json::from_slice(&output.stdout);
+    success(output);
+    json.unwrap()
+}
+
+fn signed_ecs_readback() -> (String, Value) {
     let signer = tempfile::tempdir().unwrap();
-    let bytes = super::bundle_sign_roundtrip::compile_signed_xs_bundle(signer.path(), MANDATE);
+    let (digest, bytes) =
+        super::bundle_sign_roundtrip::compile_signed_xs_bundle(signer.path(), MANDATE);
     let signed: Value = serde_json::from_slice(&bytes).unwrap();
     let env = &signed["envelope"];
+    assert_eq!(env["bundle_hash"], digest);
     assert_ne!(env["runtime_config_hash"], env["bundle_hash"]);
     // Mirror readback_cutover in trading-ecs-hostctl.sh. Only the host metadata is synthetic.
-    json!({
+    let payload = json!({
         "schema":"monday.hft_trading_ecs_readback.v1", "result":"active_governed",
         "cutover_sha256":sha256_bytes(b"cutover"),
         "image_reference":format!("example.invalid/hft-trading@sha256:{}", sha256_bytes(b"image")),
@@ -433,19 +467,19 @@ fn signed_ecs_readback() -> Value {
         "nonce_consumed":true, "audit_activated":true, "activation_feedback_signature_present":true,
         "service_enabled":false, "automatic_restart_enabled":false, "live_small_enabled":false,
         "readback_at":"2026-12-23T06:01:00Z"
-    })
+    });
+    (digest, payload)
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn signed_ecs_bundle_roundtrips_through_activation_replay_and_heartbeat() {
-    let payload = signed_ecs_readback();
-    let digest = payload["bundle_hash"].as_str().unwrap();
-    let f = Fixture::new().await;
-    f.remote.lock().unwrap().config_digest = digest.to_owned();
+    let (digest, payload) = signed_ecs_readback();
+    let f = Fixture::with_digest(&digest).await;
     f.host_payload(&payload);
     success(f.poll());
     let receipt: Value = serde_json::from_slice(&fs::read(f.file()).unwrap()).unwrap();
     assert_eq!(receipt["confirmationAction"], "RecordMandateActivated");
+    assert_eq!(receipt["evidence"]["configDigest"], digest);
     assert_eq!(receipt["receiptInput"]["payloadDigest"], digest);
     assert_eq!(receipt["receiptInput"]["status"], "activated");
     success(f.replay());
@@ -461,10 +495,24 @@ async fn signed_ecs_bundle_roundtrips_through_activation_replay_and_heartbeat() 
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn invalid_ecs_readbacks_cannot_confirm_activation_or_a_healthy_heartbeat() {
-    let payload = signed_ecs_readback();
-    let digest = payload["bundle_hash"].as_str().unwrap();
-    for (field, value) in [
+async fn invalid_ecs_readbacks_fail_execution_replay_and_heartbeat() {
+    let (digest, payload) = signed_ecs_readback();
+    let replay = Fixture::with_digest(&digest).await;
+    replay.host_payload(&payload);
+    success(replay.poll());
+    let flags = [
+        "nonce_consumed",
+        "audit_activated",
+        "activation_feedback_signature_present",
+        "service_enabled",
+        "automatic_restart_enabled",
+        "live_small_enabled",
+    ];
+    let mut cases = vec![
+        ("mode", Value::Null),
+        ("mode", json!("Paper")),
+        ("mode", json!("shadow")),
+        ("service_enabled", json!("false")),
         ("bundle_hash", json!(sha256_bytes(b"other bundle"))),
         ("bundle_hash", json!(digest.to_ascii_uppercase())),
         ("result", json!("unexpected")),
@@ -473,9 +521,13 @@ async fn invalid_ecs_readbacks_cannot_confirm_activation_or_a_healthy_heartbeat(
         ("observedState", json!("")),
         ("configDigest", json!(sha256_bytes(b"other config"))),
         ("mandateId", json!("gov:mandate:other")),
-        ("mode", json!("Paper")),
         ("schema", json!("monday.hft_trading_ecs_rollback.v1")),
-    ] {
+    ];
+    for flag in flags {
+        cases.push((flag, Value::Null));
+        cases.push((flag, json!(!payload[flag].as_bool().unwrap())));
+    }
+    for (field, value) in cases {
         let mut bad = payload.clone();
         // A plausible V3 overlay must never rescue a malformed ECS document.
         if matches!(field, "result" | "schema") || value.is_null() {
@@ -488,8 +540,8 @@ async fn invalid_ecs_readbacks_cannot_confirm_activation_or_a_healthy_heartbeat(
         } else {
             bad[field] = value;
         }
-        let f = Fixture::new().await;
-        f.remote.lock().unwrap().config_digest = digest.to_owned();
+        replay.reject_replay_with(&bad);
+        let f = Fixture::with_digest(&digest).await;
         f.host_payload(&bad);
         rejected(f.poll(), "missing matching V3 host observation");
         assert!(!f.file().exists() && f.file().with_extension("pending").is_file());
@@ -499,25 +551,32 @@ async fn invalid_ecs_readbacks_cannot_confirm_activation_or_a_healthy_heartbeat(
         assert!(heartbeat.get("observedDigest").is_none(), "{field}");
         assert_eq!(f.remote.lock().unwrap().actions.len(), 1);
     }
+    replay.assert_once();
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn explicit_ecs_stop_results_confirm_only_stop_intents() {
-    for (intent, result, confirmation) in [
-        ("SuspensionRequested", "stopped", "RecordMandateSuspended"),
-        ("RetirementRequested", "inactive", "RecordMandateRetired"),
+async fn ecs_cannot_attest_to_a_suspension_or_retirement() {
+    let (digest, mut payload) = signed_ecs_readback();
+    for (intent, result, observed) in [
+        ("SuspensionRequested", "stopped", "suspended"),
+        ("RetirementRequested", "inactive", "retired"),
     ] {
-        let f = Fixture::new().await;
+        payload["result"] = json!(result);
+        let replay = Fixture::with_digest(&digest).await;
+        replay.remote.lock().unwrap().state = intent;
+        replay.host_observation(observed, &digest);
+        success(replay.poll());
+        replay.reject_replay_with(&payload);
+        success(replay.replay());
+
+        let f = Fixture::with_digest(&digest).await;
         f.remote.lock().unwrap().state = intent;
-        f.host_payload(&json!({
-            "schema": "monday.hft_trading_ecs_readback.v1", "result": result,
-            "bundle_hash": "a".repeat(64), "observedState": "stopped", "configDigest": "a".repeat(64)
-        }));
-        success(f.poll());
-        success(f.replay());
-        let remote = f.remote.lock().unwrap();
-        assert_eq!(remote.actions.len(), 2);
-        assert_eq!(remote.actions[1]["action"], confirmation);
+        f.host_payload(&payload);
+        rejected(f.poll(), "missing matching V3 host observation");
+        assert!(f.remote.lock().unwrap().actions.is_empty());
+        let heartbeat = f.heartbeat();
+        assert_eq!(heartbeat["observedState"], "unknown");
+        assert!(heartbeat.get("observedDigest").is_none());
     }
 }
 
@@ -636,13 +695,33 @@ async fn replay_verifies_evidence_and_recovers_each_write_without_host_rerun() {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn v3_active_aliases_agree_on_execution_replay_and_heartbeat() {
+    let digest = "a".repeat(64);
+    for alias in ["active", "running", "ok"] {
+        let f = Fixture::with_digest(&digest).await;
+        f.host_payload(&json!({"observedState": alias, "configDigest": digest}));
+        let file = f.file();
+        let poll = f.poll();
+        let receipt: Value = serde_json::from_slice(&fs::read(file).unwrap()).unwrap();
+        assert_eq!(receipt["receiptInput"]["status"], "activated", "{alias}");
+        let reports = report(poll);
+        assert_eq!(reports[0]["observedState"], "active", "{alias}");
+        let replay = report(f.replay());
+        assert_eq!(replay["receiptId"], reports[0]["receiptId"]);
+        assert_eq!(replay["observedState"], "active");
+        assert_eq!(replay["status"], "activated");
+        f.assert_once();
+        let heartbeat = f.heartbeat();
+        assert_eq!(heartbeat["observedState"], "active");
+        assert_eq!(heartbeat["observedDigest"], digest);
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn v3_readback_without_mandate_id_binds_the_expected_digest() {
     let f = Fixture::new().await;
-    f.host_payload(&json!({"observedState": "active", "configDigest": "a".repeat(64)}));
-    success(f.poll());
-    assert!(f.remote.lock().unwrap().confirmed);
-    assert_eq!(f.heartbeat()["observedState"], "active");
     f.host_payload(&json!({"observedState": "active", "configDigest": "b".repeat(64)}));
+    rejected(f.poll(), "missing matching V3 host observation");
     assert_eq!(f.heartbeat()["observedState"], "unknown");
 }
 
@@ -688,7 +767,11 @@ async fn explicit_token_file_wins_over_environment_and_reloads_each_poll() {
 async fn stop_receipts_keep_the_observed_config_and_replay_without_commands() {
     for (state, observed, operation, digest) in [
         ("SuspensionRequested", "suspended", "suspend", "a"),
+        ("SuspensionRequested", "paused", "suspend", "a"),
+        ("SuspensionRequested", "stopped", "suspend", "a"),
         ("RetirementRequested", "retired", "retire", "a"),
+        ("RetirementRequested", "absent", "retire", "a"),
+        ("RetirementRequested", "stopped", "retire", "a"),
         ("SuspensionRequested", "suspended", "suspend", "b"),
     ] {
         let f = Fixture::new().await;

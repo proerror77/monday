@@ -216,27 +216,54 @@ fn present_string<'de, D: serde::Deserializer<'de>>(d: D) -> Result<Option<Strin
 }
 
 #[derive(Deserialize)]
-#[serde(rename_all = "camelCase")]
 struct HostReadbackFields {
-    #[serde(default, deserialize_with = "present_string")]
+    #[serde(rename = "mandateId", default, deserialize_with = "present_string")]
     mandate_id: Option<String>,
-    #[serde(default, deserialize_with = "present_string")]
+    #[serde(rename = "observedState", default, deserialize_with = "present_string")]
     observed_state: Option<String>,
-    #[serde(default, deserialize_with = "present_string")]
+    #[serde(rename = "configDigest", default, deserialize_with = "present_string")]
     config_digest: Option<String>,
+    #[serde(rename = "externalId")]
     external_id: Option<String>,
     #[serde(default, deserialize_with = "present_string")]
     schema: Option<String>,
     #[serde(default, deserialize_with = "present_string")]
     result: Option<String>,
-    #[serde(default, rename = "bundle_hash", deserialize_with = "present_string")]
+    #[serde(default, deserialize_with = "present_string")]
     bundle_hash: Option<String>,
     #[serde(default, deserialize_with = "present_string")]
     mode: Option<String>,
+    nonce_consumed: Option<bool>,
+    audit_activated: Option<bool>,
+    activation_feedback_signature_present: Option<bool>,
+    service_enabled: Option<bool>,
+    automatic_restart_enabled: Option<bool>,
+    live_small_enabled: Option<bool>,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum HostState {
+    Active,
+    Suspended,
+    // An explicit stop can confirm either stop intent. A pause cannot confirm retirement.
+    Stopped,
+    Retired,
+    Unknown,
+}
+
+impl HostState {
+    fn as_str(self) -> &'static str {
+        match self {
+            Self::Active => "active",
+            Self::Suspended | Self::Stopped => "suspended",
+            Self::Retired => "retired",
+            Self::Unknown => "unknown",
+        }
+    }
 }
 
 struct HostReadbackObservation {
-    observed_state: String,
+    observed_state: HostState,
     config_digest: String,
     external_id: Option<String>,
 }
@@ -257,30 +284,41 @@ impl HostReadbackObservation {
         {
             return Err(invalid());
         }
+        let state = fields
+            .observed_state
+            .map(|s| match s.to_ascii_lowercase().as_str() {
+                "active" | "running" | "ok" => HostState::Active,
+                "suspended" | "paused" => HostState::Suspended,
+                "stopped" => HostState::Stopped,
+                "retired" | "absent" => HostState::Retired,
+                _ => HostState::Unknown,
+            });
         let (observed_state, config_digest) = match fields.schema.as_deref() {
             Some("monday.hft_trading_ecs_readback.v1") => {
                 let digest = fields.bundle_hash.ok_or_else(invalid)?;
-                let state = match fields.result.as_deref() {
-                    Some("active_governed") => "active",
-                    Some("stopped" | "inactive") => "stopped",
-                    // rolled_back_stopped belongs to a separate rollback document.
-                    _ => return Err(invalid()),
-                };
-                if !is_sha256_hex(&digest)
+                // readback_cutover emits only governed Paper or Shadow activation evidence.
+                if fields.result.as_deref() != Some("active_governed")
+                    || !matches!(
+                        (environment, fields.mode.as_deref()),
+                        ("paper", Some("Paper")) | ("shadow", Some("Shadow"))
+                    )
+                    || fields.nonce_consumed != Some(true)
+                    || fields.audit_activated != Some(true)
+                    || fields.activation_feedback_signature_present != Some(true)
+                    || fields.service_enabled != Some(false)
+                    || fields.automatic_restart_enabled != Some(false)
+                    || fields.live_small_enabled != Some(false)
+                    || !is_sha256_hex(&digest)
                     || digest != expected_digest
-                    || !matches!(environment, "paper" | "shadow")
-                    || fields
-                        .mode
-                        .is_some_and(|mode| !mode.eq_ignore_ascii_case(environment))
-                    || fields.observed_state.is_some_and(|s| s != state)
+                    || state.is_some_and(|s| s != HostState::Active)
                     || fields.config_digest.is_some_and(|d| d != digest)
                 {
                     return Err(invalid());
                 }
-                (state.to_owned(), digest)
+                (HostState::Active, digest)
             }
             None if fields.bundle_hash.is_none() && fields.result.is_none() => {
-                let state = fields.observed_state.ok_or_else(invalid)?;
+                let state = state.ok_or_else(invalid)?;
                 let digest = fields
                     .config_digest
                     .filter(|d| is_sha256_hex(d))
@@ -292,7 +330,7 @@ impl HostReadbackObservation {
                 if fields.mandate_id.is_none() && digest != expected_digest {
                     return Err(invalid());
                 }
-                (state.to_ascii_lowercase(), digest)
+                (state, digest)
             }
             _ => return Err(invalid()),
         };
@@ -633,16 +671,11 @@ pub async fn heartbeat_v3_mandate(
         None
     };
 
-    let observed_state = match parsed_rb.as_ref().map(|o| o.observed_state.as_str()) {
-        Some("active" | "running" | "ok") => "active".to_string(),
-        Some("suspended" | "paused" | "stopped") => "suspended".to_string(),
-        Some("retired" | "absent") => "retired".to_string(),
-        _ => "unknown".to_string(),
-    };
-    let observed_digest = if observed_state == "unknown" {
-        None
-    } else {
-        parsed_rb.map(|o| o.config_digest)
+    let (observed_state, observed_digest) = match parsed_rb {
+        Some(o) if o.observed_state != HostState::Unknown => {
+            (o.observed_state.as_str().to_owned(), Some(o.config_digest))
+        }
+        _ => (HostState::Unknown.as_str().to_owned(), None),
     };
 
     let observed_at = opts.now.to_rfc3339();
@@ -966,7 +999,9 @@ mod tests {
         let digest = "a".repeat(64);
         let mut doc = json!({
             "schema":"monday.hft_trading_ecs_readback.v1", "result":"active_governed",
-            "bundle_hash":digest, "mode":"Paper"
+            "bundle_hash":digest, "mode":"Paper", "nonce_consumed":true, "audit_activated":true,
+            "activation_feedback_signature_present":true, "service_enabled":false,
+            "automatic_restart_enabled":false, "live_small_enabled":false
         });
         let parse = |text: &str, expected: &str, env: &str| {
             HostReadbackObservation::parse(text, "gov:m", expected, env)
@@ -974,7 +1009,7 @@ mod tests {
         let text = doc.to_string();
         assert_eq!(
             parse(&text, &digest, "paper").unwrap().observed_state,
-            "active"
+            HostState::Active
         );
         assert!(parse(&text, &digest, "live").is_err());
         let duplicate = text.replacen('{', r#"{"result":"unexpected","#, 1);
