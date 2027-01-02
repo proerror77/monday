@@ -7,8 +7,8 @@ use clap::{Args, Parser, Subcommand};
 use hft_foundry_seam::executor::{
     execute_intent, execute_v3_mandate, fetch_v3_mandate_intent, heartbeat_v3_mandate,
     load_intent_file, mandate_needs_heartbeat, poll_v3_actionable_mandates,
-    poll_v3_active_governed_mandates, replay_receipt_file, resolve_bearer_token, CommandAllowlist,
-    ExecuteOptions, FoundryHttpClient, FoundryTargetConfig, V3ExecuteOptions,
+    poll_v3_active_governed_mandates, replay_receipt_file, replay_v3_receipt, resolve_bearer_token,
+    CommandAllowlist, ExecuteOptions, FoundryHttpClient, FoundryTargetConfig, V3ExecuteOptions,
 };
 use hft_foundry_seam::SeamError;
 use std::path::PathBuf;
@@ -33,7 +33,7 @@ struct TargetArgs {
     /// Foundry Organization RLS namespace (or FOUNDRY_ORG; default: monday).
     #[arg(long)]
     org: Option<String>,
-    /// Foundry Ontology namespace (or FOUNDRY_ONTOLOGY; default: MondayV2).
+    /// Foundry Ontology namespace (or FOUNDRY_ONTOLOGY; default: MondayV3).
     #[arg(long)]
     ontology: Option<String>,
     /// Bearer token for Foundry HTTP requests (or FOUNDRY_TOKEN).
@@ -119,6 +119,17 @@ enum Commands {
         /// Optional explicit RFC-3339 UTC timestamp.
         #[arg(long)]
         now: Option<DateTime<Utc>>,
+    },
+    /// Submit a verified V3 receipt without running any host commands.
+    ReplayV3Receipt {
+        #[command(flatten)]
+        target: TargetArgs,
+        /// Original receipt under the executor's receipt directory.
+        #[arg(long)]
+        receipt_file: PathBuf,
+        /// Permit confirmation of a live activation only after fresh readiness checks.
+        #[arg(long)]
+        allow_live: bool,
     },
     /// Poll MondayV3 for actionable TradingMandate intents (Activating / SuspensionRequested / RetirementRequested).
     PollV3 {
@@ -218,15 +229,13 @@ fn build_target(target: &TargetArgs) -> Result<Option<FoundryTargetConfig>, Seam
     else {
         return Ok(None);
     };
-    let token_inline = target
-        .token
-        .clone()
-        .or_else(|| env_nonempty("FOUNDRY_TOKEN"));
-    let token_file = target
-        .token_file
-        .clone()
-        .or_else(|| env_nonempty("FOUNDRY_TOKEN_FILE").map(PathBuf::from));
-    let token = resolve_bearer_token(token_inline, token_file.as_deref())?;
+    // Resolve explicit flags as a pair. An ambient inline token must not mask a rotating file.
+    let token = if target.token.is_some() || target.token_file.is_some() {
+        resolve_bearer_token(target.token.clone(), target.token_file.as_deref())?
+    } else {
+        let path = env_nonempty("FOUNDRY_TOKEN_FILE").map(PathBuf::from);
+        resolve_bearer_token(env_nonempty("FOUNDRY_TOKEN"), path.as_deref())?
+    };
     let cfg = FoundryTargetConfig::new(
         &raw_url,
         target.org.clone().or_else(|| env_nonempty("FOUNDRY_ORG")),
@@ -343,6 +352,20 @@ async fn run(cli: Cli) -> Result<serde_json::Value, SeamError> {
             let report = replay_receipt_file(&receipt_file, &foundry, resolve_now(now)).await?;
             Ok(serde_json::to_value(report)?)
         }
+        Commands::ReplayV3Receipt {
+            target,
+            receipt_file,
+            allow_live,
+        } => {
+            let foundry = build_target(&target)?.ok_or_else(|| {
+                SeamError::Validation(
+                    "replay-v3-receipt requires --foundry-url (or FOUNDRY_URL)".into(),
+                )
+            })?;
+            Ok(serde_json::to_value(
+                replay_v3_receipt(&receipt_file, &foundry, allow_live).await?,
+            )?)
+        }
         Commands::PollV3 {
             target,
             receipt_dir,
@@ -358,17 +381,13 @@ async fn run(cli: Cli) -> Result<serde_json::Value, SeamError> {
             dry_run,
             now,
         } => {
-            let mut v3_target = target.clone();
-            if v3_target.ontology.is_none() && env_nonempty("FOUNDRY_ONTOLOGY").is_none() {
-                v3_target.ontology = Some("MondayV3".to_string());
-            }
             let allowlist = CommandAllowlist::load(&allowlist)?;
             let mut iteration = 0_u64;
             let mut reports = Vec::new();
             loop {
                 iteration += 1;
                 // Re-read bearer token from --token-file every cycle so rotating JWTs never expire a daemon.
-                let foundry = build_target(&v3_target)?.ok_or_else(|| {
+                let foundry = build_target(&target)?.ok_or_else(|| {
                     SeamError::Validation(
                         "poll-v3 requires --foundry-url (or FOUNDRY_URL)".to_string(),
                     )
@@ -479,11 +498,7 @@ async fn run(cli: Cli) -> Result<serde_json::Value, SeamError> {
             dry_run,
             now,
         } => {
-            let mut v3_target = target.clone();
-            if v3_target.ontology.is_none() && env_nonempty("FOUNDRY_ONTOLOGY").is_none() {
-                v3_target.ontology = Some("MondayV3".to_string());
-            }
-            let foundry = build_target(&v3_target)?.ok_or_else(|| {
+            let foundry = build_target(&target)?.ok_or_else(|| {
                 SeamError::Validation(
                     "execute-v3-mandate requires --foundry-url (or FOUNDRY_URL)".to_string(),
                 )

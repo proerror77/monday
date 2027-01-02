@@ -1,13 +1,13 @@
-//! Redaction, secret assertion, and credential-free URL validation mirroring
-//! `monday-foundry-solution/solution-v2/integrations/redact.mjs`.
+//! Redaction, secret assertion, and credential-free URL validation for the Foundry seam.
 
 use crate::SeamError;
 use regex::Regex;
 use serde_json::{Map, Value};
+use std::collections::BTreeMap;
 use std::sync::OnceLock;
 use url::Url;
 
-const REDACTED: &str = "[REDACTED]";
+pub(crate) const REDACTED: &str = "[REDACTED]";
 
 fn forbidden_field_re() -> &'static Regex {
     static RE: OnceLock<Regex> = OnceLock::new();
@@ -185,13 +185,14 @@ pub fn is_forbidden_field(key: &str) -> bool {
 }
 
 /// Recursively strips forbidden secret keys, omits null/empty strings and empty arrays
-/// (preserving `"markings"`), and redacts all remaining string values.
+/// (preserving required classification arrays), and redacts sensitive text in keys and values.
 pub fn sanitize_json_value(value: &Value) -> Value {
     match value {
         Value::String(text) => Value::String(redact_text(text)),
         Value::Array(items) => Value::Array(items.iter().map(sanitize_json_value).collect()),
         Value::Object(map) => {
             let mut out = Map::new();
+            let mut next_suffix = BTreeMap::new();
             for (key, val) in map {
                 if is_forbidden_field(key) {
                     continue;
@@ -206,11 +207,24 @@ pub fn sanitize_json_value(value: &Value) -> Value {
                 }
                 let cleaned = sanitize_json_value(val);
                 if let Value::Array(ref arr) = cleaned {
-                    if arr.is_empty() && key != "markings" {
+                    if arr.is_empty() && !matches!(key.as_str(), "markings" | "compartments") {
                         continue;
                     }
                 }
-                out.insert(key.clone(), cleaned);
+                // Reserve literal names, including suffixes, even before visiting them.
+                let mut name = redact_text(key);
+                if name != *key && (map.contains_key(&name) || out.contains_key(&name)) {
+                    let next = next_suffix.entry(name.clone()).or_insert(2_usize);
+                    loop {
+                        let candidate = format!("{name}#{next}");
+                        *next += 1;
+                        if !map.contains_key(&candidate) && !out.contains_key(&candidate) {
+                            name = candidate;
+                            break;
+                        }
+                    }
+                }
+                out.insert(name, cleaned);
             }
             Value::Object(out)
         }
@@ -282,5 +296,49 @@ pub fn is_loopback_url(url: &Url) -> bool {
         Some(url::Host::Ipv6(ip)) => ip.is_loopback(),
         Some(url::Host::Domain(host)) => host.eq_ignore_ascii_case("localhost"),
         None => false,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::sanitize_json_value;
+    use hft_fs_safety::sha256_bytes;
+    use serde_json::json;
+
+    #[test]
+    fn colliding_redacted_keys_preserve_both_values_and_affect_the_digest() {
+        let sanitize =
+            |status: &str| sanitize_json_value(&json!({"10.0.0.1":status,"10.0.0.2":"healthy"}));
+        let timeout = sanitize("timeout");
+        let refused = sanitize("refused");
+        assert_eq!(
+            timeout,
+            json!({"[REDACTED]":"timeout","[REDACTED]#2":"healthy"})
+        );
+        assert_eq!(
+            refused,
+            json!({"[REDACTED]":"refused","[REDACTED]#2":"healthy"})
+        );
+        assert_ne!(
+            sha256_bytes(&serde_json::to_vec(&timeout).unwrap()),
+            sha256_bytes(&serde_json::to_vec(&refused).unwrap())
+        );
+    }
+
+    #[test]
+    fn colliding_redacted_keys_reserve_literal_names_and_suffixes_per_object() {
+        let input = json!({
+            "10.0.0.1":"timeout", "10.0.0.2":"healthy",
+            "[REDACTED]":"literal", "[REDACTED]#2":"reserved",
+            "nested":{"10.0.0.1":"offline"}
+        });
+        assert_eq!(
+            sanitize_json_value(&input),
+            json!({
+                "[REDACTED]":"literal", "[REDACTED]#2":"reserved",
+                "[REDACTED]#3":"timeout", "[REDACTED]#4":"healthy",
+                "nested":{"[REDACTED]":"offline"}
+            })
+        );
     }
 }

@@ -1,4 +1,4 @@
-//! Pluggable off-hot-path cold telemetry sinks (`QuestDbIlpSink` and `MondayV2RollupSink`).
+//! Pluggable off-hot-path cold telemetry sinks (`QuestDbIlpSink` and `RollupSink`).
 //!
 //! Strictly external to live execution crates per ADR-0005 and §7.3:
 //! `hft-foundry-seam` is leaf-only and never imported by `hft-engine`, `hft-runtime`,
@@ -6,17 +6,16 @@
 
 #![forbid(unsafe_code)]
 
-pub mod monday_v2_rollup;
 pub mod questdb_ilp;
+pub mod rollup;
 
-pub use monday_v2_rollup::{
-    has_execution_health_anomaly, project_rollup_to_domain_records, push_rollup_to_domains,
-    rollup_artifact_filename, sanitize_rollup_notes, MondayV2RollupConfig, MondayV2RollupSink,
-    ProjectedRollupRecords,
-};
 pub use questdb_ilp::{
     encode_ilp_line, encode_ilp_record, IlpFieldValue, QuestDbIlpConfig, QuestDbIlpSink,
     QuestDbIlpTransport, QuestDbTableNames,
+};
+pub use rollup::{
+    project_execution_telemetry, rollup_artifact_filename, sanitize_rollup_notes, RollupConfig,
+    RollupSink,
 };
 
 use crate::SeamError;

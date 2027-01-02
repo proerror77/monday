@@ -11,7 +11,7 @@ use std::process::ExitCode;
 #[derive(Debug, Parser)]
 #[command(
     name = "monday-export-manifests",
-    about = "Stateless read-only exporter producing an atomic monday-foundry-seam/v1 bundle"
+    about = "Stateless read-only exporter producing an atomic monday-foundry-seam/v3 bundle"
 )]
 struct Cli {
     /// Output directory for `<domain>.json` manifests and `manifest-index.json`.
@@ -26,12 +26,9 @@ struct Cli {
     /// Optional read-only path to trusted Ed25519 verifying keys JSON map.
     #[arg(long)]
     trusted_keys: Option<PathBuf>,
-    /// Optional read-only directory of collector `.sha256` / completeness manifests.
+    /// Directory of V3 JSON files with records grouped by source type. Each file is validated before inclusion.
     #[arg(long)]
-    collector_receipts_dir: Option<PathBuf>,
-    /// Optional read-only directory of host health probe snapshots.
-    #[arg(long)]
-    host_health_dir: Option<PathBuf>,
+    sources_dir: Option<PathBuf>,
     /// Optional read-only directory of research metadata summaries (no raw holdout rows).
     #[arg(long)]
     research_dir: Option<PathBuf>,
@@ -67,8 +64,7 @@ fn main() -> ExitCode {
         system_config: cli.system_config,
         feedback_log: cli.feedback_log,
         trusted_keys: cli.trusted_keys,
-        collector_receipts_dir: cli.collector_receipts_dir,
-        host_health_dir: cli.host_health_dir,
+        sources_dir: cli.sources_dir,
         research_dir: cli.research_dir,
         execution_rollups_dir: cli.execution_rollups_dir,
         ledger_projections_dir: cli.ledger_projections_dir,

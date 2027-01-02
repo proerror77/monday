@@ -11,7 +11,7 @@ use url::Url;
 
 pub(crate) const MAX_FILE_BYTES: u64 = 4 * 1024 * 1024;
 const DEFAULT_ORG: &str = "monday";
-const DEFAULT_ONTOLOGY: &str = "MondayV2";
+const DEFAULT_ONTOLOGY: &str = "MondayV3";
 const FORBIDDEN_SHELLS: &[&str] = &[
     "sh",
     "bash",

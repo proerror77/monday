@@ -8,8 +8,7 @@ use hft_foundry_seam::redact::assert_no_secrets_str;
 use hft_foundry_seam::seam_schema::{verify_manifest_bundle, DomainManifest, DomainName};
 use hft_foundry_seam::telemetry::{
     ColdFillEvent, ColdOrderEvent, ColdTelemetryRecord, ColdTelemetrySink, ColdTickEvent,
-    MondayV2RollupConfig, MondayV2RollupSink, QuestDbIlpConfig, QuestDbIlpSink,
-    LIVE_TRADING_VPS_ENV_VAR,
+    QuestDbIlpConfig, QuestDbIlpSink, RollupConfig, RollupSink, LIVE_TRADING_VPS_ENV_VAR,
 };
 use hft_foundry_seam::SeamError;
 use hft_governance_contracts::cold_telemetry::{
@@ -162,7 +161,7 @@ fn sample_rollup(anomalous: bool, window_to: &str) -> ExecutionQualityRollup {
         questdb_table_ref: Some("questdb:monday_exec_fills_v1".to_string()),
         portfolio_snapshot_id: Some("snap:paper-b-v2-20261209T0400".to_string()),
         execution_receipt_ids: Some(vec!["rcpt:exec:dep-001:rev-3:activate".to_string()]),
-        notes: Some("24h cold rollup synced to QuestDB and MondayV2 Ontology SQL.".to_string()),
+        notes: Some("24h cold rollup synced to QuestDB and MondayV3 Ontology SQL.".to_string()),
         feed_validity_transitions: if anomalous {
             Some(FeedValidityTransitions {
                 stale_count: 2,
@@ -396,13 +395,12 @@ async fn questdb_ilp_sink_file_transport_writes_offline_replay_and_rejects_symli
 }
 
 #[tokio::test]
-async fn monday_v2_rollup_sink_and_export_manifests_roundtrip_cli_and_library() {
+async fn v3_rollup_sink_and_export_manifests_roundtrip_cli_and_library() {
     let temp = TempDir::new().expect("tempdir");
     let root = temp.path();
 
     let sink_out = root.join("cold-telemetry");
-    let sink = MondayV2RollupSink::new(MondayV2RollupConfig::new(&sink_out))
-        .expect("construct MondayV2RollupSink");
+    let sink = RollupSink::new(RollupConfig::new(&sink_out)).expect("construct RollupSink");
 
     let clean_rollup = sample_rollup(false, "2026-12-09T04:00:00Z");
     let anomalous_rollup = sample_rollup(true, "2026-12-09T05:00:00Z");
@@ -418,8 +416,8 @@ async fn monday_v2_rollup_sink_and_export_manifests_roundtrip_cli_and_library() 
     let receipt = sink
         .emit_batch(&mixed_batch)
         .await
-        .expect("MondayV2RollupSink emit_batch");
-    assert_eq!(receipt.sink_name, "monday-v2-rollup");
+        .expect("RollupSink emit_batch");
+    assert_eq!(receipt.sink_name, "monday-v3-rollup");
     assert_eq!(receipt.accepted_records, 2);
     assert_eq!(receipt.skipped_records, 3);
     assert_eq!(receipt.batches_flushed, 1);
@@ -447,8 +445,7 @@ async fn monday_v2_rollup_sink_and_export_manifests_roundtrip_cli_and_library() 
         system_config: None,
         feedback_log: None,
         trusted_keys: None,
-        collector_receipts_dir: None,
-        host_health_dir: None,
+        sources_dir: None,
         research_dir: None,
         execution_rollups_dir: Some(sink.rollups_dir()),
         ledger_projections_dir: None,
@@ -465,39 +462,29 @@ async fn monday_v2_rollup_sink_and_export_manifests_roundtrip_cli_and_library() 
     let trading_raw = fs::read_to_string(lib_bundle_dir.join("trading.json")).expect("trading");
     assert_no_secrets_str(&trading_raw, "trading.json").expect("no secrets");
     let trading: DomainManifest = serde_json::from_str(&trading_raw).expect("parse trading");
+    let telemetry = &trading.records["ExecutionTelemetry"];
+    assert_eq!(telemetry.len(), 2);
     assert_eq!(
-        trading
-            .records
-            .get("TradingPerformanceSnapshot")
-            .expect("TradingPerformanceSnapshot")
-            .len(),
-        2
+        telemetry
+            .iter()
+            .filter(|row| row.get("feedHealth").is_some())
+            .count(),
+        1
     );
-    let exec_health = trading
-        .records
-        .get("ExecutionHealthObservation")
-        .expect("ExecutionHealthObservation for anomalous rollup only");
-    assert_eq!(
-        exec_health.len(),
-        1,
-        "only anomalous rollup emits ExecutionHealthObservation"
-    );
-
-    let strategy_raw = fs::read_to_string(lib_bundle_dir.join("strategy.json")).expect("strategy");
-    assert_no_secrets_str(&strategy_raw, "strategy.json").expect("no secrets");
-    let strategy: DomainManifest = serde_json::from_str(&strategy_raw).expect("parse strategy");
-    let perf_obs = strategy
-        .records
-        .get("PerformanceObservation")
-        .expect("PerformanceObservation");
-    assert_eq!(perf_obs.len(), 2);
-    for obs in perf_obs {
-        let id = obs["observationId"].as_str().expect("observationId");
-        assert!(id.starts_with("src:perf-obs:"));
-        assert!(obs.get("windowFrom").is_some());
-        assert!(obs.get("windowTo").is_some());
-        assert!(obs.get("source").is_some());
-        assert!(obs.get("selectivityCounters").is_some());
+    for row in telemetry {
+        assert_eq!(row["performance"]["tradeCount"], 18);
+        let mean = if row["environment"] == "paper" {
+            -2.35
+        } else {
+            14.8
+        };
+        assert_eq!(row["performance"]["meanNetBps"], mean);
+        assert!(row["performance"].get("netReturnBps").is_none());
+        assert!(row.get("selectivity").is_none());
+        assert!(row["telemetryId"].as_str().unwrap().starts_with("rollup:"));
+        assert!(row["evidenceDigest"]
+            .as_str()
+            .is_some_and(|s| s.len() == 64));
     }
 
     // 2. CLI binary `monday-export-manifests --execution-rollups-dir` roundtrip
@@ -515,8 +502,8 @@ async fn monday_v2_rollup_sink_and_export_manifests_roundtrip_cli_and_library() 
         .expect("spawn monday-export-manifests");
     assert!(status.success(), "monday-export-manifests CLI must succeed");
     let cli_index = verify_manifest_bundle(&cli_bundle_dir).expect("CLI bundle verifies");
-    assert_eq!(cli_index.domains["Trading"].record_count, 3);
-    assert_eq!(cli_index.domains["Strategy"].record_count, 2);
+    assert_eq!(cli_index.domains["Trading"].record_count, 2);
+    assert_eq!(cli_index.domains["Strategy"].record_count, 0);
 }
 
 #[test]
@@ -552,8 +539,7 @@ fn export_manifests_fails_closed_on_tampered_rollup_digest_in_execution_rollups_
         system_config: None,
         feedback_log: None,
         trusted_keys: None,
-        collector_receipts_dir: None,
-        host_health_dir: None,
+        sources_dir: None,
         research_dir: None,
         execution_rollups_dir: Some(rollups_dir),
         ledger_projections_dir: None,
@@ -564,19 +550,14 @@ fn export_manifests_fails_closed_on_tampered_rollup_digest_in_execution_rollups_
     let summary = export_manifests(&cfg).expect("export writes incomplete bundle");
     verify_manifest_bundle(&out_dir).expect("index matches incomplete flags");
 
-    for domain in [DomainName::Trading, DomainName::Strategy] {
-        let entry = &summary.index.domains[domain.as_str()];
-        assert!(
-            !entry.complete,
-            "domain {} must be marked complete=false on tampered/invalid rollup",
-            domain.as_str()
-        );
-        assert_eq!(entry.record_count, 0);
-    }
+    let entry = &summary.index.domains[DomainName::Trading.as_str()];
+    assert!(!entry.complete);
+    assert_eq!(entry.record_count, 0);
+    assert!(summary.index.domains["Strategy"].complete);
 }
 
 #[tokio::test]
-async fn monday_v2_rollup_sink_emits_minimal_full_and_zero_trade_rollups() {
+async fn v3_rollup_sink_emits_minimal_full_and_zero_trade_rollups() {
     let temp = TempDir::new().expect("tempdir");
     let root = std::env::var_os("MONDAY_W2_PR3_SCHEMA_EXPORT_DIR")
         .map(std::path::PathBuf::from)
@@ -714,28 +695,10 @@ async fn monday_v2_rollup_sink_emits_minimal_full_and_zero_trade_rollups() {
     .finalize()
     .expect("finalize zero_trade");
 
-    let projected_full = hft_foundry_seam::telemetry::project_rollup_to_domain_records(&full)
-        .expect("project full rollup");
-    let full_health = projected_full
-        .execution_health_observation
-        .expect("feed_validity_transitions.cancel_all_triggers > 0 must emit health observation");
-    assert!(
-        full_health["orderAnomalies"]
-            .as_str()
-            .unwrap_or("")
-            .contains("feed_cancel_all_triggers=4"),
-        "expected feed_cancel_all_triggers=4 in {full_health}"
-    );
-    assert!(
-        full_health["orderAnomalies"]
-            .as_str()
-            .unwrap_or("")
-            .contains("onchain_reorg_resync_count=1"),
-        "expected onchain_reorg_resync_count=1 in {full_health}"
-    );
-
-    let sink =
-        MondayV2RollupSink::new(MondayV2RollupConfig::new(&root)).expect("construct rollup sink");
+    let projected_full = hft_foundry_seam::telemetry::project_execution_telemetry(&full).unwrap();
+    assert_eq!(projected_full["feedHealth"]["cancelAllTriggers"], 4);
+    assert_eq!(projected_full["feedHealth"]["onchainReorgCount"], 1);
+    let sink = RollupSink::new(RollupConfig::new(&root)).expect("construct rollup sink");
     let receipt = sink
         .emit_batch(&[
             ColdTelemetryRecord::rollup(minimal),
@@ -754,8 +717,7 @@ async fn monday_v2_rollup_sink_emits_minimal_full_and_zero_trade_rollups() {
         system_config: None,
         feedback_log: None,
         trusted_keys: None,
-        collector_receipts_dir: None,
-        host_health_dir: None,
+        sources_dir: None,
         research_dir: None,
         execution_rollups_dir: Some(sink.rollups_dir()),
         ledger_projections_dir: None,
@@ -767,6 +729,12 @@ async fn monday_v2_rollup_sink_emits_minimal_full_and_zero_trade_rollups() {
     let verified = verify_manifest_bundle(&bundle_dir).expect("verify bundle");
     assert!(verified.domains["Trading"].complete);
     assert!(verified.domains["Strategy"].complete);
-    assert_eq!(verified.domains["Trading"].record_count, 6);
-    assert_eq!(verified.domains["Strategy"].record_count, 4);
+    assert_eq!(verified.domains["Trading"].record_count, 4);
+    let trading: DomainManifest =
+        serde_json::from_slice(&fs::read(bundle_dir.join("trading.json")).unwrap()).unwrap();
+    for row in &trading.records["ExecutionTelemetry"] {
+        assert!(row["performance"].get("netReturnBps").is_none());
+        assert!(row.get("selectivity").is_none());
+    }
+    assert_eq!(verified.domains["Strategy"].record_count, 0);
 }

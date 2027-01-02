@@ -13,7 +13,7 @@ use serde::de::DeserializeOwned;
 use serde_json::{json, Value};
 use std::path::Path;
 
-/// Namespace-aware pull-only HTTP client matching `solution-v2/integrations/foundry-target.mjs`.
+/// Namespace-aware pull-only HTTP client for governance queries and actions.
 pub struct FoundryHttpClient {
     config: FoundryTargetConfig,
     http: Client,
@@ -149,6 +149,17 @@ impl FoundryHttpClient {
         &self,
         id: &str,
     ) -> Result<Option<RecordExecutionReceiptInput>, SeamError> {
+        self.find_receipt_properties(id)
+            .await?
+            .map(serde_json::from_value)
+            .transpose()
+            .map_err(Into::into)
+    }
+
+    pub(super) async fn find_receipt_properties(
+        &self,
+        id: &str,
+    ) -> Result<Option<Value>, SeamError> {
         let mut items = self
             .query_objects(json!({"type":"ExecutionReceipt", "where":{"receiptId":id}}))
             .await?;
@@ -159,7 +170,7 @@ impl FoundryHttpClient {
             return Err(SeamError::Validation("ambiguous execution receipt".into()));
         }
         check_identity(&item, "ExecutionReceipt", "receiptId", id)?;
-        Ok(Some(serde_json::from_value(extract_properties(item))?))
+        Ok(Some(extract_properties(item)))
     }
 
     pub(super) async fn fetch_object(
