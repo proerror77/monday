@@ -25,7 +25,8 @@ pub fn project_execution_telemetry(rollup: &ExecutionQualityRollup) -> Result<Va
     rollup.validate()?;
     assert_no_secrets(&serde_json::to_value(rollup)?, "execution_quality_rollup")?;
     let mandate = format!("src:mandate:{}", source_slug(&rollup.strategy_version_id));
-    let counters = &rollup.selectivity_counters;
+    // SelectivityStats requires filledOrders. A fill count cannot establish an order count.
+    // Keep the original counters in the validated rollup artifact.
     let mut record = json!({
         "telemetryId": format!("rollup:{}:{}", source_slug(&mandate), &rollup.payload_digest[..16]),
         "title": format!("Execution quality {} ({})", rollup.strategy_version_id, rollup.environment),
@@ -39,18 +40,9 @@ pub fn project_execution_telemetry(rollup: &ExecutionQualityRollup) -> Result<Va
         "performance": {
             "tradeCount": rollup.trade_count,
             "meanNetBps": rollup.mean_net_bps,
-            "netReturnBps": rollup.mean_net_bps,
             "maxDrawdownPct": rollup.max_drawdown_pct,
             "realizedHalfSpreadP50Bps": rollup.realized_half_spread_p50_bps,
             "realizedHalfSpreadP90Bps": rollup.realized_half_spread_p90_bps,
-        },
-        "selectivity": {
-            "evaluatedArmedSignals": rollup.evaluated_armed_signals.unwrap_or_default(),
-            "submittedOrders": rollup.trade_count,
-            "filledOrders": rollup.trade_count,
-            "missedDeepWicksCount": rollup.missed_deep_wicks_count.unwrap_or(counters.missed_touch_queue_count),
-            "cancelRaceFillCount": counters.cancel_race_fill_count,
-            "fillSelectivityGapBps": rollup.fill_selectivity_gap_bps,
         },
     });
     if let Some(m) = &rollup.fill_markouts_bps {

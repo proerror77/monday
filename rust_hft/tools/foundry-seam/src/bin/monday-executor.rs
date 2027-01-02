@@ -229,15 +229,13 @@ fn build_target(target: &TargetArgs) -> Result<Option<FoundryTargetConfig>, Seam
     else {
         return Ok(None);
     };
-    let token_inline = target
-        .token
-        .clone()
-        .or_else(|| env_nonempty("FOUNDRY_TOKEN"));
-    let token_file = target
-        .token_file
-        .clone()
-        .or_else(|| env_nonempty("FOUNDRY_TOKEN_FILE").map(PathBuf::from));
-    let token = resolve_bearer_token(token_inline, token_file.as_deref())?;
+    // Resolve explicit flags as a pair. An ambient inline token must not mask a rotating file.
+    let token = if target.token.is_some() || target.token_file.is_some() {
+        resolve_bearer_token(target.token.clone(), target.token_file.as_deref())?
+    } else {
+        let path = env_nonempty("FOUNDRY_TOKEN_FILE").map(PathBuf::from);
+        resolve_bearer_token(env_nonempty("FOUNDRY_TOKEN"), path.as_deref())?
+    };
     let cfg = FoundryTargetConfig::new(
         &raw_url,
         target.org.clone().or_else(|| env_nonempty("FOUNDRY_ORG")),

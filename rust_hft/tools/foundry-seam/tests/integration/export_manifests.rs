@@ -205,6 +205,81 @@ fn v3_contract_rejects_stale_fields_reserved_keys_and_nested_raw_data() {
 }
 
 #[test]
+fn nested_json_citations_reject_raw_data_and_secrets_at_every_depth() {
+    let input: serde_json::Value = serde_json::from_str(include_str!("v3_sources.json")).unwrap();
+    let mut row = input["records"]["Opportunity"][0].clone();
+    for (citations, expected) in [
+        (json!([{"ticks":[1]}]), "forbidden raw"),
+        (
+            json!([{"context":{"extraJson":json!([{"rawBars":[1]}]).to_string()}}]),
+            "forbidden raw",
+        ),
+        (
+            json!([{"extraJson":json!({"apiKey":"sensitive-test-value"}).to_string()}]),
+            "credential field",
+        ),
+    ] {
+        row["forecastAssessment"] = json!({"sourceCitationsJson":citations.to_string()});
+        let error =
+            normalize_pipeline_record(DomainName::Opportunity, "Opportunity", &row).unwrap_err();
+        assert!(error.to_string().contains(expected), "{error}");
+    }
+    row["forecastAssessment"]["sourceCitationsJson"] = json!("not JSON");
+    assert!(normalize_pipeline_record(DomainName::Opportunity, "Opportunity", &row).is_err());
+}
+
+#[test]
+fn v3_source_values_match_solution_constraints() {
+    let input: serde_json::Value = serde_json::from_str(include_str!("v3_sources.json")).unwrap();
+    for (domain, name, field, invalid) in [
+        (DomainName::Market, "Market", "status", json!("active")),
+        (
+            DomainName::Research,
+            "ValidationSplit",
+            "rule",
+            json!({"kind":"holdout_claim"}),
+        ),
+        (
+            DomainName::Strategy,
+            "TradingMandate",
+            "configDigest",
+            json!("a".repeat(63)),
+        ),
+        (
+            DomainName::Strategy,
+            "TradingMandate",
+            "configDigest",
+            json!("G".repeat(64)),
+        ),
+        (
+            DomainName::Opportunity,
+            "Opportunity",
+            "executable",
+            json!(true),
+        ),
+        (
+            DomainName::Trading,
+            "ExecutionTelemetry",
+            "performance",
+            json!({"tradeCount":2, "unreported":1}),
+        ),
+        (
+            DomainName::Trading,
+            "ExecutionTelemetry",
+            "performance",
+            json!({"tradeCount":1, "winRate":1.1}),
+        ),
+    ] {
+        let mut row = input["records"][name][0].clone();
+        row[field] = invalid;
+        assert!(
+            normalize_pipeline_record(domain, name, &row).is_err(),
+            "{name}.{field}"
+        );
+    }
+}
+
+#[test]
 fn exports_valid_atomic_bundle_with_verified_sha256_index_and_signed_feedback() {
     let temp = TempDir::new().expect("tempdir");
     let root = temp.path();
@@ -1340,4 +1415,125 @@ portfolios:
         row_for(&ev_snap_custom_ref.content_hash)["portfolioRef"],
         "pf:custom-spot-desk"
     );
+}
+
+fn ledger_snapshot(
+    venue: &str,
+    sequence: u64,
+) -> hft_governance_contracts::account_ledger_projection::AccountLedgerProjectionV1 {
+    use hft_governance_contracts::account_ledger_projection::{
+        AccountLedgerProjectionParams, AccountLedgerProjectionV1, AccountModeV1,
+        LedgerPositionProjectionV1, LedgerReconciliationProjectionV1, MondayV2RefsV1,
+    };
+    AccountLedgerProjectionV1::new(AccountLedgerProjectionParams {
+        projected_at: fixed_time(),
+        ledger_sequence: sequence,
+        strategy_version_id: "src:version:one".into(),
+        account_id: "same-account".into(),
+        venue_id: venue.into(),
+        portfolio_id: venue.into(),
+        account_mode: AccountModeV1::Shadow,
+        positions: vec![LedgerPositionProjectionV1 {
+            symbol: "XYZ".into(),
+            venue_symbol: "XYZ".into(),
+            exact_decimal_qty: "1".into(),
+            vwap_price: "10".into(),
+            realized_pnl_usd: "0".into(),
+            unrealized_pnl_usd: "0".into(),
+            updated_at: fixed_time(),
+        }],
+        open_orders: vec![],
+        reconciliation: LedgerReconciliationProjectionV1 {
+            exchange_reconciled: true,
+            mismatch_count: 0,
+            last_reconciled_at: fixed_time(),
+        },
+        monday_v2_refs: MondayV2RefsV1 {
+            execution_venue_ref: format!("src:venue:{venue}"),
+            trading_account_ref: format!("src:account:{venue}:shared"),
+            strategy_version_ref: "src:version:one".into(),
+            portfolio_ref: format!("src:portfolio:{venue}"),
+            latest_snapshot_ref: None,
+            latest_receipt_ref: None,
+        },
+    })
+    .unwrap()
+}
+
+fn export_snapshots(
+    snapshots: &[hft_governance_contracts::account_ledger_projection::AccountLedgerProjectionV1],
+) -> DomainManifest {
+    let temp = TempDir::new().unwrap();
+    let ledger = temp.path().join("ledger");
+    fs::create_dir(&ledger).unwrap();
+    for (index, snapshot) in snapshots.iter().enumerate() {
+        fs::write(
+            ledger.join(format!("{index}.json")),
+            serde_json::to_vec(snapshot).unwrap(),
+        )
+        .unwrap();
+    }
+    let cfg = ExportConfig {
+        out_dir: temp.path().join("out"),
+        ledger_projections_dir: Some(ledger),
+        system_config: None,
+        feedback_log: None,
+        trusted_keys: None,
+        sources_dir: None,
+        research_dir: None,
+        execution_rollups_dir: None,
+        monday_commit: None,
+        scope: "test".into(),
+        generated_at: fixed_time(),
+    };
+    export_manifests(&cfg).unwrap();
+    verify_manifest_bundle(&cfg.out_dir).unwrap();
+    serde_json::from_slice(&fs::read(cfg.out_dir.join("trading.json")).unwrap()).unwrap()
+}
+
+#[test]
+fn ledger_identity_keeps_raw_venue_ids_distinct() {
+    let domain = export_snapshots(&[
+        ledger_snapshot("desk:spot", 7),
+        ledger_snapshot("desk-spot", 8),
+    ]);
+    assert!(domain.complete, "{:?}", domain.errors);
+    assert_eq!(domain.records["MarginAccount"].len(), 2);
+    let positions = &domain.records["Position"];
+    assert_eq!(positions.len(), 2);
+    for venue in ["desk:spot", "desk-spot"] {
+        assert!(positions.iter().any(|pos| pos["accountRef"]
+            == format!("src:account:{venue}:shared")
+            && pos["marketRef"] == format!("src:market:mkt:{venue}:XYZ")));
+    }
+}
+
+#[test]
+fn same_sequence_prefers_latest_observation_but_rejects_changed_state() {
+    let original = ledger_snapshot("desk:spot", 7);
+    let mut newer = original.clone();
+    newer.projected_at += chrono::Duration::seconds(20);
+    let newer = newer.finalize().unwrap();
+    assert_ne!(original.payload_digest, newer.payload_digest);
+    for snapshots in [
+        [original.clone(), newer.clone()],
+        [newer.clone(), original.clone()],
+    ] {
+        let domain = export_snapshots(&snapshots);
+        assert!(domain.complete, "{:?}", domain.errors);
+        assert_eq!(
+            domain.records["MarginAccount"][0]["asOf"],
+            json!(newer.projected_at)
+        );
+        assert_eq!(domain.records["Position"].len(), 1);
+    }
+    let mut conflicting = newer;
+    conflicting.positions[0].exact_decimal_qty = "2".into();
+    let conflicting = conflicting.finalize().unwrap();
+    let domain = export_snapshots(&[original.clone(), conflicting.clone()]);
+    assert!(!domain.complete && domain.records.is_empty());
+    assert!(domain.errors[0].contains("conflicting ledger sequence"));
+    // A later sequence must not hide a conflict in the PIT history.
+    let domain = export_snapshots(&[original, ledger_snapshot("desk:spot", 8), conflicting]);
+    assert!(!domain.complete && domain.records.is_empty());
 }

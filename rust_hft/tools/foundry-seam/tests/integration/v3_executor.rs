@@ -1,5 +1,10 @@
 //! Loopback Foundry and an instrumented host executable. No external credentials or host actions.
-use axum::{extract::State, http::StatusCode, routing::post, Json, Router};
+use axum::{
+    extract::State,
+    http::{HeaderMap, StatusCode},
+    routing::post,
+    Json, Router,
+};
 use hft_foundry_seam::executor::{CommandAllowlist, CommandTemplate, FoundryTargetConfig};
 use hft_fs_safety::sha256_bytes;
 use serde_json::{json, Value};
@@ -19,6 +24,8 @@ struct Remote {
     confirmed: bool,
     fail: &'static str,
     locked: bool,
+    state: &'static str,
+    poll_tokens: Vec<String>,
     actions: Vec<Value>,
     receipts_dir: PathBuf,
     reads: usize,
@@ -26,7 +33,11 @@ struct Remote {
 
 type Shared = Arc<Mutex<Remote>>;
 
-async fn query(State(state): State<Shared>, Json(body): Json<Value>) -> Json<Value> {
+async fn query(
+    State(state): State<Shared>,
+    headers: HeaderMap,
+    Json(body): Json<Value>,
+) -> Json<Value> {
     assert_eq!(body["ontology"], "MondayV3");
     assert_eq!(body["organization"], "monday");
     let mut remote = state.lock().unwrap();
@@ -46,27 +57,46 @@ async fn query(State(state): State<Shared>, Json(body): Json<Value>) -> Json<Val
         return Json(json!({"items":remote.receipt.iter().collect::<Vec<_>>() }));
     }
     assert_eq!(query["type"], "TradingMandate");
+    if remote.fail == "rotate" {
+        if query["where"]["state"] == "Activating" {
+            remote
+                .poll_tokens
+                .push(headers["authorization"].to_str().unwrap().to_owned());
+            fs::write(
+                remote.receipts_dir.parent().unwrap().join("token"),
+                "rotated-test",
+            )
+            .unwrap();
+        }
+        return Json(json!({"items":[]}));
+    }
     if query["where"]
         .get("state")
-        .is_some_and(|s| s != "Activating")
+        .is_some_and(|s| s != remote.state)
     {
         return Json(json!({"items":[]}));
     }
     let mut mandate = json!({
-        "mandateId":MANDATE,"state":"Activating","revision":"7","environment":"shadow",
+        "mandateId":MANDATE,"state":remote.state,"revision":"7","environment":"shadow",
         "configDigest":"a".repeat(64),"programRef":"src:program:1",
         "portfolioRef":"src:portfolio:1","riskPolicyRef":"gov:risk:1"
     });
     if remote.confirmed {
-        mandate["state"] = json!("ShadowProbing");
+        let (state, observed) = match remote.state {
+            "Activating" => ("ShadowProbing", "active"),
+            "SuspensionRequested" => ("Suspended", "suspended"),
+            "RetirementRequested" => ("Retired", "retired"),
+            _ => unreachable!(),
+        };
+        mandate["state"] = json!(state);
         mandate["revision"] = json!("8");
         let receipt = remote.receipt.as_ref().unwrap();
         mandate["lastReceiptRef"] = receipt["receiptId"].clone();
-        mandate["observedState"] = json!("active");
-        mandate["observedDigest"] = mandate["configDigest"].clone();
+        mandate["observedState"] = json!(observed);
+        mandate["observedDigest"] = receipt["payloadDigest"].clone();
         mandate["syncDriftStatus"] = json!("in_sync");
         if remote.fail == "digest_mismatch" {
-            mandate["observedDigest"] = receipt["payloadDigest"].clone();
+            mandate["observedDigest"] = json!("b".repeat(64));
             mandate["syncDriftStatus"] = json!("digest_mismatch");
         }
     } else if remote.fail == "drift" {
@@ -76,13 +106,13 @@ async fn query(State(state): State<Shared>, Json(body): Json<Value>) -> Json<Val
 }
 
 async fn function(State(state): State<Shared>, Json(body): Json<Value>) -> Json<Value> {
-    let locked = state.lock().unwrap().locked;
-    let result = match body["function"].as_str().unwrap() {
+    let remote = state.lock().unwrap();
+    let mut result = match body["function"].as_str().unwrap() {
         "InspectMandateReadiness" => json!({
-            "mandateId":MANDATE,"state":"Activating","upstreamHealthy":true,
+            "mandateId":MANDATE,"state":remote.state,"upstreamHealthy":true,
             "riskPolicyValid":true,"ledgerReconciled":true,"blockingReviewCount":0,
             "driftFree":true,"heartbeatStale":false,"governanceOnly":true,
-            "promotionVelocityLocked":locked,"hasSealedEvaluation":false
+            "promotionVelocityLocked":remote.locked,"hasSealedEvaluation":false
         }),
         "CompileMandateToRustBundle" => json!({
             "schemaVersion":"monday.ontology_compiled_bundle.v3_1","mandateId":MANDATE,
@@ -91,6 +121,12 @@ async fn function(State(state): State<Shared>, Json(body): Json<Value>) -> Json<
         }),
         other => panic!("unexpected function {other}"),
     };
+    if remote.fail == "missing_lock" {
+        result
+            .as_object_mut()
+            .unwrap()
+            .remove("promotionVelocityLocked");
+    }
     Json(json!({"result":result}))
 }
 
@@ -113,7 +149,14 @@ async fn action(State(state): State<Shared>, Json(body): Json<Value>) -> (Status
             assert_eq!(persisted["receiptInput"], *input);
             remote.receipt = Some(input.clone());
         }
-        "RecordMandateActivated" => {
+        "RecordMandateActivated" | "RecordMandateSuspended" | "RecordMandateRetired" => {
+            let digest = &remote.receipt.as_ref().unwrap()["payloadDigest"];
+            if id == "RecordMandateActivated" && *digest != "a".repeat(64) {
+                return (
+                    StatusCode::CONFLICT,
+                    Json(json!({"error":"configuration digest mismatch"})),
+                );
+            }
             assert_eq!(
                 body["input"]["receipt"]["id"],
                 remote.receipt.as_ref().unwrap()["receiptId"]
@@ -139,6 +182,7 @@ impl Fixture {
         fs::create_dir(&receipts_dir).unwrap();
         let remote = Arc::new(Mutex::new(Remote {
             receipts_dir,
+            state: "Activating",
             ..Remote::default()
         }));
         let app = Router::new()
@@ -151,10 +195,11 @@ impl Fixture {
         tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
 
         let script = tmp.path().join("hostctl");
-        fs::write(&script, format!(
-            "#!/bin/sh\necho \"$1\" >> \"$2\"\necho '{{\"mandateId\":\"{MANDATE}\",\"observedState\":\"active\",\"configDigest\":\"{}\",\"token\":\"sensitive-test-value\"}}'\n",
-            "a".repeat(64)
-        )).unwrap();
+        fs::write(
+            &script,
+            "#!/bin/sh\necho \"$1\" >> \"$2\"\ncat host-output\n",
+        )
+        .unwrap();
         fs::set_permissions(&script, fs::Permissions::from_mode(0o700)).unwrap();
         let command = |name: &str| CommandTemplate {
             program: script.display().to_string(),
@@ -172,7 +217,19 @@ impl Fixture {
         )
         .unwrap();
         fs::write(tmp.path().join("token"), "test-only").unwrap();
-        Self { tmp, remote, url }
+        let f = Self { tmp, remote, url };
+        f.host_observation("active", &"a".repeat(64));
+        f
+    }
+
+    fn host_observation(&self, state: &str, digest: &str) {
+        let value = json!({"mandateId": MANDATE, "observedState": state, "configDigest": digest,
+                           "token": "sensitive-test-value"});
+        fs::write(
+            self.tmp.path().join("host-output"),
+            serde_json::to_vec(&value).unwrap(),
+        )
+        .unwrap();
     }
 
     fn command(&self, sub: &str) -> Command {
@@ -190,33 +247,42 @@ impl Fixture {
         cmd
     }
 
+    fn poll_command(&self) -> Command {
+        let mut command = self.command("poll-v3");
+        command.args([
+            "--org",
+            "monday",
+            "--ontology",
+            "MondayV3",
+            "--receipt-dir",
+            "receipts",
+            "--bundle-dir",
+            "bundles",
+            "--allowlist",
+            "allowlist",
+            "--executor-id",
+            "test",
+            "--provider-ref",
+            "test-provider",
+        ]);
+        command
+    }
+
     fn poll(&self) -> Output {
-        self.command("poll-v3")
-            .args([
-                "--org",
-                "monday",
-                "--ontology",
-                "MondayV3",
-                "--receipt-dir",
-                "receipts",
-                "--bundle-dir",
-                "bundles",
-                "--allowlist",
-                "allowlist",
-                "--executor-id",
-                "test",
-                "--provider-ref",
-                "test-provider",
-                "--interval-secs",
-                "10",
-                "--once",
-            ])
+        self.poll_command()
+            .args(["--interval-secs", "10", "--once"])
             .output()
             .unwrap()
     }
 
     fn file(&self) -> PathBuf {
-        let digest = sha256_bytes(format!("{MANDATE}\0{}\0activate", 7).as_bytes());
+        let operation = match self.remote.lock().unwrap().state {
+            "Activating" => "activate",
+            "SuspensionRequested" => "suspend",
+            "RetirementRequested" => "retire",
+            _ => unreachable!(),
+        };
+        let digest = sha256_bytes(format!("{MANDATE}\0{}\0{operation}", 7).as_bytes());
         self.tmp
             .path()
             .join(format!("receipts/rcpt-v3-{}.json", &digest[..32]))
@@ -297,17 +363,20 @@ async fn replay_verifies_evidence_and_recovers_each_write_without_host_rerun() {
     evidence.sort_all_objects();
     assert_eq!(doc["schemaVersion"], "monday-v3-mandate-receipt/v1");
     assert_eq!(
-        doc["receiptInput"]["payloadDigest"],
+        doc["evidenceDigest"],
         sha256_bytes(&serde_json::to_vec(&evidence).unwrap())
     );
-    assert_ne!(
+    assert_eq!(
         doc["receiptInput"]["payloadDigest"],
         evidence["configDigest"]
     );
+    assert_ne!(doc["evidenceDigest"], doc["receiptInput"]["payloadDigest"]);
+    assert!(doc["receiptInput"].get("evidenceDigest").is_none());
     rejected(f.poll(), "receipt path occupied");
     let before = f.remote.lock().unwrap().reads;
     for pointer in [
         "/schemaVersion",
+        "/evidenceDigest",
         "/evidence/commandStdout",
         "/evidence/readbackStderr",
         "/receiptInput/payloadDigest",
@@ -366,9 +435,73 @@ async fn successful_poll_posts_and_reads_back_once() {
     let f = Fixture::new().await;
     success(f.poll());
     f.remote.lock().unwrap().fail = "digest_mismatch";
-    rejected(f.replay(), "activation readback drift");
+    rejected(f.replay(), "mandate readback drift");
     f.remote.lock().unwrap().fail = "";
     success(f.replay());
     assert_eq!(f.remote.lock().unwrap().actions.len(), 2);
     f.assert_once();
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn missing_velocity_flag_rejects_activation_before_execution() {
+    let f = Fixture::new().await;
+    f.remote.lock().unwrap().fail = "missing_lock";
+    rejected(f.poll(), "promotionVelocityLocked");
+    assert!(!f.tmp.path().join("calls").exists());
+    assert!(f.remote.lock().unwrap().actions.is_empty());
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn explicit_token_file_wins_over_environment_and_reloads_each_poll() {
+    let f = Fixture::new().await;
+    f.remote.lock().unwrap().fail = "rotate";
+    success(
+        f.poll_command()
+            .env("FOUNDRY_TOKEN", "stale-env-test")
+            .args(["--max-iterations", "2", "--interval-secs", "1"])
+            .output()
+            .unwrap(),
+    );
+    assert_eq!(
+        f.remote.lock().unwrap().poll_tokens,
+        ["Bearer test-only", "Bearer rotated-test"]
+    );
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn stop_receipts_keep_the_observed_config_and_replay_without_commands() {
+    for (state, observed, operation, digest) in [
+        ("SuspensionRequested", "suspended", "suspend", "a"),
+        ("RetirementRequested", "retired", "retire", "a"),
+        ("SuspensionRequested", "suspended", "suspend", "b"),
+    ] {
+        let f = Fixture::new().await;
+        f.remote.lock().unwrap().state = state;
+        f.remote.lock().unwrap().locked = true;
+        f.host_observation(observed, &digest.repeat(64));
+        success(f.poll());
+        let doc: Value = serde_json::from_slice(&fs::read(f.file()).unwrap()).unwrap();
+        assert_eq!(doc["receiptInput"]["payloadDigest"], digest.repeat(64));
+        assert_ne!(doc["evidenceDigest"], doc["receiptInput"]["payloadDigest"]);
+        success(f.replay());
+        assert_eq!(f.remote.lock().unwrap().actions.len(), 2);
+        assert_eq!(
+            fs::read_to_string(f.tmp.path().join("calls")).unwrap(),
+            format!("{operation}\nreadback\n")
+        );
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn stop_without_an_observed_digest_never_reports_the_intended_config() {
+    let f = Fixture::new().await;
+    f.remote.lock().unwrap().state = "RetirementRequested";
+    f.host_observation("retired", "");
+    rejected(f.poll(), "observed configDigest");
+    rejected(f.poll(), "unresolved V3 host execution");
+    assert!(f.remote.lock().unwrap().actions.is_empty());
+    assert_eq!(
+        fs::read_to_string(f.tmp.path().join("calls")).unwrap(),
+        "retire\nreadback\n"
+    );
 }

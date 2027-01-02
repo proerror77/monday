@@ -76,7 +76,9 @@ pub(crate) struct ExportLookupContext {
     venue_slug_by_norm: BTreeMap<String, Option<String>>,
     venue_slug_by_norm_account: BTreeMap<VenueAccountKey, Option<String>>,
     venue_slug_by_account: BTreeMap<String, Option<String>>,
-    /// Time-ordered PIT history of ledger projection references per `(venue_slug, account_id)`.
+    /// Aliases resolve feedback only when they identify one exact venue per account.
+    ledger_venue_by_norm_account: BTreeMap<VenueAccountKey, Option<String>>,
+    /// Time-ordered PIT history per raw `(venue_id, account_id)`.
     projection_history_by_venue_account: BTreeMap<VenueAccountKey, Vec<ProjectionRefEntry>>,
     portfolio_ref_by_strategy: BTreeMap<String, Option<String>>,
     configured_portfolio_names: BTreeSet<String>,
@@ -145,12 +147,9 @@ impl ExportLookupContext {
     }
 
     pub(crate) fn index_ledger_projection(&mut self, proj: &AccountLedgerProjectionV1) {
-        let slug = self
-            .resolve_venue_slug(Some(&proj.venue_id), Some(&proj.account_id))
-            .unwrap_or_else(|| sanitize_key_fragment(&proj.venue_id.to_ascii_lowercase()));
         let history = self
             .projection_history_by_venue_account
-            .entry((slug.clone(), proj.account_id.clone()))
+            .entry((proj.venue_id.clone(), proj.account_id.clone()))
             .or_default();
         history.push(ProjectionRefEntry {
             projected_at: proj.projected_at,
@@ -159,18 +158,30 @@ impl ExportLookupContext {
         });
         history.sort_by_key(|e| (e.projected_at, e.ledger_sequence));
         Self::insert_unique(
-            &mut self.venue_slug_by_norm_account,
+            &mut self.ledger_venue_by_norm_account,
             (
                 normalize_venue_token(&proj.venue_id),
                 proj.account_id.clone(),
             ),
-            slug.clone(),
+            proj.venue_id.clone(),
         );
         Self::insert_unique(
             &mut self.venue_slug_by_account,
             proj.account_id.clone(),
-            slug,
+            source_slug(&proj.venue_id.to_ascii_lowercase()),
         );
+    }
+
+    fn ledger_venue(&self, venue: &str, account: &str) -> Option<&str> {
+        if let Some(((raw, _), _)) = self
+            .projection_history_by_venue_account
+            .get_key_value(&(venue.to_owned(), account.to_owned()))
+        {
+            return Some(raw);
+        }
+        self.ledger_venue_by_norm_account
+            .get(&(normalize_venue_token(venue), account.to_owned()))?
+            .as_deref()
     }
 
     pub(crate) fn resolve_venue_slug(
@@ -181,6 +192,9 @@ impl ExportLookupContext {
         if let Some(raw) = raw_venue.map(str::trim).filter(|s| !s.is_empty()) {
             let norm = normalize_venue_token(raw);
             if let Some(acct) = account_id {
+                if let Some(venue) = self.ledger_venue(raw, acct) {
+                    return Some(source_slug(&venue.to_ascii_lowercase()));
+                }
                 if let Some(Some(mapped)) = self
                     .venue_slug_by_norm_account
                     .get(&(norm.clone(), acct.to_string()))
@@ -191,7 +205,7 @@ impl ExportLookupContext {
             if let Some(Some(mapped)) = self.venue_slug_by_norm.get(&norm) {
                 return Some(mapped.clone());
             }
-            return Some(sanitize_key_fragment(&raw.to_ascii_lowercase()));
+            return Some(source_slug(&raw.to_ascii_lowercase()));
         }
         if let Some(acct) = account_id {
             if let Some(Some(mapped)) = self.venue_slug_by_account.get(acct) {
@@ -203,7 +217,7 @@ impl ExportLookupContext {
 
     /// Resolves `portfolioRef` point-in-time at `observed_at`:
     /// 1. Explicit `mission_id` when it names a known configured or projected portfolio.
-    /// 2. Most recent ledger projection for `(venue_slug, account_id)` at or before `observed_at` (PIT).
+    /// 2. Most recent ledger projection for `(venue_id, account_id)` at or before `observed_at` (PIT).
     /// 3. Configured `strategy_id -> portfolio` mapping from `SystemConfig`.
     /// 4. Single configured portfolio fallback when unambiguous.
     pub(crate) fn resolve_portfolio_ref(
@@ -240,10 +254,13 @@ impl ExportLookupContext {
         }
         if let Some(acct) = account_id {
             if let Some(venue_slug) = self.resolve_venue_slug(venue, Some(acct)) {
-                if let Some(history) = self
-                    .projection_history_by_venue_account
-                    .get(&(venue_slug, acct.to_string()))
-                {
+                let raw = venue
+                    .and_then(|v| self.ledger_venue(v, acct))
+                    .or_else(|| self.ledger_venue(&venue_slug, acct));
+                if let Some(history) = raw.and_then(|id| {
+                    self.projection_history_by_venue_account
+                        .get(&(id.to_owned(), acct.to_owned()))
+                }) {
                     if let Some(entry) =
                         history.iter().rev().find(|e| e.projected_at <= observed_at)
                     {

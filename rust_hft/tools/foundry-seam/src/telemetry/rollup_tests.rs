@@ -56,7 +56,7 @@ fn sample_rollup(anomalous: bool) -> ExecutionQualityRollup {
 }
 
 #[test]
-fn projects_v3_performance_selectivity_markouts_and_feed_health() {
+fn projects_only_observed_performance_markouts_and_feed_health() {
     let clean = sample_rollup(false);
     let row = project_execution_telemetry(&clean).unwrap();
     assert_eq!(row["mandateRef"], "src:mandate:sv:strategy-b-gbdt-v2");
@@ -72,8 +72,10 @@ fn projects_v3_performance_selectivity_markouts_and_feed_health() {
     assert_eq!(row["performance"]["meanNetBps"], 6.4);
     assert!(row.get("feedHealth").is_none());
     let anomalous = project_execution_telemetry(&sample_rollup(true)).unwrap();
-    assert_eq!(anomalous["selectivity"]["cancelRaceFillCount"], 1);
-    assert_eq!(anomalous["selectivity"]["missedDeepWicksCount"], 2);
+    for projected in [&row, &anomalous] {
+        assert!(projected["performance"].get("netReturnBps").is_none());
+        assert!(projected.get("selectivity").is_none());
+    }
     let mut oms_anom = sample_rollup(false);
     oms_anom.oms_reject_escalation = Some(OmsRejectEscalation {
         cancel_rejected_count: 2,

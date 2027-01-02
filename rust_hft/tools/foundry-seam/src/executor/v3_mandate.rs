@@ -127,8 +127,7 @@ pub struct MandateReadiness {
     pub heartbeat_stale: bool,
     #[serde(default)]
     pub live_eligible: bool,
-    #[serde(default)]
-    pub promotion_velocity_locked: bool,
+    pub promotion_velocity_locked: Option<bool>,
     #[serde(default)]
     pub has_sealed_evaluation: bool,
     pub governance_only: bool,
@@ -307,9 +306,9 @@ pub fn verify_v3_mandate_before_execution(
     }
 
     if kind == MandateIntentKind::Activating {
-        if intent.readiness.promotion_velocity_locked {
+        if intent.readiness.promotion_velocity_locked != Some(false) {
             return Err(SeamError::Validation(
-                "activation blocked by promotionVelocityLocked".into(),
+                "activation requires explicit promotionVelocityLocked=false".into(),
             ));
         }
         if !matches!(
@@ -909,7 +908,7 @@ mod tests {
                 drift_free: true,
                 heartbeat_stale: false,
                 live_eligible: false,
-                promotion_velocity_locked: false,
+                promotion_velocity_locked: Some(false),
                 has_sealed_evaluation: true,
                 governance_only: true,
             },
@@ -940,6 +939,11 @@ mod tests {
     fn activation_enforces_promotion_velocity_and_sealed_evaluation() {
         let mut intent = sample_intent("shadow", false, true);
         let mut raw = serde_json::to_value(&intent.readiness).unwrap();
+        raw.as_object_mut()
+            .unwrap()
+            .remove("promotionVelocityLocked");
+        intent.readiness = serde_json::from_value(raw.clone()).unwrap();
+        assert!(verify_v3_mandate_before_execution(&intent, false).is_err());
         raw["promotionVelocityLocked"] = json!(true);
         intent.readiness = serde_json::from_value(raw.clone()).unwrap();
         assert!(verify_v3_mandate_before_execution(&intent, false).is_err());
@@ -1011,7 +1015,7 @@ mod tests {
         suspend_drifted.readiness.state = "SuspensionRequested".into();
         suspend_drifted.readiness.drift_free = false;
         suspend_drifted.readiness.heartbeat_stale = true;
-        suspend_drifted.readiness.promotion_velocity_locked = true;
+        suspend_drifted.readiness.promotion_velocity_locked = Some(true);
         suspend_drifted.readiness.has_sealed_evaluation = false;
         suspend_drifted.readiness.blocking_review_count = 2;
         assert_eq!(

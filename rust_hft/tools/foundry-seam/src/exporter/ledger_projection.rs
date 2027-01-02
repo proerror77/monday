@@ -6,6 +6,7 @@ use crate::seam_schema::{validate_pipeline_key, DomainManifest, DomainName};
 use crate::SeamError;
 use hft_fs_safety::{read_regular_at, sha256_bytes};
 use hft_governance_contracts::account_ledger_projection::AccountLedgerProjectionV1;
+use hft_governance_contracts::runtime_bundle::canonical_hash;
 use serde_json::json;
 use std::collections::BTreeMap;
 use std::path::Path;
@@ -17,6 +18,8 @@ pub(crate) fn ingest_ledger_projections_dir(
 ) -> Result<(), SeamError> {
     let (bound, files) = super::directories::json_files(dir)?;
     let mut latest: BTreeMap<(String, String), AccountLedgerProjectionV1> = BTreeMap::new();
+    // Check every sequence, even when a newer file sorts before conflicting historical rows.
+    let mut states = BTreeMap::new();
     for file in files {
         let (bytes, _) = read_regular_at(&bound, &file, MAX_INPUT_FILE_BYTES)?;
         let proj: AccountLedgerProjectionV1 = serde_json::from_slice(&bytes)?;
@@ -24,35 +27,43 @@ pub(crate) fn ingest_ledger_projections_dir(
             .map_err(|e| SeamError::Validation(e.to_string()))?;
         validate_pipeline_key("Portfolio", &proj.monday_v2_refs.portfolio_ref)?;
         validate_pipeline_key("MarginAccount", &proj.monday_v2_refs.trading_account_ref)?;
-        lookup.index_ledger_projection(&proj);
-        let venue = lookup
-            .resolve_venue_slug(Some(&proj.venue_id), Some(&proj.account_id))
-            .ok_or_else(|| SeamError::Schema("missing ledger venue".into()))?;
-        let key = (proj.account_id.clone(), venue);
-        if let Some(prev) = latest.get(&key) {
-            if prev.ledger_sequence == proj.ledger_sequence
-                && prev.payload_digest != proj.payload_digest
-            {
+        let key = (proj.venue_id.clone(), proj.account_id.clone());
+        let digest = ledger_state_digest(&proj)?;
+        if let Some(previous) = states.insert((key.clone(), proj.ledger_sequence), digest.clone()) {
+            if previous != digest {
                 return Err(SeamError::Validation("conflicting ledger sequence".into()));
             }
-            if prev.ledger_sequence >= proj.ledger_sequence {
-                continue;
-            }
         }
-        latest.insert(key, proj);
+        lookup.index_ledger_projection(&proj);
+        if latest.get(&key).is_none_or(|prev| {
+            (proj.ledger_sequence, proj.projected_at) > (prev.ledger_sequence, prev.projected_at)
+        }) {
+            latest.insert(key, proj);
+        }
     }
     let trading = domains
         .get_mut(&DomainName::Trading)
         .expect("Trading domain");
-    for ((_, venue), proj) in latest {
-        emit_latest(&proj, &venue, trading)?;
+    for proj in latest.values() {
+        emit_latest(proj, trading)?;
     }
     Ok(())
 }
 
+// The verified wire digest includes the observation time. Keep all ledger state in this comparison.
+fn ledger_state_digest(proj: &AccountLedgerProjectionV1) -> Result<String, SeamError> {
+    let mut state = serde_json::to_value(proj)?;
+    let fields = state
+        .as_object_mut()
+        .expect("ledger projection is a struct");
+    fields.remove("projected_at");
+    fields.remove("payload_digest");
+    state.sort_all_objects();
+    Ok(canonical_hash(&state)?)
+}
+
 fn emit_latest(
     proj: &AccountLedgerProjectionV1,
-    venue: &str,
     trading: &mut DomainManifest,
 ) -> Result<(), SeamError> {
     let refs = &proj.monday_v2_refs;
@@ -112,7 +123,7 @@ fn emit_latest(
                 "positionId": id,
                 "title": format!("Position {} on {}", pos.symbol, proj.venue_id),
                 "accountRef": refs.trading_account_ref,
-                "marketRef": market_id(venue, &pos.symbol),
+                "marketRef": market_id(&venue_slug, &pos.symbol),
                 "side": side,
                 "quantity": pos.exact_decimal_qty,
                 "vwapPrice": pos.vwap_price,

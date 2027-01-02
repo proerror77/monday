@@ -673,8 +673,29 @@ pub fn sanitize_key_fragment(raw: &str) -> String {
     }
 }
 
-/// Checks recursively that a record contains no raw holdout/tick/orderbook payload fields.
+/// Inspect both structural JSON and JSON stored as text. Use one depth budget across decodes.
 pub fn reject_raw_holdout_fields(value: &Value, context: &str) -> Result<(), SeamError> {
+    inspect_payload(value, context, "", 0, false)
+}
+
+fn inspect_payload(
+    value: &Value,
+    context: &str,
+    field: &str,
+    depth: usize,
+    embedded: bool,
+) -> Result<(), SeamError> {
+    if depth >= 128 {
+        return Err(SeamError::Validation(
+            "nested source JSON exceeds the depth limit".into(),
+        ));
+    }
+    let split_rule = context == "ValidationSplit" && depth == 1 && field == "rule";
+    if (field.ends_with("Json") || split_rule) && !value.is_string() {
+        return Err(SeamError::Schema(format!(
+            "expected {context}.{field} text"
+        )));
+    }
     match value {
         Value::Object(map) => {
             for (key, val) in map {
@@ -683,18 +704,41 @@ pub fn reject_raw_holdout_fields(value: &Value, context: &str) -> Result<(), Sea
                         "forbidden raw market/holdout payload field '{key}' in {context}"
                     )));
                 }
-                reject_raw_holdout_fields(val, context)?;
+                // The outer sanitizer cannot remove a credential inside encoded JSON.
+                if embedded && crate::redact::is_forbidden_field(key) {
+                    return Err(SeamError::RedactionViolation(format!(
+                        "credential field in {context} embedded JSON"
+                    )));
+                }
+                inspect_payload(val, context, key, depth + 1, embedded)?;
             }
-            Ok(())
         }
         Value::Array(items) => {
             for item in items {
-                reject_raw_holdout_fields(item, context)?;
+                inspect_payload(item, context, "", depth + 1, embedded)?;
             }
-            Ok(())
         }
-        _ => Ok(()),
+        Value::String(text)
+            if field.ends_with("Json") || text.trim_start().starts_with(['{', '[', '"']) =>
+        {
+            let parsed = match serde_json::from_str::<Value>(text) {
+                Ok(parsed) => parsed,
+                Err(error) if field.ends_with("Json") => return Err(error.into()),
+                Err(_) => return Ok(()), // Free text can start with a bracket.
+            };
+            if split_rule
+                && (parsed["kind"] == "holdout_claim" || parsed["v1Type"] == "HoldoutClaim")
+            {
+                return Err(SeamError::SingleWriterViolation(
+                    "ValidationSplit declares a governance holdout_claim".into(),
+                ));
+            }
+            inspect_payload(&parsed, context, "", depth + 1, true)?;
+            assert_no_secrets(&parsed, context)?;
+        }
+        _ => {}
     }
+    Ok(())
 }
 
 pub(crate) fn validate_pipeline_key(object_type: &str, primary_key: &str) -> Result<(), SeamError> {
@@ -713,14 +757,38 @@ pub(crate) fn validate_pipeline_key(object_type: &str, primary_key: &str) -> Res
     Ok(())
 }
 
-fn contains_secret_field(value: &Value) -> bool {
-    match value {
-        Value::Object(fields) => fields
-            .iter()
-            .any(|(key, val)| crate::redact::is_forbidden_field(key) || contains_secret_field(val)),
-        Value::Array(items) => items.iter().any(contains_secret_field),
-        _ => false,
+/// Solution's PerformanceMetrics is a closed struct with one required count.
+fn validate_performance(value: &Value) -> Result<(), SeamError> {
+    let fields = value
+        .as_object()
+        .filter(|_| value["tradeCount"].is_u64())
+        .ok_or_else(|| {
+            SeamError::Schema("ExecutionTelemetry requires performance.tradeCount".into())
+        })?;
+    for (key, val) in fields {
+        let valid = match key.as_str() {
+            "tradeCount" => val.is_u64(),
+            "effectiveTrialCount" => val.as_u64().is_some_and(|n| n > 0),
+            "grossAccountingBasis" => matches!(val.as_str(), Some("pre_all_costs" | "post_slippage_legacy")),
+            "netPnl" => val.as_str().is_some_and(|p| p.len() <= 100 && hft_governance_contracts::account_ledger_projection::is_valid_signed_decimal_str(p)),
+            "quoteAsset" => val.as_str().is_some_and(|s| s.len() <= 120 && is_valid_ontology_key(s)),
+            "winRate" => val.as_f64().is_some_and(|n| (0.0..=1.0).contains(&n)),
+            "turnover" | "luckBarThreshold" | "maxDrawdownRatioVsBaseline" =>
+                val.as_f64().is_some_and(|n| n >= 0.0),
+            "netReturnBps" | "grossReturnBps" | "realizedSlippageBps" | "sharpe"
+            | "maxDrawdownPct" | "meanNetBps" | "realizedHalfSpreadP50Bps"
+            | "realizedHalfSpreadP90Bps" | "tStat" | "deflatedSharpe"
+            | "pairedExcessTStatVsBaseline" => val.is_number(),
+            _ => false,
+        };
+        if !valid {
+            return Err(SeamError::Schema(format!(
+                "invalid ExecutionTelemetry.performance.{}",
+                redact_text(key)
+            )));
+        }
     }
+    Ok(())
 }
 
 /// Normalizes and validates one read-only `*Source` record against V3 single-writer,
@@ -776,38 +844,6 @@ pub fn normalize_pipeline_record(
         )));
     }
 
-    // V3 stores some structured payloads as JSON strings. Check their contents too.
-    for (field, val) in obj {
-        let rule = object_type == "ValidationSplit" && field == "rule";
-        if !field.ends_with("Json") && !rule {
-            continue;
-        }
-        let Some(text) = val.as_str() else {
-            return Err(SeamError::Schema(format!(
-                "expected {object_type}.{field} text"
-            )));
-        };
-        // A split rule may be plain text. Fields ending in Json must parse.
-        let parsed = match serde_json::from_str::<Value>(text) {
-            Ok(parsed) => parsed,
-            Err(_) if rule => continue,
-            Err(error) => return Err(error.into()),
-        };
-        reject_raw_holdout_fields(&parsed, object_type)?;
-        assert_no_secrets(&parsed, object_type)?;
-        if contains_secret_field(&parsed) {
-            return Err(SeamError::RedactionViolation(format!(
-                "credential field in {object_type} embedded JSON"
-            )));
-        }
-        if rule && (parsed["kind"] == "holdout_claim" || parsed["v1Type"] == "HoldoutClaim") {
-            return Err(SeamError::SingleWriterViolation(format!(
-                "ValidationSplit '{}' declares a governance holdout_claim",
-                redact_text(primary_key)
-            )));
-        }
-    }
-
     for field in spec.required {
         if !obj.contains_key(*field) {
             return Err(SeamError::Schema(format!(
@@ -843,18 +879,30 @@ pub fn normalize_pipeline_record(
             ));
         }
     }
-    if let Some(digest) = obj
-        .get("evidenceDigest")
-        .or_else(|| obj.get("payloadDigest"))
-    {
-        if !digest.as_str().is_some_and(is_sha256_hex) {
-            return Err(SeamError::Schema(format!("invalid {object_type} digest")));
+    for field in ["evidenceDigest", "payloadDigest", "configDigest"] {
+        if let Some(digest) = obj.get(field) {
+            if !digest.as_str().is_some_and(is_sha256_hex) {
+                return Err(SeamError::Schema(format!("invalid {object_type}.{field}")));
+            }
         }
     }
-    if object_type == "ExecutionTelemetry" && !obj["performance"]["tradeCount"].is_u64() {
+    if object_type == "Market"
+        && obj.get("status").is_some_and(|v| {
+            !matches!(
+                v.as_str(),
+                Some("trading" | "halted" | "delisted" | "unknown")
+            )
+        })
+    {
+        return Err(SeamError::Schema("invalid Market.status".into()));
+    }
+    if object_type == "Opportunity" && obj["executable"] != false {
         return Err(SeamError::Schema(
-            "ExecutionTelemetry requires performance.tradeCount".into(),
+            "Opportunity.executable must be false".into(),
         ));
+    }
+    if object_type == "ExecutionTelemetry" {
+        validate_performance(&obj["performance"])?;
     }
     assert_no_secrets(&sanitized, object_type)?;
     Ok(sanitized)

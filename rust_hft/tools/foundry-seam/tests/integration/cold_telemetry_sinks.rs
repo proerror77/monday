@@ -473,6 +473,14 @@ async fn v3_rollup_sink_and_export_manifests_roundtrip_cli_and_library() {
     );
     for row in telemetry {
         assert_eq!(row["performance"]["tradeCount"], 18);
+        let mean = if row["environment"] == "paper" {
+            -2.35
+        } else {
+            14.8
+        };
+        assert_eq!(row["performance"]["meanNetBps"], mean);
+        assert!(row["performance"].get("netReturnBps").is_none());
+        assert!(row.get("selectivity").is_none());
         assert!(row["telemetryId"].as_str().unwrap().starts_with("rollup:"));
         assert!(row["evidenceDigest"]
             .as_str()
@@ -722,5 +730,11 @@ async fn v3_rollup_sink_emits_minimal_full_and_zero_trade_rollups() {
     assert!(verified.domains["Trading"].complete);
     assert!(verified.domains["Strategy"].complete);
     assert_eq!(verified.domains["Trading"].record_count, 4);
+    let trading: DomainManifest =
+        serde_json::from_slice(&fs::read(bundle_dir.join("trading.json")).unwrap()).unwrap();
+    for row in &trading.records["ExecutionTelemetry"] {
+        assert!(row["performance"].get("netReturnBps").is_none());
+        assert!(row.get("selectivity").is_none());
+    }
     assert_eq!(verified.domains["Strategy"].record_count, 0);
 }

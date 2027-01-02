@@ -48,6 +48,7 @@ pub(super) struct Receipt {
     receipt_id: String,
     confirmation_action: String,
     evidence: Evidence,
+    evidence_digest: String,
     receipt_input: Value,
 }
 
@@ -127,19 +128,34 @@ impl Evidence {
         }
     }
 
+    fn digest(&self) -> Result<String, SeamError> {
+        // The local digest covers every redacted field, including both command results.
+        let mut evidence = serde_json::to_value(self)?;
+        evidence.sort_all_objects();
+        Ok(sha256_bytes(&serde_json::to_vec(&evidence)?))
+    }
+
     fn input(&self) -> Result<Value, SeamError> {
         let (status, _, _) = self.outcome()?;
         DateTime::parse_from_rfc3339(&self.observed_at)
             .map_err(|_| SeamError::Validation("invalid V3 evidence timestamp".into()))?;
         let operation = format!("monday-executor:{}", self.kind.operation_name());
-        let external = self
+        // Solution copies payloadDigest to observedDigest, including on suspend and retire.
+        let observation = self
             .observation()
-            .and_then(|o| o.external_id)
+            .filter(|o| o.mandate_id == self.mandate_id)
+            .ok_or_else(|| SeamError::Validation("missing matching V3 host observation".into()))?;
+        let observed_digest = observation
+            .config_digest
+            .as_deref()
+            .filter(|d| is_sha256_hex(d))
+            .ok_or_else(|| {
+                SeamError::Validation("missing or invalid observed configDigest".into())
+            })?;
+        let external = observation
+            .external_id
             .filter(|s| !s.trim().is_empty())
             .unwrap_or_else(|| v3_external_id(&self.mandate_id, &self.revision));
-        // Canonical compact JSON with recursively sorted keys, independent of serde feature unification.
-        let mut evidence = serde_json::to_value(self)?;
-        evidence.sort_all_objects();
         Ok(json!({
             "receiptId": v3_receipt_id(&self.mandate_id, &self.revision, self.kind),
             "title": format!("{operation} {} ({status})", self.mandate_id),
@@ -151,7 +167,7 @@ impl Evidence {
             "status": status,
             "sequence": sequence(&self.revision)?,
             "observedAt": self.observed_at,
-            "payloadDigest": sha256_bytes(&serde_json::to_vec(&evidence)?),
+            "payloadDigest": observed_digest,
             "verifiedSource": self.verified_source,
         }))
     }
@@ -166,6 +182,7 @@ impl Receipt {
             revision: evidence.revision.clone(),
             receipt_id: v3_receipt_id(&evidence.mandate_id, &evidence.revision, evidence.kind),
             confirmation_action: action.into(),
+            evidence_digest: evidence.digest()?,
             receipt_input: evidence.input()?,
             evidence,
         };
@@ -185,6 +202,7 @@ impl Receipt {
             || self.mandate_id != e.mandate_id
             || self.revision != e.revision
             || self.receipt_id != v3_receipt_id(&e.mandate_id, &e.revision, e.kind)
+            || self.evidence_digest != e.digest()?
             || self.confirmation_action != e.outcome()?.1
             || self.receipt_input != e.input()?
             || path.file_name().and_then(|s| s.to_str())
@@ -236,12 +254,19 @@ impl Receipt {
         }
         if properties["state"] == e.outcome()?.2 && properties["lastReceiptRef"] == self.receipt_id
         {
-            if self.confirmation_action == "RecordMandateActivated"
-                && (properties["observedState"] != "active"
-                    || properties["observedDigest"] != e.config_digest
-                    || properties["syncDriftStatus"] != "in_sync")
-            {
-                return Err(SeamError::Validation("V3 activation readback drift".into()));
+            let expected = match self.confirmation_action.as_str() {
+                "RecordMandateActivated" => Some("active"),
+                "RecordMandateSuspended" => Some("suspended"),
+                "RecordMandateRetired" => Some("retired"),
+                _ => None,
+            };
+            if let Some(state) = expected {
+                if properties["observedState"] != state
+                    || properties["observedDigest"] != self.receipt_input["payloadDigest"]
+                    || properties["syncDriftStatus"] != "in_sync"
+                {
+                    return Err(SeamError::Validation("V3 mandate readback drift".into()));
+                }
             }
             return Ok(true);
         }
