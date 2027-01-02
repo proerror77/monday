@@ -73,6 +73,7 @@ pub(in crate::nba_cross_market) struct Server {
     slow_scan: bool,
     failed_game: Option<String>,
     stalled_game: Option<String>,
+    fail_validation: bool,
     pub(in crate::nba_cross_market) leg_outages: usize,
     switch_during_scan: bool,
     reads: Vec<usize>,
@@ -188,8 +189,15 @@ impl Server {
                     return Some(json!({"assessments":self.assessments}));
                 }
                 if body["function"] == "ValidatePredictionOpportunityTriage" {
-                    let recorded = self.triages.last().unwrap();
-                    assert_eq!(recorded["opportunity"], body["input"]["opportunity"]);
+                    if self.fail_validation {
+                        return Some(json!({"status":503}));
+                    }
+                    let recorded = self
+                        .triages
+                        .iter()
+                        .rev()
+                        .find(|t| t["opportunity"] == body["input"]["opportunity"])
+                        .unwrap();
                     return Some(
                         json!({"valid":true,"recommendedDisposition":"shadow_candidate",
                         "opportunityId":recorded["opportunity"]["id"],"executable":false,
@@ -987,6 +995,150 @@ fn end_q3_frame(
     Ok((built, record))
 }
 
+fn maker_assessment(frame: &BuiltMondayV3Projection, team: &str) -> Value {
+    let candidate = frame
+        .dead_ball_candidates
+        .iter()
+        .find(|c| c.team == team)
+        .unwrap();
+    // MondayV3 3.20.3 EvaluateSportsInPlayReversal result for this Q3 context and book.
+    json!({
+        "underlyingId":candidate.underlying,"instrumentId":candidate.instrument,
+        "executionMarketId":candidate.markets[0],
+        "outcomeCode":team,"polyBid":0.37,"polyAsk":0.38,"makerBidQuote":0.37,"netMakerEdgeBps":437.85,
+        "recommendedUsd":86.88,"riskState":"bounded","rejectionReason":"none","executable":false,
+        "forecastAssessment":{"domainArchetype":"sports_inplay","modelId":"monday.nba_q4_ontology_l2_model.v2",
+            "modelArtifactDigest":"a9c50522057d1efc25ef4d3b423e8f679582767017e5e3b0e59145879a5ed4e9",
+            "marketAnchorProb":0.375,"posteriorProb":0.413785,"uncertaintyProb":0.039401,"posteriorShiftBps":387.85,
+            "windowRegime":"quiescent_safe","invalidationShockVeto":false,"recommendedExecutionTier":"maker_zero_fee_bid",
+            "cancelBeforeLiveResume":true,"causalSummary":format!("[END_Q3|{team}] q4MarginDiff=2 b2bDiff=0 lateQ3RestDiff=0 oppFoul4PlusDiff=0 dead_ball_zero_fee_maker_net_bps=437.85"),
+            "assessedAt":frame.observed_iso}
+    })
+}
+
+fn two_q3_makers(dir: &Path, at: i64, server: &Mutex<Server>) -> Result<BuiltMondayV3Projection> {
+    let (bos, _) = end_q3_game(at, 2.0, false, "BOS", "NYK")?;
+    let (lal, _) = end_q3_game(at, 2.0, false, "LAL", "SAC")?;
+    let frame = build_q3_frame(dir, at, DEAD_BALL_OPTIONS, vec![bos, lal])?;
+    server.lock().unwrap().assessments = vec![
+        maker_assessment(&frame, "BOS"),
+        maker_assessment(&frame, "LAL"),
+    ];
+    Ok(frame)
+}
+
+#[tokio::test]
+async fn mixed_q3_failure_cannot_publish_new_legs_with_old_triage() -> Result<()> {
+    let at = DateTime::parse_from_rfc3339("2026-12-23T23:55:00Z")?.timestamp_millis();
+    let dir = tempdir()?;
+    let (cfg, server) = loopback().await;
+    let first = two_q3_makers(dir.path(), at, &server)?;
+    assert_eq!(
+        push(&cfg, dir.path(), &first)
+            .await?
+            .ontology_inplay_decisions
+            .len(),
+        2
+    );
+    let next = two_q3_makers(dir.path(), at + 1000, &server)?;
+    let failed = maker_assessment(&next, "LAL")["underlyingId"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    server.lock().unwrap().failed_game = Some(failed.clone());
+    let err = push(&cfg, dir.path(), &next).await.unwrap_err();
+    assert!(err.to_string().contains(&failed));
+    let service = server.lock().unwrap();
+    assert_eq!(service.evaluations.len(), 4);
+    assert_eq!(service.triages.len(), 2);
+    for source in ["OpportunitySource", "OpportunityLegSource"] {
+        assert!(!service
+            .records
+            .iter()
+            .any(|b| b["source"] == source && b["observedAt"] == next.observed_iso));
+    }
+    Ok(())
+}
+
+#[tokio::test]
+async fn all_q3_makers_receive_triage_before_a_validation_error() -> Result<()> {
+    let at = DateTime::parse_from_rfc3339("2026-12-23T23:55:00Z")?.timestamp_millis();
+    let dir = tempdir()?;
+    let (cfg, server) = loopback().await;
+    let frame = two_q3_makers(dir.path(), at, &server)?;
+    server.lock().unwrap().fail_validation = true;
+    let err = push(&cfg, dir.path(), &frame).await.unwrap_err();
+    assert!(err.to_string().contains("HTTP 503"));
+    let service = server.lock().unwrap();
+    assert!(service.scans.is_empty());
+    assert_eq!(service.triages.len(), 2);
+    assert_ne!(
+        service.triages[0]["opportunity"],
+        service.triages[1]["opportunity"]
+    );
+    Ok(())
+}
+
+#[tokio::test]
+async fn consecutive_q3_makers_share_one_batch_and_reuse_links() -> Result<()> {
+    let at = DateTime::parse_from_rfc3339("2026-12-23T23:55:00Z")?.timestamp_millis();
+    let dir = tempdir()?;
+    let (cfg, server) = loopback().await;
+    let mut cache = RelatePlanCache::default();
+    for time in [at, at + 1000] {
+        let frame = two_q3_makers(dir.path(), time, &server)?;
+        let receipt = push_cached(&cfg, dir.path(), &frame, Some(&mut cache)).await?;
+        assert_eq!(receipt.ontology_inplay_decisions.len(), 2);
+        let service = server.lock().unwrap();
+        let links = service
+            .links
+            .iter()
+            .filter(|k| k.as_str().is_some_and(|key| key.starts_with("src:opp")))
+            .count();
+        assert_eq!(
+            links, 2,
+            "one parent and one leg link request across both frames"
+        );
+        for source in ["OpportunitySource", "OpportunityLegSource"] {
+            let batches: Vec<_> = service
+                .records
+                .iter()
+                .filter(|b| b["source"] == source && b["observedAt"] == frame.observed_iso)
+                .collect();
+            assert_eq!(batches.len(), 1);
+            let rows = batches[0]["rows"].as_array().unwrap();
+            assert_eq!(rows.len(), 2);
+            for row in rows {
+                let id = if source == "OpportunitySource" {
+                    &row["key"]
+                } else {
+                    &row["properties"]["opportunityRef"]
+                };
+                let triage = service
+                    .triages
+                    .iter()
+                    .rev()
+                    .find(|t| t["opportunity"]["id"] == *id)
+                    .unwrap();
+                assert_eq!(
+                    triage["forecastAssessment"]["assessedAt"],
+                    frame.observed_iso
+                );
+                if source == "OpportunityLegSource" {
+                    assert_eq!(row["properties"]["entryAt"], frame.observed_iso);
+                } else {
+                    assert_eq!(
+                        row["properties"]["estimatedEdgeBps"],
+                        triage["estimatedEdgeBps"]
+                    );
+                }
+            }
+        }
+    }
+    assert_eq!(server.lock().unwrap().triages.len(), 4);
+    Ok(())
+}
+
 #[tokio::test]
 async fn end_q3_model_to_ontology_to_cached_dead_ball_quote() -> Result<()> {
     use crate::nba_cross_market::l2_inplay_tape::{
@@ -1011,20 +1163,7 @@ async fn end_q3_model_to_ontology_to_cached_dead_ball_quote() -> Result<()> {
     options.market_quotes = true;
     let (current, tape_game) = build(at, options)?;
     assert!(candidate_ids(&current.ordered_batches).is_empty());
-    // MondayV3 3.20.3 EvaluateSportsInPlayReversal result for this Q3 context and book.
-    let assessment = json!({
-        "underlyingId":"src:underlying:nba:2026-12-23:BOS-NYK","instrumentId":"src:instrument:nba:2026-12-23:BOS-NYK:BOS",
-        "executionMarketId":"src:market:polymarket:nba-bos-nyk-2026-12-23:BOS",
-        "outcomeCode":"BOS","polyBid":0.37,"polyAsk":0.38,"makerBidQuote":0.37,"netMakerEdgeBps":437.85,
-        "recommendedUsd":86.88,"riskState":"bounded","rejectionReason":"none","executable":false,
-        "forecastAssessment":{"domainArchetype":"sports_inplay","modelId":"monday.nba_q4_ontology_l2_model.v2",
-            "modelArtifactDigest":"a9c50522057d1efc25ef4d3b423e8f679582767017e5e3b0e59145879a5ed4e9",
-            "marketAnchorProb":0.375,"posteriorProb":0.413785,"uncertaintyProb":0.039401,"posteriorShiftBps":387.85,
-            "windowRegime":"quiescent_safe","invalidationShockVeto":false,"recommendedExecutionTier":"maker_zero_fee_bid",
-            "cancelBeforeLiveResume":true,"causalSummary":"[END_Q3|BOS] q4MarginDiff=2 b2bDiff=0 lateQ3RestDiff=0 oppFoul4PlusDiff=0 dead_ball_zero_fee_maker_net_bps=437.85",
-            "assessedAt":current.observed_iso}
-    });
-    server.lock().unwrap().assessments = vec![assessment];
+    server.lock().unwrap().assessments = vec![maker_assessment(&current, "BOS")];
     let receipt = push(&cfg, dir.path(), &current).await?;
     assert_eq!(receipt.ontology_inplay_decisions.len(), 1);
     assert_eq!(receipt.ontology_inplay_decisions[0].token_id, "bos");

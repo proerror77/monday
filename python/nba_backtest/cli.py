@@ -40,6 +40,7 @@ from .long_gamma_study import (
 )
 from .ncaa import (
     backfill_ncaa_outcomes_for_state_dir,
+    check_ncaa_paths_unchanged,
     format_ncaa_prediction_table,
     parse_iso_utc_strict,
     run_ncaa_live_schedule_prediction,
@@ -62,6 +63,7 @@ from .spec import NbaBacktestSpec
 
 
 def _write_ncaa_report_no_clock_mix(path: Path, report: dict) -> None:
+    check_ncaa_paths_unchanged(path)
     if path.is_file() and path.stat().st_size > 0:
         existing = json.loads(path.read_text(encoding="utf-8"))
         if isinstance(existing, dict):
@@ -643,6 +645,12 @@ def main(argv: list[str] | None = None) -> int:
             write_json_canonical(args.output_json, report)
         print(json.dumps(report, indent=2, sort_keys=True))
         return 0
+
+    if args.command in {"predict-ncaa", "backfill-ncaa", "backtest-ncaa"}:
+        if args.state_dir is not None:
+            args.state_dir = args.state_dir.resolve()
+        if args.output_json is not None:
+            args.output_json = args.output_json.resolve()
 
     if args.command == "predict-ncaa":
         if args.date and (args.start_date or args.end_date):

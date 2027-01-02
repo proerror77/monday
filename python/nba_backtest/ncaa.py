@@ -39,6 +39,7 @@ import math
 import re
 import sys
 import time
+import unicodedata
 from collections import Counter, defaultdict, deque
 from dataclasses import asdict, dataclass
 from pathlib import Path
@@ -2847,27 +2848,35 @@ def _case_insensitive_parent(path: Path) -> bool:
     return sys.platform in {"darwin", "win32"}
 
 
-def _ncaa_paths_alias(left: Path, right: Path) -> bool:
-    if left == right:
-        return True
-    if left.exists() and right.exists():
-        return left.samefile(right)
-    return str(left).casefold() == str(right).casefold() and _case_insensitive_parent(left)
+def _ncaa_path_key(resolved: Path) -> Path:
+    # Compare canonical spellings without changing the name used for I/O.
+    name = unicodedata.normalize("NFC", str(resolved))
+    return Path(name.casefold() if _case_insensitive_parent(resolved) else name)
+
+
+def check_ncaa_paths_unchanged(*paths: Path | None) -> None:
+    for path in paths:
+        if path is not None and path.resolve() != path:
+            raise ValueError(f"NCAA path changed after preflight: {path}")
 
 
 def validate_ncaa_output_paths(
     state_dir: Path, *, output_json: Path | None, monday_v3_out: Path | None = None
 ) -> None:
-    paths: dict[str, Path] = {}
+    state_key = _ncaa_path_key(state_dir.resolve())
+    paths: dict[str, tuple[Path, Path]] = {}
     files = [(name, state_dir / name) for name in sorted(ALLOWED_NCAA_STATE_DIR_FILES)]
     for label, path in [*files, ("--monday-v3-out", monday_v3_out), ("--output-json", output_json)]:
         if path is None:
             continue
         resolved = path.resolve()
-        for other_label, other in paths.items():
-            if _ncaa_paths_alias(resolved, other):
+        key = _ncaa_path_key(resolved)
+        if label not in ALLOWED_NCAA_STATE_DIR_FILES and key.is_relative_to(state_key):
+            raise ValueError(f"NCAA output path collision between {label} and --state-dir")
+        for other_label, (other, other_key) in paths.items():
+            if key == other_key or (resolved.exists() and other.exists() and resolved.samefile(other)):
                 raise ValueError(f"NCAA output path collision between {label} and {other_label}")
-        paths[label] = resolved
+        paths[label] = (resolved, key)
 
 
 def run_ncaa_live_schedule_prediction(
@@ -2898,6 +2907,11 @@ def run_ncaa_live_schedule_prediction(
         `clock_mode = "explicit_replay_clock"`, `is_replay = True`, preventing silent mixing
         with live wall-clock frames or local research snapshots.
     """
+    state_dir = state_dir.resolve()
+    if monday_v3_out is not None:
+        monday_v3_out = monday_v3_out.resolve()
+    if output_json is not None:
+        output_json = output_json.resolve()
     validate_ncaa_output_paths(state_dir, output_json=output_json, monday_v3_out=monday_v3_out)
     spec = get_ncaa_league_spec(league)
     _validate_ncaa_date_windows(
@@ -2989,6 +3003,7 @@ def run_ncaa_live_schedule_prediction(
         clock_mode=clock_mode,
         fetch_completed_at_utc_ms=recorded_fetch_ms,
     )
+    check_ncaa_paths_unchanged(state_dir, monday_v3_out, output_json)
     persist_receipt = persist_ncaa_prediction_state_dir(
         state_dir,
         pred_batch,
@@ -3016,6 +3031,7 @@ def run_ncaa_live_schedule_prediction(
                     )
         frames = verify_and_load_snapshots(state_dir / "snapshots.jsonl")
         proj = build_ncaa_monday_v3_projection(frames[-1], now_utc_ms=now_ms)
+        check_ncaa_paths_unchanged(monday_v3_out)
         _write_ncaa_research_snapshot(monday_v3_out, proj)
         v3_projection_sha = proj["projection_sha256"]
 

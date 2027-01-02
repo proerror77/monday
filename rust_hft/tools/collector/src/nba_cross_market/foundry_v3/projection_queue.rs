@@ -117,7 +117,10 @@ struct Transaction {
 #[derive(Clone, Copy)]
 pub(super) enum Wave<'a> {
     Facts,
-    Adjudicated { release: &'a str, game: &'a str },
+    Adjudicated {
+        release: &'a str,
+        games: &'a [&'a str],
+    },
 }
 
 // Compare each object separately. A new game must not refresh the whole slate.
@@ -187,14 +190,14 @@ impl Journal {
             .iter()
             .flat_map(|candidate| candidate.markets.iter().map(String::as_str))
             .collect();
-        // Facts defer all Q3 games. Each completed query owns only its own
-        // makers and legs, including when it returns no eligible maker.
+        // Facts defer all Q3 games. A retirement owns one game. The maker
+        // batch owns only the games that passed adjudication.
         let pending: BTreeSet<_> = built
             .dead_ball_candidates
             .iter()
             .filter(|c| match wave {
                 Wave::Facts => true,
-                Wave::Adjudicated { game, .. } => c.underlying == game,
+                Wave::Adjudicated { games, .. } => games.contains(&c.underlying.as_str()),
             })
             .flat_map(|c| {
                 [

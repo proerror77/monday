@@ -1888,41 +1888,51 @@ pub async fn push_projection_to_foundry_locked(
                         async move { (game, query.await) }
                     })
                     .collect();
+                let mut publish =
+                    async |slate: &BuiltMondayV3Projection, games: &[&str]| -> Result<()> {
+                        assert_live_ontology_storage_boundary(slate)?;
+                        let (published, _, links, _) = projection_queue::project(
+                            &proxy,
+                            slate,
+                            relate_cache.as_deref_mut(),
+                            now_ms,
+                            Wave::Adjudicated {
+                                release: &release,
+                                games,
+                            },
+                        )
+                        .await?;
+                        submitted_batches.extend(published);
+                        relate_chunks_applied += links;
+                        Ok(())
+                    };
                 let mut slate = dead_ball::candidate_slate(built);
-                let mut evaluated = Vec::new();
+                let mut makers = BTreeMap::new();
                 let mut failures = Vec::new();
                 while let Some((game, result)) = queries.next().await {
                     pending_games.remove(game);
-                    let best = match result {
-                        Ok(best) => best,
-                        Err(err) => {
-                            failures.push(format!("{game} ({err:#})"));
-                            continue;
+                    match result {
+                        Ok(Some(maker)) => {
+                            makers.insert(game, maker);
                         }
-                    };
-                    dead_ball::set_candidate(&mut slate, best.as_ref())?;
-                    assert_live_ontology_storage_boundary(&slate)?;
-                    let (published, _, links, _) = projection_queue::project(
-                        &proxy,
-                        &slate,
-                        relate_cache.as_deref_mut(),
-                        now_ms,
-                        Wave::Adjudicated {
-                            release: &release,
-                            game,
-                        },
-                    )
-                    .await?;
-                    submitted_batches.extend(published);
-                    relate_chunks_applied += links;
-                    evaluated.extend(best);
+                        // Retire only this game's previous keys without waiting for other queries.
+                        Ok(None) => publish(&slate, &[game]).await?,
+                        Err(err) => failures.push(format!("{game} ({err:#})")),
+                    }
                 }
                 ensure!(
                     failures.is_empty(),
                     "EvaluateSportsInPlayReversal failed for {}",
                     failures.join(", ")
                 );
-                decisions = dead_ball::validate(&http, &base_url, cfg, built, evaluated).await?;
+                // A failed query must never leave fresh legs under last frame's triage.
+                if !makers.is_empty() {
+                    let (games, evaluated): (Vec<_>, Vec<_>) = makers.into_iter().unzip();
+                    dead_ball::set_candidates(&mut slate, &evaluated)?;
+                    publish(&slate, &games).await?;
+                    decisions =
+                        dead_ball::validate(&http, &base_url, cfg, built, evaluated).await?;
+                }
             }
             let scan = foundry_post(
                 &http,

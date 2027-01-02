@@ -1215,22 +1215,75 @@ class TestRound1AdversarialRemediations(unittest.TestCase):
                 probe = patch("python.nba_backtest.ncaa._case_insensitive_parent", return_value=True)
                 probe.start()
                 self.addCleanup(probe.stop)
-            for export in [
-                state / "SNAPSHOTS.JSONL",
-                root / "STATE" / "Shadow_Ledger.json",
-                state / "PREDICTIONS.JSON",
-                root / "REPORT.json",
+            for export, output in [
+                (state / "SNAPSHOTS.JSONL", report),
+                (root / "STATE" / "Shadow_Ledger.json", report),
+                (state / "PREDICTIONS.JSON", report),
+                (root / "REPORT.json", report),
+                (root / "Café.json", root / "Cafe\u0301.json"),
+                (root / "sTAtE" / "Events.Jsonl", report),
+                (root / "manifest.json", root / "sTAtE" / "State.Json"),
+                (state / "nested" / "manifest.json", report),
+                (root / "sTAtE", report),
             ]:
-                with self.subTest(export=export), patch(
+                with self.subTest(export=export, output=output), patch(
                     "python.nba_backtest.ncaa.fetch_espn_ncaa_d1_team_registry",
                     side_effect=AssertionError("unexpected fetch"),
                 ), self.assertRaisesRegex(ValueError, "output path collision"):
                     cli_main([
                         "predict-ncaa", "--league", "NCAAM", "--date", "2026-12-27",
                         "--state-dir", str(state), "--monday-v3-out", str(export),
-                        "--output-json", str(report),
+                        "--output-json", str(output),
                     ])
                 self.assertEqual(list(root.iterdir()), [])
+
+    def test_ncaa_exports_pin_the_preflight_parent_during_acquisition(self) -> None:
+        from unittest.mock import patch
+
+        for swap_target in (False, True):
+            with self.subTest(swap_target=swap_target), tempfile.TemporaryDirectory() as td:
+                root = Path(td)
+                state = root / "state"
+                target = root / "exports"
+                target.mkdir()
+                alias = root / "current"
+                alias.symlink_to(target, target_is_directory=True)
+
+                def swap_parent(*args: Any, **kwargs: Any) -> NcaaTeamRegistry:
+                    if swap_target:
+                        target.rename(root / "moved")
+                        target.symlink_to(state, target_is_directory=True)
+                    else:
+                        alias.unlink()
+                        alias.symlink_to(state, target_is_directory=True)
+                    return _build_registry("NCAAM", [])
+
+                command = [
+                    "predict-ncaa", "--league", "NCAAM", "--date", "2026-12-27",
+                    "--known-at", "2026-12-27T18:55:00Z", "--state-dir", str(state),
+                    "--monday-v3-out", str(alias / "manifest.json"),
+                    "--output-json", str(alias / "report.json"),
+                ]
+                with patch(
+                    "python.nba_backtest.ncaa.fetch_espn_ncaa_d1_team_registry",
+                    side_effect=swap_parent,
+                ), patch(
+                    "python.nba_backtest.ncaa.fetch_espn_ncaa_schedule_window", return_value=([], [])
+                ), patch("builtins.print"):
+                    if swap_target:
+                        with self.assertRaisesRegex(ValueError, "path changed after preflight"):
+                            cli_main(command)
+                        self.assertFalse(state.exists())
+                    else:
+                        self.assertEqual(cli_main(command), 0)
+                        snapshot = json.loads((target / "manifest.json").read_text())
+                        report = json.loads((target / "report.json").read_text())
+                        self.assertTrue(snapshot["ontology_write_blocked"])
+                        self.assertEqual(
+                            report["monday_v3_projection_sha256"], snapshot["projection_sha256"]
+                        )
+                self.assertFalse((state / "manifest.json").exists())
+                self.assertFalse((state / "report.json").exists())
 
     def test_ncaa_reports_cannot_overwrite_hardlinked_state(self) -> None:
         with tempfile.TemporaryDirectory() as td:

@@ -196,18 +196,21 @@ pub(super) fn candidate_slate(built: &BuiltMondayV3Projection) -> BuiltMondayV3P
     slate
         .relate_plans
         .retain(|plan| plan.domain == "Opportunity");
-    slate
-}
-
-pub(super) fn set_candidate(
-    slate: &mut BuiltMondayV3Projection,
-    best: Option<&Evaluated>,
-) -> Result<()> {
-    // Never replay pregame rows or the preceding game's maker.
+    // Start with deletion-only batches. Never replay pregame rows or links.
     for batch in &mut slate.ordered_batches {
         batch.rows.clear();
     }
-    if let Some(assessment) = best {
+    for plan in &mut slate.relate_plans {
+        plan.object_ids.clear();
+    }
+    slate
+}
+
+pub(super) fn set_candidates(
+    slate: &mut BuiltMondayV3Projection,
+    makers: &[Evaluated],
+) -> Result<()> {
+    for assessment in makers {
         append_candidate(slate, assessment)?;
     }
     for plan in &mut slate.relate_plans {
@@ -229,12 +232,8 @@ pub(super) async fn validate(
     built: &BuiltMondayV3Projection,
     evaluated: Vec<Evaluated>,
 ) -> Result<Vec<OntologyAdjudicatedInPlayDecision>> {
-    let mut decisions = Vec::new();
-    for Evaluated {
-        mut decision,
-        forecast,
-    } in evaluated
-    {
+    // Dispatch every maker's triage before any validation can fail or stall.
+    let triages = evaluated.iter().map(|Evaluated { decision, forecast }| async move {
         let opportunity = json!({"type":"Opportunity","id":decision.opportunity_id});
         let triage = json!({
             "action":"RecordOpportunityTriage",
@@ -251,7 +250,19 @@ pub(super) async fn validate(
             "/ontology/actions",
             &triage,
         )
-        .await?;
+        .await
+        .with_context(|| format!("RecordOpportunityTriage failed for {}", decision.opportunity_id))
+    });
+    for result in futures::future::join_all(triages).await {
+        result?;
+    }
+    let mut decisions = Vec::new();
+    for Evaluated {
+        mut decision,
+        forecast,
+    } in evaluated
+    {
+        let opportunity = json!({"type":"Opportunity","id":decision.opportunity_id});
         let validation = foundry_post(
             http,
             base_url,
