@@ -74,3 +74,37 @@ flowchart LR
 | ActionTrail OSS/ACK timeline | `aliyun actiontrail LookupEvents` (`cn-hangzhou`, `ap-northeast-1`) | Root `Oss OpenService` at `2026-11-15T12:35:06Z`; ACK `DeleteCluster` (`c4d1db514b47a4c40995d2ec4bcc8c0ca`) at `2026-12-02T15:30:09Z`; `DescribeClustersV1` returns `0` clusters |
 | GCS bucket metadata | `gcloud storage buckets describe gs://monday-oi-research-2026` | `location=US-CENTRAL1`, `STANDARD`, `creation_time=2026-12-02T06:33:35Z`, `public_access_prevention=enforced`, `uniform_bucket_level_access=true`, 7-day soft delete |
 | GCS active prefixes | `gcloud storage ls gs://monday-oi-research-2026/` + `market_raw/` | Active `market_raw/` daily through `2026-12-20/`, `foundry-models/`, `rsi-r7-sealed-1207/`, `rsi-r23-sealed-1208-1215/` |
+
+## Addendum (2026-12-28): Regional Tokyo Firehose, Zstd Archival, and Lifecycle Tiering
+
+A 2026-12-28 GCP cost audit found two avoidable cost drivers in `gs://monday-oi-research-2026` (`US-CENTRAL1`):
+
+1. `monday-market-collector-gcp` (`asia-northeast1-b`) uploaded ~965 GiB/month of `market_raw/` across continents (`asia-northeast1` -> `us-central1`) at `$0.08/GiB`.
+2. `market_raw/` used `gzip -1` without lifecycle rules, growing at ~34.5 GB/day in `STANDARD`.
+
+To remove cross-continent egress with zero historical migration egress and zero change to sealed holdouts:
+
+1. **Route new high-volume archives (`>= 2026-12-28`) to `gs://monday-market-raw-tyo-2026` (`ASIA-NORTHEAST1`).**
+   - Keep identical bucket security posture: `public_access_prevention=enforced`, `uniform_bucket_level_access=true`, 7-day soft delete, and `roles/storage.objectAdmin` for `monday-gcs-ops@monday-research-lab-2026.iam.gserviceaccount.com` and `346289715102-compute@developer.gserviceaccount.com`.
+   - Collector (`monday-gcs-sync.py`) writes `market_raw/` days `>= 2026-12-28` to `gs://monday-market-raw-tyo-2026` at `$0/GB` same-region transfer.
+   - Control plane nightly PostgreSQL backups (`monday-control-plane-backup`) write to `gs://monday-market-raw-tyo-2026/control-plane-backups/pg17/`.
+   - `lob-colab-research-pipeline.mjs` reads `bybit_ob1_*.ndjson.gz` from `gs://monday-market-raw-tyo-2026` first with fallback to `gs://monday-oi-research-2026`.
+2. **Recompress non-`bybit_ob1` `market_raw/` streams to `zstd -3` (`.ndjson.zst`) before upload.**
+   - `monday-gcs-sync.py` verifies `gzip` and `zstd -t` integrity before replacing local `.ndjson.gz` and before pruning local files older than 3 days.
+   - `bybit_ob1_*.ndjson.gz` stays in gzip for stdlib Colab compatibility.
+3. **Preserve `gs://monday-oi-research-2026` (`US-CENTRAL1`) as the read-only historical archive and sealed-holdout store.**
+   - Keep `foundry-models/`, `funding_lake/`, and all `sealed` prefixes untouched in `STANDARD`.
+   - Apply prefix-scoped lifecycle rules:
+     - `gs://monday-oi-research-2026`: `market_raw/` transitions `STANDARD -> COLDLINE` at age `1d` and `COLDLINE -> ARCHIVE` at age `92d`; `control-plane-backups/` deletes at age `30d`.
+     - `gs://monday-market-raw-tyo-2026`: `market_raw/` transitions `STANDARD -> COLDLINE` at age `7d` and `COLDLINE -> ARCHIVE` at age `98d`; `control-plane-backups/` deletes at age `14d`.
+
+### Verification evidence (2026-12-28)
+
+| Check | Command / Source | Observed Result |
+| :--- | :--- | :--- |
+| US bucket lifecycle | `gcloud storage buckets describe gs://monday-oi-research-2026` | `market_raw/` `1d->COLDLINE`, `92d->ARCHIVE`; `control-plane-backups/` `30d->Delete`; sealed prefixes untouched |
+| Tokyo bucket posture | `gcloud storage buckets describe gs://monday-market-raw-tyo-2026` | `ASIA-NORTHEAST1`, `public_access_prevention=enforced`, `uniform_bucket_level_access=true`, `604800s` soft delete; `market_raw/` `7d->COLDLINE`, `98d->ARCHIVE`; `control-plane-backups/` `14d->Delete` |
+| Private Google Access | `gcloud compute networks subnets update default --region=asia-northeast1 --enable-private-ip-google-access` | Enabled on `asia-northeast1/default` |
+| Live Tokyo `zstd -3` push | `monday-gcs-sync.py push` on `monday-market-collector-gcp` | `recompressed=72`, `saved_mib=6257.0`, `uploaded=81`, `uploaded_mib=5080.2` (`55.2%` size reduction on `2026-12-28` hours `00..08`) |
+| Collector elastic rightsizing | `monday-market-collector-gcp` (`e2-small` Standard, `STANDARD` network tier, `monday-collector-boot-20g` 20 GB `pd-standard`, `monday-collector-data-150g` 150 GB `pd-standard`) | Live cutover verified (`multi_stream_collector` active with `reconn=0` on `/data/market_raw`); legacy 500 GB data disk and 100 GB `pd-balanced` boot disk deleted |
+| Control plane elastic rightsizing | `monday-control-plane-gcp` (`e2-standard-2` Standard, static IP `34.146.166.45`, PG17 `shared_buffers=1GB` / `effective_cache_size=3GB`) | `/health` `ok`, `HEARTBEAT_WATCHDOG=OK`, `AGENTS_SCHEDULER=OK`, `4.5 GiB` available RAM |
