@@ -87,6 +87,7 @@ python3 -m python.nba_backtest.cli backtest-ncaa --league NCAAW --season-start-d
 `predict-ncaa --monday-v3-out PATH` writes a local `monday.ncaa_research_etl_snapshot.v1` file.
 Read per-game records from `research_tables` and counts from `row_counts`.
 The file sets `ontology_write_blocked` to true and omits live stream batches.
+Use separate paths for `--monday-v3-out`, `--output-json`, and the state directory’s `snapshots.jsonl`.
 
 ## Offline quote archive
 

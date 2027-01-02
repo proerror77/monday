@@ -261,7 +261,7 @@ mod tests {
         assert!(taker_rep.recommended_usd > 50.0);
     }
 
-    fn projection_game() -> super::model::GameScanReport {
+    fn projection_game(clock_window: ClockSafetyWindow) -> super::model::GameScanReport {
         let spec = NbaCrossMarketSpec::default();
         let rules = passing_rules();
         let away_book = OutcomeOrderBook {
@@ -292,7 +292,7 @@ mod tests {
                 volume_24h_usd: Some(25_000.0),
                 existing_side_filled_usd: 0.0,
                 poly_accepting_orders: true,
-                clock_window: ClockSafetyWindow::PreGameSafe,
+                clock_window,
                 rule_verdict: &rules,
             },
             &spec,
@@ -309,7 +309,7 @@ mod tests {
                 volume_24h_usd: Some(25_000.0),
                 existing_side_filled_usd: 0.0,
                 poly_accepting_orders: true,
-                clock_window: ClockSafetyWindow::PreGameSafe,
+                clock_window,
                 rule_verdict: &rules,
             },
             &spec,
@@ -324,7 +324,7 @@ mod tests {
             poly_rules_text: "Includes overtime.".to_owned(),
             kalshi_away_rules_text: Some("Includes overtime.".to_owned()),
             kalshi_home_rules_text: Some("Includes overtime.".to_owned()),
-            clock_window: ClockSafetyWindow::PreGameSafe,
+            clock_window,
             poly_venue_settled: false,
             poly_accepting_orders: true,
             rule_verdict: rules,
@@ -348,8 +348,7 @@ mod tests {
             (ClockSafetyWindow::InPlayLive, false),
             (ClockSafetyWindow::InPlayLive, true),
         ] {
-            let mut game = projection_game();
-            game.clock_window = clock;
+            let mut game = projection_game(clock);
             game.event_checkpoint = Some(EventCheckpointPayload {
                 domain_archetype: "sports_inplay".into(),
                 lifecycle_stage: "in_play".into(),
@@ -409,7 +408,9 @@ mod tests {
                             }
                         }
                         "UnderlyingSource" => assert!(props.get("eventCheckpoint").is_none()),
-                        "OpportunitySource" | "OpportunityLegSource" => assert!(quiet),
+                        "OpportunitySource" | "OpportunityLegSource" => {
+                            panic!("pregame gate bypassed")
+                        }
                         _ => {}
                     }
                 }
@@ -467,7 +468,7 @@ mod tests {
         assert!(!bad_rule.passed);
 
         let spec = NbaCrossMarketSpec::default();
-        let game = projection_game();
+        let game = projection_game(ClockSafetyWindow::PreGameSafe);
         let dir = tempdir().expect("tempdir");
         let (frame1, ledger1, count1) = persist_scan_frame_and_ledger(
             dir.path(),

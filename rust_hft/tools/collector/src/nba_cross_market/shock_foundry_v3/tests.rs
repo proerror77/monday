@@ -230,3 +230,127 @@ fn simultaneous_overflow_stays_on_tape_and_checkpoint_commits_every_digest() {
         .unwrap()
         .is_none());
 }
+
+fn markout(event: &str, seconds: i64) -> MarkoutSampleRecord {
+    use crate::nba_cross_market::ws_shock_recorder::{
+        build_fresh_markout_sample, MarkoutSampleInput,
+    };
+    build_fresh_markout_sample(
+        &MarkoutSampleInput {
+            session_id: "test",
+            parent_event_id: event,
+            parent_kind: "breaking_injury",
+            poly_slug: "nba-was-tor-2026-12-30",
+            beneficiary_team: "TOR",
+            trigger_utc_ms: RECEIVED,
+            captured_utc_ms: RECEIVED + seconds * 1000,
+            horizon_secs: seconds,
+            trigger_poly_ask: Some(0.72),
+            trigger_kalshi_mid: Some(0.715),
+        },
+        None,
+        1000,
+        1000,
+    )
+}
+
+#[test]
+fn markout_reserves_its_observation_before_slot_reuse() -> Result<()> {
+    for seconds in [30, 180] {
+        let mut slots = ShockSlots::default();
+        let signal = signal("first", 'a', false);
+        let first = build_game_injuries([input(&signal)], &mut slots)?.unwrap();
+        slots.parents.extend(first.cached_opportunities);
+        for _ in 1..SLOT_COUNT {
+            slots.reserve(RECEIVED).unwrap();
+        }
+        let sample = markout(&signal.event_id, seconds);
+        let at = sample.captured_utc_ms;
+        assert!(slots.markout(&"b".repeat(64), &sample)?.is_some());
+        assert!(slots.markout(&"c".repeat(64), &sample)?.is_none());
+        assert_eq!(slots.reserved_at[0], Some(at));
+        assert_eq!(slots.reserve(at), Some(slot_key(1)));
+        for _ in 2..SLOT_COUNT {
+            slots.reserve(at).unwrap();
+        }
+        assert!(slots.reserve(at - 1).is_none());
+        assert!(slots.reserve(at).is_none());
+        assert_eq!(slots.reserve(at + 1), Some(slot_key(0)));
+        assert!(slots
+            .markout(&"d".repeat(64), &markout(&signal.event_id, 180))?
+            .is_none());
+    }
+    Ok(())
+}
+
+#[tokio::test]
+async fn reused_slot_resumes_failed_leg_before_accepting_another_event() -> Result<()> {
+    let dir = tempfile::tempdir()?;
+    let (target, server) = crate::nba_cross_market::foundry_v3::loopback().await;
+    let token_file = dir.path().join("test-token");
+    fs::write(&token_file, &target.bearer_token)?;
+    let cfg = ShockFoundryConfig {
+        event_checkpoints: false,
+        foundry_url: target.foundry_url.clone(),
+        token_file,
+        organization: target.organization,
+        ontology: target.ontology,
+        code_digest: "a".repeat(64),
+    };
+    let writer = Projector::new(Client::new(), target.foundry_url, cfg, dir.path());
+    let mut slots = writer.open()?;
+    let events = (0..SLOT_COUNT)
+        .map(|n| signal(&format!("first {n}"), 'a', false))
+        .collect::<Vec<_>>();
+    let first = build_game_injuries(events.iter().map(input), &mut slots)?.unwrap();
+    writer.publish(&mut slots, &first).await?;
+    let mut next = signal("next", 'b', false);
+    next.decision.poly_best_ask = Some(0.73);
+    let mut obs = input(&next);
+    obs.observed_utc_ms += 100;
+    obs.poly_slug = "nba-was-tor-next";
+    let replacement = build_game_injuries([obs], &mut slots)?.unwrap();
+    let count = server.lock().unwrap().records.len();
+    server.lock().unwrap().reject_at = Some(count + 2);
+    assert!(writer.publish(&mut slots, &replacement).await.is_err());
+    let failed = {
+        let service = server.lock().unwrap();
+        assert_eq!(service.records.len(), count + 2);
+        assert_eq!(service.records[count]["source"], "OpportunityLegSource");
+        assert_eq!(
+            service.records[count]["deleted"],
+            json!(["src:opp:nba-shock:slot-01:0"])
+        );
+        assert_eq!(service.records[count + 1]["source"], "OpportunitySource");
+        service.submits.last().unwrap().clone()
+    };
+    assert_eq!(failed["source"], "OpportunityLegSource");
+    let mut restarted = writer.open()?;
+    assert!(restarted.reserve(RECEIVED + 200).is_none());
+    assert!(restarted
+        .markout(&"c".repeat(64), &markout(&events[0].event_id, 30))
+        .is_err());
+    writer.reconcile(&mut restarted).await?;
+    let mut recovered = writer.open()?;
+    assert!(recovered.pending.is_none());
+    assert!(!recovered.parents.contains_key(&events[0].event_id));
+    assert!(recovered.parents.contains_key(&next.event_id));
+    assert_eq!(recovered.reserve(RECEIVED + 200), Some(slot_key(1)));
+    let service = server.lock().unwrap();
+    assert_eq!(service.records.len(), count + 3);
+    assert_eq!(service.records[count + 2], failed);
+    let parent = &service.records[count + 1]["rows"][0];
+    let leg = &service.records[count + 2]["rows"][0];
+    assert_eq!(leg["key"], "src:opp:nba-shock:slot-01:1");
+    assert_eq!(parent["key"], leg["properties"]["opportunityRef"]);
+    assert_eq!(
+        parent["properties"]["detectedAt"],
+        leg["properties"]["entryAt"]
+    );
+    assert_eq!(
+        leg["properties"]["marketRef"],
+        "src:market:polymarket:nba-was-tor-next:TOR"
+    );
+    assert_eq!(leg["properties"]["entryPrice"], "0.73");
+    Ok(())
+}

@@ -60,18 +60,21 @@ fn projection(at: i64) -> BuiltMondayV3Projection {
 }
 
 #[derive(Default)]
-struct Server {
+pub(in crate::nba_cross_market) struct Server {
     release: String,
-    submits: Vec<Value>,
-    records: Vec<Value>,
+    pub(in crate::nba_cross_market) submits: Vec<Value>,
+    pub(in crate::nba_cross_market) records: Vec<Value>,
     releases: Vec<String>,
     switch_at: Option<usize>,
-    reject_at: Option<usize>,
+    pub(in crate::nba_cross_market) reject_at: Option<usize>,
     wrong_ontology: bool,
     slow_scan: bool,
     switch_during_scan: bool,
     reads: Vec<usize>,
     scans: Vec<Value>,
+    assessments: Vec<Value>,
+    evaluations: Vec<Value>,
+    triages: Vec<Value>,
     links: Vec<Value>,
     points: Vec<Value>,
     state: &'static str,
@@ -124,7 +127,7 @@ impl Server {
                 let batch = &self.records[id];
                 Some(json!({
                     "id":if self.wrong_id {"wrong".to_owned()} else {id.to_string()},
-                    "source":batch["source"],"stream":STREAM_NAME,"state":self.state,
+                    "source":batch["source"],"stream":batch["stream"],"state":self.state,
                     "offset":(id+1).to_string(),"release":self.releases[id],"mode":"stream","digest":"d".repeat(64),
                     "applied_offset":(id+1).to_string(),
                     "streamStatus":{"projectedAtCursor":{"offset":(id+1).to_string(),
@@ -144,6 +147,10 @@ impl Server {
                 Some(json!({"items":receipts,"totalWritten":items.len()}))
             }
             "/ontology/actions" => {
+                if body["action"] == "RecordOpportunityTriage" {
+                    self.triages.push(body["input"].clone());
+                    return Some(json!({"ok":true}));
+                }
                 assert_eq!(body["action"], "RelateV3DomainRecords");
                 self.links.push(body["input"]["objectIds"][0].clone());
                 Some(json!({"ok":true}))
@@ -151,6 +158,28 @@ impl Server {
             "/ontology/functions" => {
                 if self.switch_during_scan {
                     self.release = "b".repeat(64);
+                }
+                if body["function"] == "EvaluateSportsInPlayReversal" {
+                    self.evaluations.push(body["input"].clone());
+                    let quotes = self
+                        .records
+                        .iter()
+                        .rev()
+                        .find(|b| b["source"] == "MarketRegimeSource")
+                        .unwrap();
+                    assert_eq!(quotes["observedAt"], body["input"]["asOf"]);
+                    assert!(quotes["rows"][0]["properties"]["bidPrice"].is_string());
+                    return Some(json!({"assessments":self.assessments}));
+                }
+                if body["function"] == "ValidatePredictionOpportunityTriage" {
+                    let recorded = self.triages.last().unwrap();
+                    assert_eq!(recorded["opportunity"], body["input"]["opportunity"]);
+                    return Some(
+                        json!({"valid":true,"recommendedDisposition":"shadow_candidate",
+                        "opportunityId":recorded["opportunity"]["id"],"executable":false,
+                        "riskState":recorded["riskState"],"rejectionReason":recorded["rejectionReason"],
+                        "forecastAssessment":recorded["forecastAssessment"]}),
+                    );
                 }
                 self.scans.push(body["input"]["asOf"].clone());
                 Some(json!({"opportunities":[]}))
@@ -160,7 +189,7 @@ impl Server {
     }
 }
 
-async fn loopback() -> (FoundryTargetConfig, Arc<Mutex<Server>>) {
+pub(in crate::nba_cross_market) async fn loopback() -> (FoundryTargetConfig, Arc<Mutex<Server>>) {
     let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
     let address = listener.local_addr().unwrap();
     let server = Arc::new(Mutex::new(Server {
@@ -641,4 +670,319 @@ async fn disabled_debug_quotes_cannot_be_replayed_as_a_new_write() {
     push(&cfg, dir.path(), &fresh).await.unwrap();
     let service = server.lock().unwrap();
     assert_eq!(service.submits[3], service.submits[4]);
+}
+
+fn candidate_frame(at: i64, actionable: bool) -> BuiltMondayV3Projection {
+    let mut built = projection(at);
+    built.options = ProjectionOptions::default();
+    for (source, rows) in [
+        (
+            "MarketRegimeSource",
+            vec![
+                json!({"key":"reg","properties":{"marketRef":"x","regimeState":"normal","knownAt":at}}),
+                json!({"key":"other","properties":{"marketRef":"unused","regimeState":"normal","knownAt":at}}),
+            ],
+        ),
+        (
+            "OpportunitySource",
+            vec![json!({"key":"src:opp:nba:one","properties":{
+                "isBenchmark":false,"riskState":"bounded","rejectionReason":"none","executable":false
+            }})],
+        ),
+        (
+            "OpportunityLegSource",
+            vec![json!({"key":"src:oppleg:nba:one:0","properties":{
+                "opportunityRef":"src:opp:nba:one","marketRef":"x"
+            }})],
+        ),
+    ] {
+        built.ordered_batches.push(StreamBatchSpec {
+            source,
+            rows: if actionable || source == "MarketRegimeSource" {
+                rows
+            } else {
+                vec![]
+            },
+        });
+    }
+    built
+}
+
+#[tokio::test]
+async fn rejected_frame_deletes_confirmed_legs_and_parent_once_after_restart() {
+    let (cfg, server) = loopback().await;
+    let dir = tempdir().unwrap();
+    push(&cfg, dir.path(), &candidate_frame(START, true))
+        .await
+        .unwrap();
+    let count = server.lock().unwrap().records.len();
+    server.lock().unwrap().lose_response = Some(count);
+    assert!(
+        push(&cfg, dir.path(), &candidate_frame(START + 1000, false))
+            .await
+            .is_err()
+    );
+    push(&cfg, dir.path(), &candidate_frame(START + 2000, false))
+        .await
+        .unwrap();
+    let receipt = push(&cfg, dir.path(), &candidate_frame(START + 3000, false))
+        .await
+        .unwrap();
+    assert!(receipt.submitted_batches.is_empty());
+    let service = server.lock().unwrap();
+    let removals: Vec<_> = service.records[count..]
+        .iter()
+        .filter(|b| b["deleted"] != json!([]))
+        .collect();
+    assert_eq!(removals.len(), 2);
+    for (source, key) in [
+        ("OpportunityLegSource", "src:oppleg:nba:one:0"),
+        ("OpportunitySource", "src:opp:nba:one"),
+    ] {
+        let batch = removals.iter().find(|b| b["source"] == source).unwrap();
+        assert_eq!(batch["deleted"], json!([key]));
+        assert_eq!(batch["rows"], json!([]));
+    }
+}
+
+#[tokio::test]
+async fn static_market_metadata_and_actionable_regime_freshness_are_independent() {
+    let (cfg, server) = loopback().await;
+    let dir = tempdir().unwrap();
+    let frame = |at, token: &str, active| {
+        let mut built = candidate_frame(at, active);
+        built.ordered_batches[2].rows[0]["properties"]["poolId"] = json!(token);
+        built
+    };
+    push(&cfg, dir.path(), &frame(START, "old", false))
+        .await
+        .unwrap();
+    let changed = push(&cfg, dir.path(), &frame(START + 1000, "new", false))
+        .await
+        .unwrap();
+    assert_eq!(changed.submitted_batches.len(), 1);
+    assert_eq!(changed.submitted_batches[0].source, "MarketSource");
+    // The gateway can acknowledge an older observation without replacing its current value.
+    let older = push(&cfg, dir.path(), &frame(START + 500, "old", false))
+        .await
+        .unwrap();
+    assert_eq!(older.submitted_batches[0].source, "MarketSource");
+    let unchanged = push(&cfg, dir.path(), &frame(START + 2000, "new", false))
+        .await
+        .unwrap();
+    assert!(unchanged.submitted_batches.is_empty());
+    let late = START + 31 * 60 * 1000;
+    let idle = push(&cfg, dir.path(), &frame(late, "new", false))
+        .await
+        .unwrap();
+    assert!(!idle
+        .submitted_batches
+        .iter()
+        .any(|b| b.source == "MarketRegimeSource"));
+    let count = server.lock().unwrap().records.len();
+    push(&cfg, dir.path(), &frame(late + 1, "new", true))
+        .await
+        .unwrap();
+    let service = server.lock().unwrap();
+    let refresh = service.records[count..]
+        .iter()
+        .find(|b| b["source"] == "MarketRegimeSource")
+        .unwrap();
+    assert_eq!(refresh["rows"].as_array().unwrap().len(), 1);
+    assert_eq!(refresh["rows"][0]["key"], "reg");
+}
+
+#[tokio::test]
+async fn end_q3_model_to_ontology_to_cached_dead_ball_quote() -> Result<()> {
+    use crate::nba_cross_market::{
+        inplay_ontology::{
+            build_event_checkpoint_for_game, BuildEventCheckpointInput, InPlayPlayerSubgraph,
+            TeamPitQ4Prior,
+        },
+        l2_inplay_tape::{
+            arm_ontology_adjudicated_dead_ball_quotes_cached, persist_l2_tape_frame,
+            NbaL2GameTapeRecord, VerifiedTapeWatermark,
+        },
+        market_data::{
+            BookLevel, EspnGameAnchor, EspnLiveGameStatus, OutcomeOrderBook, PolymarketNbaGame,
+        },
+        model::{evaluate_aligned_game, AlignedGameInput},
+    };
+    let dir = tempdir()?;
+    let tape = tempdir()?;
+    let (cfg, server) = loopback().await;
+    let at = DateTime::parse_from_rfc3339("2026-12-23T23:55:00Z")?.timestamp_millis();
+    let spec = NbaCrossMarketSpec::default();
+    let book = |tok: &str, bid, ask| {
+        OutcomeOrderBook::from_unsorted_levels(
+            tok,
+            vec![BookLevel {
+                price: bid,
+                size_shares: 500.0,
+            }],
+            vec![BookLevel {
+                price: ask,
+                size_shares: 500.0,
+            }],
+        )
+    };
+    let poly = PolymarketNbaGame {
+        date_iso: "2026-12-23".into(),
+        away_team: "BOS".into(),
+        home_team: "NYK".into(),
+        slug: "nba-bos-nyk-2026-12-23".into(),
+        title: "BOS @ NYK".into(),
+        description: "Official final score including overtime.".into(),
+        volume_24h_usd: Some(25_000.0),
+        start_time_utc_ms: Some(at - 5_400_000),
+        poly_venue_settled: false,
+        poly_accepting_orders: true,
+        away_token_id: "bos".into(),
+        home_token_id: "nyk".into(),
+        away_book: book("bos", 0.37, 0.38),
+        home_book: book("nyk", 0.62, 0.63),
+    };
+    let espn = EspnGameAnchor {
+        away_team: "BOS".into(),
+        home_team: "NYK".into(),
+        state: "in".into(),
+        tipoff_utc_ms: poly.start_time_utc_ms,
+        live_status: Some(EspnLiveGameStatus {
+            period: Some(3),
+            clock_secs: Some(0.0),
+            display_clock: Some("0.0".into()),
+            status_name: "STATUS_END_PERIOD".into(),
+            status_detail: "End of 3rd".into(),
+            away_score: Some(76),
+            home_score: Some(82),
+        }),
+        ..Default::default()
+    };
+    let build = |time, options| -> Result<_> {
+        let mut game = evaluate_aligned_game(
+            &AlignedGameInput {
+                poly: &poly,
+                kalshi: None,
+                espn: Some(&espn),
+                away_out_count: Some(0),
+                home_out_count: Some(0),
+                existing_filled_game_usd: 0.0,
+                existing_away_filled_usd: 0.0,
+                existing_home_filled_usd: 0.0,
+                existing_away_open_usd: 0.0,
+                existing_home_open_usd: 0.0,
+                now_utc_ms: time,
+            },
+            &spec,
+        );
+        assert_eq!(game.clock_window, ClockSafetyWindow::InPlayLive);
+        assert_eq!(game.away_report.action, ExecutionAction::NoTrade);
+        assert_eq!(game.away_report.recommended_usd, 0.0);
+        let cp = build_event_checkpoint_for_game(&BuildEventCheckpointInput {
+            away_team: &game.away_team,
+            home_team: &game.home_team,
+            clock_window: game.clock_window,
+            poly_venue_settled: game.poly_venue_settled,
+            espn: Some(&espn),
+            inplay_subgraph: Some(&InPlayPlayerSubgraph {
+                q3_end_confirmed: true,
+                max_period_seen: 3,
+                away_score: 76,
+                home_score: 82,
+                score_diff: -6,
+                ..Default::default()
+            }),
+            pit_priors_verified: true,
+            away_prior: Some(&TeamPitQ4Prior {
+                prior_games: 8,
+                q4_margin_shrunk: 2.0,
+                is_b2b: false,
+            }),
+            home_prior: None,
+            observed_iso: &utc_ms_to_rfc3339_millis(time)?,
+        });
+        assert_eq!(cp.window_regime, "quiescent_safe");
+        game.event_checkpoint = Some(cp);
+        let (frame, ledger, count) =
+            persist_scan_frame_and_ledger(dir.path(), &poly.date_iso, &spec, vec![game], time)?;
+        build_monday_v3_batches(&ProjectionBuildInput {
+            options,
+            frame: &frame,
+            ledger: &ledger,
+            frame_count: count,
+            code_digest: &"c".repeat(64),
+            now_utc_ms: time,
+            max_stale_ms: DEFAULT_MAX_STALE_MS,
+        })
+    };
+    let mut options = ProjectionOptions {
+        event_checkpoints: true,
+        ..Default::default()
+    };
+    let without_quotes = build(at - 1000, options)?;
+    assert!(push(&cfg, dir.path(), &without_quotes)
+        .await?
+        .ontology_inplay_decisions
+        .is_empty());
+    assert!(server.lock().unwrap().evaluations.is_empty());
+    options.market_quotes = true;
+    let current = build(at, options)?;
+    assert!(candidate_ids(&current.ordered_batches).is_empty());
+    // MondayV3 3.20.3 EvaluateSportsInPlayReversal result for this Q3 context and book.
+    let assessment = json!({
+        "underlyingId":"src:underlying:nba:2026-12-23:BOS-NYK","instrumentId":"src:instrument:nba:2026-12-23:BOS-NYK:BOS",
+        "executionMarketId":"src:market:polymarket:nba-bos-nyk-2026-12-23:BOS",
+        "outcomeCode":"BOS","polyBid":0.37,"polyAsk":0.38,"makerBidQuote":0.37,"netMakerEdgeBps":437.85,
+        "recommendedUsd":86.88,"riskState":"bounded","rejectionReason":"none","executable":false,
+        "forecastAssessment":{"domainArchetype":"sports_inplay","modelId":"monday.nba_q4_ontology_l2_model.v2",
+            "modelArtifactDigest":"a9c50522057d1efc25ef4d3b423e8f679582767017e5e3b0e59145879a5ed4e9",
+            "marketAnchorProb":0.375,"posteriorProb":0.413785,"uncertaintyProb":0.039401,"posteriorShiftBps":387.85,
+            "windowRegime":"quiescent_safe","invalidationShockVeto":false,"recommendedExecutionTier":"maker_zero_fee_bid",
+            "cancelBeforeLiveResume":true,"causalSummary":"[END_Q3|BOS] q4MarginDiff=2 b2bDiff=0 lateQ3RestDiff=0 oppFoul4PlusDiff=0 dead_ball_zero_fee_maker_net_bps=437.85",
+            "assessedAt":current.observed_iso}
+    });
+    server.lock().unwrap().assessments = vec![assessment];
+    let receipt = push(&cfg, dir.path(), &current).await?;
+    assert_eq!(receipt.ontology_inplay_decisions.len(), 1);
+    assert_eq!(receipt.ontology_inplay_decisions[0].token_id, "bos");
+    let tape_game =
+        NbaL2GameTapeRecord::build(&poly, None, Some(&espn), at, spec.tipoff_freeze_seconds, 5);
+    persist_l2_tape_frame(tape.path(), &poly.date_iso, at, vec![tape_game])?;
+    assert_eq!(
+        arm_ontology_adjudicated_dead_ball_quotes_cached(
+            tape.path(),
+            &receipt.ontology_inplay_decisions,
+            at + 1,
+            &mut VerifiedTapeWatermark::default()
+        )?,
+        1
+    );
+    {
+        let service = server.lock().unwrap();
+        let leg = service
+            .records
+            .iter()
+            .find(|b| b["source"] == "OpportunityLegSource")
+            .unwrap();
+        assert_eq!(leg["rows"][0]["properties"]["entryPrice"], "0.37");
+        assert_eq!(leg["rows"][0]["properties"]["size"]["amount"], "86.88");
+        assert_eq!(service.triages.len(), 1);
+    }
+    // Returning the old assessment for the next book cannot renew the quote.
+    let later = build(at + 1000, options)?;
+    assert!(push(&cfg, dir.path(), &later)
+        .await?
+        .ontology_inplay_decisions
+        .is_empty());
+    let service = server.lock().unwrap();
+    assert_eq!(service.evaluations.len(), 2);
+    assert_eq!(service.triages.len(), 1);
+    assert_eq!(
+        service.records.last().unwrap()["deleted"]
+            .as_array()
+            .unwrap()
+            .len(),
+        1
+    );
+    Ok(())
 }

@@ -1403,8 +1403,12 @@ pub async fn run_subsecond_shock_watcher(
     let (foundry_tx, foundry_task) = match config.foundry_config.clone() {
         Some(fcfg) => {
             let (tx, rx) = mpsc::channel::<ShockFoundryPushEvent>(256);
-            let handle =
-                spawn_shock_foundry_pusher_task(fcfg, rx, Arc::clone(&foundry_telemetry))?;
+            let handle = spawn_shock_foundry_pusher_task(
+                fcfg,
+                &config.shock_dir,
+                rx,
+                Arc::clone(&foundry_telemetry),
+            )?;
             (Some(tx), Some(handle))
         }
         None => (None, None),
@@ -2019,8 +2023,15 @@ pub async fn run_subsecond_shock_watcher(
     }
     // Gracefully drain queued Foundry Ontology pushes on clean shutdown (bounded 15s timeout)
     drop(foundry_tx);
-    if let Some(ft) = foundry_task {
-        let _ = tokio::time::timeout(Duration::from_secs(15), ft).await;
+    if let Some(mut ft) = foundry_task {
+        if tokio::time::timeout(Duration::from_secs(15), &mut ft)
+            .await
+            .is_err()
+        {
+            // Never detach a writer past the lifetime of the shock directory lock.
+            ft.abort();
+            let _ = ft.await;
+        }
     }
 
     if let Some(err) = fatal_persistence_err {

@@ -11,20 +11,23 @@
 //! - Dynamically re-reads `--token-file` on each push so automated operator token rotation
 //!   continues seamlessly without restarting the watcher daemon.
 
-use std::collections::{BTreeSet, HashMap};
+use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::fs;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Arc;
 use std::time::Duration;
 
-use anyhow::{bail, Context, Result};
+use anyhow::{bail, ensure, Context, Result};
 use chrono::{DateTime, Utc};
 use reqwest::{redirect, Client, Url};
+use serde::{Deserialize, Serialize};
 use serde_json::{json, Map, Value};
 use tokio::sync::mpsc;
 use tokio::task::JoinHandle;
-use uuid::Uuid;
+
+mod slot_journal;
+use slot_journal::{Pending, Projector};
 
 use super::breaking_injury_stream::{
     BreakingInjuryEvent, InjuryRepricingDecision, ShadowSnipeVerdict,
@@ -46,16 +49,57 @@ fn slot_key(index: usize) -> String {
 }
 
 /// The single projector owns the ring. Never reuse a key at the same observation time.
-#[derive(Default)]
+#[derive(Clone, Default, Serialize, Deserialize)]
 pub(super) struct ShockSlots {
+    #[serde(skip)]
     event_checkpoints: bool,
     next: usize,
     reserved_at: [Option<i64>; SLOT_COUNT],
     parents: HashMap<String, Value>,
+    active_legs: BTreeMap<String, String>,
+    pending: Option<Pending>,
 }
 
 impl ShockSlots {
+    fn next_leg(&self, key: &str) -> String {
+        // A delete and an insert cannot share a source, key and observedAt.
+        let first = format!("{key}:0");
+        if self.active_legs.get(key) == Some(&first) {
+            format!("{key}:1")
+        } else {
+            first
+        }
+    }
+
+    fn markout(
+        &mut self,
+        digest: &str,
+        sample: &MarkoutSampleRecord,
+    ) -> Result<Option<BuiltShockFoundryBatch>> {
+        ensure!(self.pending.is_none(), "unreconciled shock slot");
+        let Some(parent) = self.parents.get(&sample.parent_event_id) else {
+            return Ok(None);
+        };
+        let index = (0..SLOT_COUNT)
+            .find(|&i| parent["key"] == slot_key(i))
+            .context("unknown markout slot")?;
+        if self.reserved_at[index].is_some_and(|at| sample.captured_utc_ms <= at) {
+            return Ok(None);
+        }
+        let built = build_markout_decay_update_batch(parent, digest, sample)?;
+        if sample.horizon_secs == 30 || sample.horizon_secs >= 180 {
+            self.reserved_at[index] = Some(sample.captured_utc_ms);
+            Ok(Some(built))
+        } else {
+            self.parents.extend(built.cached_opportunities);
+            Ok(None)
+        }
+    }
+
     fn reserve(&mut self, at: i64) -> Option<String> {
+        if self.pending.is_some() {
+            return None;
+        }
         let index = (0..SLOT_COUNT)
             .map(|n| (self.next + n) % SLOT_COUNT)
             .find(|&i| self.reserved_at[i].is_none_or(|last| last < at))?;
@@ -230,7 +274,10 @@ pub fn assert_shock_foundry_boundary(built: &BuiltShockFoundryBatch) -> Result<(
                     let Some(key) = parent["key"].as_str() else {
                         return false;
                     };
-                    props["opportunityRef"] == key && row["key"] == format!("{key}:0")
+                    props["opportunityRef"] == key
+                        && (row["key"] == format!("{key}:0") || row["key"] == format!("{key}:1"))
+                        && parent["properties"]["detectedAt"] == built.observed_iso
+                        && props["entryAt"] == built.observed_iso
                 })
             {
                 bail!("invalid shock leg or slot");
@@ -399,7 +446,7 @@ fn build_breaking_injury_foundry_batch(
     let underlying_id = format!("src:underlying:nba:{}:{pair_key}", input.date_iso);
     let beneficiary = &input.decision.beneficiary_team;
     let poly_mkt_id = format!("src:market:polymarket:{}:{beneficiary}", input.poly_slug);
-    let leg_id = format!("{opp_id}:0");
+    let leg_id = slots.next_leg(&opp_id);
     let fee_bps = input
         .decision
         .poly_v2_fee_at_ask
@@ -725,7 +772,7 @@ pub(super) fn build_cross_venue_shock_foundry_batch(
     let underlying_id = format!("src:underlying:nba:{date_iso}:{pair_key}");
     let rising = &signal.rising_team;
     let poly_mkt_id = format!("src:market:polymarket:{}:{rising}", signal.poly_slug);
-    let leg_id = format!("{opp_id}:0");
+    let leg_id = slots.next_leg(&opp_id);
     let fee_bps = signal
         .poly_v2_fee_at_ask
         .unwrap_or_else(|| polymarket_v2_taker_fee_per_share(entry_px, 0.05, 1.0));
@@ -1015,145 +1062,10 @@ fn relation_chunks(
         .flat_map(|target| target.object_ids.chunks(32).map(move |ids| (target, ids)))
 }
 
-async fn submit_built_shock_batch(
-    http: &Client,
-    base_url: &str,
-    cfg: &ShockFoundryConfig,
-    built: &BuiltShockFoundryBatch,
-) -> Result<()> {
-    assert_shock_foundry_boundary(built)?;
-    let token = fs::read_to_string(&cfg.token_file)
-        .with_context(|| format!("failed reading --token-file {}", cfg.token_file.display()))?;
-    let token = token.trim();
-    if token.is_empty() {
-        bail!(
-            "Foundry bearer token file {} is empty",
-            cfg.token_file.display()
-        );
-    }
-
-    let mut receipts = Vec::new();
-    for batch in &built.batches {
-        if batch.rows.is_empty() {
-            continue;
-        }
-        let body = json!({
-            "source": batch.source,
-            "stream": SHOCK_FOUNDRY_STREAM_NAME,
-            "observedAt": built.observed_iso,
-            "batchId": format!("nba-shock-{}-{}", batch.source, sha256_jcs_value(&json!(batch.rows))),
-            "mode": "stream",
-            "rows": batch.rows,
-            "deleted": [],
-            "_organization": cfg.organization,
-            "_ontology": cfg.ontology,
-        });
-        let resp = post_foundry_json(
-            http,
-            base_url,
-            token,
-            "/ontology/services/submit_stream_batch",
-            &body,
-        )
-        .await
-        .with_context(|| format!("submit_stream_batch source={}", batch.source))?;
-        let tx_id = resp
-            .get("transactionId")
-            .or_else(|| resp.get("id"))
-            .or_else(|| resp.pointer("/transaction/id"))
-            .and_then(Value::as_str)
-            .unwrap_or_default()
-            .to_owned();
-        let initial_state = resp
-            .get("state")
-            .and_then(Value::as_str)
-            .unwrap_or("pending")
-            .to_owned();
-        receipts.push(SubmittedBatchReceipt {
-            source: batch.source.to_owned(),
-            row_count: batch.rows.len(),
-            tx_id,
-            final_state: initial_state,
-        });
-    }
-
-    for item in &mut receipts {
-        if !batch_requires_index_poll(item)? {
-            continue;
-        }
-        let mut state = item.final_state.clone();
-        for _ in 0..120 {
-            let poll_body = json!({
-                "id": item.tx_id,
-                "_organization": cfg.organization,
-                "_ontology": cfg.ontology,
-            });
-            let st_resp = post_foundry_json(
-                http,
-                base_url,
-                token,
-                "/ontology/services/index_status",
-                &poll_body,
-            )
-            .await?;
-            if let Some(s) = st_resp
-                .get("state")
-                .or_else(|| st_resp.get("status"))
-                .and_then(Value::as_str)
-            {
-                state = s.to_owned();
-            }
-            if state == "applied" || state == "failed" || state == "canceled" {
-                break;
-            }
-            tokio::time::sleep(Duration::from_millis(500)).await;
-        }
-        if state != "applied" {
-            bail!(
-                "Foundry shock batch {} ({}) ended in state={state}",
-                item.source,
-                item.tx_id
-            );
-        }
-        item.final_state = state;
-    }
-
-    for (target, object_ids) in relation_chunks(&built.relate_targets) {
-        let mut input_map = Map::new();
-        input_map.insert("domain".to_owned(), json!(target.domain));
-        input_map.insert("objectTypes".to_owned(), json!([target.object_type]));
-        input_map.insert("objectIds".to_owned(), json!(object_ids));
-        if !target.relation_names.is_empty() {
-            input_map.insert("relationNames".to_owned(), json!(target.relation_names));
-        }
-        let req_body = json!({
-            "action": "RelateV3DomainRecords",
-            "input": Value::Object(input_map),
-            "requestId": format!(
-                "nba-shock-rel-{}-{}-{}",
-                target.object_type,
-                built.batch_tag,
-                &Uuid::new_v4().to_string()[0..8]
-            ),
-            "organization": cfg.organization,
-            "ontology": cfg.ontology,
-        });
-        post_foundry_json(http, base_url, token, "/ontology/actions", &req_body)
-            .await
-            .with_context(|| {
-                format!(
-                    "RelateV3DomainRecords failed for {}/{}",
-                    target.domain, target.object_type
-                )
-            })?;
-    }
-
-    Ok(())
-}
-
 /// Spawns the asynchronous off-loop Foundry `MondayV3` shock projector task.
 pub fn spawn_shock_foundry_pusher_task(
     cfg: ShockFoundryConfig,
+    shock_dir: &Path,
     mut rx: mpsc::Receiver<ShockFoundryPushEvent>,
     telemetry: Arc<ShockFoundryTelemetry>,
 ) -> Result<JoinHandle<()>> {
@@ -1167,15 +1079,22 @@ pub fn spawn_shock_foundry_pusher_task(
         .build()
         .context("failed building Foundry shock HTTP client")?;
 
+    let writer = Projector::new(http, base_url, cfg, shock_dir);
+    let mut slots = writer.open()?;
     Ok(tokio::spawn(async move {
-        let mut slots = ShockSlots {
-            event_checkpoints: cfg.event_checkpoints,
-            ..Default::default()
-        };
         let mut registered_program_ym: Option<String> = None;
         let mut last_program_meta: Option<(String, String, String, usize, Vec<String>)> = None;
 
-        while let Some(ev) = rx.recv().await {
+        loop {
+            // Finish the exact previous write before dequeuing another signal.
+            if let Err(err) = writer.reconcile(&mut slots).await {
+                telemetry
+                    .pushes_failed_total
+                    .fetch_add(1, Ordering::Relaxed);
+                tracing::error!(error = %err, "Shock projection paused with a pending slot. Tape recording continues.");
+                break;
+            }
+            let Some(ev) = rx.recv().await else { break };
             let mut rollover_obs_ms: Option<i64> = None;
             let mut explicit_program_ym: Option<String> = None;
             let built_res: Result<Option<BuiltShockFoundryBatch>> = match ev {
@@ -1204,7 +1123,7 @@ pub fn spawn_shock_foundry_pusher_task(
                         rapm_table_sha256: &rapm_table_sha256,
                         rapm_player_count,
                         tracked_underlyings: &tracked_underlyings,
-                        code_digest: &cfg.code_digest,
+                        code_digest: &writer.cfg.code_digest,
                     })
                     .map(Some)
                 }
@@ -1254,28 +1173,7 @@ pub fn spawn_shock_foundry_pusher_task(
                 ShockFoundryPushEvent::MarkoutUpdate {
                     record_sha256,
                     sample,
-                } => {
-                    // Always accumulate realized net peak across all horizons (+5/+15/+30/+60/+180s)
-                    // in memory, while throttling Foundry HTTP submissions to +30s and +180s.
-                    if let Some(parent_row) = slots.parents.get(&sample.parent_event_id).cloned() {
-                        match build_markout_decay_update_batch(&parent_row, &record_sha256, &sample)
-                        {
-                            Ok(built) => {
-                                for (ev_id, opp_row) in &built.cached_opportunities {
-                                    slots.parents.insert(ev_id.clone(), opp_row.clone());
-                                }
-                                if sample.horizon_secs == 30 || sample.horizon_secs >= 180 {
-                                    Ok(Some(built))
-                                } else {
-                                    Ok(None)
-                                }
-                            }
-                            Err(err) => Err(err),
-                        }
-                    } else {
-                        Ok(None)
-                    }
-                }
+                } => slots.markout(&record_sha256, &sample),
             };
 
             let built = match built_res {
@@ -1305,28 +1203,24 @@ pub fn spawn_shock_foundry_pusher_task(
                             rapm_table_sha256: rapm_sha,
                             rapm_player_count: *p_cnt,
                             tracked_underlyings: underlyings,
-                            code_digest: &cfg.code_digest,
+                            code_digest: &writer.cfg.code_digest,
                         }) {
-                            Ok(prog_batch) => {
-                                match submit_built_shock_batch(&http, &base_url, &cfg, &prog_batch)
-                                    .await
-                                {
-                                    Ok(()) => {
-                                        registered_program_ym = Some(target_ym);
-                                        telemetry.pushes_ok_total.fetch_add(1, Ordering::Relaxed);
-                                    }
-                                    Err(err) => {
-                                        telemetry
-                                            .pushes_failed_total
-                                            .fetch_add(1, Ordering::Relaxed);
-                                        eprintln!(
-                                            "[FOUNDRY-WARN] Failed registering rolled-over month PlaybookProgramSource: {err:#}"
-                                        );
-                                        tracing::warn!(error = %err, "Failed registering rolled-over month PlaybookProgramSource");
-                                        continue;
-                                    }
+                            Ok(prog_batch) => match writer.publish(&mut slots, &prog_batch).await {
+                                Ok(()) => {
+                                    registered_program_ym = Some(target_ym);
+                                    telemetry.pushes_ok_total.fetch_add(1, Ordering::Relaxed);
                                 }
-                            }
+                                Err(err) => {
+                                    telemetry
+                                        .pushes_failed_total
+                                        .fetch_add(1, Ordering::Relaxed);
+                                    eprintln!(
+                                        "[FOUNDRY-WARN] Failed registering rolled-over month PlaybookProgramSource: {err:#}"
+                                    );
+                                    tracing::warn!(error = %err, "Failed registering rolled-over month PlaybookProgramSource");
+                                    continue;
+                                }
+                            },
                             Err(err) => {
                                 telemetry
                                     .pushes_failed_total
@@ -1342,9 +1236,8 @@ pub fn spawn_shock_foundry_pusher_task(
                 }
             }
 
-            match submit_built_shock_batch(&http, &base_url, &cfg, &built).await {
+            match writer.publish(&mut slots, &built).await {
                 Ok(()) => {
-                    slots.parents.extend(built.cached_opportunities);
                     if let Some(ym) = explicit_program_ym {
                         registered_program_ym = Some(ym);
                     }

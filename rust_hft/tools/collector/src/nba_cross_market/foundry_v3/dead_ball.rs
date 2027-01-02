@@ -1,0 +1,236 @@
+//! The pregame model cannot authorize a Q4 quote. Publish the current book first,
+//! then project only bounded maker assessments from that book and validate them.
+use super::*;
+
+pub(super) struct Evaluated {
+    decision: OntologyAdjudicatedInPlayDecision,
+    forecast: Value,
+}
+
+impl DeadBallCandidate {
+    fn assess(&self, item: &Value, at: &str) -> Option<Evaluated> {
+        let forecast = &item["forecastAssessment"];
+        let price = item["makerBidQuote"].as_f64()?;
+        let amount = item["recommendedUsd"].as_f64()?;
+        let edge = item["netMakerEdgeBps"].as_f64()?;
+        let posterior = forecast["posteriorProb"].as_f64()?;
+        let anchor = forecast["marketAnchorProb"].as_f64()?;
+        if item["underlyingId"] != self.underlying
+            || item["instrumentId"] != self.instrument
+            || item["executionMarketId"] != *self.markets.first()?
+            || item["outcomeCode"] != self.team
+            || item["riskState"] != "bounded"
+            || item["rejectionReason"] != "none"
+            || item["executable"] != false
+            || forecast["assessedAt"] != at
+            || forecast["domainArchetype"] != "sports_inplay"
+            || forecast["windowRegime"] != "quiescent_safe"
+            || forecast["invalidationShockVeto"] != false
+            || forecast["cancelBeforeLiveResume"] != true
+            || forecast["recommendedExecutionTier"] != "maker_zero_fee_bid"
+            || (item["polyBid"].as_f64()? - self.bid).abs() > 1e-6
+            || (item["polyAsk"].as_f64()? - self.ask).abs() > 1e-6
+            || price < self.bid - 1e-6
+            || price >= self.ask
+            || amount <= 0.0
+            || amount > self.budget
+            || edge <= 0.0
+            || posterior <= anchor
+            || posterior >= 1.0
+            || anchor <= 0.0
+        {
+            return None;
+        }
+        Some(Evaluated {
+            decision: OntologyAdjudicatedInPlayDecision {
+                opportunity_id: self.opportunity.clone(),
+                underlying_id: self.underlying.clone(),
+                poly_slug: self.slug.clone(),
+                outcome_team: self.team.clone(),
+                token_id: self.token.clone(),
+                maker_bid_quote: price,
+                recommended_usd: amount,
+                posterior_prob: posterior,
+                market_anchor_prob: anchor,
+                net_maker_edge_bps: edge,
+                recommended_execution_tier: "maker_zero_fee_bid".into(),
+                cancel_before_live_resume: true,
+                validation_passed: false,
+                recommended_disposition: "reject_validation_gate".into(),
+                causal_summary: forecast["causalSummary"].as_str()?.to_owned(),
+            },
+            forecast: forecast.clone(),
+        })
+    }
+}
+
+fn append_candidate(slate: &mut BuiltMondayV3Projection, evaluated: &Evaluated) -> Result<()> {
+    let d = &evaluated.decision;
+    let amount = json!({"assetId":"USDC","amount":dec_unsigned(d.recommended_usd)});
+    let leg_id = format!(
+        "{}:0",
+        d.opportunity_id.replacen("src:opp:", "src:oppleg:", 1)
+    );
+    let parent = json!({"key": d.opportunity_id, "properties": {
+        "title": format!("NBA END_Q3 {} maker", d.outcome_team),
+        "programRef":slate.program_id, "paradigm":"prediction_parity",
+        "opportunityFamily":"market_making", "horizonKind":"until_resolution",
+        "atomicRequired":false, "isBenchmark":false, "executable":false,
+        "detectedAt":slate.observed_iso, "knownAt":slate.observed_iso,
+        "evidenceDigest":slate.frame_sha256, "sourceSystem":"monday:rust-nba-cross-market",
+        "principal":amount, "estimatedEdgeBps":d.net_maker_edge_bps, "estimatedCostBps":0.0,
+        "costCoverage":"complete", "costBreakdown":{"totalCostBps":0.0,"coverage":"complete",
+            "venueFeeBps":0.0,"slippageBps":0.0},
+        "riskProfile":{"netDeltaUsd":d.recommended_usd,"eventJumpMaxLossUsd":d.recommended_usd},
+        "riskState":"bounded", "rejectionReason":"none", "forecastAssessment":evaluated.forecast
+    }});
+    let leg = json!({"key":leg_id, "properties":{
+        "title":format!("Leg 0 Polymarket END_Q3 maker {}", d.outcome_team),
+        "opportunityRef":d.opportunity_id,"legIndex":0,
+        "marketRef":format!("src:market:polymarket:{}:{}", d.poly_slug, d.outcome_team),
+        "mechanic":"clob_order","role":"trigger_maker","side":"buy",
+        "entryPrice":dec_unsigned(d.maker_bid_quote),"size":amount,
+        "verificationMethod":"top_of_book","entryAt":slate.observed_iso
+    }});
+    for (source, row) in [("OpportunitySource", parent), ("OpportunityLegSource", leg)] {
+        let batch = slate
+            .ordered_batches
+            .iter_mut()
+            .find(|b| b.source == source)
+            .context("missing NBA candidate source")?;
+        batch.rows.push(row);
+    }
+    Ok(())
+}
+
+pub(super) async fn evaluate(
+    http: &Client,
+    base_url: &str,
+    cfg: &FoundryTargetConfig,
+    built: &BuiltMondayV3Projection,
+) -> Result<(BuiltMondayV3Projection, Vec<Evaluated>)> {
+    ensure!(
+        built.options.event_checkpoints && built.options.market_quotes,
+        "dead-ball projection disabled"
+    );
+    let mut slate = built.clone();
+    slate.dead_ball_candidates.clear();
+    slate.time_series_points.clear();
+    slate
+        .ordered_batches
+        .retain(|b| matches!(b.source, "OpportunitySource" | "OpportunityLegSource"));
+    slate
+        .relate_plans
+        .retain(|plan| plan.domain == "Opportunity");
+    let mut evaluated = Vec::new();
+    let games: BTreeSet<_> = built
+        .dead_ball_candidates
+        .iter()
+        .map(|c| &c.underlying)
+        .collect();
+    for game in games {
+        let response = foundry_post(
+            http,
+            base_url,
+            &cfg.bearer_token,
+            "/ontology/functions",
+            &json!({
+                "function":"EvaluateSportsInPlayReversal",
+                "input":{"underlying":{"type":"Underlying","id":game},"asOf":built.observed_iso},
+                "organization":cfg.organization,"ontology":cfg.ontology
+            }),
+        )
+        .await
+        .with_context(|| format!("EvaluateSportsInPlayReversal failed for {game}"))?;
+        let items = response["assessments"]
+            .as_array()
+            .context("missing Q4 assessments")?;
+        // One maker per game. Do not spend the same remaining budget on both outcomes.
+        let best = items
+            .iter()
+            .filter_map(|item| {
+                let candidate = built
+                    .dead_ball_candidates
+                    .iter()
+                    .find(|c| c.underlying == *game && item["outcomeCode"] == c.team)?;
+                candidate.assess(item, &built.observed_iso)
+            })
+            .max_by(|a, b| {
+                a.decision
+                    .net_maker_edge_bps
+                    .total_cmp(&b.decision.net_maker_edge_bps)
+            });
+        if let Some(assessment) = best {
+            append_candidate(&mut slate, &assessment)?;
+            evaluated.push(assessment);
+        }
+    }
+    for plan in &mut slate.relate_plans {
+        let source = format!("{}Source", plan.object_type);
+        let batch = slate
+            .ordered_batches
+            .iter()
+            .find(|b| b.source == source)
+            .context("missing NBA candidate relation source")?;
+        plan.object_ids = row_keys(&batch.rows)?;
+    }
+    Ok((slate, evaluated))
+}
+
+pub(super) async fn validate(
+    http: &Client,
+    base_url: &str,
+    cfg: &FoundryTargetConfig,
+    built: &BuiltMondayV3Projection,
+    evaluated: Vec<Evaluated>,
+) -> Result<Vec<OntologyAdjudicatedInPlayDecision>> {
+    let mut decisions = Vec::new();
+    for Evaluated {
+        mut decision,
+        forecast,
+    } in evaluated
+    {
+        let opportunity = json!({"type":"Opportunity","id":decision.opportunity_id});
+        let triage = json!({
+            "action":"RecordOpportunityTriage",
+            "input":{"opportunity":opportunity,"riskState":"bounded","rejectionReason":"none",
+                "triageNotes":decision.causal_summary,"estimatedEdgeBps":decision.net_maker_edge_bps,
+                "totalCostBps":0.0,"forecastAssessment":forecast},
+            "requestId":format!("nba-inplay-triage-{}-{}", &built.frame_sha256[..12], Uuid::new_v4()),
+            "organization":cfg.organization, "ontology":cfg.ontology
+        });
+        foundry_post(
+            http,
+            base_url,
+            &cfg.bearer_token,
+            "/ontology/actions",
+            &triage,
+        )
+        .await?;
+        let validation = foundry_post(
+            http,
+            base_url,
+            &cfg.bearer_token,
+            "/ontology/functions",
+            &json!({
+                "function":"ValidatePredictionOpportunityTriage",
+                "input":{"opportunity":opportunity,"asOf":built.observed_iso},
+                "organization":cfg.organization,"ontology":cfg.ontology
+            }),
+        )
+        .await?;
+        if validation["valid"] == true
+            && validation["opportunityId"] == decision.opportunity_id
+            && validation["recommendedDisposition"] == "shadow_candidate"
+            && validation["riskState"] == "bounded"
+            && validation["rejectionReason"] == "none"
+            && validation["executable"] == false
+            && validation["forecastAssessment"] == forecast
+        {
+            decision.validation_passed = true;
+            decision.recommended_disposition = "shadow_candidate".into();
+            decisions.push(decision);
+        }
+    }
+    Ok(decisions)
+}

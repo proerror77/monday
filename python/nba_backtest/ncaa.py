@@ -2842,6 +2842,7 @@ def run_ncaa_live_schedule_prediction(
     known_at_utc_ms: int | None = None,
     prior_season_range: tuple[str, str] | None = None,
     monday_v3_out: Path | None = None,
+    output_json: Path | None = None,
     max_workers: int = 8,
     fetch_fn: Any = fetch_json_https,
     clock_fn: Any = _default_wall_clock_utc_ms,
@@ -2859,6 +2860,16 @@ def run_ncaa_live_schedule_prediction(
         `clock_mode = "explicit_replay_clock"`, `is_replay = True`, preventing silent mixing
         with live wall-clock frames or local research snapshots.
     """
+    outputs = {"snapshots.jsonl": (state_dir / "snapshots.jsonl").resolve()}
+    for label, path in (("--monday-v3-out", monday_v3_out), ("--output-json", output_json)):
+        if path is None:
+            continue
+        resolved = path.resolve()
+        for other_label, other in outputs.items():
+            if resolved == other or (resolved.exists() and other.exists() and resolved.samefile(other)):
+                raise ValueError(f"NCAA output path collision between {label} and {other_label}")
+        outputs[label] = resolved
+
     spec = get_ncaa_league_spec(league)
     _validate_ncaa_date_windows(
         season_start_date=season_start_date,

@@ -684,6 +684,7 @@ def main(argv: list[str] | None = None) -> int:
             known_at_utc_ms=known_ms,
             prior_season_range=prior_range,
             monday_v3_out=args.monday_v3_out,
+            output_json=args.output_json,
             max_workers=args.max_workers,
         )
         if args.output_json is not None:

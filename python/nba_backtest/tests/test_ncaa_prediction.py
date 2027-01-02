@@ -1167,6 +1167,34 @@ class TestRound1AdversarialRemediations(unittest.TestCase):
             1e-12,
         )
 
+    def test_ncaa_output_collisions_fail_before_fetch_or_writes(self) -> None:
+        from unittest.mock import patch
+
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            state = root / "state"
+            tape = state / "snapshots.jsonl"
+            manifest = root / "manifest.json"
+            alias = root / "alias.json"
+            alias.symlink_to(tape)
+            for export, report in [
+                (manifest, root / "child" / ".." / manifest.name),
+                (tape, manifest),
+                (alias, manifest),
+                (manifest, alias),
+            ]:
+                with self.subTest(export=export, report=report), patch(
+                    "python.nba_backtest.ncaa.fetch_espn_ncaa_d1_team_registry",
+                    side_effect=AssertionError("unexpected fetch"),
+                ), self.assertRaisesRegex(ValueError, "output path collision"):
+                    cli_main([
+                        "predict-ncaa", "--league", "NCAAM", "--date", "2026-12-27",
+                        "--state-dir", str(state), "--monday-v3-out", str(export),
+                        "--output-json", str(report),
+                    ])
+                self.assertFalse(state.exists())
+                self.assertFalse(manifest.exists())
+
     def test_cli_and_runner_date_season_validation_fails_closed(self) -> None:
         # P2-1: Invalid date ranges and partial prior-season/target flags MUST raise ValueError
         def never_fetch(url: str) -> dict[str, Any]:
