@@ -13,7 +13,6 @@ from python.nba_backtest.ncaa import (
     CLOCK_MODE_EXPLICIT_REPLAY,
     CLOCK_MODE_LIVE_WALL,
     CLOCK_MODE_WALKFORWARD_REPLAY,
-    FORBIDDEN_LIVE_SHADOW_SOURCES,
     NCAAM_SPEC,
     NCAAW_SPEC,
     NCAA_BACKFILL_REPORT_SCHEMA,
@@ -24,6 +23,7 @@ from python.nba_backtest.ncaa import (
     NcaaTeamRecord,
     NcaaTeamRegistry,
     NcaaVenueInfo,
+    _write_ncaa_research_snapshot,
     backfill_ncaa_outcomes_for_state_dir,
     build_ncaa_monday_v3_projection,
     compute_ncaa_elo_win_prob,
@@ -586,13 +586,31 @@ class TestPersistenceBackfillSettlementAndMondayV3Projection(unittest.TestCase):
             frames = verify_and_load_snapshots(sdir / "snapshots.jsonl")
             self.assertEqual(len(frames), 1)
 
-            # Verify MondayV3 read-only Ontology projection airgap & schema keys
+            # Even a full slate produces local tables without a live stream envelope.
             proj = build_ncaa_monday_v3_projection(frames[0], now_utc_ms=known_ms)
+            self.assertEqual(proj["schema_version"], "monday.ncaa_research_etl_snapshot.v1")
+            self.assertIs(proj["ontology_write_blocked"], True)
+            self.assertNotIn("ordered_batches", proj)
             self.assertEqual(proj["schema_version"], NCAA_MONDAY_V3_PROJECTION_SCHEMA)
             self.assertFalse(proj["executable"])
-            sources = {b["source"] for b in proj["ordered_batches"]}
-            self.assertTrue(sources.isdisjoint(FORBIDDEN_LIVE_SHADOW_SOURCES))
-            opps = next(b["rows"] for b in proj["ordered_batches"] if b["source"] == "OpportunitySource")
+            self.assertNotIn("submit_stream_batch", json.dumps(proj))
+            for table in ("Market", "MarketRegime", "Opportunity"):
+                self.assertEqual(proj["row_counts"][table], 4)
+                self.assertEqual(len(proj["research_tables"][table]), 4)
+            self.assertEqual(proj["projection_sha256"], sha256_jcs_value(
+                {k: v for k, v in proj.items() if k != "projection_sha256"}
+            ))
+            for change in (
+                {"ontology_write_blocked": False},
+                {"ordered_batches": []},
+                {"submit_stream_batch": {}},
+                {"source": "MarketSource", "rows": []},
+                {"schema_version": "legacy"},
+            ):
+                with self.assertRaisesRegex(ValueError, "Ontology writes blocked"):
+                    _write_ncaa_research_snapshot(sdir / "unsafe.json", {**proj, **change})
+                self.assertFalse((sdir / "unsafe.json").exists())
+            opps = proj["research_tables"]["Opportunity"]
             self.assertEqual(len(opps), 4)
             self.assertTrue(all(o["properties"]["executable"] is False for o in opps))
             self.assertTrue(all(o["key"].startswith("src:opp:ncaaw:") for o in opps))
@@ -2360,11 +2378,9 @@ class TestRound3CoordinatorReviewRemediations(unittest.TestCase):
                     live_v3_obj = json.loads(live_v3.read_text(encoding="utf-8"))
                     self.assertEqual(live_v3_obj["clock_mode"], CLOCK_MODE_LIVE_WALL)
                     self.assertFalse(live_v3_obj["is_replay"])
-                    live_opps = next(
-                        b["rows"]
-                        for b in live_v3_obj["ordered_batches"]
-                        if b["source"] == "OpportunitySource"
-                    )
+                    self.assertIs(live_v3_obj["ontology_write_blocked"], True)
+                    self.assertNotIn("ordered_batches", live_v3_obj)
+                    live_opps = live_v3_obj["research_tables"]["Opportunity"]
                     self.assertTrue(
                         all(o["properties"]["sourceSystem"].endswith(":live") for o in live_opps)
                     )
@@ -2393,11 +2409,9 @@ class TestRound3CoordinatorReviewRemediations(unittest.TestCase):
                     replay_v3_obj = json.loads(replay_v3.read_text(encoding="utf-8"))
                     self.assertEqual(replay_v3_obj["clock_mode"], CLOCK_MODE_EXPLICIT_REPLAY)
                     self.assertTrue(replay_v3_obj["is_replay"])
-                    replay_opps = next(
-                        b["rows"]
-                        for b in replay_v3_obj["ordered_batches"]
-                        if b["source"] == "OpportunitySource"
-                    )
+                    self.assertIs(replay_v3_obj["ontology_write_blocked"], True)
+                    self.assertNotIn("ordered_batches", replay_v3_obj)
+                    replay_opps = replay_v3_obj["research_tables"]["Opportunity"]
                     self.assertTrue(
                         all(o["properties"]["sourceSystem"].endswith(":replay") for o in replay_opps)
                     )

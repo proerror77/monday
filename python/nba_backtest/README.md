@@ -2,8 +2,8 @@
 
 Pure-stdlib ADR-0006 Python package owning multi-league basketball (`NBA`,
 `NCAAM`, `NCAAW`) pre-game schedule prediction, RFC-8785 JCS hash-chained
-snapshot settlement, `MondayV3` read-only batch projection, and strict-PIT NBA
-historical backtesting (`SHADOW_ONLY_ZERO_REAL_MONEY`). Note:
+snapshot settlement, local NCAA research exports, and strict-PIT NBA
+historical backtesting (`SHADOW_ONLY_ZERO_REAL_MONEY`).
 `rust_hft/tools/collector/src/nba_cross_market` remains the NBA-scoped live
 Polymarket CLOB scanner.
 
@@ -83,6 +83,10 @@ python3 -m python.nba_backtest.cli backfill-ncaa --state-dir /tmp/ncaaw-state --
 python3 -m python.nba_backtest.cli backtest-ncaa --league NCAAM --season-start-date 2026-11-02 --eval-start-date 2026-12-01 --end-date 2026-12-25 --output-json /tmp/ncaam-bt.json
 python3 -m python.nba_backtest.cli backtest-ncaa --league NCAAW --season-start-date 2026-11-02 --eval-start-date 2026-12-01 --end-date 2026-12-25 --output-json /tmp/ncaaw-bt.json
 ```
+
+`predict-ncaa --monday-v3-out PATH` writes a local `monday.ncaa_research_etl_snapshot.v1` file.
+Read per-game records from `research_tables` and counts from `row_counts`.
+The file sets `ontology_write_blocked` to true and omits live stream batches.
 
 ## Offline quote archive
 

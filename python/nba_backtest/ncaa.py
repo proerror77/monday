@@ -2,8 +2,8 @@
 
 Integrates NCAA Division I Men's and Women's Basketball into Monday's existing sports
 prediction, RFC-8785 JCS SHA-256 hash-chained `snapshots.jsonl` + `shadow_ledger.json`
-output channel, `settle` historical outcome backfill/reconciliation path, and read-only
-`MondayV3` Ontology batch projection (`SHADOW_ONLY_ZERO_REAL_MONEY`, `executable = false`).
+output channel, `settle` historical outcome backfill/reconciliation path, and local
+Research ETL snapshots (`SHADOW_ONLY_ZERO_REAL_MONEY`, `executable = false`).
 
 Key Engineering Invariants:
   1. Strict Men's (`NCAAM`) vs Women's (`NCAAW`) isolation:
@@ -71,8 +71,7 @@ NCAA_SNAPSHOT_SPEC_VERSION = "monday.ncaa_d1_basketball.v1"
 NCAA_PREDICTION_REPORT_SCHEMA = "monday.ncaa_d1_prediction_report.v1"
 NCAA_BACKFILL_REPORT_SCHEMA = "monday.ncaa_d1_outcome_backfill_report.v1"
 NCAA_BACKTEST_REPORT_SCHEMA = "monday.ncaa_d1_walkforward_backtest_report.v1"
-NCAA_MONDAY_V3_PROJECTION_SCHEMA = "monday.ncaa_monday_v3_projection.v1"
-NCAA_ONTOLOGY_VERSION = "3.10.0"
+NCAA_MONDAY_V3_PROJECTION_SCHEMA = "monday.ncaa_research_etl_snapshot.v1"
 
 US_EASTERN_TZ = ZoneInfo("America/New_York")
 _SLUG_CLEAN_RE = re.compile(r"[^a-z0-9]+")
@@ -2015,18 +2014,13 @@ def build_ncaa_monday_v3_projection(
     *,
     now_utc_ms: int | None = None,
 ) -> dict[str, Any]:
-    """Project an NCAA `ScanFrame` into read-only `MondayV3 3.10.0` batches (`executable=false`).
-
-    Strictly honors Monday's live Ontology storage boundary: emits only real event/instrument/
-    market/regime/program/opportunity records (`executable = false`) and zero simulated Shadow
-    account/portfolio/mandate/receipt/telemetry batches.
-    """
+    """Build local research tables. The legacy CLI path never carries live stream batches."""
     league = str(frame.get("league") or "").upper()
     cfg = get_ncaa_league_spec(league)
     frame_sha = str(frame.get("frame_sha256") or "")
     spec_sha = str(frame.get("spec_sha256") or "")
-    if len(frame_sha) != 64 or len(spec_sha) != 64:
-        raise ValueError("Valid 64-hex frame_sha256 and spec_sha256 required for MondayV3 projection")
+    if not all(re.fullmatch(r"[0-9a-fA-F]{64}", value) for value in (frame_sha, spec_sha)):
+        raise ValueError("Valid 64-hex frame_sha256 and spec_sha256 required for NCAA research ETL")
 
     captured_ms = int(frame["captured_utc_ms"])
     obs_iso = format_utc_iso(captured_ms)
@@ -2274,22 +2268,18 @@ def build_ncaa_monday_v3_projection(
         }
     ]
 
-    ordered_batches = [
-        {"source": "ExecutionVenueSource", "rows": venues},
-        {"source": "UnderlyingSource", "rows": underlyings},
-        {"source": "InstrumentSource", "rows": instruments},
-        {"source": "MarketSource", "rows": markets},
-        {"source": "MarketRegimeSource", "rows": regimes},
-        {"source": "PlaybookProgramSource", "rows": programs},
-        {"source": "OpportunitySource", "rows": opportunities},
-    ]
-    for b in ordered_batches:
-        if b["source"] in FORBIDDEN_LIVE_SHADOW_SOURCES:
-            raise ValueError(f"Ontology storage boundary violation: {b['source']}")
-
+    tables = {
+        "ExecutionVenue": venues,
+        "Underlying": underlyings,
+        "Instrument": instruments,
+        "Market": markets,
+        "MarketRegime": regimes,
+        "PlaybookProgram": programs,
+        "Opportunity": opportunities,
+    }
     projection = {
         "schema_version": NCAA_MONDAY_V3_PROJECTION_SCHEMA,
-        "ontology_version": NCAA_ONTOLOGY_VERSION,
+        "ontology_write_blocked": True,
         "execution_mode": EXECUTION_MODE,
         "clock_mode": frame_clock_mode,
         "is_replay": frame_is_replay,
@@ -2303,10 +2293,26 @@ def build_ncaa_monday_v3_projection(
         "frame_sha256": frame_sha,
         "program_id": program_id,
         "game_count": len(frame.get("games") or []),
-        "ordered_batches": ordered_batches,
+        "spec_sha256": spec_sha,
+        "research_tables": tables,
+        "row_counts": {name: len(records) for name, records in tables.items()},
     }
     projection["projection_sha256"] = sha256_jcs_value(projection)
     return projection
+
+
+def _write_ncaa_research_snapshot(path: Path, snapshot: dict[str, Any]) -> None:
+    tables = snapshot.get("research_tables")
+    if (
+        snapshot.get("schema_version") != NCAA_MONDAY_V3_PROJECTION_SCHEMA
+        or snapshot.get("ontology_write_blocked") is not True
+        or snapshot.get("executable") is not False
+        or {"ordered_batches", "batches", "source", "stream", "rows", "submit_stream_batch"}.intersection(snapshot)
+        or not isinstance(tables, dict)
+        or any(name.endswith("Source") or f"{name}Source" in FORBIDDEN_LIVE_SHADOW_SOURCES for name in tables)
+    ):
+        raise ValueError("NCAA output requires a local research snapshot with Ontology writes blocked")
+    write_json_canonical(path, snapshot)
 
 
 def false_bool() -> bool:
@@ -2851,7 +2857,7 @@ def run_ncaa_live_schedule_prediction(
         `known_at_not_before_tipoff`.
       - When `known_at_utc_ms` is explicitly supplied, outputs are stamped with
         `clock_mode = "explicit_replay_clock"`, `is_replay = True`, preventing silent mixing
-        with live wall-clock frames or `MondayV3` projections.
+        with live wall-clock frames or local research snapshots.
     """
     spec = get_ncaa_league_spec(league)
     _validate_ncaa_date_windows(
@@ -2970,7 +2976,7 @@ def run_ncaa_live_schedule_prediction(
                     )
         frames = verify_and_load_snapshots(state_dir / "snapshots.jsonl")
         proj = build_ncaa_monday_v3_projection(frames[-1], now_utc_ms=now_ms)
-        write_json_canonical(monday_v3_out, proj)
+        _write_ncaa_research_snapshot(monday_v3_out, proj)
         v3_projection_sha = proj["projection_sha256"]
 
     summary = {

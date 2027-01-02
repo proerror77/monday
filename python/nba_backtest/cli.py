@@ -337,7 +337,7 @@ def main(argv: list[str] | None = None) -> int:
     p_ncaa_pred.add_argument("--prior-season-end", help="Optional prior season end YYYY-MM-DD")
     p_ncaa_pred.add_argument("--known-at", help="Explicit UTC ISO-8601 knownAt timestamp (default: current UTC)")
     p_ncaa_pred.add_argument("--state-dir", required=True, type=Path)
-    p_ncaa_pred.add_argument("--monday-v3-out", type=Path, help="Optional MondayV3 read-only projection JSON path")
+    p_ncaa_pred.add_argument("--monday-v3-out", type=Path, help="Local NCAA Research ETL snapshot path. Ontology writes are blocked.")
     p_ncaa_pred.add_argument("--output-json", type=Path)
     p_ncaa_pred.add_argument("--print-table", action="store_true", help="Print ASCII summary table before JSON")
     p_ncaa_pred.add_argument("--max-workers", type=int, default=8)

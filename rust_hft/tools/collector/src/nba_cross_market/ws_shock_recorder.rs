@@ -215,6 +215,7 @@ pub struct CrossVenueShockSignal {
 /// Scheduled post-event markout checkpoint recorded at `+5s / +15s / +30s / +60s / +180s`.
 #[derive(Debug, Clone)]
 struct PendingMarkout {
+    actionable: bool,
     parent_event_id: String,
     parent_kind: String,
     poly_slug: String,
@@ -1692,6 +1693,7 @@ pub async fn run_subsecond_shock_watcher(
                                 injury_ev_id_opt = Some(ev_id.clone());
                                 for &h_secs in DEFAULT_MARKOUT_HORIZONS_SECS {
                                     pending_markouts.push(PendingMarkout {
+                                        actionable: dec.verdict == ShadowSnipeVerdict::ActionableShadowSnipe,
                                         parent_event_id: ev_id.clone(),
                                         parent_kind: "breaking_injury_rapm_signal".to_owned(),
                                         poly_slug: slug.clone(),
@@ -1751,6 +1753,10 @@ pub async fn run_subsecond_shock_watcher(
                     last_game_frame_ms = Some(now_ms);
                 }
                 for (slug, signals) in injuries_by_game {
+                    // All records are on tape. Retain mixed observations for the optional veto.
+                    if !signals.iter().any(|s| s.decision.verdict == ShadowSnipeVerdict::ActionableShadowSnipe) {
+                        continue;
+                    }
                     if let Some(g) = games.get(&slug) {
                         enqueue_foundry_event(
                             foundry_tx.as_ref(),
@@ -1803,6 +1809,7 @@ pub async fn run_subsecond_shock_watcher(
                         }
                         for &h_secs in DEFAULT_MARKOUT_HORIZONS_SECS {
                             pending_markouts.push(PendingMarkout {
+                                actionable: shock.verdict == ShadowSnipeVerdict::ActionableShadowSnipe,
                                 parent_event_id: shock.event_id.clone(),
                                 parent_kind: "cross_venue_shock".to_owned(),
                                 poly_slug: shock.poly_slug.clone(),
@@ -1838,17 +1845,19 @@ pub async fn run_subsecond_shock_watcher(
                                 break;
                             }
                         };
-                        enqueue_foundry_event(
-                            foundry_tx.as_ref(),
-                            &foundry_telemetry,
-                            ShockFoundryPushEvent::CrossVenueShock {
-                                record_sha256: shock_rec.record_sha256,
-                                observed_utc_ms: now_ms,
-                                date_iso: g.date_iso.clone(),
-                                rapm_table_sha256: rapm_table.artifact_sha256.clone(),
-                                signal: Box::new(shock.clone()),
-                            },
-                        );
+                        if shock.verdict == ShadowSnipeVerdict::ActionableShadowSnipe {
+                            enqueue_foundry_event(
+                                foundry_tx.as_ref(),
+                                &foundry_telemetry,
+                                ShockFoundryPushEvent::CrossVenueShock {
+                                    record_sha256: shock_rec.record_sha256,
+                                    observed_utc_ms: now_ms,
+                                    date_iso: g.date_iso.clone(),
+                                    rapm_table_sha256: rapm_table.artifact_sha256.clone(),
+                                    signal: Box::new(shock.clone()),
+                                },
+                            );
+                        }
                         println!(
                             "[SHOCK] {} rising={} kalshi_delta={:+.0}bps poly_ask={:?} net_edge={:?} verdict={:?}",
                             shock.poly_slug,
@@ -1913,14 +1922,16 @@ pub async fn run_subsecond_shock_watcher(
                             break;
                         }
                     };
-                    enqueue_foundry_event(
-                        foundry_tx.as_ref(),
-                        &foundry_telemetry,
-                        ShockFoundryPushEvent::MarkoutUpdate {
-                            record_sha256: mk_rec.record_sha256,
-                            sample: Box::new(sample),
-                        },
-                    );
+                    if pm.actionable {
+                        enqueue_foundry_event(
+                            foundry_tx.as_ref(),
+                            &foundry_telemetry,
+                            ShockFoundryPushEvent::MarkoutUpdate {
+                                record_sha256: mk_rec.record_sha256,
+                                sample: Box::new(sample),
+                            },
+                        );
+                    }
                     markouts_recorded_total += 1;
                     idx += 1;
                 }

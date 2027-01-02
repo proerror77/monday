@@ -21,6 +21,10 @@ fn projection(at: i64) -> BuiltMondayV3Projection {
     )
     .unwrap();
     let mut built = build_monday_v3_batches(&ProjectionBuildInput {
+        options: ProjectionOptions {
+            timeseries: true,
+            ..Default::default()
+        },
         frame: &frame,
         ledger: &ledger,
         frame_count: count,
@@ -36,7 +40,7 @@ fn projection(at: i64) -> BuiltMondayV3Projection {
     ]
     .map(|source| StreamBatchSpec {
         source,
-        rows: vec![json!({"key":"x"})],
+        rows: vec![json!({"key":"x","properties":{"status":"trading"}})],
     })
     .to_vec();
     built.relate_plans = vec![RelateTypePlan {
@@ -259,16 +263,15 @@ async fn pending_restart_reconciles_original_ids_and_only_reasons_on_current_fra
         service.state = "applied";
     }
     let receipt = push(&cfg, dir.path(), &fresh).await.unwrap();
-    assert_eq!(receipt.submitted_batches.len(), 1);
-    assert_eq!(receipt.submitted_batches[0].source, "MarketSource");
+    assert!(receipt.submitted_batches.is_empty());
     let service = server.lock().unwrap();
-    assert_eq!(&service.reads[2..], &[0, 1, 2, 3]);
+    assert_eq!(&service.reads[2..], &[0, 1, 2]);
     assert_eq!(
         service.links,
         vec![json!(old.observed_iso), json!(fresh.observed_iso)]
     );
     assert_eq!(service.scans, vec![json!(fresh.observed_iso)]);
-    assert_eq!(service.submits.len(), 4);
+    assert_eq!(service.submits.len(), 3);
     assert_eq!(service.points.len(), 2);
     assert_eq!(
         service.points[0]["points"][0]["observedAt"],
@@ -308,16 +311,19 @@ async fn static_skip_requires_confirmed_content_same_target_release_and_fresh_cl
     let mut changed = projection(START + 1000);
     changed.ordered_batches[0].rows[0]["key"] = json!("other");
     let receipt = push(&cfg, dir.path(), &changed).await.unwrap();
-    assert_eq!(receipt.submitted_batches.len(), 2);
+    assert_eq!(receipt.submitted_batches.len(), 1);
     assert_eq!(receipt.submitted_batches[0].source, "ExecutionVenueSource");
-    for at in [START - 10, START + RelatePlanCache::DEFAULT_TTL_MS] {
+    for (at, expected) in [
+        (START - 10, 3),
+        (START + RelatePlanCache::DEFAULT_TTL_MS, 2),
+    ] {
         assert_eq!(
             push(&cfg, dir.path(), &projection(at))
                 .await
                 .unwrap()
                 .submitted_batches
                 .len(),
-            3
+            expected
         );
     }
     server.lock().unwrap().release = "b".repeat(64);
@@ -485,11 +491,11 @@ async fn two_quotes_for_one_market_key_do_not_silently_replace_each_other() {
     let dir = tempdir().unwrap();
     let mut built = projection(START);
     built.ordered_batches[2].rows = vec![
-        json!({"key":"x","properties":{"bid":0.41}}),
-        json!({"key":"x","properties":{"bid":0.43}}),
+        json!({"key":"x","properties":{"status":"trading","bid":0.41}}),
+        json!({"key":"x","properties":{"status":"trading","bid":0.43}}),
     ];
     let err = push(&cfg, dir.path(), &built).await.unwrap_err();
-    assert!(err.to_string().contains("ambiguous NBA market key"));
+    assert!(err.to_string().contains("ambiguous NBA object key"));
     assert!(server.lock().unwrap().submits.is_empty());
 }
 
@@ -520,4 +526,119 @@ fn only_the_explicit_gateway_size_rejection_is_a_known_413() {
     assert!(submission_rejection(502, &error.to_string()).is_none());
     error["error"] = json!("proxy unavailable");
     assert!(submission_rejection(413, &error.to_string()).is_none());
+}
+
+#[tokio::test]
+async fn only_new_objects_and_status_or_regime_changes_cross_the_stream() {
+    let (cfg, server) = loopback().await;
+    let dir = tempdir().unwrap();
+    let frame = |at| {
+        let mut built = projection(at);
+        built.options = ProjectionOptions::default();
+        for (source, properties) in [
+            ("UnderlyingSource", json!({"symbol":"game"})),
+            ("InstrumentSource", json!({"status":"trading"})),
+            (
+                "MarketRegimeSource",
+                json!({"regimeState":"normal","knownAt":at}),
+            ),
+        ] {
+            built.ordered_batches.push(StreamBatchSpec {
+                source,
+                rows: vec![json!({"key":"x","properties":properties})],
+            });
+        }
+        built
+    };
+    let first = push(&cfg, dir.path(), &frame(START)).await.unwrap();
+    assert_eq!(first.submitted_batches.len(), 6);
+    assert_eq!(first.time_series_ingested, 0);
+    let second = push(&cfg, dir.path(), &frame(START + 60_000))
+        .await
+        .unwrap();
+    assert!(second.submitted_batches.is_empty());
+    assert!(server.lock().unwrap().points.is_empty());
+
+    let mut changed = frame(START + 120_000);
+    changed.ordered_batches[2]
+        .rows
+        .push(json!({"key":"new","properties":{"status":"trading"}}));
+    changed.ordered_batches[5].rows[0]["properties"]["regimeState"] = json!("illiquid");
+    let submitted = push(&cfg, dir.path(), &changed)
+        .await
+        .unwrap()
+        .submitted_batches;
+    assert_eq!(submitted.len(), 2);
+    assert_eq!(submitted[0].source, "MarketSource");
+    assert_eq!(submitted[0].row_count, 1);
+    assert_eq!(server.lock().unwrap().records[6]["rows"][0]["key"], "new");
+    assert_eq!(submitted[1].source, "MarketRegimeSource");
+
+    let mut halted = frame(START + 180_000);
+    halted.options = ProjectionOptions {
+        timeseries: true,
+        event_checkpoints: true,
+        ..Default::default()
+    };
+    halted.ordered_batches[2].rows[0]["properties"]["status"] = json!("halted");
+    halted.ordered_batches[3].rows[0]["properties"]["eventCheckpoint"] =
+        json!({"knownAt":halted.observed_iso});
+    let receipt = push(&cfg, dir.path(), &halted).await.unwrap();
+    assert_eq!(receipt.time_series_ingested, 1);
+    assert_eq!(server.lock().unwrap().points.len(), 1);
+    let sources: Vec<_> = receipt
+        .submitted_batches
+        .iter()
+        .map(|b| b.source.as_str())
+        .collect();
+    assert_eq!(
+        sources,
+        ["MarketSource", "UnderlyingSource", "MarketRegimeSource"]
+    );
+    let resumed = push(&cfg, dir.path(), &frame(START + 240_000))
+        .await
+        .unwrap();
+    assert_eq!(resumed.submitted_batches.len(), 1);
+    assert_eq!(resumed.submitted_batches[0].source, "MarketSource");
+}
+
+#[tokio::test]
+async fn restart_without_timeseries_does_not_replay_pending_points() {
+    let (cfg, server) = loopback().await;
+    let dir = tempdir().unwrap();
+    server.lock().unwrap().wrong_id = true;
+    assert!(push(&cfg, dir.path(), &projection(START)).await.is_err());
+    server.lock().unwrap().wrong_id = false;
+    let mut fresh = projection(START + 60_000);
+    fresh.options.timeseries = false;
+    assert_eq!(
+        push(&cfg, dir.path(), &fresh)
+            .await
+            .unwrap()
+            .time_series_ingested,
+        0
+    );
+    assert!(server.lock().unwrap().points.is_empty());
+}
+
+#[tokio::test]
+async fn disabled_debug_quotes_cannot_be_replayed_as_a_new_write() {
+    let (cfg, server) = loopback().await;
+    let dir = tempdir().unwrap();
+    let mut debug = projection(START);
+    debug.options.market_quotes = true;
+    debug.ordered_batches.push(StreamBatchSpec {
+        source: "MarketRegimeSource",
+        rows: vec![json!({"key":"regime","properties":{"regimeState":"normal","bidPrice":"0.49"}})],
+    });
+    server.lock().unwrap().lose_response = Some(3);
+    assert!(push(&cfg, dir.path(), &debug).await.is_err());
+    let mut fresh = projection(START + 60_000);
+    let err = push(&cfg, dir.path(), &fresh).await.unwrap_err();
+    assert!(err.to_string().contains("inspect checkpoint"));
+    assert_eq!(server.lock().unwrap().submits.len(), 4);
+    fresh.options.market_quotes = true;
+    push(&cfg, dir.path(), &fresh).await.unwrap();
+    let service = server.lock().unwrap();
+    assert_eq!(service.submits[3], service.submits[4]);
 }
