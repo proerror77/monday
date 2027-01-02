@@ -60,6 +60,12 @@ struct Frame {
 }
 
 impl Frame {
+    fn has_unverified_attempt(&self) -> bool {
+        self.batches
+            .iter()
+            .any(|b| b.stage == BatchStage::AttemptedUnverified)
+    }
+
     fn only_unsent_work_remains(&self) -> bool {
         self.batches
             .last()
@@ -568,9 +574,13 @@ impl Proxy<'_> {
             return Ok(Vec::new());
         }
         let makers = frame.has_makers();
-        if makers {
+        let opted_in = options.event_checkpoints && options.market_quotes;
+        // A saved transaction can still prove admission after write authority ends.
+        let verify_only =
+            makers && (journal.release != release || !opted_in) && frame.has_unverified_attempt();
+        if makers && !verify_only {
             ensure!(
-                options.event_checkpoints && options.market_quotes,
+                opted_in,
                 "pending Q3 maker requires dead-ball projection opt-ins, inspect checkpoint"
             );
             ensure!(
@@ -580,7 +590,7 @@ impl Proxy<'_> {
         }
         let mut receipts = Vec::new();
         let observed_ms = DateTime::parse_from_rfc3339(&frame.observed_at)?.timestamp_millis();
-        let mut projected = journal.release == release;
+        let mut projected = !verify_only && journal.release == release;
         // Share one retry budget across all ids. Stop at the first unresolved receipt.
         let mut delays = [250, 500, 1000, 2000]
             .into_iter()
@@ -594,6 +604,10 @@ impl Proxy<'_> {
                 if !projected && batch.stage == BatchStage::NotSubmitted {
                     break;
                 }
+                ensure!(
+                    !verify_only,
+                    "unverified Q3 submission without transaction id, retained checkpoint"
+                );
                 // A lost response can repeat a write. Recheck the current policy.
                 frame.check_intent(batch, options)?;
                 ensure!(
@@ -703,7 +717,8 @@ impl Proxy<'_> {
                     source.as_str(),
                     "OpportunitySource" | "OpportunityLegSource"
                 );
-                let batch = &mut journal.pending.as_mut().context("missing frame")?.batches[index];
+                let frame = journal.pending.as_mut().context("missing frame")?;
+                let batch = &mut frame.batches[index];
                 if candidate
                     && status["state"] == "applied"
                     && !applied
@@ -729,16 +744,22 @@ impl Proxy<'_> {
                         active.1 = observed_ms;
                     }
                 }
-                if applied && batch.stage != BatchStage::Confirmed {
-                    batch.stage = BatchStage::Confirmed;
-                    journal.save(path)?;
-                }
                 receipts.push(SubmittedBatchReceipt {
                     source,
                     row_count,
                     tx_id,
                     final_state: "applied".into(),
                 });
+                if applied && batch.stage != BatchStage::Confirmed {
+                    batch.stage = BatchStage::Confirmed;
+                    if verify_only && !frame.has_unverified_attempt() {
+                        // Save active keys and retire the unsent suffix atomically.
+                        journal.pending = None;
+                        journal.save(path)?;
+                        return Ok(receipts);
+                    }
+                    journal.save(path)?;
+                }
                 break;
             }
         }

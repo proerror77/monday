@@ -91,6 +91,7 @@ pub(in crate::nba_cross_market) struct Server {
     state: &'static str,
     lose_response: Option<usize>,
     lose_leg_response: bool,
+    timeout_parent_status: bool,
     reject_legs: bool,
     supersede_parent: bool,
     missing_leg_proof: bool,
@@ -157,6 +158,10 @@ impl Server {
                 self.reads.push(id);
                 assert_eq!(body["includeStream"], true);
                 let batch = &self.records[id];
+                if batch["source"] == "OpportunitySource" && self.timeout_parent_status {
+                    self.timeout_parent_status = false;
+                    return Some(json!({"status":504,"retryable":true}));
+                }
                 if batch["source"] == "OpportunitySource" && self.state == "applied" {
                     self.maker_steps.push("confirm parents");
                 }
@@ -1188,6 +1193,81 @@ fn missing_batch_stage_never_proves_an_intent_was_unsent() -> Result<()> {
         "source":"OpportunityLegSource", "rows":[], "tx":null
     }))?;
     assert!(legacy.stage == BatchStage::AttemptedUnverified);
+    Ok(())
+}
+
+#[tokio::test]
+async fn known_q3_parent_recovers_read_only_after_index_timeout() -> Result<()> {
+    let at = DateTime::parse_from_rfc3339("2026-12-23T23:55:00Z")?.timestamp_millis();
+    for (rollover, opted_in) in [(true, false), (false, false), (true, true)] {
+        let dir = tempdir()?;
+        let (cfg, server) = loopback().await;
+        let frame = two_q3_makers(dir.path(), at, &server)?;
+        server.lock().unwrap().timeout_parent_status = true;
+        let err = push(&cfg, dir.path(), &frame).await.unwrap_err();
+        assert!(format!("{err:#}").contains("HTTP 504"), "{err:#}");
+        let before = checkpoint(dir.path())?;
+        let batches = &before["pending"]["batches"];
+        let parent = &batches[0];
+        assert_eq!(parent["stage"], "AttemptedUnverified");
+        let id: usize = parent["tx"]["id"].as_str().unwrap().parse()?;
+        assert!(parent["tx"]["digest"].is_null());
+        assert_eq!(batches[1]["stage"], "NotSubmitted");
+        assert!(before["active"]["OpportunitySource"].is_null());
+        let (reads, submits) = {
+            let mut service = server.lock().unwrap();
+            if rollover {
+                service.release = "b".repeat(64);
+            }
+            (service.reads.len(), service.submits.len())
+        };
+        let mut fresh = projection(at + 1000);
+        fresh.options = if opted_in {
+            DEAD_BALL_OPTIONS
+        } else {
+            ProjectionOptions::default()
+        };
+        push(&cfg, dir.path(), &fresh).await?;
+        let after = checkpoint(dir.path())?;
+        assert!(after["pending"].is_null());
+        let mut keys = row_keys(parent["rows"].as_array().unwrap())?;
+        keys.sort();
+        assert_eq!(after["active"]["OpportunitySource"], json!([keys, at]));
+        assert!(after["active"]["OpportunityLegSource"].is_null());
+        let service = server.lock().unwrap();
+        assert_eq!(service.reads[reads], id);
+        assert_eq!(service.maker_steps, ["confirm parents"]);
+        assert!(service.triage_attempts.is_empty());
+        assert!(service.submits[submits..]
+            .iter()
+            .all(|b| b["observedAt"] == fresh.observed_iso));
+        assert_eq!(service.scans, [json!(fresh.observed_iso)]);
+    }
+    Ok(())
+}
+
+#[tokio::test]
+async fn idless_q3_parent_stays_pending_across_release_change() -> Result<()> {
+    let at = DateTime::parse_from_rfc3339("2026-12-23T23:55:00Z")?.timestamp_millis();
+    let dir = tempdir()?;
+    let (cfg, server) = loopback().await;
+    let frame = two_q3_makers(dir.path(), at, &server)?;
+    let parent_id = Journal::default().plan(&frame, at, Wave::Facts)?.len();
+    server.lock().unwrap().lose_response = Some(parent_id);
+    assert!(push(&cfg, dir.path(), &frame).await.is_err());
+    let before = checkpoint(dir.path())?;
+    let parent = &before["pending"]["batches"][0];
+    assert_eq!(parent["source"], "OpportunitySource");
+    assert_eq!(parent["stage"], "AttemptedUnverified");
+    assert!(parent["tx"].is_null());
+    server.lock().unwrap().release = "b".repeat(64);
+    let mut fresh = projection(at + 1000);
+    fresh.options = ProjectionOptions::default();
+    assert!(push(&cfg, dir.path(), &fresh).await.is_err());
+    assert_eq!(checkpoint(dir.path())?["pending"], before["pending"]);
+    let service = server.lock().unwrap();
+    assert_eq!(service.submits.len(), parent_id + 1);
+    assert!(service.triage_attempts.is_empty());
     Ok(())
 }
 
