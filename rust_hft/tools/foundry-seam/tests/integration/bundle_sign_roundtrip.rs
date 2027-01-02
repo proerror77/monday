@@ -20,6 +20,7 @@ use hft_model_runtime::xs_policy::{
 use serde_json::json;
 use std::fs;
 use std::os::unix::fs::PermissionsExt;
+use std::path::Path;
 use tempfile::TempDir;
 
 fn ts(rfc3339: &str) -> DateTime<Utc> {
@@ -882,12 +883,26 @@ fn xs_policy_bundle_sign_cli_roundtrip_and_fail_closed_envelope_binding() {
         Some(&sealed_bundle_path),
     )
     .is_err());
+}
 
-    // End-to-end MondayV3 CompileMandateToRustBundle + promoted PolicyBundleV1 + FrozenXsAllocatorPolicyV1 materialization
+fn sign_pb_doc(mut doc: serde_json::Value) -> serde_json::Value {
+    let sha = hft_foundry_seam::xs_policy_bundle::compute_canonical_policy_bundle_sha256(
+        &serde_json::to_vec(&doc).unwrap(),
+    )
+    .expect("canonical PolicyBundleV1 sha256");
+    doc["policy_bundle_sha256"] = serde_json::Value::String(sha);
+    doc
+}
+
+/// Return the verified bundle hash and the signed envelope bytes read by hostctl.
+pub(super) fn compile_signed_xs_bundle(root: &Path, mandate_id: &str) -> (String, Vec<u8>) {
+    let priv_key_path = root.join("xs-signer.hex");
+    let pub_keys_path = root.join("trusted-keys.json");
+    generate_keypair("xs-key-1", &priv_key_path, Some(&pub_keys_path)).expect("keygen");
     let v3_mandate_path = root.join("v3-compiled-mandate.json");
     let v3_mandate_json = serde_json::json!({
         "schemaVersion": "monday.ontology_compiled_bundle.v3_1",
-        "mandateId": "gov:m:xs-r28-shadow",
+        "mandateId": mandate_id,
         "programId": "gov:prog:r28-xs",
         "environment": "shadow",
         "rustExecutionArchetype": "TargetExposure",
@@ -978,14 +993,6 @@ fn xs_policy_bundle_sign_cli_roundtrip_and_fail_closed_envelope_binding() {
     .unwrap();
 
     let pb_path = root.join("policy_bundle_v1.json");
-    let sign_pb_doc = |mut doc: serde_json::Value| -> serde_json::Value {
-        let sha = hft_foundry_seam::xs_policy_bundle::compute_canonical_policy_bundle_sha256(
-            &serde_json::to_vec(&doc).unwrap(),
-        )
-        .expect("canonical PolicyBundleV1 sha256");
-        doc["policy_bundle_sha256"] = serde_json::Value::String(sha);
-        doc
-    };
     let pb_json = sign_pb_doc(serde_json::json!({
         "schema_version": "monday.policy_bundle.v1",
         "study_id": "foundry-r28-xs-dl-4h-v1",
@@ -1036,9 +1043,14 @@ fn xs_policy_bundle_sign_cli_roundtrip_and_fail_closed_envelope_binding() {
         "stderr: {}",
         String::from_utf8_lossy(&cli_out.stderr)
     );
+    let bundle: RuntimeBundle =
+        serde_json::from_slice(&fs::read(&mat_bundle_out).unwrap()).unwrap();
+    let attestation = serde_json::from_slice(&fs::read(mat_att_out).unwrap()).unwrap();
+    let trusted = load_trusted_verifying_keys(&pub_keys_path).unwrap();
+    verify_bundle_attestation(&bundle, &attestation, &trusted).unwrap();
     let verified_mat = verify_deployment_envelope_file(&VerifyEnvelopeRequest {
-        envelope_path: mat_env_out,
-        trusted_keys_path: pub_keys_path.clone(),
+        envelope_path: mat_env_out.clone(),
+        trusted_keys_path: pub_keys_path,
         policy_path: None,
         runtime_config_hash: None,
         risk_policy_hash: None,
@@ -1047,6 +1059,25 @@ fn xs_policy_bundle_sign_cli_roundtrip_and_fail_closed_envelope_binding() {
     })
     .expect("verify materialized V3 XsPolicy bundle + signed envelope");
     assert!(verified_mat.verified && verified_mat.bundle_checked);
+    let output: serde_json::Value = serde_json::from_slice(&cli_out.stdout).unwrap();
+    assert_eq!(output["bundle_hash"], verified_mat.bundle_hash);
+    (bundle.bundle_hash, fs::read(mat_env_out).unwrap())
+}
+
+#[test]
+fn v3_xs_policy_compiler_checks_promotion_limits_and_policy_hashes() {
+    let temp = TempDir::new().unwrap();
+    let root = temp.path();
+    compile_signed_xs_bundle(root, "gov:m:xs-r28-shadow");
+    let priv_key_path = root.join("xs-signer.hex");
+    let v3_mandate_path = root.join("v3-compiled-mandate.json");
+    let alloc_pol_path = root.join("frozen-xs-allocator-policy.json");
+    let pb_path = root.join("policy_bundle_v1.json");
+    let v3_mandate_json: serde_json::Value =
+        serde_json::from_slice(&fs::read(&v3_mandate_path).unwrap()).unwrap();
+    let mat_policy: FrozenXsAllocatorPolicyV1 =
+        serde_json::from_slice(&fs::read(&alloc_pol_path).unwrap()).unwrap();
+    let pb_json: serde_json::Value = serde_json::from_slice(&fs::read(&pb_path).unwrap()).unwrap();
 
     // Fail-closed: failing Deflated Sharpe Ratio multiple-testing gate MUST reject materialization!
     let pb_dsr_fail_path = root.join("policy_bundle_dsr_fail.json");
