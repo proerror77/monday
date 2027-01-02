@@ -1,5 +1,4 @@
-//! Redaction, secret assertion, and credential-free URL validation mirroring
-//! `monday-foundry-solution/solution-v2/integrations/redact.mjs`.
+//! Redaction, secret assertion, and credential-free URL validation for the Foundry seam.
 
 use crate::SeamError;
 use regex::Regex;
@@ -185,7 +184,7 @@ pub fn is_forbidden_field(key: &str) -> bool {
 }
 
 /// Recursively strips forbidden secret keys, omits null/empty strings and empty arrays
-/// (preserving `"markings"`), and redacts all remaining string values.
+/// (preserving required classification arrays), and redacts all remaining string values.
 pub fn sanitize_json_value(value: &Value) -> Value {
     match value {
         Value::String(text) => Value::String(redact_text(text)),
@@ -206,7 +205,7 @@ pub fn sanitize_json_value(value: &Value) -> Value {
                 }
                 let cleaned = sanitize_json_value(val);
                 if let Value::Array(ref arr) = cleaned {
-                    if arr.is_empty() && key != "markings" {
+                    if arr.is_empty() && !matches!(key.as_str(), "markings" | "compartments") {
                         continue;
                     }
                 }

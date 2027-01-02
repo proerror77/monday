@@ -1,4 +1,4 @@
-//! External one-way/pull-based operational seam bridging Monday to Monday Ontology V2.
+//! External one-way/pull-based operational seam bridging Monday to MondayV3.
 //!
 //! Strictly out-of-band: never imported by `hft-live` or live hot-path crates, never
 //! touches the order path, and never accepts push webhooks from Foundry (ADR-0005, §7.3).

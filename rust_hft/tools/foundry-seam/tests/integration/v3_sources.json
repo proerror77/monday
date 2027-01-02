@@ -1,0 +1,311 @@
+{
+  "records": {
+    "Underlying": [
+      {
+        "underlyingId": "src:test:Underlying",
+        "title": "Test Underlying",
+        "symbol": "USD",
+        "kind": "crypto_asset",
+        "assetClass": "crypto"
+      }
+    ],
+    "SettlementUnit": [
+      {
+        "unitId": "src:test:SettlementUnit",
+        "title": "Test SettlementUnit",
+        "underlyingRef": "src:test:Underlying",
+        "custodyModel": "cex_ledger"
+      }
+    ],
+    "TransferCorridor": [
+      {
+        "corridorId": "src:test:TransferCorridor",
+        "title": "Test TransferCorridor",
+        "fromUnitRef": "src:test:SettlementUnit",
+        "toUnitRef": "src:test:SettlementUnit",
+        "corridorKind": "cex_deposit",
+        "status": "open",
+        "asOf": "2026-12-18T00:00:00Z",
+        "knownAt": "2026-12-18T00:00:00Z",
+        "sourceSystem": "test",
+        "evidenceDigest": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+      }
+    ],
+    "Instrument": [
+      {
+        "instrumentId": "src:test:Instrument",
+        "title": "Test Instrument",
+        "productKind": "spot",
+        "status": "trading"
+      }
+    ],
+    "ExecutionVenue": [
+      {
+        "venueId": "src:test:ExecutionVenue",
+        "title": "Test ExecutionVenue",
+        "venueCode": "test",
+        "kind": "exchange",
+        "exchangeModel": "cex",
+        "status": "active"
+      }
+    ],
+    "Market": [
+      {
+        "marketId": "src:test:Market",
+        "title": "Test Market",
+        "venueRef": "src:test:ExecutionVenue",
+        "instrumentRef": "src:test:Instrument"
+      }
+    ],
+    "MarketRegime": [
+      {
+        "regimeId": "src:test:MarketRegime",
+        "title": "Test MarketRegime",
+        "marketRef": "src:test:Market",
+        "regimeState": "normal",
+        "eventAt": "2026-12-18T00:00:00Z",
+        "knownAt": "2026-12-18T00:00:00Z",
+        "sourceSystem": "test",
+        "evidenceDigest": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+      }
+    ],
+    "Opportunity": [
+      {
+        "opportunityId": "src:test:Opportunity",
+        "title": "Test Opportunity",
+        "opportunityFamily": "cex_cex",
+        "principal": {
+          "assetId": "USD",
+          "amount": "1.125"
+        },
+        "estimatedEdgeBps": 1,
+        "estimatedCostBps": 1,
+        "costCoverage": "complete",
+        "costBreakdown": {
+          "totalCostBps": 1,
+          "coverage": "complete"
+        },
+        "isBenchmark": false,
+        "executable": false,
+        "detectedAt": "2026-12-18T00:00:00Z",
+        "knownAt": "2026-12-18T00:00:00Z",
+        "evidenceDigest": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+      }
+    ],
+    "OpportunityLeg": [
+      {
+        "legId": "src:test:OpportunityLeg",
+        "title": "Test OpportunityLeg",
+        "opportunityRef": "src:test:Opportunity",
+        "marketRef": "src:test:Market",
+        "legIndex": 1,
+        "side": "buy",
+        "size": {
+          "assetId": "USD",
+          "amount": "1.125"
+        },
+        "entryPrice": "1.125",
+        "entryAt": "2026-12-18T00:00:00Z"
+      }
+    ],
+    "PlaybookProgram": [
+      {
+        "programId": "src:test:PlaybookProgram",
+        "title": "Test PlaybookProgram",
+        "archetype": "TargetExposure",
+        "paradigm": "trend_alpha",
+        "objective": "test",
+        "executionRules": {
+          "legFailurePolicy": "atomic_revert"
+        },
+        "codeDigest": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+      }
+    ],
+    "TradingMandate": [
+      {
+        "mandateId": "src:test:TradingMandate",
+        "title": "Test TradingMandate",
+        "programRef": "src:test:PlaybookProgram",
+        "portfolioRef": "src:test:Portfolio",
+        "riskPolicyRef": "src:test:RiskPolicy",
+        "state": "Draft",
+        "environment": "shadow",
+        "desiredState": "active",
+        "observedState": "unknown",
+        "allocatedCapital": {
+          "assetId": "USD",
+          "amount": "1.125"
+        },
+        "computeEndpointResourceId": "test",
+        "requestedBy": "test",
+        "configDigest": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+      }
+    ],
+    "ExecutionReceipt": [
+      {
+        "receiptId": "src:test:ExecutionReceipt",
+        "title": "Test ExecutionReceipt",
+        "operationId": "test",
+        "status": "test",
+        "sequence": 1,
+        "providerRef": "test",
+        "externalId": "test",
+        "observedAt": "2026-12-18T00:00:00Z",
+        "verifiedSource": "test",
+        "payloadDigest": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+      }
+    ],
+    "Portfolio": [
+      {
+        "portfolioId": "src:test:Portfolio",
+        "title": "Test Portfolio",
+        "kind": "paper",
+        "status": "active",
+        "baseAsset": "USD"
+      }
+    ],
+    "MarginAccount": [
+      {
+        "accountId": "src:test:MarginAccount",
+        "title": "Test MarginAccount",
+        "portfolioRef": "src:test:Portfolio",
+        "venueRef": "src:test:ExecutionVenue",
+        "accountMode": "PAPER_ONLY_ZERO_REAL_MONEY",
+        "marginMode": "self_custody_wallet",
+        "status": "active",
+        "reconciliationStatus": "reconciled",
+        "asOf": "2026-12-18T00:00:00Z",
+        "nativeSource": "test"
+      }
+    ],
+    "Balance": [
+      {
+        "balanceId": "src:test:Balance",
+        "title": "Test Balance",
+        "amount": {
+          "assetId": "USD",
+          "amount": "1.125"
+        },
+        "reconciliationStatus": "reconciled",
+        "asOf": "2026-12-18T00:00:00Z",
+        "nativeSource": "test"
+      }
+    ],
+    "PositionGroup": [
+      {
+        "groupId": "src:test:PositionGroup",
+        "title": "Test PositionGroup",
+        "portfolioRef": "src:test:Portfolio",
+        "structureKind": "directional_wave",
+        "state": "Opening"
+      }
+    ],
+    "Position": [
+      {
+        "positionId": "src:test:Position",
+        "title": "Test Position",
+        "quantity": "1.125",
+        "vwapPrice": "1.125",
+        "reconciliationStatus": "reconciled",
+        "asOf": "2026-12-18T00:00:00Z",
+        "nativeSource": "test",
+        "marketRef": "src:test:Market"
+      }
+    ],
+    "ExecutionTelemetry": [
+      {
+        "telemetryId": "src:test:ExecutionTelemetry",
+        "title": "Test ExecutionTelemetry",
+        "mandateRef": "src:test:TradingMandate",
+        "environment": "shadow",
+        "windowFrom": "2026-12-18T00:00:00Z",
+        "windowTo": "2026-12-18T01:00:00Z",
+        "performance": {
+          "tradeCount": 1
+        },
+        "knownAt": "2026-12-18T00:00:00Z",
+        "sourceSystem": "test",
+        "evidenceDigest": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+      }
+    ],
+    "RiskPolicy": [
+      {
+        "policyId": "src:test:RiskPolicy",
+        "title": "Test RiskPolicy",
+        "version": "test",
+        "scope": "test",
+        "authority": "test"
+      }
+    ],
+    "ValidationSplit": [
+      {
+        "splitId": "src:test:ValidationSplit",
+        "title": "Test ValidationSplit",
+        "role": "train",
+        "frozen": false,
+        "rangeFrom": "2026-12-18T00:00:00Z",
+        "rangeTo": "2026-12-18T01:00:00Z"
+      }
+    ],
+    "EvaluationReport": [
+      {
+        "reportId": "src:test:EvaluationReport",
+        "title": "Test EvaluationReport",
+        "studyRef": "src:test:Study",
+        "conclusion": "inconclusive",
+        "evaluatorRole": "test",
+        "protocolVersion": "test",
+        "metrics": {
+          "tradeCount": 1
+        },
+        "evidenceDigest": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+        "dataClassification": {
+          "sensitivity": "INTERNAL",
+          "compartments": []
+        },
+        "markings": []
+      }
+    ],
+    "DecisionObservation": [
+      {
+        "id": "src:test:DecisionObservation",
+        "title": "Test DecisionObservation",
+        "decisionId": "test",
+        "observedAt": "2026-12-18T00:00:00Z",
+        "evidence": "synthetic"
+      }
+    ],
+    "VenueApiSurface": [
+      {
+        "surfaceId": "src:test:VenueApiSurface",
+        "title": "Test VenueApiSurface",
+        "venueRef": "src:test:ExecutionVenue",
+        "surfaceKey": "test",
+        "driftStatus": "current",
+        "sourceKind": "changelog_md",
+        "sourceUrl": "https://example.test/changes",
+        "lastCheckedAt": "2026-12-18T00:00:00Z",
+        "sourceSystem": "test",
+        "lastObservedDigest": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+      }
+    ],
+    "VenueApiChangeNotice": [
+      {
+        "noticeId": "src:test:VenueApiChangeNotice",
+        "title": "Test VenueApiChangeNotice",
+        "venueRef": "src:test:ExecutionVenue",
+        "surfaceRef": "src:test:VenueApiSurface",
+        "noticeKind": "api_breaking",
+        "severity": "info",
+        "mitigationStatus": "open",
+        "summary": "test",
+        "sourceUrl": "https://example.test/changes",
+        "externalNoticeId": "test",
+        "publishedAt": "2026-12-18T00:00:00Z",
+        "detectedAt": "2026-12-18T00:00:00Z",
+        "sourceSystem": "test",
+        "evidenceDigest": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+      }
+    ]
+  }
+}

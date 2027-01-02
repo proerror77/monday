@@ -293,7 +293,8 @@ fn cli_binaries_execute_end_to_end() {
         .expect("run monday-export-manifests");
     assert!(status.success());
     assert!(bundle_dir.join("manifest-index.json").is_file());
-    assert!(bundle_dir.join("infrastructure.json").is_file());
+    assert!(bundle_dir.join("operations.json").is_file());
+    assert!(!bundle_dir.join("infrastructure.json").exists());
 
     // 3. monday-executor --help
     let status = std::process::Command::new(env!("CARGO_BIN_EXE_monday-executor"))
@@ -964,8 +965,10 @@ fn xs_policy_bundle_sign_cli_roundtrip_and_fail_closed_envelope_binding() {
     };
     let pre_bytes = serde_json::to_vec(&mat_policy).unwrap();
     let true_pol_sha =
-        hft_foundry_seam::xs_policy_bundle::compute_canonical_xs_allocator_policy_sha256(&pre_bytes)
-            .expect("canonical allocator sha256");
+        hft_foundry_seam::xs_policy_bundle::compute_canonical_xs_allocator_policy_sha256(
+            &pre_bytes,
+        )
+        .expect("canonical allocator sha256");
     mat_policy.policy_sha256 = true_pol_sha.clone();
     mat_policy.validate().expect("valid mat_policy");
     fs::write(
@@ -1083,7 +1086,10 @@ fn xs_policy_bundle_sign_cli_roundtrip_and_fail_closed_envelope_binding() {
     // Fail-closed: omitting/nulling `multiple_testing` MUST ALSO reject materialization!
     let pb_no_mt_path = root.join("policy_bundle_no_mt.json");
     let mut pb_no_mt_json = pb_json.clone();
-    pb_no_mt_json.as_object_mut().unwrap().remove("multiple_testing");
+    pb_no_mt_json
+        .as_object_mut()
+        .unwrap()
+        .remove("multiple_testing");
     let pb_no_mt_json = sign_pb_doc(pb_no_mt_json);
     fs::write(
         &pb_no_mt_path,
@@ -1358,8 +1364,16 @@ fn xs_policy_bundle_sign_cli_roundtrip_and_fail_closed_envelope_binding() {
     let py_pb_reformatted = root.join("py-golden-pb.json");
     let pol_v: serde_json::Value = serde_json::from_str(py_pol_raw).unwrap();
     let pb_v: serde_json::Value = serde_json::from_str(py_pb_raw).unwrap();
-    fs::write(&py_pol_reformatted, serde_json::to_vec_pretty(&pol_v).unwrap()).unwrap();
-    fs::write(&py_pb_reformatted, serde_json::to_vec_pretty(&pb_v).unwrap()).unwrap();
+    fs::write(
+        &py_pol_reformatted,
+        serde_json::to_vec_pretty(&pol_v).unwrap(),
+    )
+    .unwrap();
+    fs::write(
+        &py_pb_reformatted,
+        serde_json::to_vec_pretty(&pb_v).unwrap(),
+    )
+    .unwrap();
     let py_golden_cli = std::process::Command::new(env!("CARGO_BIN_EXE_monday-bundle-sign"))
         .args([
             "compile-v3-xs-policy-bundle",

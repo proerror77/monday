@@ -1,6 +1,5 @@
 //! Pull-based out-of-band governance intent executor and durable receipt loop
-//! for Monday Ontology V2 (`StrategyDeployment` intents -> allow-listed host commands
-//! + readback -> local atomic receipt -> `RecordExecutionReceipt` + `RecordDeployment*`).
+//! for MondayV3 mandates and explicitly targeted legacy deployments.
 
 pub mod client;
 mod readback;
@@ -17,7 +16,7 @@ pub use self::types::{
 };
 pub use self::v3_mandate::{
     execute_v3_mandate, fetch_v3_mandate_intent, heartbeat_v3_mandate, mandate_needs_heartbeat,
-    poll_v3_actionable_mandates, poll_v3_active_governed_mandates,
+    poll_v3_actionable_mandates, poll_v3_active_governed_mandates, replay_v3_receipt,
     verify_v3_mandate_before_execution, MandateIntentKind, V3ExecuteMandateReport,
     V3ExecuteOptions, V3HeartbeatReport, V3MandateIntent,
 };

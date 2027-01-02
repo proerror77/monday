@@ -1,21 +1,20 @@
-//! Stateless read-only exporter producing an atomic `monday-foundry-seam/v1` bundle
+//! Stateless read-only exporter producing an atomic `monday-foundry-seam/v3` bundle
 //! (`manifest-index.json` + 7 `<domain>.json` manifests).
 
 mod directories;
 mod feedback;
 mod ledger_projection;
 
-use self::directories::{
-    ingest_collector_receipts_dir, ingest_host_health_dir, ingest_research_dir,
-};
+use self::directories::ingest_source_dir;
+pub(crate) use self::directories::json_files;
 use self::feedback::ingest_feedback_log;
-use self::ledger_projection::{ingest_ledger_projections_dir, preindex_ledger_projections};
+use self::ledger_projection::ingest_ledger_projections_dir;
 use crate::redact::{assert_no_secrets, redact_text};
 use crate::seam_schema::{
     sanitize_key_fragment, DomainIndexEntry, DomainManifest, DomainName, ManifestIndex,
     MANIFEST_INDEX_SCHEMA_VERSION,
 };
-use crate::telemetry::monday_v2_rollup::ingest_execution_rollups_dir;
+use crate::telemetry::rollup::ingest_execution_rollups_dir;
 use crate::SeamError;
 use chrono::{DateTime, Utc};
 use ed25519_dalek::VerifyingKey;
@@ -23,10 +22,9 @@ use hft_fs_safety::{
     ensure_real_directory, read_bound_regular, sha256_bytes, write_atomic_replace, WritePolicy,
 };
 use hft_governance_contracts::account_ledger_projection::AccountLedgerProjectionV1;
-use rust_decimal::prelude::ToPrimitive;
 use serde::{Deserialize, Serialize};
-use serde_json::{json, Value};
-use shared_config::{RiskConfig, StrategyConfig, StrategyType, SystemConfig, VenueConfig};
+use serde_json::json;
+use shared_config::{SystemConfig, VenueConfig};
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::{Path, PathBuf};
 
@@ -41,24 +39,24 @@ pub(crate) fn normalize_venue_token(raw: &str) -> String {
         .collect()
 }
 
-/// Canonical `Trading.Order` primary key shared between feedback log aggregation and
-/// `AccountLedgerProjectionV1` open-order projection so both paths merge onto one object.
-pub(crate) fn canonical_order_id(
-    venue_slug: Option<&str>,
-    account_id: Option<&str>,
-    external_order_id: &str,
-) -> String {
-    let ext = sanitize_key_fragment(external_order_id);
-    match (venue_slug, account_id) {
-        (Some(v), Some(a)) => format!(
-            "src:order:{}:{}:{}",
-            sanitize_key_fragment(v),
-            sanitize_key_fragment(a),
-            ext
-        ),
-        (Some(v), None) => format!("src:order:{}:{}", sanitize_key_fragment(v), ext),
-        _ => format!("src:order:{ext}"),
-    }
+/// Match the component syntax and 80-character limit in solution-v3/integrations/seam-v3.mjs.
+pub(crate) fn source_slug(raw: &str) -> String {
+    use std::sync::OnceLock;
+    static INVALID: OnceLock<regex::Regex> = OnceLock::new();
+    INVALID
+        .get_or_init(|| regex::Regex::new(r"[^A-Za-z0-9._:/-]+").expect("source slug"))
+        .replace_all(raw, "-")
+        .chars()
+        .take(80)
+        .collect()
+}
+
+fn market_id(venue: &str, symbol: &str) -> String {
+    format!(
+        "src:market:mkt:{}:{}",
+        source_slug(venue),
+        source_slug(symbol)
+    )
 }
 
 type VenueAccountKey = (String, String);
@@ -68,7 +66,6 @@ struct ProjectionRefEntry {
     projected_at: DateTime<Utc>,
     ledger_sequence: u64,
     portfolio_ref: String,
-    trading_account_ref: String,
 }
 
 /// Cross-source lookup index populated from `SystemConfig` and verified `AccountLedgerProjectionV1`
@@ -99,7 +96,7 @@ impl ExportLookupContext {
 
     pub(crate) fn index_system_config(&mut self, config: &SystemConfig) {
         for venue in &config.venues {
-            let slug = sanitize_key_fragment(&venue.name.to_ascii_lowercase());
+            let slug = source_slug(&venue.name.to_ascii_lowercase());
             let name_norm = normalize_venue_token(&venue.name);
             let type_norm = normalize_venue_token(venue.venue_type.as_str());
             Self::insert_unique(
@@ -159,7 +156,6 @@ impl ExportLookupContext {
             projected_at: proj.projected_at,
             ledger_sequence: proj.ledger_sequence,
             portfolio_ref: proj.monday_v2_refs.portfolio_ref.clone(),
-            trading_account_ref: proj.monday_v2_refs.trading_account_ref.clone(),
         });
         history.sort_by_key(|e| (e.projected_at, e.ledger_sequence));
         Self::insert_unique(
@@ -175,48 +171,6 @@ impl ExportLookupContext {
             proj.account_id.clone(),
             slug,
         );
-    }
-
-    pub(crate) fn resolve_account_ref(
-        &self,
-        venue: Option<&str>,
-        account_id: Option<&str>,
-    ) -> Option<String> {
-        let acct = account_id?;
-        let venue_slug = self.resolve_venue_slug(venue, Some(acct));
-        if let Some(ref v_slug) = venue_slug {
-            if let Some(history) = self
-                .projection_history_by_venue_account
-                .get(&(v_slug.clone(), acct.to_string()))
-            {
-                if let Some(latest) = history
-                    .iter()
-                    .max_by_key(|e| (e.ledger_sequence, e.projected_at))
-                {
-                    return Some(latest.trading_account_ref.clone());
-                }
-            }
-            return Some(format!(
-                "src:account:{v_slug}:{}",
-                sanitize_key_fragment(acct)
-            ));
-        }
-        let mut candidates = self
-            .projection_history_by_venue_account
-            .iter()
-            .filter(|((_, a), _)| a == acct)
-            .filter_map(|(_, history)| {
-                history
-                    .iter()
-                    .max_by_key(|e| (e.ledger_sequence, e.projected_at))
-                    .map(|e| e.trading_account_ref.as_str())
-            });
-        if let Some(first) = candidates.next() {
-            if candidates.all(|r| r == first) {
-                return Some(first.to_string());
-            }
-        }
-        Some(format!("src:account:{}", sanitize_key_fragment(acct)))
     }
 
     pub(crate) fn resolve_venue_slug(
@@ -330,8 +284,7 @@ pub struct ExportConfig {
     pub system_config: Option<PathBuf>,
     pub feedback_log: Option<PathBuf>,
     pub trusted_keys: Option<PathBuf>,
-    pub collector_receipts_dir: Option<PathBuf>,
-    pub host_health_dir: Option<PathBuf>,
+    pub sources_dir: Option<PathBuf>,
     pub research_dir: Option<PathBuf>,
     pub execution_rollups_dir: Option<PathBuf>,
     pub ledger_projections_dir: Option<PathBuf>,
@@ -340,7 +293,7 @@ pub struct ExportConfig {
     pub generated_at: DateTime<Utc>,
 }
 
-/// Summary returned after writing an atomic `monday-foundry-seam/v1` bundle.
+/// Summary returned after writing an atomic `monday-foundry-seam/v3` bundle.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct ExportSummary {
@@ -349,12 +302,12 @@ pub struct ExportSummary {
 }
 
 /// Executes a read-only export across all configured inputs and writes an atomic
-/// `monday-foundry-seam/v1` bundle (`<domain>.json` + `manifest-index.json`).
+/// `monday-foundry-seam/v3` bundle (`<domain>.json` + `manifest-index.json`).
 pub fn export_manifests(cfg: &ExportConfig) -> Result<ExportSummary, SeamError> {
     let mut domains: BTreeMap<DomainName, DomainManifest> = DomainName::ALL
         .iter()
         .map(|&domain| {
-            let scope = format!("{}:{}", cfg.scope, domain.source_name());
+            let scope = format!("{}:{}", cfg.scope, domain.as_str());
             (domain, DomainManifest::new(scope))
         })
         .collect();
@@ -366,31 +319,28 @@ pub fn export_manifests(cfg: &ExportConfig) -> Result<ExportSummary, SeamError> 
     }
 
     if let Some(dir) = cfg.ledger_projections_dir.as_deref() {
-        preindex_ledger_projections(dir, &mut lookup);
+        if let Err(error) = ingest_ledger_projections_dir(dir, &mut lookup, &mut domains) {
+            mark_domains_incomplete(
+                &mut domains,
+                &[DomainName::Trading],
+                &format!("ledger projection rejected: {error}"),
+            );
+        }
     }
 
     if let Some(path) = cfg.feedback_log.as_deref() {
         ingest_feedback_log(path, cfg.trusted_keys.as_deref(), &lookup, &mut domains);
     }
 
-    if let Some(dir) = cfg.collector_receipts_dir.as_deref() {
-        ingest_collector_receipts_dir(dir, cfg.generated_at, &mut domains);
+    if let Some(dir) = cfg.sources_dir.as_deref() {
+        ingest_source_dir(dir, None, &mut domains);
     }
-
-    if let Some(dir) = cfg.host_health_dir.as_deref() {
-        ingest_host_health_dir(dir, cfg.generated_at, &mut domains);
-    }
-
     if let Some(dir) = cfg.research_dir.as_deref() {
-        ingest_research_dir(dir, &mut domains);
+        ingest_source_dir(dir, Some(DomainName::Research), &mut domains);
     }
 
     if let Some(dir) = cfg.execution_rollups_dir.as_deref() {
         ingest_execution_rollups_dir(dir, &mut domains);
-    }
-
-    if let Some(dir) = cfg.ledger_projections_dir.as_deref() {
-        ingest_ledger_projections_dir(dir, &lookup, &mut domains);
     }
 
     ensure_real_directory(&cfg.out_dir)?;
@@ -409,6 +359,10 @@ pub fn export_manifests(cfg: &ExportConfig) -> Result<ExportSummary, SeamError> 
             manifest.mark_incomplete(format!("domain finalization failed: {error}"));
         }
 
+        // Never publish a partial view of a failed domain as usable source records.
+        if !manifest.effective_complete() {
+            manifest.records.clear();
+        }
         let manifest_val = serde_json::to_value(&*manifest)?;
         assert_no_secrets(&manifest_val, domain.as_str())?;
 
@@ -474,12 +428,7 @@ fn ingest_system_config(
     lookup: &mut ExportLookupContext,
     domains: &mut BTreeMap<DomainName, DomainManifest>,
 ) {
-    let affected = [
-        DomainName::Trading,
-        DomainName::Strategy,
-        DomainName::Portfolio,
-        DomainName::Risk,
-    ];
+    let affected = [DomainName::Market, DomainName::Trading, DomainName::Risk];
     let bytes = match read_bound_regular(path, MAX_INPUT_FILE_BYTES) {
         Ok(b) => b,
         Err(error) => {
@@ -532,374 +481,110 @@ fn emit_system_config_records(
     scope: &str,
     domains: &mut BTreeMap<DomainName, DomainManifest>,
 ) -> Result<(), SeamError> {
-    let short_sha = &config_sha[..12];
-    let runtime_id = format!("src:runtime:{}", sanitize_key_fragment(scope));
-    let engine_version = config
-        .schema_version
-        .as_deref()
-        .filter(|s| !s.trim().is_empty())
-        .unwrap_or("hft-live");
-
-    if let Some(trading) = domains.get_mut(&DomainName::Trading) {
-        trading.push_record(
-            DomainName::Trading,
-            "TradingRuntime",
-            json!({
-                "runtimeId": runtime_id,
-                "title": format!("Monday Trading Runtime ({})", redact_text(scope)),
-                "engineVersion": engine_version,
-                "health": "healthy",
-            }),
-        )?;
-    }
-
+    // SystemConfig contains no program code digest or reviewed mandate. Never invent them.
+    let market = domains.get_mut(&DomainName::Market).expect("Market domain");
     for venue in &config.venues {
-        emit_venue_records(venue, domains)?;
+        emit_venue_records(venue, market)?;
     }
-
-    for strategy in &config.strategies {
-        emit_strategy_record(strategy, domains)?;
-    }
-
-    let all_simulated =
-        !config.venues.is_empty() && config.venues.iter().all(|v| v.simulate_execution);
-    let portfolio_kind = if all_simulated { "simulated" } else { "live" };
+    let simulated = !config.venues.is_empty() && config.venues.iter().all(|v| v.simulate_execution);
+    let trading = domains
+        .get_mut(&DomainName::Trading)
+        .expect("Trading domain");
     for portfolio in &config.portfolios {
-        let portfolio_id = format!("src:portfolio:{}", sanitize_key_fragment(&portfolio.name));
         let currency = portfolio
             .currency
             .as_deref()
             .map(str::trim)
-            .filter(|c| !c.is_empty())
+            .filter(|s| !s.is_empty())
             .unwrap_or("USD");
-        if let Some(pf) = domains.get_mut(&DomainName::Portfolio) {
-            pf.push_record(
-                DomainName::Portfolio,
-                "Portfolio",
-                json!({
-                    "portfolioId": portfolio_id,
-                    "title": format!("Portfolio {}", portfolio.name),
-                    "kind": portfolio_kind,
-                    "currency": currency,
-                    "status": "active",
-                }),
-            )?;
-            if let Some(max_notional) = portfolio.max_notional.and_then(|d| d.to_f64()) {
-                if max_notional.is_finite() {
-                    pf.push_record(
-                        DomainName::Portfolio,
-                        "CapitalAllocation",
-                        json!({
-                            "allocationId": format!("src:allocation:{}", sanitize_key_fragment(&portfolio.name)),
-                            "title": format!("Configured allocation for {}", portfolio.name),
-                            "portfolioRef": portfolio_id,
-                            "kind": "desired",
-                            "amount": max_notional,
-                            "currency": currency,
-                        }),
-                    )?;
-                }
-            }
-        }
-    }
-
-    emit_risk_config_records(&config.risk, short_sha, scope, domains)?;
-    Ok(())
-}
-
-fn emit_venue_records(
-    venue: &VenueConfig,
-    domains: &mut BTreeMap<DomainName, DomainManifest>,
-) -> Result<(), SeamError> {
-    let venue_slug = sanitize_key_fragment(&venue.name.to_ascii_lowercase());
-    let venue_id = format!("src:venue:{venue_slug}");
-    let venue_kind = if venue.venue_type.as_str().eq_ignore_ascii_case("polymarket") {
-        "chain"
-    } else {
-        "exchange"
-    };
-    let rules_version = format!(
-        "caps:inc={},pws={},po={}",
-        venue.capabilities.supports_incremental_book,
-        venue.capabilities.supports_private_ws,
-        venue.capabilities.allows_post_only
-    );
-
-    if let Some(trading) = domains.get_mut(&DomainName::Trading) {
         trading.push_record(
             DomainName::Trading,
-            "ExecutionVenue",
+            "Portfolio",
             json!({
-                "venueId": venue_id,
-                "title": format!("Venue {}", venue.name),
-                "kind": venue_kind,
-                "rulesVersion": rules_version,
+                "portfolioId": format!("src:portfolio:{}", sanitize_key_fragment(&portfolio.name)),
+                "title": format!("Portfolio {}", portfolio.name),
+                "kind": if simulated { "simulated" } else { "live" },
+                "baseAsset": currency,
                 "status": "active",
             }),
         )?;
-
-        for instrument in &venue.symbol_catalog {
-            let sym = instrument
-                .symbol()
-                .map(|s| s.as_str().to_string())
-                .unwrap_or_else(|| instrument.0.clone());
-            let inst_id = format!(
-                "src:instrument:{}:{}",
-                venue_slug,
-                sanitize_key_fragment(&sym)
-            );
-            trading.push_record(
-                DomainName::Trading,
-                "Instrument",
-                json!({
-                    "instrumentId": inst_id,
-                    "title": format!("{} on {}", sym, venue.name),
-                    "venueRef": venue_id,
-                    "symbol": sym,
-                    "status": "trading",
-                }),
-            )?;
-        }
     }
-
-    let account_label = venue.account_id.as_deref().unwrap_or(&venue.name);
-    let account_mode = venue
-        .execution_mode
-        .as_deref()
-        .unwrap_or(if venue.simulate_execution {
-            "simulated"
-        } else {
-            "live"
-        });
-    if let Some(portfolio) = domains.get_mut(&DomainName::Portfolio) {
-        portfolio.push_record(
-            DomainName::Portfolio,
-            "TradingAccount",
-            json!({
-                "accountId": format!("src:account:{}:{}", venue_slug, sanitize_key_fragment(account_label)),
-                "title": format!("Trading Account {} ({})", account_label, venue.name),
-                "venueRef": venue_id,
-                "accountMode": account_mode,
-            }),
-        )?;
-    }
-    Ok(())
-}
-
-fn emit_strategy_record(
-    strategy: &StrategyConfig,
-    domains: &mut BTreeMap<DomainName, DomainManifest>,
-) -> Result<(), SeamError> {
-    let method_category = match strategy.strategy_type {
-        StrategyType::Formula => "formula",
-        StrategyType::FrozenModel => "frozen_model",
-        StrategyType::ProbabilityReversal => "probability_reversal",
-        StrategyType::GbdtWick => "gbdt_wick",
-        StrategyType::XsPolicy => "xs_policy",
-    };
-    let markets = strategy
-        .symbols
-        .iter()
-        .map(|s| s.as_str())
-        .collect::<Vec<_>>()
-        .join(",");
-    if let Some(strat_domain) = domains.get_mut(&DomainName::Strategy) {
-        strat_domain.push_record(
-            DomainName::Strategy,
-            "Strategy",
-            json!({
-                "strategyId": format!("src:strategy:{}", sanitize_key_fragment(&strategy.name)),
-                "title": format!("Strategy {}", strategy.name),
-                "methodCategory": method_category,
-                "markets": if markets.is_empty() { Value::Null } else { Value::String(markets) },
-                "owner": "monday-runtime",
-            }),
-        )?;
-    }
-    Ok(())
-}
-
-fn emit_risk_config_records(
-    risk: &RiskConfig,
-    short_sha: &str,
-    scope: &str,
-    domains: &mut BTreeMap<DomainName, DomainManifest>,
-) -> Result<(), SeamError> {
-    let Some(risk_domain) = domains.get_mut(&DomainName::Risk) else {
-        return Ok(());
-    };
-    let policy_id = format!("src:risk-policy:{short_sha}");
-    risk_domain.push_record(
+    // Configured aggregate and pending limits are not V3 per-order limits.
+    let risk = domains.get_mut(&DomainName::Risk).expect("Risk domain");
+    risk.push_record(
         DomainName::Risk,
         "RiskPolicy",
         json!({
-            "policyId": policy_id,
-            "title": format!("Native Risk Policy ({})", risk.risk_type),
-            "version": short_sha,
+            "policyId": format!("src:risk-policy:{}", &config_sha[..12]),
+            "title": format!("Native Risk Policy ({})", config.risk.risk_type),
+            "version": &config_sha[..12],
             "scope": scope,
             "authority": "monday-native-risk-engine",
+            "allowLiveExecution": false,
+        }),
+    )
+}
+
+fn emit_venue_records(venue: &VenueConfig, market: &mut DomainManifest) -> Result<(), SeamError> {
+    let slug = source_slug(&venue.name.to_ascii_lowercase());
+    let id = format!("src:venue:{slug}");
+    let code = venue.venue_type.as_str();
+    let prediction =
+        code.eq_ignore_ascii_case("polymarket") || code.to_ascii_lowercase().contains("prediction");
+    let product = match venue
+        .inst_type
+        .as_deref()
+        .unwrap_or_default()
+        .to_ascii_lowercase()
+        .as_str()
+    {
+        "spot" => "spot",
+        "swap" | "perpetual" | "perp" => "perpetual",
+        "future" | "futures" => "future",
+        "option" | "options" => "option",
+        _ if prediction => "prediction_outcome",
+        _ => "other",
+    };
+    market.push_record(
+        DomainName::Market,
+        "ExecutionVenue",
+        json!({
+            "venueId": id,
+            "title": format!("Venue {}", venue.name),
+            "venueCode": code,
+            "kind": if prediction { "prediction_clob" } else { "exchange" },
+            "exchangeModel": if code.eq_ignore_ascii_case("polymarket") { "hybrid" } else { "cex" },
+            "status": "unknown",
         }),
     )?;
-
-    let global_limits: [(&str, Option<f64>, &str); 5] = [
-        (
-            "global_position_limit",
-            risk.global_position_limit.to_f64(),
-            "units",
-        ),
-        (
-            "global_notional_limit",
-            risk.global_notional_limit.to_f64(),
-            "USD",
-        ),
-        ("max_daily_loss", risk.max_daily_loss.to_f64(), "USD"),
-        ("max_drawdown_pct", Some(risk.max_drawdown_pct), "pct"),
-        (
-            "max_orders_per_second",
-            Some(f64::from(risk.max_orders_per_second)),
-            "orders/s",
-        ),
-    ];
-    for (measure, threshold_opt, unit) in global_limits {
-        if let Some(threshold) = threshold_opt.filter(|v| v.is_finite()) {
-            risk_domain.push_record(
-                DomainName::Risk,
-                "RiskLimit",
-                json!({
-                    "limitId": format!("src:risk-limit:{short_sha}:{measure}"),
-                    "title": format!("Global {measure}"),
-                    "policyRef": policy_id,
-                    "scope": scope,
-                    "measure": measure,
-                    "threshold": threshold,
-                    "unit": unit,
-                }),
-            )?;
-        }
-    }
-
-    // Match runtime priority in risk_manager_factory.rs: enhanced overrides top-level limits.
-    let effective_max_conc = risk
-        .enhanced
-        .as_ref()
-        .and_then(|e| e.max_concurrent_positions)
-        .or(risk.max_concurrent_positions);
-    if let Some(max_conc) = effective_max_conc {
-        risk_domain.push_record(
-            DomainName::Risk,
-            "RiskLimit",
+    for instrument in &venue.symbol_catalog {
+        let symbol = instrument
+            .symbol()
+            .map(|s| s.as_str().to_owned())
+            .unwrap_or_else(|| instrument.0.clone());
+        let inst_id = format!("src:instrument:{slug}:{}", source_slug(&symbol));
+        market.push_record(
+            DomainName::Market,
+            "Instrument",
             json!({
-                "limitId": format!("src:risk-limit:{short_sha}:max_concurrent_positions"),
-                "title": "Global max_concurrent_positions",
-                "policyRef": policy_id,
-                "scope": scope,
-                "measure": "max_concurrent_positions",
-                "threshold": max_conc as f64,
-                "unit": "positions",
+                "instrumentId": inst_id,
+                "title": format!("{symbol} on {}", venue.name),
+                "productKind": product,
+                "status": "unknown",
             }),
         )?;
-    }
-    let effective_max_pending = risk
-        .enhanced
-        .as_ref()
-        .and_then(|e| e.max_pending_order_notional)
-        .or(risk.max_pending_order_notional);
-    if let Some(max_pending) = effective_max_pending
-        .and_then(|d| d.to_f64())
-        .filter(|v| v.is_finite())
-    {
-        risk_domain.push_record(
-            DomainName::Risk,
-            "RiskLimit",
+        market.push_record(
+            DomainName::Market,
+            "Market",
             json!({
-                "limitId": format!("src:risk-limit:{short_sha}:max_pending_order_notional"),
-                "title": "Global max_pending_order_notional",
-                "policyRef": policy_id,
-                "scope": scope,
-                "measure": "max_pending_order_notional",
-                "threshold": max_pending,
-                "unit": "USD",
+                "marketId": market_id(&slug, &symbol),
+                "title": format!("{} {symbol}", venue.name),
+                "venueRef": id,
+                "instrumentRef": inst_id,
+                "venueSymbol": symbol,
+                "status": "unknown",
             }),
         )?;
-    }
-    if let Some(ref enhanced) = risk.enhanced {
-        if enhanced.circuit_breaker_enabled {
-            if let Some(cb_loss) = enhanced
-                .cb_daily_loss_threshold
-                .to_f64()
-                .filter(|v| v.is_finite() && *v > 0.0)
-            {
-                risk_domain.push_record(
-                    DomainName::Risk,
-                    "RiskLimit",
-                    json!({
-                        "limitId": format!("src:risk-limit:{short_sha}:cb_daily_loss_threshold"),
-                        "title": "Circuit breaker daily loss threshold",
-                        "policyRef": policy_id,
-                        "scope": scope,
-                        "measure": "cb_daily_loss_threshold",
-                        "threshold": cb_loss,
-                        "unit": "USD",
-                    }),
-                )?;
-            }
-            if enhanced.cb_drawdown_threshold.is_finite() && enhanced.cb_drawdown_threshold > 0.0 {
-                risk_domain.push_record(
-                    DomainName::Risk,
-                    "RiskLimit",
-                    json!({
-                        "limitId": format!("src:risk-limit:{short_sha}:cb_drawdown_threshold"),
-                        "title": "Circuit breaker drawdown threshold",
-                        "policyRef": policy_id,
-                        "scope": scope,
-                        "measure": "cb_drawdown_threshold",
-                        "threshold": enhanced.cb_drawdown_threshold,
-                        "unit": "pct",
-                    }),
-                )?;
-            }
-        }
-    }
-
-    let mut override_keys: Vec<&String> = risk.strategy_overrides.keys().collect();
-    override_keys.sort();
-    for strat_key in override_keys {
-        let ov = &risk.strategy_overrides[strat_key];
-        let slug = sanitize_key_fragment(strat_key);
-        if let Some(max_notional) = ov.max_notional.and_then(|d| d.to_f64()) {
-            if max_notional.is_finite() {
-                risk_domain.push_record(
-                    DomainName::Risk,
-                    "RiskLimit",
-                    json!({
-                        "limitId": format!("src:risk-limit:{short_sha}:{slug}:max_notional"),
-                        "title": format!("Strategy {strat_key} max_notional"),
-                        "policyRef": policy_id,
-                        "scope": strat_key,
-                        "measure": "max_notional",
-                        "threshold": max_notional,
-                        "unit": "USD",
-                    }),
-                )?;
-            }
-        }
-        if let Some(max_daily_loss) = ov.max_daily_loss.and_then(|d| d.to_f64()) {
-            if max_daily_loss.is_finite() {
-                risk_domain.push_record(
-                    DomainName::Risk,
-                    "RiskLimit",
-                    json!({
-                        "limitId": format!("src:risk-limit:{short_sha}:{slug}:max_daily_loss"),
-                        "title": format!("Strategy {strat_key} max_daily_loss"),
-                        "policyRef": policy_id,
-                        "scope": strat_key,
-                        "measure": "max_daily_loss",
-                        "threshold": max_daily_loss,
-                        "unit": "USD",
-                    }),
-                )?;
-            }
-        }
     }
     Ok(())
 }

@@ -9,11 +9,15 @@
 
 #![forbid(unsafe_code)]
 
+mod receipt;
+pub use receipt::replay_v3_receipt;
+
 use super::client::FoundryHttpClient;
 use super::types::{
     validate_command_template, CommandAllowlist, CommandTemplate, FoundryTargetConfig,
 };
-use crate::redact::{assert_no_secrets, redact_text};
+use super::{lock_receipt_directory, require_vacant, types::MAX_FILE_BYTES};
+use crate::redact::{assert_no_secrets, redact_text, sanitize_json_value};
 use crate::seam_schema::{is_sha256_hex, is_valid_ontology_key, sanitize_key_fragment};
 use crate::SeamError;
 use chrono::{DateTime, Utc};
@@ -123,6 +127,10 @@ pub struct MandateReadiness {
     pub heartbeat_stale: bool,
     #[serde(default)]
     pub live_eligible: bool,
+    #[serde(default)]
+    pub promotion_velocity_locked: bool,
+    #[serde(default)]
+    pub has_sealed_evaluation: bool,
     pub governance_only: bool,
 }
 
@@ -264,7 +272,11 @@ pub fn verify_v3_mandate_before_execution(
     allow_live: bool,
 ) -> Result<MandateIntentKind, SeamError> {
     let m = &intent.mandate;
-    if !is_valid_ontology_key(&m.mandate_id) {
+    receipt::sequence(&m.revision)?;
+    if !is_valid_ontology_key(&m.mandate_id)
+        || is_source_mirror_key(&m.mandate_id)
+        || m.mandate_id.contains('/')
+    {
         return Err(SeamError::Validation(format!(
             "invalid mandateId '{}'",
             redact_text(&m.mandate_id)
@@ -295,6 +307,19 @@ pub fn verify_v3_mandate_before_execution(
     }
 
     if kind == MandateIntentKind::Activating {
+        if intent.readiness.promotion_velocity_locked {
+            return Err(SeamError::Validation(
+                "activation blocked by promotionVelocityLocked".into(),
+            ));
+        }
+        if !matches!(
+            m.environment.as_str(),
+            "shadow" | "paper" | "live" | "live_small"
+        ) {
+            return Err(SeamError::Validation(
+                "unknown activation environment".into(),
+            ));
+        }
         if !intent.readiness.risk_policy_valid
             || !intent.readiness.ledger_reconciled
             || intent.readiness.blocking_review_count > 0
@@ -332,6 +357,11 @@ pub fn verify_v3_mandate_before_execution(
         }
         let is_live_env = matches!(m.environment.as_str(), "live" | "live_small");
         let requests_live = is_live_env || intent.compiled.hard_risk_envelope.allow_live_execution;
+        if requests_live && !intent.readiness.has_sealed_evaluation {
+            return Err(SeamError::Validation(
+                "live activation requires hasSealedEvaluation=true".into(),
+            ));
+        }
         if requests_live && (!allow_live || !intent.readiness.live_eligible) {
             return Err(SeamError::Validation(
                 "Fail-closed: live/live_small execution refused without explicit --allow-live and liveEligible=true".into(),
@@ -542,8 +572,8 @@ pub async fn heartbeat_v3_mandate(
         "operationId": V3_HEARTBEAT_OPERATION_ID,
         "idempotencyKey": idempotency_key,
         "readbackExitCode": rb_code,
-        "readbackStdout": redact_text(&rb_stdout),
-        "readbackStderr": redact_text(&rb_stderr),
+        "readbackStdout": redact_host_output(&rb_stdout),
+        "readbackStderr": redact_host_output(&rb_stderr),
         "observedState": observed_state,
         "observedDigest": observed_digest,
         "observedAt": observed_at,
@@ -643,6 +673,14 @@ async fn hydrate_v3_mandate_intent(
     })
 }
 
+// Host commands can return JSON with arbitrary credentials under otherwise ordinary fields.
+fn redact_host_output(output: &str) -> String {
+    match serde_json::from_str::<Value>(output) {
+        Ok(value) => sanitize_json_value(&value).to_string(),
+        Err(_) => redact_text(output),
+    }
+}
+
 fn run_v3_allowlisted(
     tpl: &CommandTemplate,
     mandate: &TradingMandateRecord,
@@ -721,10 +759,29 @@ pub async fn execute_v3_mandate(
         });
     }
 
+    opts.allowlist.validate()?;
+    if opts.executor_id.trim().is_empty() || opts.provider_ref.trim().is_empty() {
+        return Err(SeamError::Validation(
+            "missing V3 executor or provider identity".into(),
+        ));
+    }
     ensure_real_directory(&opts.receipt_dir)?;
-    ensure_real_directory(&opts.bundle_dir)?;
-
+    let _writer = lock_receipt_directory(&opts.receipt_dir)?;
+    require_vacant(
+        &receipt_path,
+        "V3 receipt path occupied. Verify it with replay-v3-receipt",
+    )?;
+    let pending = receipt_path.with_extension("pending");
+    require_vacant(
+        &pending,
+        "unresolved V3 host execution. Reconcile it before retrying",
+    )?;
     let client = FoundryHttpClient::new(opts.foundry.clone())?;
+    if client.find_receipt_properties(&receipt_id).await?.is_some() {
+        return Err(SeamError::Validation(
+            "Foundry already has this V3 execution receipt".into(),
+        ));
+    }
 
     // Re-read current mandate from Foundry before mutating host state (fail-closed on drift).
     let fresh = fetch_v3_mandate_intent(&client, &m.mandate_id).await?;
@@ -735,7 +792,8 @@ pub async fn execute_v3_mandate(
     }
     verify_v3_mandate_before_execution(&fresh, opts.allow_live)?;
 
-    // Materialize the verified Ontology-compiled bundle atomically on host disk.
+    // Use the freshly verified compiler response for both the file and host argv.
+    ensure_real_directory(&opts.bundle_dir)?;
     let bundle_write = WritePolicy::default()
         .with_mode(0o640)
         .with_create_parent(true)
@@ -747,7 +805,7 @@ pub async fn execute_v3_mandate(
         "mandateId": m.mandate_id,
         "revision": m.revision,
         "configDigest": m.config_digest,
-        "compiledBundle": intent.compiled_raw,
+        "compiledBundle": fresh.compiled_raw,
     });
     assert_no_secrets(&bundle_doc, "materialized V3 runtime bundle")?;
     write_json_atomic(&bundle_path, &bundle_doc, bundle_write)?;
@@ -758,13 +816,18 @@ pub async fn execute_v3_mandate(
         MandateIntentKind::RetirementRequested => &opts.allowlist.retire,
     };
 
+    // A crash after host mutation but before the final receipt must not authorize a second run.
+    let receipt_write = WritePolicy::default()
+        .with_mode(0o600)
+        .with_sync_parent(true);
+    write_atomic_noclobber(&pending, receipt_id.as_bytes(), receipt_write)?;
     let (cmd_code, cmd_stdout, cmd_stderr) = run_v3_allowlisted(
         action_tpl,
         m,
         &bundle_path,
         &external_id,
         &receipt_id,
-        &intent.compiled.rust_execution_archetype,
+        &fresh.compiled.rust_execution_archetype,
     )?;
     let (rb_code, rb_stdout, rb_stderr) = run_v3_allowlisted(
         &opts.allowlist.readback,
@@ -772,151 +835,45 @@ pub async fn execute_v3_mandate(
         &bundle_path,
         &external_id,
         &receipt_id,
-        &intent.compiled.rust_execution_archetype,
+        &fresh.compiled.rust_execution_archetype,
     )?;
 
-    let parsed_rb = serde_json::from_str::<HostReadbackObservation>(&rb_stdout).ok();
-    let observed_state = parsed_rb
-        .as_ref()
-        .map(|o| o.observed_state.trim().to_ascii_lowercase())
-        .unwrap_or_else(|| "unknown".to_string());
-    let final_external_id = parsed_rb
-        .as_ref()
-        .and_then(|o| o.external_id.clone())
-        .filter(|s| !s.trim().is_empty())
-        .unwrap_or(external_id);
-
-    let (status, confirmation_action) = match kind {
-        MandateIntentKind::Activating => {
-            let matched = cmd_code == 0
-                && rb_code == 0
-                && parsed_rb.as_ref().is_some_and(|o| {
-                    o.observed_state.eq_ignore_ascii_case("active")
-                        && o.mandate_id == m.mandate_id
-                        && o.config_digest.as_deref() == Some(m.config_digest.as_str())
-                });
-            if matched {
-                ("activated".to_string(), "RecordMandateActivated")
-            } else {
-                (
-                    "activation_failed".to_string(),
-                    "RecordMandateActivationFailed",
-                )
-            }
-        }
-        MandateIntentKind::SuspensionRequested => {
-            let matched = cmd_code == 0
-                && rb_code == 0
-                && parsed_rb.as_ref().is_some_and(|o| {
-                    matches!(
-                        o.observed_state.to_ascii_lowercase().as_str(),
-                        "suspended" | "paused" | "stopped"
-                    ) && o.mandate_id == m.mandate_id
-                });
-            if matched {
-                ("suspended".to_string(), "RecordMandateSuspended")
-            } else {
-                return Err(SeamError::Executor(format!(
-                    "suspend command/readback did not confirm suspended state (cmd={cmd_code}, rb={rb_code}, observed='{observed_state}')"
-                )));
-            }
-        }
-        MandateIntentKind::RetirementRequested => {
-            let matched = cmd_code == 0
-                && rb_code == 0
-                && parsed_rb.as_ref().is_some_and(|o| {
-                    matches!(
-                        o.observed_state.to_ascii_lowercase().as_str(),
-                        "retired" | "stopped" | "absent"
-                    ) && o.mandate_id == m.mandate_id
-                });
-            if matched {
-                ("retired".to_string(), "RecordMandateRetired")
-            } else {
-                return Err(SeamError::Executor(format!(
-                    "retire command/readback did not confirm retired state (cmd={cmd_code}, rb={rb_code}, observed='{observed_state}')"
-                )));
-            }
-        }
-    };
-
-    let sequence: u64 = m.revision.parse::<u64>().unwrap_or(1);
-    let verified_source = format!(
-        "monday-executor:{}",
-        sanitize_key_fragment(&opts.executor_id)
-    );
-    let receipt_input = json!({
-        "receiptId": receipt_id,
-        "title": format!("{} {} ({})", operation_id, m.mandate_id, status),
-        "mandateRef": m.mandate_id,
-        "operationId": operation_id,
-        "externalId": final_external_id,
-        "providerRef": opts.provider_ref,
-        "computeEndpointResourceId": m.compute_endpoint_resource_id.clone().unwrap_or_else(|| opts.provider_ref.clone()),
-        "status": status,
-        "sequence": sequence,
-        "observedAt": opts.now.to_rfc3339(),
-        "payloadDigest": m.config_digest,
-        "verifiedSource": verified_source,
-    });
-    assert_no_secrets(&receipt_input, "V3 RecordExecutionReceipt input")?;
-
-    let persisted = json!({
-        "schemaVersion": V3_RECEIPT_SCHEMA,
-        "mandateId": m.mandate_id,
-        "revision": m.revision,
-        "receiptId": receipt_id,
-        "confirmationAction": confirmation_action,
-        "bundlePath": bundle_path,
-        "commandExitCode": cmd_code,
-        "commandStdout": redact_text(&cmd_stdout),
-        "commandStderr": redact_text(&cmd_stderr),
-        "readbackExitCode": rb_code,
-        "readbackStdout": redact_text(&rb_stdout),
-        "readbackStderr": redact_text(&rb_stderr),
-        "receiptInput": receipt_input,
-    });
-    let receipt_write = WritePolicy::default()
-        .with_mode(0o600)
-        .with_create_parent(true)
-        .with_sync_parent(true);
-    write_json_atomic(&receipt_path, &persisted, receipt_write)?;
-
-    // 1. RecordExecutionReceipt
-    client
-        .apply_action(
-            "RecordExecutionReceipt",
-            receipt_input,
-            &format!("exec:v3:rcpt:{receipt_id}"),
-        )
-        .await?;
-
-    // 2. Confirm TradingMandate transition with linked ExecutionReceipt
-    client
-        .apply_action(
-            confirmation_action,
-            json!({
-                "mandate": { "type": "TradingMandate", "id": m.mandate_id },
-                "receipt": { "type": "ExecutionReceipt", "id": receipt_id },
-            }),
-            &format!("exec:v3:confirm:{receipt_id}"),
-        )
-        .await?;
-
-    Ok(V3ExecuteMandateReport {
+    let receipt = receipt::Receipt::new(receipt::Evidence {
         mandate_id: m.mandate_id.clone(),
         revision: m.revision.clone(),
+        kind,
         environment: m.environment.clone(),
-        operation_id,
-        receipt_id,
         config_digest: m.config_digest.clone(),
+        target_digest: receipt::target_digest(&opts.foundry),
+        provider_ref: opts.provider_ref.clone(),
+        compute_endpoint_resource_id: m
+            .compute_endpoint_resource_id
+            .clone()
+            .unwrap_or_else(|| opts.provider_ref.clone()),
+        verified_source: format!(
+            "monday-executor:{}",
+            sanitize_key_fragment(&opts.executor_id)
+        ),
+        observed_at: opts.now.to_rfc3339(),
         bundle_path,
-        receipt_path,
-        status,
-        observed_state,
-        confirmation_action: confirmation_action.to_string(),
-        submitted: true,
-    })
+        command_exit_code: cmd_code,
+        command_stdout: redact_host_output(&cmd_stdout),
+        command_stderr: redact_host_output(&cmd_stderr),
+        readback_exit_code: rb_code,
+        readback_stdout: redact_host_output(&rb_stdout),
+        readback_stderr: redact_host_output(&rb_stderr),
+    })?;
+    let bytes = serde_json::to_vec(&receipt)?;
+    if bytes.len() as u64 > MAX_FILE_BYTES {
+        return Err(SeamError::Validation(
+            "V3 receipt exceeds replay size limit".into(),
+        ));
+    }
+    write_atomic_noclobber(&receipt_path, &bytes, receipt_write)?;
+    std::fs::remove_file(pending).map_err(|e| SeamError::Io(e.to_string()))?;
+    receipt
+        .submit(&client, &receipt_path, opts.allow_live)
+        .await
 }
 
 #[cfg(test)]
@@ -952,6 +909,8 @@ mod tests {
                 drift_free: true,
                 heartbeat_stale: false,
                 live_eligible: false,
+                promotion_velocity_locked: false,
+                has_sealed_evaluation: true,
                 governance_only: true,
             },
             compiled: CompiledMandateBundle {
@@ -975,6 +934,25 @@ mod tests {
             },
             compiled_raw: json!({"schemaVersion": "monday.ontology_compiled_bundle.v3_1"}),
         }
+    }
+
+    #[test]
+    fn activation_enforces_promotion_velocity_and_sealed_evaluation() {
+        let mut intent = sample_intent("shadow", false, true);
+        let mut raw = serde_json::to_value(&intent.readiness).unwrap();
+        raw["promotionVelocityLocked"] = json!(true);
+        intent.readiness = serde_json::from_value(raw.clone()).unwrap();
+        assert!(verify_v3_mandate_before_execution(&intent, false).is_err());
+
+        let mut live = sample_intent("live_small", true, true);
+        raw["promotionVelocityLocked"] = json!(false);
+        raw["liveEligible"] = json!(true);
+        raw.as_object_mut().unwrap().remove("hasSealedEvaluation");
+        live.readiness = serde_json::from_value(raw.clone()).unwrap();
+        assert!(verify_v3_mandate_before_execution(&live, true).is_err());
+        raw["hasSealedEvaluation"] = json!(true);
+        live.readiness = serde_json::from_value(raw).unwrap();
+        assert!(verify_v3_mandate_before_execution(&live, true).is_ok());
     }
 
     #[test]
@@ -1033,6 +1011,8 @@ mod tests {
         suspend_drifted.readiness.state = "SuspensionRequested".into();
         suspend_drifted.readiness.drift_free = false;
         suspend_drifted.readiness.heartbeat_stale = true;
+        suspend_drifted.readiness.promotion_velocity_locked = true;
+        suspend_drifted.readiness.has_sealed_evaluation = false;
         suspend_drifted.readiness.blocking_review_count = 2;
         assert_eq!(
             verify_v3_mandate_before_execution(&suspend_drifted, false).unwrap(),

@@ -12,7 +12,7 @@ use hft_governance_contracts::attribution::{
     RuntimeAttributionEvent,
 };
 use serde_json::json;
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::BTreeMap;
 use std::fs;
 use tempfile::TempDir;
 
@@ -60,35 +60,148 @@ portfolios:
 }
 
 #[test]
-fn v2_domain_source_catalog_matches_37_types_across_7_domains() {
-    assert_eq!(DomainName::ALL.len(), 7);
-    assert_eq!(DOMAIN_SOURCE_SPECS.len(), 37);
-
-    let names: BTreeSet<&str> = DOMAIN_SOURCE_SPECS.iter().map(|s| s.object_type).collect();
-    assert_eq!(names.len(), 37);
-
-    // Spot-check critical V2 *Source types including 37th ResourceHealthObservation.
-    for expected in [
-        "Experiment",
-        "BacktestReport",
-        "DatasetVersion",
-        "DataQualityReport",
-        "ValidationSplit",
-        "Strategy",
-        "TrialDeployment",
-        "Portfolio",
-        "TradingAccount",
-        "PortfolioSnapshot",
-        "RiskPolicy",
-        "RiskLimit",
-        "ExecutionVenue",
-        "TradingRuntime",
-        "Order",
-        "Fill",
-        "ResourceHealthObservation",
-    ] {
-        assert!(names.contains(expected), "missing expected V2 type {expected}");
+fn v3_source_catalog_and_cli_roundtrip_all_24_validated_rows() {
+    // Synthetic rows validated with Solution's Ontology.objectValidators at 26fbad2.
+    let expected = [
+        ("Market", "Underlying", "underlyingId"),
+        ("Market", "SettlementUnit", "unitId"),
+        ("Market", "TransferCorridor", "corridorId"),
+        ("Market", "Instrument", "instrumentId"),
+        ("Market", "ExecutionVenue", "venueId"),
+        ("Market", "Market", "marketId"),
+        ("Market", "MarketRegime", "regimeId"),
+        ("Opportunity", "Opportunity", "opportunityId"),
+        ("Opportunity", "OpportunityLeg", "legId"),
+        ("Strategy", "PlaybookProgram", "programId"),
+        ("Strategy", "TradingMandate", "mandateId"),
+        ("Strategy", "ExecutionReceipt", "receiptId"),
+        ("Trading", "Portfolio", "portfolioId"),
+        ("Trading", "MarginAccount", "accountId"),
+        ("Trading", "Balance", "balanceId"),
+        ("Trading", "PositionGroup", "groupId"),
+        ("Trading", "Position", "positionId"),
+        ("Trading", "ExecutionTelemetry", "telemetryId"),
+        ("Risk", "RiskPolicy", "policyId"),
+        ("Research", "ValidationSplit", "splitId"),
+        ("Research", "EvaluationReport", "reportId"),
+        ("Research", "DecisionObservation", "id"),
+        ("Operations", "VenueApiSurface", "surfaceId"),
+        ("Operations", "VenueApiChangeNotice", "noticeId"),
+    ];
+    assert_eq!(
+        DomainName::ALL.map(DomainName::as_str),
+        [
+            "Market",
+            "Opportunity",
+            "Strategy",
+            "Trading",
+            "Risk",
+            "Research",
+            "Operations"
+        ]
+    );
+    assert_eq!(MANIFEST_INDEX_SCHEMA_VERSION, "monday-foundry-seam/v3");
+    assert_eq!(DOMAIN_SOURCE_SPECS.len(), expected.len());
+    let temp = TempDir::new().unwrap();
+    let out = temp.path().join("v3");
+    let sources = temp.path().join("sources");
+    fs::create_dir(&sources).unwrap();
+    let fixture = include_str!("v3_sources.json");
+    fs::write(sources.join("test.json"), fixture).unwrap();
+    let input: serde_json::Value = serde_json::from_str(fixture).unwrap();
+    let output = std::process::Command::new(env!("CARGO_BIN_EXE_monday-export-manifests"))
+        .arg("--out")
+        .arg(&out)
+        .arg("--sources-dir")
+        .arg(&sources)
+        .output()
+        .unwrap();
+    assert!(
+        output.status.success(),
+        "{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    let index = verify_manifest_bundle(&out).unwrap();
+    assert_eq!(index.domains.len(), 7);
+    assert_eq!(
+        index
+            .domains
+            .values()
+            .map(|e| e.record_count)
+            .sum::<usize>(),
+        24
+    );
+    for ((domain, name, pk), spec) in expected.into_iter().zip(DOMAIN_SOURCE_SPECS) {
+        assert_eq!(
+            (spec.domain.as_str(), spec.object_type, spec.primary_key),
+            (domain, name, pk)
+        );
+        let manifest: DomainManifest =
+            serde_json::from_slice(&fs::read(out.join(spec.domain.filename())).unwrap()).unwrap();
+        assert!(manifest.complete, "{domain}: {:?}", manifest.errors);
+        let row = &manifest.records[name][0];
+        assert_eq!(*row, input["records"][name][0]);
+        assert_eq!(row[pk], format!("src:test:{name}"));
+        let mut invalid = row.clone();
+        invalid.as_object_mut().unwrap().remove(pk);
+        assert!(normalize_pipeline_record(spec.domain, name, &invalid).is_err());
     }
+}
+
+#[test]
+fn v3_contract_rejects_stale_fields_reserved_keys_and_nested_raw_data() {
+    let input: serde_json::Value = serde_json::from_str(include_str!("v3_sources.json")).unwrap();
+    let mut row = input["records"]["Portfolio"][0].clone();
+    for prefix in [
+        "gov",
+        "claim",
+        "v1",
+        "auto-review",
+        "AUTO-RISK",
+        "Auto-Recon",
+        "dec",
+    ] {
+        row["portfolioId"] = json!(format!("{prefix}:forged"));
+        let err = normalize_pipeline_record(DomainName::Trading, "Portfolio", &row).unwrap_err();
+        assert!(err.to_string().contains("single-writer"));
+    }
+    row["portfolioId"] = json!("auto-infra:unreserved-in-v3");
+    assert!(normalize_pipeline_record(DomainName::Trading, "Portfolio", &row).is_ok());
+    row["currency"] = json!("USD");
+    assert!(normalize_pipeline_record(DomainName::Trading, "Portfolio", &row).is_err());
+    let mut position = input["records"]["Position"][0].clone();
+    position["quantity"] = json!(0.25);
+    assert!(normalize_pipeline_record(DomainName::Trading, "Position", &position).is_err());
+    let mut telemetry = input["records"]["ExecutionTelemetry"][0].clone();
+    for key in [
+        "marketTicks",
+        "raw_ticks",
+        "holdoutRows",
+        "sealedHoldoutData",
+        "orderBookSnapshots",
+        "featureMatrix",
+        "ohlcv",
+        "klines",
+        "rawPayload",
+        "quotes",
+        "trades",
+    ] {
+        telemetry["performance"] = json!({"tradeCount":0, "nested":[{(key):[1,2]}]});
+        let err = normalize_pipeline_record(DomainName::Trading, "ExecutionTelemetry", &telemetry)
+            .unwrap_err();
+        assert!(err.to_string().contains("forbidden raw"));
+    }
+    let mut program = input["records"]["PlaybookProgram"][0].clone();
+    program["strategyConfigJson"] = json!("[{\"holdoutRows\":[1]}]");
+    let err =
+        normalize_pipeline_record(DomainName::Strategy, "PlaybookProgram", &program).unwrap_err();
+    assert!(err.to_string().contains("forbidden raw"));
+    program["strategyConfigJson"] = json!(r#"{"params":[{"apiKey":"secret-value"}]}"#);
+    let err =
+        normalize_pipeline_record(DomainName::Strategy, "PlaybookProgram", &program).unwrap_err();
+    assert!(err.to_string().contains("credential field"));
+    assert!(normalize_pipeline_record(DomainName::Market, "Position", &position).is_err());
+    assert!(normalize_pipeline_record(DomainName::Trading, "Order", &row).is_err());
 }
 
 #[test]
@@ -162,65 +275,23 @@ fn exports_valid_atomic_bundle_with_verified_sha256_index_and_signed_feedback() 
     )
     .expect("write feedback");
 
-    // 3. Collector receipts dir
-    let collector_dir = root.join("collector");
-    fs::create_dir(&collector_dir).expect("mkdir collector");
-    let sample_sha = "a".repeat(64);
-    fs::write(
-        collector_dir.join("binance-lob.sha256"),
-        format!("{sample_sha}  btcusdt_20261207.parquet\n"),
-    )
-    .expect("write sha256");
-    fs::write(
-        collector_dir.join("completeness.json"),
-        serde_json::to_vec(&json!({
-            "datasetId": "binance-usdm-l2",
-            "title": "Binance USD-M L2",
-            "venue": "binance",
-            "assetClass": "crypto",
-            "granularity": "100ms",
-            "hash": "b".repeat(64),
-            "completeness": "99.98%",
-            "duplicates": 0,
-            "missing": 1,
-            "outOfOrder": 0,
-            "result": "pass"
-        }))
-        .expect("json"),
-    )
-    .expect("write completeness");
-
-    // 4. Host health dir (includes private IP & synthetic token to confirm redaction)
-    let health_dir = root.join("health");
-    fs::create_dir(&health_dir).expect("mkdir health");
-    let synthetic_bearer = ["Bearer ", "eyJhbGciOiJIUzI1NiJ9.payload.sig"].concat();
-    fs::write(
-        health_dir.join("collector-tokyo.json"),
-        serde_json::to_vec(&json!({
-            "observationId": "tokyo-ecs-1",
-            "title": "Collector host 10.20.30.40 health",
-            "resourceRef": "aliyun:acct1:tokyo:ecs-1",
-            "status": "healthy",
-            "source": format!("probe 192.168.1.55 {synthetic_bearer}"),
-            "freshnessTTL": 60
-        }))
-        .expect("json"),
-    )
-    .expect("write health");
-
-    // 5. Research metadata dir
+    // 3. V3 research metadata with synthetic secrets and an empty classification array.
     let research_dir = root.join("research");
     fs::create_dir(&research_dir).expect("mkdir research");
     fs::write(
         research_dir.join("run-summary.json"),
         serde_json::to_vec(&json!({
             "records": {
-                "BacktestReport": [{
-                    "reportId": "src:bt:run-001",
-                    "title": "Backtest summary run-001",
-                    "version": "v1",
-                    "returnSummary": "+4.2 bps net",
-                    "markings": ["FOLD_VALIDATION"]
+                "ValidationSplit": [{
+                    "splitId": "src:split:run-001",
+                    "title": "Research split 10.20.30.40",
+                    "role": "validation",
+                    "frozen": true,
+                    "rangeFrom": "2026-12-01T00:00:00Z",
+                    "rangeTo": "2026-12-02T00:00:00Z",
+                    "rule": "Bearer synthetic-secret-000",
+                    "apiKey": "must-be-removed",
+                    "markings": []
                 }]
             }
         }))
@@ -234,8 +305,7 @@ fn exports_valid_atomic_bundle_with_verified_sha256_index_and_signed_feedback() 
         system_config: Some(system_yaml_path),
         feedback_log: Some(feedback_path),
         trusted_keys: Some(trusted_keys_path),
-        collector_receipts_dir: Some(collector_dir),
-        host_health_dir: Some(health_dir),
+        sources_dir: None,
         research_dir: Some(research_dir),
         execution_rollups_dir: None,
         ledger_projections_dir: None,
@@ -255,36 +325,45 @@ fn exports_valid_atomic_bundle_with_verified_sha256_index_and_signed_feedback() 
             .domains
             .get(domain.as_str())
             .expect("domain entry exists");
-        assert!(entry.complete, "domain {} should be complete", domain.as_str());
+        assert!(
+            entry.complete,
+            "domain {} should be complete",
+            domain.as_str()
+        );
         let actual_sha = sha256_file(&out_dir.join(&entry.file)).expect("sha256_file");
         assert_eq!(entry.sha256, actual_sha);
     }
 
-    // Verify Trading has summary-only Order & Fill with ledgerRef.
     let trading: DomainManifest =
-        serde_json::from_slice(&fs::read(out_dir.join("trading.json")).expect("read trading"))
-            .expect("parse trading");
-    let orders = trading.records.get("Order").expect("Order records");
-    assert_eq!(orders.len(), 1);
-    assert!(orders[0].get("ledgerRef").is_some());
-    assert!(orders[0].get("summary").is_some());
-    assert_eq!(trading.records.get("Fill").expect("Fill records").len(), 1);
-
-    // Verify Infrastructure has ResourceHealthObservation with IPs and bearer token redacted.
-    let infra_raw = fs::read_to_string(out_dir.join("infrastructure.json")).expect("read infra");
-    assert_no_secrets_str(&infra_raw, "infrastructure.json").expect("no secrets");
-    assert!(!infra_raw.contains("10.20.30.40"));
-    assert!(!infra_raw.contains("192.168.1.55"));
-    assert!(!infra_raw.contains("eyJhbGciOiJIUzI1NiJ9"));
-    let infra: DomainManifest = serde_json::from_str(&infra_raw).expect("parse infra");
+        serde_json::from_slice(&fs::read(out_dir.join("trading.json")).unwrap()).unwrap();
+    let telemetry = &trading.records["ExecutionTelemetry"];
+    assert_eq!(telemetry.len(), 2);
+    let fill = telemetry
+        .iter()
+        .find(|row| row["evidenceDigest"] == signed_fill.content_hash)
+        .unwrap();
+    assert_eq!(fill["marketRef"], "src:market:mkt:binance_usdm:BTCUSDT");
+    assert_eq!(fill["performance"]["tradeCount"], 1);
+    assert_eq!(trading.records["Portfolio"][0]["baseAsset"], "USD");
+    let market: DomainManifest =
+        serde_json::from_slice(&fs::read(out_dir.join("market.json")).unwrap()).unwrap();
+    let m = &market.records["Market"][0];
+    assert_eq!(m["marketId"], fill["marketRef"]);
     assert_eq!(
-        infra
-            .records
-            .get("ResourceHealthObservation")
-            .expect("ResourceHealthObservation")
-            .len(),
-        1
+        m["venueRef"],
+        market.records["ExecutionVenue"][0]["venueId"]
     );
+    assert_eq!(
+        m["instrumentRef"],
+        market.records["Instrument"][0]["instrumentId"]
+    );
+    assert_eq!(m["venueSymbol"], "BTCUSDT");
+    let research = fs::read_to_string(out_dir.join("research.json")).unwrap();
+    assert_no_secrets_str(&research, "research.json").unwrap();
+    assert!(!research.contains("10.20.30.40"));
+    assert!(!research.contains("synthetic-secret"));
+    assert!(!research.contains("must-be-removed"));
+    assert!(research.contains("[REDACTED]"));
 }
 
 #[test]
@@ -342,7 +421,7 @@ fn corrupt_inputs_and_bad_signatures_mark_domains_incomplete_fail_closed() {
         research_dir.join("leak.json"),
         serde_json::to_vec(&json!({
             "records": {
-                "BacktestReport": [{
+                "EvaluationReport": [{
                     "reportId": "src:bt:leak",
                     "title": "Bad leak",
                     "version": "v1",
@@ -361,8 +440,7 @@ fn corrupt_inputs_and_bad_signatures_mark_domains_incomplete_fail_closed() {
         system_config: Some(bad_yaml),
         feedback_log: Some(feedback_path),
         trusted_keys: Some(trusted_keys_path),
-        collector_receipts_dir: None,
-        host_health_dir: None,
+        sources_dir: None,
         research_dir: Some(research_dir),
         execution_rollups_dir: None,
         ledger_projections_dir: None,
@@ -374,8 +452,7 @@ fn corrupt_inputs_and_bad_signatures_mark_domains_incomplete_fail_closed() {
     let summary = export_manifests(&cfg).expect("export writes incomplete markers");
     for domain in [
         DomainName::Trading,
-        DomainName::Strategy,
-        DomainName::Portfolio,
+        DomainName::Market,
         DomainName::Risk,
         DomainName::Research,
     ] {
@@ -390,7 +467,8 @@ fn corrupt_inputs_and_bad_signatures_mark_domains_incomplete_fail_closed() {
             domain.as_str()
         );
         assert_eq!(
-            entry.record_count, 0,
+            entry.record_count,
+            0,
             "domain {} must emit zero partial rows from failed inputs",
             domain.as_str()
         );
@@ -404,9 +482,9 @@ fn single_writer_and_secret_redaction_guards_work() {
     // Reject governance-reserved key prefix.
     let err = normalize_pipeline_record(
         DomainName::Strategy,
-        "Strategy",
+        "PlaybookProgram",
         &json!({
-            "strategyId": "gov:strat-1",
+            "programId": "gov:strat-1",
             "title": "Forged governance strategy",
             "owner": "alice"
         }),
@@ -416,7 +494,7 @@ fn single_writer_and_secret_redaction_guards_work() {
 
     // Reject forged ValidationSplit holdout claim.
     let err = normalize_pipeline_record(
-        DomainName::Data,
+        DomainName::Research,
         "ValidationSplit",
         &json!({
             "splitId": "src:split:1",
@@ -454,8 +532,7 @@ fn verify_manifest_bundle_rejects_tampered_digest_and_symlinks() {
         system_config: None,
         feedback_log: None,
         trusted_keys: None,
-        collector_receipts_dir: None,
-        host_health_dir: None,
+        sources_dir: None,
         research_dir: None,
         execution_rollups_dir: None,
         ledger_projections_dir: None,
@@ -483,7 +560,7 @@ fn verify_manifest_bundle_rejects_tampered_digest_and_symlinks() {
 }
 
 #[test]
-fn multi_fill_order_aggregates_cleanly_and_ledger_projection_exports_positions() {
+fn feedback_preserves_fills_and_latest_positions_keep_exact_decimals() {
     use hft_governance_contracts::account_ledger_projection::{
         AccountLedgerProjectionParams, AccountLedgerProjectionV1, AccountModeV1,
         LedgerOpenOrderProjectionV1, LedgerOpenOrderStateV1, LedgerOrderSideV1, LedgerOrderTypeV1,
@@ -551,7 +628,11 @@ risk:
     let signing_key = SigningKey::from_bytes(&[9u8; 32]);
     let verifying_hex = hex::encode(signing_key.verifying_key().to_bytes());
     let trusted_keys_path = root.join("keys.json");
-    fs::write(&trusted_keys_path, json!({ "k1": verifying_hex }).to_string()).expect("write keys");
+    fs::write(
+        &trusted_keys_path,
+        json!({ "k1": verifying_hex }).to_string(),
+    )
+    .expect("write keys");
 
     let mk_order_ev = |event_id: &str, kind: AttributionKind| {
         sign_runtime_attribution_event(
@@ -754,8 +835,6 @@ risk:
             trading_account_ref: "src:account:bybit-linear:acct-bybit-1".to_string(),
             strategy_version_ref: "src:version:strat-b-v1".to_string(),
             portfolio_ref: "src:portfolio:old-portfolio".to_string(),
-            // Intentionally reuse the same `latest_snapshot_ref` as seq 42 to verify each
-            // projection emits its own content-addressed PortfolioSnapshot PK without collision.
             latest_snapshot_ref: Some("src:ledger-snap:shared-prior-ref".to_string()),
             latest_receipt_ref: None,
         },
@@ -841,8 +920,7 @@ risk:
         system_config: Some(system_yaml_path),
         feedback_log: Some(feedback_path),
         trusted_keys: Some(trusted_keys_path),
-        collector_receipts_dir: None,
-        host_health_dir: None,
+        sources_dir: None,
         research_dir: None,
         execution_rollups_dir: None,
         ledger_projections_dir: Some(ledger_dir),
@@ -853,114 +931,57 @@ risk:
 
     let summary = export_manifests(&cfg).expect("export succeeds");
     verify_manifest_bundle(&out_dir).expect("bundle verifies");
-    assert!(summary.index.domains["Trading"].complete, "Trading must stay complete on multi-fill orders");
-    assert!(summary.index.domains["Portfolio"].complete, "Portfolio must stay complete across portfolio transfer");
-    assert!(summary.index.domains["Risk"].complete, "Risk must stay complete");
-
+    assert!(summary.index.domains["Trading"].complete);
     let trading: DomainManifest =
         serde_json::from_str(&fs::read_to_string(out_dir.join("trading.json")).unwrap()).unwrap();
-    let orders = trading.records.get("Order").expect("Orders");
-    let fills = trading.records.get("Fill").expect("Fills");
-    assert_eq!(fills.len(), 4, "all four fills preserved");
-    assert_eq!(orders.len(), 4, "open-ord-7 and open-ord-8 unified into one Order each");
-
-    let cancelled_after_proj = orders
-        .iter()
-        .find(|o| o["orderId"] == "src:order:bybit-linear:acct-bybit-1:open-ord-8")
-        .expect("open-ord-8 unified with newer cancel");
+    assert_eq!(trading.records["Portfolio"][0]["baseAsset"], "USDT");
+    let positions = &trading.records["Position"];
+    assert_eq!(positions.len(), 1);
+    let position = &positions[0];
+    assert_eq!(position["quantity"], "0.25");
+    assert_eq!(position["vwapPrice"], "95000.5");
+    assert_eq!(position["marketRef"], "src:market:mkt:bybit-linear:BTCUSDT");
+    assert_eq!(position["reconciliationStatus"], "reconciled");
     assert_eq!(
-        cancelled_after_proj["orderStatus"], "cancelled",
-        "newer feedback cancel must not be overwritten by older ledger projection"
+        position["unrealizedPnl"],
+        json!({"assetId":"USD","amount":"-15.5"})
     );
-    assert_eq!(cancelled_after_proj["knownAt"], t_after.to_rfc3339());
-    assert_eq!(cancelled_after_proj["side"], "sell");
-
-    let multi_order = orders
-        .iter()
-        .find(|o| o["orderId"] == "src:order:bybit-linear:acct-bybit-1:ord-multi-99")
-        .expect("aggregated multi-fill order uses configured venue slug");
-    assert_eq!(multi_order["orderStatus"], "cancelled");
-    assert_eq!(multi_order["accountRef"], "src:account:bybit-linear:acct-bybit-1");
-    assert_eq!(multi_order["instrumentRef"], "src:instrument:bybit-linear:BTCUSDT");
-    assert!(multi_order["summary"].as_str().unwrap().contains("fills=2"));
-
-    let partial_only = orders
-        .iter()
-        .find(|o| o["orderId"] == "src:order:bybit-linear:acct-bybit-1:ord-partial-only")
-        .expect("standalone partial order present");
     assert_eq!(
-        partial_only["orderStatus"], "partially_filled",
-        "single fill without remaining_qty=0 must not be marked filled"
+        position["nativeSource"],
+        "account-ledger:acct-bybit-1:seq:42"
     );
-
-    let unified_open = orders
-        .iter()
-        .find(|o| o["orderId"] == "src:order:bybit-linear:acct-bybit-1:open-ord-7")
-        .expect("open-ord-7 unified between feedback and ledger projection");
-    assert_eq!(unified_open["orderStatus"], "partially_filled");
-    assert!(unified_open["summary"].as_str().unwrap().contains("remaining=0.08"));
-    assert!(unified_open["summary"].as_str().unwrap().contains("feedback=("));
-    assert!(
-        fills.iter().any(|f| f["orderRef"] == "src:order:bybit-linear:acct-bybit-1:open-ord-7"),
-        "Fill.orderRef links directly to unified ledger+feedback Order"
-    );
-
-    let portfolio: DomainManifest =
-        serde_json::from_str(&fs::read_to_string(out_dir.join("portfolio.json")).unwrap()).unwrap();
-    let positions = portfolio.records.get("Position").expect("Positions exported");
-    assert_eq!(positions.len(), 1, "only latest seq 42 Position emitted");
-    assert_eq!(positions[0]["quantity"], 0.25);
-    assert_eq!(positions[0]["reconciliationStatus"], "reconciled");
-    assert_eq!(portfolio.records["Portfolio"][0]["currency"], "USDT");
-    let snaps = portfolio.records.get("PortfolioSnapshot").expect("Snapshots");
-    let ledger_snaps: Vec<_> = snaps
-        .iter()
-        .filter(|s| {
-            s["snapshotId"]
-                .as_str()
-                .is_some_and(|id| id.starts_with("src:ledger-snap:bybit-linear:acct-bybit-1:"))
-        })
-        .collect();
     assert_eq!(
-        ledger_snaps.len(),
-        2,
-        "seq 41 and seq 42 must emit two distinct content-addressed PortfolioSnapshots despite shared latest_snapshot_ref"
+        position["accountRef"],
+        trading.records["MarginAccount"][0]["accountId"]
     );
-    let feedback_snap_old = snaps
-        .iter()
-        .find(|s| s["snapshotId"] == "src:psnap:snap-old")
-        .expect("pre-transfer historical PortfolioSnapshot present");
+    let rows = &trading.records["ExecutionTelemetry"];
+    assert_eq!(rows.len(), 8);
     assert_eq!(
-        feedback_snap_old["portfolioRef"], "src:portfolio:old-portfolio",
-        "historical snapshot at t_old resolves PIT to old-portfolio, not later crypto-perp"
+        rows.iter()
+            .filter(|r| r["performance"]["tradeCount"] == 1)
+            .count(),
+        4
     );
-    let feedback_snap = snaps
-        .iter()
-        .find(|s| s["snapshotId"] == "src:psnap:snap-1")
-        .expect("feedback PortfolioSnapshot present");
-    assert_eq!(
-        feedback_snap["portfolioRef"], "src:portfolio:crypto-perp",
-        "mission_id=None feedback snapshot resolves to configured portfolio, not account_id"
-    );
-
+    for (event, portfolio) in [
+        (&ev_snap_old, "src:portfolio:old-portfolio"),
+        (&ev_snap, "src:portfolio:crypto-perp"),
+    ] {
+        let row = rows
+            .iter()
+            .find(|r| r["evidenceDigest"] == event.content_hash)
+            .unwrap();
+        assert_eq!(row["portfolioRef"], portfolio);
+    }
     let risk: DomainManifest =
         serde_json::from_str(&fs::read_to_string(out_dir.join("risk.json")).unwrap()).unwrap();
-    let limits = risk.records.get("RiskLimit").expect("RiskLimits");
-    let max_conc = limits
-        .iter()
-        .find(|l| l["measure"] == "max_concurrent_positions")
-        .expect("max_concurrent_positions present");
-    assert_eq!(max_conc["threshold"], 2.0, "enhanced.max_concurrent_positions overrides top-level");
-    let max_pending = limits
-        .iter()
-        .find(|l| l["measure"] == "max_pending_order_notional")
-        .expect("max_pending_order_notional present");
-    assert_eq!(max_pending["threshold"], 15000.0, "enhanced.max_pending_order_notional overrides top-level");
-    assert!(limits.iter().any(|l| l["measure"] == "cb_drawdown_threshold"));
+    assert_eq!(risk.records["RiskPolicy"][0]["allowLiveExecution"], false);
+    assert!(risk.records["RiskPolicy"][0]
+        .get("maxOrderNotionalUsd")
+        .is_none());
 }
 
 #[test]
-fn venue_scoped_portfolio_history_and_out_of_order_order_feedback() {
+fn venue_scoped_portfolio_history_and_out_of_order_feedback() {
     use hft_governance_contracts::account_ledger_projection::{
         AccountLedgerProjectionParams, AccountLedgerProjectionV1, AccountModeV1,
         LedgerOpenOrderProjectionV1, LedgerOpenOrderStateV1, LedgerOrderSideV1, LedgerOrderTypeV1,
@@ -1280,8 +1301,7 @@ portfolios:
         system_config: Some(system_yaml_path),
         feedback_log: Some(feedback_path),
         trusted_keys: Some(trusted_keys_path),
-        collector_receipts_dir: None,
-        host_health_dir: None,
+        sources_dir: None,
         research_dir: None,
         execution_rollups_dir: None,
         ledger_projections_dir: Some(ledger_dir),
@@ -1293,63 +1313,31 @@ portfolios:
     let summary = export_manifests(&cfg).expect("export succeeds");
     verify_manifest_bundle(&out_dir).expect("bundle verifies");
     assert!(summary.index.domains["Trading"].complete);
-    assert!(summary.index.domains["Portfolio"].complete);
-
     let trading: DomainManifest =
         serde_json::from_str(&fs::read_to_string(out_dir.join("trading.json")).unwrap()).unwrap();
-    let order = trading.records["Order"]
-        .iter()
-        .find(|o| o["orderId"] == "src:order:bybit-linear:acct-shared:ord-ooo")
-        .expect("out-of-order unified order present");
+    assert_eq!(trading.records["MarginAccount"].len(), 2);
+    let rows = &trading.records["ExecutionTelemetry"];
+    assert_eq!(rows.len(), 6);
+    let row_for = |digest: &str| rows.iter().find(|r| r["evidenceDigest"] == digest).unwrap();
     assert_eq!(
-        order["orderStatus"], "partially_filled",
-        "12:02 fill must not be overwritten by 12:01 Accepted projection even when 12:00 fill appeared later in log"
-    );
-    assert_eq!(order["knownAt"], t_1202.to_rfc3339());
-    assert!(
-        order["ledgerRef"].as_str().unwrap().ends_with("#line:1"),
-        "latest ledgerRef must stay on the 12:02 fill (line 1)"
-    );
-    let summary_str = order["summary"].as_str().unwrap();
-    assert!(summary_str.contains("fills=2"), "both fills accumulated");
-    assert!(summary_str.contains("mode=shadow"), "latest mode from 12:02 preserved over earlier 12:00 event");
-    assert!(summary_str.contains("#line:2"), "first_ref points to earliest 12:00 fill (line 2)");
-    assert_eq!(order["accountRef"], "acct:paper-bybit-tokyo-v2");
-
-    let closed_feedback_order = trading.records["Order"]
-        .iter()
-        .find(|o| o["orderId"] == "src:order:bybit-linear:acct-shared:ord-closed-feedback")
-        .expect("feedback-only cancelled order present");
-    assert_eq!(
-        closed_feedback_order["accountRef"], "acct:paper-bybit-tokyo-v2",
-        "feedback-only order not in ledger open_orders must still link to authoritative trading_account_ref"
-    );
-
-    let portfolio: DomainManifest =
-        serde_json::from_str(&fs::read_to_string(out_dir.join("portfolio.json")).unwrap()).unwrap();
-    let snaps = &portfolio.records["PortfolioSnapshot"];
-    let bybit_snap = snaps
-        .iter()
-        .find(|s| s["snapshotId"] == "src:psnap:snap-bybit")
-        .expect("bybit feedback snap");
-    let binance_snap = snaps
-        .iter()
-        .find(|s| s["snapshotId"] == "src:psnap:snap-binance")
-        .expect("binance feedback snap");
-    let custom_ref_snap = snaps
-        .iter()
-        .find(|s| s["snapshotId"] == "src:psnap:snap-custom-pf")
-        .expect("custom pf ref feedback snap");
-    assert_eq!(
-        bybit_snap["portfolioRef"], "src:portfolio:crypto-perp",
-        "bybit snapshot resolves to bybit portfolio despite later binance projection on same account_id"
+        row_for(&ev_fill_late.content_hash)["knownAt"],
+        t_1202.to_rfc3339()
     );
     assert_eq!(
-        binance_snap["portfolioRef"], "pf:custom-spot-desk",
-        "binance snapshot resolves to binance portfolio"
+        row_for(&ev_fill_early.content_hash)["knownAt"],
+        t_1200.to_rfc3339()
+    );
+    assert_eq!(row_for(&ev_fill_late.content_hash)["environment"], "shadow");
+    assert_eq!(
+        row_for(&ev_snap_bybit.content_hash)["portfolioRef"],
+        "src:portfolio:crypto-perp"
     );
     assert_eq!(
-        custom_ref_snap["portfolioRef"], "pf:custom-spot-desk",
-        "explicit mission_id matching projected non-src:portfolio ref is preserved verbatim"
+        row_for(&ev_snap_binance.content_hash)["portfolioRef"],
+        "pf:custom-spot-desk"
+    );
+    assert_eq!(
+        row_for(&ev_snap_custom_ref.content_hash)["portfolioRef"],
+        "pf:custom-spot-desk"
     );
 }

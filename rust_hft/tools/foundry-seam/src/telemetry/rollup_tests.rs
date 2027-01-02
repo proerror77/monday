@@ -56,42 +56,24 @@ fn sample_rollup(anomalous: bool) -> ExecutionQualityRollup {
 }
 
 #[test]
-fn projects_trading_perf_strategy_perf_and_conditional_exec_health() {
+fn projects_v3_performance_selectivity_markouts_and_feed_health() {
     let clean = sample_rollup(false);
-    let projected_clean = project_rollup_to_domain_records(&clean).expect("project clean");
-    assert!(projected_clean.execution_health_observation.is_none());
-    assert!(projected_clean.trading_performance_snapshot["snapshotId"]
-        .as_str()
-        .expect("snapshotId")
-        .starts_with("src:exec-rollup:"));
-    assert!(projected_clean.performance_observation["observationId"]
-        .as_str()
-        .expect("observationId")
-        .starts_with("src:perf-obs:"));
+    let row = project_execution_telemetry(&clean).unwrap();
+    assert_eq!(row["mandateRef"], "src:mandate:sv:strategy-b-gbdt-v2");
     assert_eq!(
-        projected_clean.performance_observation["strategyVersionRef"],
-        "sv:strategy-b-gbdt-v2"
+        row["telemetryId"],
+        format!(
+            "rollup:src:mandate:sv:strategy-b-gbdt-v2:{}",
+            &clean.payload_digest[..16]
+        )
     );
-
-    let anomalous = sample_rollup(true);
-    let projected_anom = project_rollup_to_domain_records(&anomalous).expect("project anomalous");
-    let health = projected_anom
-        .execution_health_observation
-        .expect("anomaly emits ExecutionHealthObservation");
-    assert!(health["observationId"]
-        .as_str()
-        .expect("observationId")
-        .starts_with("src:exec-health-rollup:"));
-    assert!(health["orderAnomalies"]
-        .as_str()
-        .expect("orderAnomalies")
-        .contains("post_only_reject_count=5"));
-    assert!(health["orderAnomalies"]
-        .as_str()
-        .expect("orderAnomalies")
-        .contains("cancel_race_fill_count=1"));
-
-    // OMS reject escalation anomalies independently trigger ExecutionHealthObservation.
+    assert_eq!(row["evidenceDigest"], clean.payload_digest);
+    assert_eq!(row["performance"]["tradeCount"], 18);
+    assert_eq!(row["performance"]["meanNetBps"], 6.4);
+    assert!(row.get("feedHealth").is_none());
+    let anomalous = project_execution_telemetry(&sample_rollup(true)).unwrap();
+    assert_eq!(anomalous["selectivity"]["cancelRaceFillCount"], 1);
+    assert_eq!(anomalous["selectivity"]["missedDeepWicksCount"], 2);
     let mut oms_anom = sample_rollup(false);
     oms_anom.oms_reject_escalation = Some(OmsRejectEscalation {
         cancel_rejected_count: 2,
@@ -100,19 +82,9 @@ fn projects_trading_perf_strategy_perf_and_conditional_exec_health() {
         fatal_reject_halts: 1,
     });
     let oms_anom = oms_anom.finalize().expect("finalize oms");
-    let projected_oms = project_rollup_to_domain_records(&oms_anom).expect("project oms");
-    let oms_health = projected_oms
-        .execution_health_observation
-        .expect("oms escalation emits ExecutionHealthObservation");
-    let order_anomalies = oms_health["orderAnomalies"]
-        .as_str()
-        .expect("orderAnomalies");
-    assert!(order_anomalies.contains("cancel_rejected_count=2"));
-    assert!(order_anomalies.contains("pending_fill_transitions=1"));
-    assert!(order_anomalies.contains("expected_reject_cooldowns=1"));
-    assert!(order_anomalies.contains("fatal_reject_halts=1"));
-
-    // FillMarkoutsBps projects cleanly onto PerformanceObservation without mutating clean health.
+    let oms = project_execution_telemetry(&oms_anom).unwrap();
+    assert_eq!(oms["feedHealth"]["omsExpectedRejects"], 1);
+    assert_eq!(oms["feedHealth"]["omsFatalRejects"], 1);
     let mut with_markouts = sample_rollup(false);
     with_markouts.fill_markouts_bps = Some(FillMarkoutsBps {
         h0s: "-5.5".to_string(),
@@ -124,22 +96,10 @@ fn projects_trading_perf_strategy_perf_and_conditional_exec_health() {
         sample_count: 5,
     });
     let with_markouts = with_markouts.finalize().expect("finalize markouts");
-    let projected_m = project_rollup_to_domain_records(&with_markouts).expect("project markouts");
-    assert!(projected_m.execution_health_observation.is_none());
-    assert_eq!(
-        projected_m.performance_observation["fillMarkoutsBps"]["h16s"],
-        "44.5"
-    );
-    assert_eq!(
-        projected_m.performance_observation["fillMarkoutsBps"]["sample_count"],
-        5
-    );
-    assert!(projected_m.performance_observation["executionQuality"]
-        .as_str()
-        .unwrap_or("")
-        .contains("markout_bps=[0s:-5.5,1s:4.5,2s:14.5,4s:34.5,8s:-25.5,16s:44.5,n=5]"));
-
-    // Clean onchain_state_checks project onto PerformanceObservation without health anomaly.
+    let row = project_execution_telemetry(&with_markouts).unwrap();
+    assert_eq!(row["markouts"]["markout16sBps"], "44.5");
+    assert_eq!(row["markouts"]["markout0sBps"], "-5.5");
+    assert_eq!(row["markouts"]["sampleCount"], 5);
     let mut with_clean_onchain = sample_rollup(false);
     with_clean_onchain.onchain_state_checks = Some(vec![OnchainStateCheck {
         chain_id: 137,
@@ -153,15 +113,8 @@ fn projects_trading_perf_strategy_perf_and_conditional_exec_health() {
     let with_clean_onchain = with_clean_onchain
         .finalize()
         .expect("finalize clean onchain");
-    let projected_oc =
-        project_rollup_to_domain_records(&with_clean_onchain).expect("project clean onchain");
-    assert!(projected_oc.execution_health_observation.is_none());
-    assert_eq!(
-        projected_oc.performance_observation["onchainStateChecks"][0]["chain_id"],
-        137
-    );
-
-    // Faulted onchain_state_checks independently emit ExecutionHealthObservation.
+    let row = project_execution_telemetry(&with_clean_onchain).unwrap();
+    assert_eq!(row["feedHealth"]["onchainReorgCount"], 0);
     let mut with_fault_onchain = sample_rollup(false);
     with_fault_onchain.onchain_state_checks = Some(vec![OnchainStateCheck {
         chain_id: 1,
@@ -175,15 +128,8 @@ fn projects_trading_perf_strategy_perf_and_conditional_exec_health() {
     let with_fault_onchain = with_fault_onchain
         .finalize()
         .expect("finalize fault onchain");
-    let projected_fault =
-        project_rollup_to_domain_records(&with_fault_onchain).expect("project fault onchain");
-    let fault_health = projected_fault
-        .execution_health_observation
-        .expect("onchain fault must emit ExecutionHealthObservation");
-    let fault_str = fault_health["orderAnomalies"].as_str().unwrap_or("");
-    assert!(fault_str.contains("onchain_reorg_resync_count=1"));
-    assert!(fault_str.contains("onchain_window_drift_count=2"));
-    assert!(fault_str.contains("onchain_bloom_retry_timeouts=3"));
+    let row = project_execution_telemetry(&with_fault_onchain).unwrap();
+    assert_eq!(row["feedHealth"]["onchainReorgCount"], 1);
 }
 
 #[test]
@@ -191,7 +137,7 @@ fn projection_rejects_unredacted_secrets_in_notes_fail_closed() {
     let mut leaky = sample_rollup(false);
     leaky.notes = Some(["leaked token ", "ghp_", "0123456789abcdefABCD"].concat());
     let finalized = leaky.finalize().expect("finalize");
-    let err = project_rollup_to_domain_records(&finalized)
-        .expect_err("unredacted secret must fail closed");
+    let err =
+        project_execution_telemetry(&finalized).expect_err("unredacted secret must fail closed");
     assert!(matches!(err, SeamError::RedactionViolation(_)));
 }
