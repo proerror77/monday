@@ -450,6 +450,11 @@ impl Receipt {
                 ));
             }
         }
+        // A confirmed retirement disambiguates a generic host stop.
+        let observed_state = match (e.kind, e.observation(&e.readback_stdout)?.observed_state) {
+            (MandateIntentKind::RetirementRequested, HostState::Stopped) => HostState::Retired,
+            (_, state) => state,
+        };
         Ok(V3ExecuteMandateReport {
             mandate_id: self.mandate_id.clone(),
             revision: self.revision.clone(),
@@ -460,11 +465,7 @@ impl Receipt {
             bundle_path: e.bundle_path.clone(),
             receipt_path: path.to_owned(),
             status: e.outcome()?.0.into(),
-            observed_state: e
-                .observation(&e.readback_stdout)?
-                .observed_state
-                .as_str()
-                .to_owned(),
+            observed_state: observed_state.as_str().to_owned(),
             confirmation_action: self.confirmation_action.clone(),
             submitted: true,
         })

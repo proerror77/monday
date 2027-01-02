@@ -778,16 +778,28 @@ async fn stop_receipts_keep_the_observed_config_and_replay_without_commands() {
         f.remote.lock().unwrap().state = state;
         f.remote.lock().unwrap().locked = true;
         f.host_observation(observed, &digest.repeat(64));
-        success(f.poll());
+        let reports = report(f.poll());
         let doc: Value = serde_json::from_slice(&fs::read(f.file()).unwrap()).unwrap();
         assert_eq!(doc["receiptInput"]["payloadDigest"], digest.repeat(64));
         assert_ne!(doc["evidenceDigest"], doc["receiptInput"]["payloadDigest"]);
-        success(f.replay());
+        let replay = report(f.replay());
+        let expected = if operation == "retire" {
+            "retired"
+        } else {
+            "suspended"
+        };
+        for actual in [&reports[0], &replay] {
+            assert_eq!(actual["status"], expected, "{state} with {observed}");
+            assert_eq!(actual["observedState"], expected, "{state} with {observed}");
+        }
         assert_eq!(f.remote.lock().unwrap().actions.len(), 2);
         assert_eq!(
             fs::read_to_string(f.tmp.path().join("calls")).unwrap(),
             format!("{operation}\nreadback\n")
         );
+        if observed == "stopped" {
+            assert_eq!(f.heartbeat()["observedState"], "suspended");
+        }
     }
 }
 
