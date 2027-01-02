@@ -142,14 +142,15 @@ fn emit_event(
 ) -> Result<(), SeamError> {
     reject_raw_holdout_fields(&serde_json::to_value(event)?, "feedback")?;
     let observed = event.observed_at.to_rfc3339();
+    let venue = lookup.resolve_venue_slug(event.venue.as_deref(), event.account_id.as_deref())?;
     let portfolio = lookup.resolve_portfolio_ref(
         event.venue.as_deref(),
+        venue.as_deref(),
         event.account_id.as_deref(),
         event.strategy_id.as_deref(),
         event.mission_id.as_deref(),
         event.observed_at,
     );
-    let venue = lookup.resolve_venue_slug(event.venue.as_deref(), event.account_id.as_deref());
     let market = venue
         .zip(event.symbol.as_ref())
         .map(|(v, symbol)| market_id(&v, symbol));

@@ -1,7 +1,7 @@
-//! Map frozen account-ledger v1 snapshots to Trading.MarginAccount and Trading.Position.
+//! Reconcile sourced MarginAccounts and publish positions from frozen account-ledger v1 snapshots.
 //! Keep exact decimal strings and the venue-scoped identifiers from integrations/seam-v3.mjs.
 
-use super::{market_id, source_slug, ExportLookupContext, MAX_INPUT_FILE_BYTES};
+use super::{market_id, source_slug, ExportLookupContext, VenueAccountKey, MAX_INPUT_FILE_BYTES};
 use crate::seam_schema::{validate_pipeline_key, DomainManifest, DomainName};
 use crate::SeamError;
 use hft_fs_safety::{read_regular_at, sha256_bytes};
@@ -17,7 +17,8 @@ pub(crate) fn ingest_ledger_projections_dir(
     domains: &mut BTreeMap<DomainName, DomainManifest>,
 ) -> Result<(), SeamError> {
     let (bound, files) = super::directories::json_files(dir)?;
-    let mut latest: BTreeMap<(String, String), AccountLedgerProjectionV1> = BTreeMap::new();
+    let mut latest: BTreeMap<VenueAccountKey, (AccountLedgerProjectionV1, String)> =
+        BTreeMap::new();
     // Check every sequence, even when a newer file sorts before conflicting historical rows.
     let mut states = BTreeMap::new();
     for file in files {
@@ -34,18 +35,18 @@ pub(crate) fn ingest_ledger_projections_dir(
                 return Err(SeamError::Validation("conflicting ledger sequence".into()));
             }
         }
-        lookup.index_ledger_projection(&proj);
-        if latest.get(&key).is_none_or(|prev| {
+        let market_venue = lookup.index_ledger_projection(&proj)?;
+        if latest.get(&key).is_none_or(|(prev, _)| {
             (proj.ledger_sequence, proj.projected_at) > (prev.ledger_sequence, prev.projected_at)
         }) {
-            latest.insert(key, proj);
+            latest.insert(key, (proj, market_venue));
         }
     }
     let trading = domains
         .get_mut(&DomainName::Trading)
         .expect("Trading domain");
-    for proj in latest.values() {
-        emit_latest(proj, trading)?;
+    for (proj, market_venue) in latest.values() {
+        emit_latest(proj, market_venue, trading)?;
     }
     Ok(())
 }
@@ -64,6 +65,7 @@ fn ledger_state_digest(proj: &AccountLedgerProjectionV1) -> Result<String, SeamE
 
 fn emit_latest(
     proj: &AccountLedgerProjectionV1,
+    market_venue: &str,
     trading: &mut DomainManifest,
 ) -> Result<(), SeamError> {
     let refs = &proj.monday_v2_refs;
@@ -76,23 +78,30 @@ fn emit_latest(
     };
     let acct = source_slug(&proj.account_id);
     let native_source = format!("account-ledger:{acct}:seq:{}", proj.ledger_sequence);
-    trading.push_record(
-        DomainName::Trading,
-        "MarginAccount",
-        json!({
-            "accountId": refs.trading_account_ref,
-            "title": format!("Margin account {} ({})", proj.account_id, proj.venue_id),
-            "portfolioRef": refs.portfolio_ref,
-            "venueRef": refs.execution_venue_ref,
-            "accountMode": proj.account_mode.as_str(),
-            "marginMode": "cross_margin",
-            "status": "active",
-            "reconciliationStatus": status,
-            "mismatchCount": proj.reconciliation.mismatch_count,
-            "asOf": proj.projected_at,
-            "nativeSource": native_source,
-        }),
-    )?;
+    // Only --sources-dir can establish marginMode, account status and funds metadata.
+    for account in trading
+        .records
+        .get_mut("MarginAccount")
+        .into_iter()
+        .flatten()
+        .filter(|row| row["accountId"] == refs.trading_account_ref)
+    {
+        for (field, expected) in [
+            ("portfolioRef", refs.portfolio_ref.as_str()),
+            ("venueRef", refs.execution_venue_ref.as_str()),
+            ("accountMode", proj.account_mode.as_str()),
+        ] {
+            if account[field] != expected {
+                return Err(SeamError::Validation(format!(
+                    "MarginAccount.{field} conflicts with ledger"
+                )));
+            }
+        }
+        account["reconciliationStatus"] = json!(status);
+        account["mismatchCount"] = json!(proj.reconciliation.mismatch_count);
+        account["asOf"] = json!(proj.projected_at);
+        account["nativeSource"] = json!(native_source);
+    }
     let venue_slug = source_slug(&proj.venue_id.to_ascii_lowercase());
     for pos in &proj.positions {
         let identity = serde_json::to_vec(&[&proj.venue_id, &proj.account_id, &pos.symbol])?;
@@ -123,7 +132,7 @@ fn emit_latest(
                 "positionId": id,
                 "title": format!("Position {} on {}", pos.symbol, proj.venue_id),
                 "accountRef": refs.trading_account_ref,
-                "marketRef": market_id(&venue_slug, &pos.symbol),
+                "marketRef": market_id(market_venue, &pos.symbol),
                 "side": side,
                 "quantity": pos.exact_decimal_qty,
                 "vwapPrice": pos.vwap_price,

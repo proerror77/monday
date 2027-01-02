@@ -630,10 +630,9 @@ fn raw_holdout_field_re() -> &'static Regex {
     RE.get_or_init(|| {
         Regex::new(concat!(
             r"(?i)^(raw[_-]?rows?|holdout[_-]?rows?|sealed[_-]?holdout[_-]?data|",
-            r"orderbook[_-]?(?:rows|snapshots?)|market[_-]?ticks?|raw[_-]?ticks?|",
-            r"raw[_-]?candles?|raw[_-]?bars?|feature[_-]?matrix|raw[_-]?holdout|",
-            r"raw[_-]?(?:market[_-]?data|trades?|order[_-]?book)|order[_-]?book|",
-            r"ticks?|candles?|rows|bars|ohlcv|klines|trades|quotes|raw[_-]?(?:payload|bytes)|",
+            r"(?:raw[_-]?|market[_-]?)?(?:ticks?|quotes?|order[_-]?books?(?:[_-]?(?:rows?|snapshots?|fp))?)|",
+            r"bids|asks|raw[_-]?candles?|raw[_-]?bars?|feature[_-]?matrix|raw[_-]?holdout|",
+            r"raw[_-]?(?:market[_-]?data|trades?|payload|bytes)|candles?|rows|bars|ohlcv|klines|trades|",
             r"parquet[_-]?(?:base64|bytes)|blob|series[_-]?data|holdout[_-]?data|sealed[_-]?holdout[_-]?rows?)$"
         ))
         .expect("valid raw holdout field regex")
@@ -758,32 +757,49 @@ pub(crate) fn validate_pipeline_key(object_type: &str, primary_key: &str) -> Res
 }
 
 /// Solution's PerformanceMetrics is a closed struct with one required count.
-fn validate_performance(value: &Value) -> Result<(), SeamError> {
+fn validate_performance(value: &Value, context: &str) -> Result<(), SeamError> {
+    use hft_governance_contracts::account_ledger_projection::is_valid_signed_decimal_str;
+    const MAX_SAFE_INTEGER: u64 = 9_007_199_254_740_991;
+
     let fields = value
         .as_object()
-        .filter(|_| value["tradeCount"].is_u64())
-        .ok_or_else(|| {
-            SeamError::Schema("ExecutionTelemetry requires performance.tradeCount".into())
-        })?;
+        .filter(|obj| obj.contains_key("tradeCount"))
+        .ok_or_else(|| SeamError::Schema(format!("{context} requires tradeCount")))?;
     for (key, val) in fields {
         let valid = match key.as_str() {
-            "tradeCount" => val.is_u64(),
-            "effectiveTrialCount" => val.as_u64().is_some_and(|n| n > 0),
-            "grossAccountingBasis" => matches!(val.as_str(), Some("pre_all_costs" | "post_slippage_legacy")),
-            "netPnl" => val.as_str().is_some_and(|p| p.len() <= 100 && hft_governance_contracts::account_ledger_projection::is_valid_signed_decimal_str(p)),
-            "quoteAsset" => val.as_str().is_some_and(|s| s.len() <= 120 && is_valid_ontology_key(s)),
+            "tradeCount" => val.as_u64().is_some_and(|n| n <= MAX_SAFE_INTEGER),
+            "effectiveTrialCount" => val
+                .as_u64()
+                .is_some_and(|n| (1..=MAX_SAFE_INTEGER).contains(&n)),
+            "grossAccountingBasis" => {
+                matches!(val.as_str(), Some("pre_all_costs" | "post_slippage_legacy"))
+            }
+            "netPnl" => val
+                .as_str()
+                .is_some_and(|p| p.len() <= 100 && is_valid_signed_decimal_str(p)),
+            "quoteAsset" => val
+                .as_str()
+                .is_some_and(|s| s.len() <= 120 && is_valid_ontology_key(s)),
             "winRate" => val.as_f64().is_some_and(|n| (0.0..=1.0).contains(&n)),
-            "turnover" | "luckBarThreshold" | "maxDrawdownRatioVsBaseline" =>
-                val.as_f64().is_some_and(|n| n >= 0.0),
-            "netReturnBps" | "grossReturnBps" | "realizedSlippageBps" | "sharpe"
-            | "maxDrawdownPct" | "meanNetBps" | "realizedHalfSpreadP50Bps"
-            | "realizedHalfSpreadP90Bps" | "tStat" | "deflatedSharpe"
+            "turnover" | "luckBarThreshold" | "maxDrawdownRatioVsBaseline" => {
+                val.as_f64().is_some_and(|n| n >= 0.0)
+            }
+            "netReturnBps"
+            | "grossReturnBps"
+            | "realizedSlippageBps"
+            | "sharpe"
+            | "maxDrawdownPct"
+            | "meanNetBps"
+            | "realizedHalfSpreadP50Bps"
+            | "realizedHalfSpreadP90Bps"
+            | "tStat"
+            | "deflatedSharpe"
             | "pairedExcessTStatVsBaseline" => val.is_number(),
             _ => false,
         };
         if !valid {
             return Err(SeamError::Schema(format!(
-                "invalid ExecutionTelemetry.performance.{}",
+                "invalid {context}.{}",
                 redact_text(key)
             )));
         }
@@ -901,8 +917,26 @@ pub fn normalize_pipeline_record(
             "Opportunity.executable must be false".into(),
         ));
     }
-    if object_type == "ExecutionTelemetry" {
-        validate_performance(&obj["performance"])?;
+    match object_type {
+        "ExecutionTelemetry" => {
+            validate_performance(&obj["performance"], "ExecutionTelemetry.performance")?
+        }
+        "EvaluationReport" => validate_performance(&obj["metrics"], "EvaluationReport.metrics")?,
+        "MarginAccount"
+            if !matches!(
+                obj["marginMode"].as_str(),
+                Some(
+                    "self_custody_wallet"
+                        | "spot_cash"
+                        | "isolated_margin"
+                        | "cross_margin"
+                        | "portfolio_margin"
+                )
+            ) =>
+        {
+            return Err(SeamError::Schema("invalid MarginAccount.marginMode".into()));
+        }
+        _ => {}
     }
     assert_no_secrets(&sanitized, object_type)?;
     Ok(sanitized)

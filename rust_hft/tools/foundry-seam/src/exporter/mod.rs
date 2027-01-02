@@ -146,7 +146,10 @@ impl ExportLookupContext {
         }
     }
 
-    pub(crate) fn index_ledger_projection(&mut self, proj: &AccountLedgerProjectionV1) {
+    pub(crate) fn index_ledger_projection(
+        &mut self,
+        proj: &AccountLedgerProjectionV1,
+    ) -> Result<String, SeamError> {
         let history = self
             .projection_history_by_venue_account
             .entry((proj.venue_id.clone(), proj.account_id.clone()))
@@ -157,19 +160,23 @@ impl ExportLookupContext {
             portfolio_ref: proj.monday_v2_refs.portfolio_ref.clone(),
         });
         history.sort_by_key(|e| (e.projected_at, e.ledger_sequence));
-        Self::insert_unique(
-            &mut self.ledger_venue_by_norm_account,
-            (
-                normalize_venue_token(&proj.venue_id),
-                proj.account_id.clone(),
-            ),
-            proj.venue_id.clone(),
-        );
+        // Keep raw IDs in the history. Only cross-domain references use the configured name.
+        let slug = self
+            .resolve_venue_slug(Some(&proj.venue_id), Some(&proj.account_id))?
+            .ok_or_else(|| SeamError::Schema("missing ledger venue".into()))?;
+        for alias in [&proj.venue_id, &slug] {
+            Self::insert_unique(
+                &mut self.ledger_venue_by_norm_account,
+                (normalize_venue_token(alias), proj.account_id.clone()),
+                proj.venue_id.clone(),
+            );
+        }
         Self::insert_unique(
             &mut self.venue_slug_by_account,
             proj.account_id.clone(),
-            source_slug(&proj.venue_id.to_ascii_lowercase()),
+            slug.clone(),
         );
+        Ok(slug)
     }
 
     fn ledger_venue(&self, venue: &str, account: &str) -> Option<&str> {
@@ -188,31 +195,30 @@ impl ExportLookupContext {
         &self,
         raw_venue: Option<&str>,
         account_id: Option<&str>,
-    ) -> Option<String> {
-        if let Some(raw) = raw_venue.map(str::trim).filter(|s| !s.is_empty()) {
-            let norm = normalize_venue_token(raw);
-            if let Some(acct) = account_id {
-                if let Some(venue) = self.ledger_venue(raw, acct) {
-                    return Some(source_slug(&venue.to_ascii_lowercase()));
-                }
-                if let Some(Some(mapped)) = self
-                    .venue_slug_by_norm_account
-                    .get(&(norm.clone(), acct.to_string()))
-                {
-                    return Some(mapped.clone());
-                }
-            }
-            if let Some(Some(mapped)) = self.venue_slug_by_norm.get(&norm) {
-                return Some(mapped.clone());
-            }
-            return Some(source_slug(&raw.to_ascii_lowercase()));
+    ) -> Result<Option<String>, SeamError> {
+        let Some(raw) = raw_venue.map(str::trim).filter(|s| !s.is_empty()) else {
+            return Ok(account_id
+                .and_then(|acct| self.venue_slug_by_account.get(acct))
+                .cloned()
+                .flatten());
+        };
+        let norm = normalize_venue_token(raw);
+        let configured = account_id
+            .and_then(|acct| {
+                self.venue_slug_by_norm_account
+                    .get(&(norm.clone(), acct.to_owned()))
+            })
+            .or_else(|| self.venue_slug_by_norm.get(&norm));
+        if let Some(candidate) = configured {
+            return candidate
+                .clone()
+                .map(Some)
+                .ok_or_else(|| SeamError::Schema("ambiguous configured venue alias".into()));
         }
-        if let Some(acct) = account_id {
-            if let Some(Some(mapped)) = self.venue_slug_by_account.get(acct) {
-                return Some(mapped.clone());
-            }
-        }
-        None
+        let venue = account_id
+            .and_then(|acct| self.ledger_venue(raw, acct))
+            .unwrap_or(raw);
+        Ok(Some(source_slug(&venue.to_ascii_lowercase())))
     }
 
     /// Resolves `portfolioRef` point-in-time at `observed_at`:
@@ -223,6 +229,7 @@ impl ExportLookupContext {
     pub(crate) fn resolve_portfolio_ref(
         &self,
         venue: Option<&str>,
+        venue_slug: Option<&str>,
         account_id: Option<&str>,
         strategy_id: Option<&str>,
         mission_id: Option<&str>,
@@ -253,10 +260,10 @@ impl ExportLookupContext {
             }
         }
         if let Some(acct) = account_id {
-            if let Some(venue_slug) = self.resolve_venue_slug(venue, Some(acct)) {
+            if let Some(venue_slug) = venue_slug {
                 let raw = venue
                     .and_then(|v| self.ledger_venue(v, acct))
-                    .or_else(|| self.ledger_venue(&venue_slug, acct));
+                    .or_else(|| self.ledger_venue(venue_slug, acct));
                 if let Some(history) = raw.and_then(|id| {
                     self.projection_history_by_venue_account
                         .get(&(id.to_owned(), acct.to_owned()))
@@ -335,6 +342,11 @@ pub fn export_manifests(cfg: &ExportConfig) -> Result<ExportSummary, SeamError> 
         ingest_system_config(path, &cfg.scope, &mut lookup, &mut domains);
     }
 
+    // A ledger snapshot can reconcile a sourced account but cannot establish its margin mode.
+    if let Some(dir) = cfg.sources_dir.as_deref() {
+        ingest_source_dir(dir, None, &mut domains);
+    }
+
     if let Some(dir) = cfg.ledger_projections_dir.as_deref() {
         if let Err(error) = ingest_ledger_projections_dir(dir, &mut lookup, &mut domains) {
             mark_domains_incomplete(
@@ -349,9 +361,6 @@ pub fn export_manifests(cfg: &ExportConfig) -> Result<ExportSummary, SeamError> 
         ingest_feedback_log(path, cfg.trusted_keys.as_deref(), &lookup, &mut domains);
     }
 
-    if let Some(dir) = cfg.sources_dir.as_deref() {
-        ingest_source_dir(dir, None, &mut domains);
-    }
     if let Some(dir) = cfg.research_dir.as_deref() {
         ingest_source_dir(dir, Some(DomainName::Research), &mut domains);
     }
