@@ -148,65 +148,67 @@ pub(super) async fn evaluate(
     base_url: &str,
     cfg: &FoundryTargetConfig,
     built: &BuiltMondayV3Projection,
-) -> Result<(BuiltMondayV3Projection, Vec<Evaluated>)> {
+    game: &str,
+) -> Result<Option<Evaluated>> {
     ensure!(
         built.options.event_checkpoints && built.options.market_quotes,
         "dead-ball projection disabled"
     );
+    let response = foundry_post(
+        http,
+        base_url,
+        &cfg.bearer_token,
+        "/ontology/functions",
+        &json!({
+            "function":"EvaluateSportsInPlayReversal",
+            "input":{"underlying":{"type":"Underlying","id":game},"asOf":built.observed_iso},
+            "organization":cfg.organization,"ontology":cfg.ontology
+        }),
+    )
+    .await?;
+    let items = response["assessments"]
+        .as_array()
+        .context("missing Q4 assessments")?;
+    // One maker per game. Do not spend the same remaining budget on both outcomes.
+    let best = items
+        .iter()
+        .filter_map(|item| {
+            let candidate = built
+                .dead_ball_candidates
+                .iter()
+                .find(|c| c.underlying == game && item["outcomeCode"] == c.team)?;
+            candidate.assess(item, built)
+        })
+        .max_by(|a, b| {
+            a.decision
+                .net_maker_edge_bps
+                .total_cmp(&b.decision.net_maker_edge_bps)
+        });
+    Ok(best)
+}
+
+pub(super) fn candidate_slate(built: &BuiltMondayV3Projection) -> BuiltMondayV3Projection {
     let mut slate = built.clone();
     slate.time_series_points.clear();
     slate
         .ordered_batches
         .retain(|b| matches!(b.source, "OpportunitySource" | "OpportunityLegSource"));
-    // Pregame rows were already submitted in the facts wave.
-    for batch in &mut slate.ordered_batches {
-        batch.rows.clear();
-    }
     slate
         .relate_plans
         .retain(|plan| plan.domain == "Opportunity");
-    let mut evaluated = Vec::new();
-    let games: BTreeSet<_> = built
-        .dead_ball_candidates
-        .iter()
-        .map(|c| &c.underlying)
-        .collect();
-    for game in games {
-        let response = foundry_post(
-            http,
-            base_url,
-            &cfg.bearer_token,
-            "/ontology/functions",
-            &json!({
-                "function":"EvaluateSportsInPlayReversal",
-                "input":{"underlying":{"type":"Underlying","id":game},"asOf":built.observed_iso},
-                "organization":cfg.organization,"ontology":cfg.ontology
-            }),
-        )
-        .await
-        .with_context(|| format!("EvaluateSportsInPlayReversal failed for {game}"))?;
-        let items = response["assessments"]
-            .as_array()
-            .context("missing Q4 assessments")?;
-        // One maker per game. Do not spend the same remaining budget on both outcomes.
-        let best = items
-            .iter()
-            .filter_map(|item| {
-                let candidate = built
-                    .dead_ball_candidates
-                    .iter()
-                    .find(|c| c.underlying == *game && item["outcomeCode"] == c.team)?;
-                candidate.assess(item, built)
-            })
-            .max_by(|a, b| {
-                a.decision
-                    .net_maker_edge_bps
-                    .total_cmp(&b.decision.net_maker_edge_bps)
-            });
-        if let Some(assessment) = best {
-            append_candidate(&mut slate, &assessment)?;
-            evaluated.push(assessment);
-        }
+    slate
+}
+
+pub(super) fn set_candidate(
+    slate: &mut BuiltMondayV3Projection,
+    best: Option<&Evaluated>,
+) -> Result<()> {
+    // Never replay pregame rows or the preceding game's maker.
+    for batch in &mut slate.ordered_batches {
+        batch.rows.clear();
+    }
+    if let Some(assessment) = best {
+        append_candidate(slate, assessment)?;
     }
     for plan in &mut slate.relate_plans {
         let source = format!("{}Source", plan.object_type);
@@ -217,7 +219,7 @@ pub(super) async fn evaluate(
             .context("missing NBA candidate relation source")?;
         plan.object_ids = row_keys(&batch.rows)?;
     }
-    Ok((slate, evaluated))
+    Ok(())
 }
 
 pub(super) async fn validate(

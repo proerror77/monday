@@ -1,6 +1,8 @@
 use super::*;
 use crate::nba_cross_market::{
+    l2_inplay_tape::NbaL2GameTapeRecord,
     ledger::{persist_scan_frame_and_ledger, StateDirWriterLock},
+    model::GameScanReport,
     spec::NbaCrossMarketSpec,
 };
 use std::sync::{Arc, Mutex};
@@ -69,7 +71,8 @@ pub(in crate::nba_cross_market) struct Server {
     pub(in crate::nba_cross_market) reject_at: Option<usize>,
     wrong_ontology: bool,
     slow_scan: bool,
-    fail_evaluation: bool,
+    failed_game: Option<String>,
+    stalled_game: Option<String>,
     pub(in crate::nba_cross_market) leg_outages: usize,
     switch_during_scan: bool,
     reads: Vec<usize>,
@@ -167,8 +170,12 @@ impl Server {
                 }
                 if body["function"] == "EvaluateSportsInPlayReversal" {
                     self.evaluations.push(body["input"].clone());
-                    if self.fail_evaluation {
+                    let game = body["input"]["underlying"]["id"].as_str().unwrap();
+                    if self.failed_game.as_deref() == Some(game) {
                         return Some(json!({"status":503}));
+                    }
+                    if self.stalled_game.as_deref() == Some(game) {
+                        return Some(json!({"stall":true}));
                     }
                     let quotes = self
                         .records
@@ -237,6 +244,13 @@ pub(in crate::nba_cross_market) async fn loopback() -> (FoundryTargetConfig, Arc
             };
             let reply = shared.lock().unwrap().reply(path, body);
             if let Some(response) = reply {
+                if response["stall"] == true {
+                    // Keep only this request open until the client cancels it.
+                    tokio::spawn(async move {
+                        let _ = stream.read_u8().await;
+                    });
+                    continue;
+                }
                 if path == "/ontology/functions" && shared.lock().unwrap().slow_scan {
                     tokio::time::sleep(Duration::from_secs(2)).await;
                 }
@@ -810,22 +824,18 @@ async fn static_market_metadata_and_actionable_regime_freshness_are_independent(
     assert_eq!(refresh["rows"][0]["key"], "reg");
 }
 
-fn end_q3_frame(
-    dir: &Path,
+fn end_q3_game(
     time: i64,
-    options: ProjectionOptions,
     margin: f64,
     with_kalshi: bool,
-) -> Result<(
-    BuiltMondayV3Projection,
-    crate::nba_cross_market::l2_inplay_tape::NbaL2GameTapeRecord,
-)> {
+    away: &str,
+    home: &str,
+) -> Result<(GameScanReport, NbaL2GameTapeRecord)> {
     use crate::nba_cross_market::{
         inplay_ontology::{
             build_event_checkpoint_for_game, BuildEventCheckpointInput, InPlayPlayerSubgraph,
             TeamPitQ4Prior,
         },
-        l2_inplay_tape::NbaL2GameTapeRecord,
         market_data::{
             BookLevel, EspnGameAnchor, EspnLiveGameStatus, KalshiNbaGame, OutcomeOrderBook,
             PolymarketNbaGame,
@@ -847,25 +857,27 @@ fn end_q3_frame(
             }],
         )
     };
+    let away_token = away.to_ascii_lowercase();
+    let home_token = home.to_ascii_lowercase();
     let poly = PolymarketNbaGame {
         date_iso: "2026-12-23".into(),
-        away_team: "BOS".into(),
-        home_team: "NYK".into(),
-        slug: "nba-bos-nyk-2026-12-23".into(),
-        title: "BOS @ NYK".into(),
+        away_team: away.into(),
+        home_team: home.into(),
+        slug: format!("nba-{away}-{home}-2026-12-23").to_ascii_lowercase(),
+        title: format!("{away} @ {home}"),
         description: "Official final score including overtime.".into(),
         volume_24h_usd: Some(25_000.0),
         start_time_utc_ms: Some(at - 5_400_000),
         poly_venue_settled: false,
         poly_accepting_orders: true,
-        away_token_id: "bos".into(),
-        home_token_id: "nyk".into(),
-        away_book: book("bos", 0.37, 0.38),
-        home_book: book("nyk", 0.62, 0.63),
+        away_token_id: away_token.clone(),
+        home_token_id: home_token.clone(),
+        away_book: book(&away_token, 0.37, 0.38),
+        home_book: book(&home_token, 0.62, 0.63),
     };
     let espn = EspnGameAnchor {
-        away_team: "BOS".into(),
-        home_team: "NYK".into(),
+        away_team: away.into(),
+        home_team: home.into(),
         state: "in".into(),
         tipoff_utc_ms: poly.start_time_utc_ms,
         live_status: Some(EspnLiveGameStatus {
@@ -880,7 +892,7 @@ fn end_q3_frame(
         ..Default::default()
     };
     let kalshi = with_kalshi.then(|| KalshiNbaGame {
-        event_ticker: "KXNBAGAME-26DEC23BOSNYK".into(),
+        event_ticker: format!("KXNBAGAME-26DEC23{away}{home}"),
         away_team: poly.away_team.clone(),
         home_team: poly.home_team.clone(),
         away_mid: Some(0.39),
@@ -932,17 +944,6 @@ fn end_q3_frame(
     });
     assert_eq!(cp.window_regime, "quiescent_safe");
     game.event_checkpoint = Some(cp);
-    let (frame, ledger, count) =
-        persist_scan_frame_and_ledger(dir, &poly.date_iso, &spec, vec![game], time)?;
-    let built = build_monday_v3_batches(&ProjectionBuildInput {
-        options,
-        frame: &frame,
-        ledger: &ledger,
-        frame_count: count,
-        code_digest: &"c".repeat(64),
-        now_utc_ms: time,
-        max_stale_ms: DEFAULT_MAX_STALE_MS,
-    })?;
     let record = NbaL2GameTapeRecord::build(
         &poly,
         kalshi.as_ref(),
@@ -951,6 +952,38 @@ fn end_q3_frame(
         spec.tipoff_freeze_seconds,
         5,
     );
+    Ok((game, record))
+}
+
+fn build_q3_frame(
+    dir: &Path,
+    time: i64,
+    options: ProjectionOptions,
+    games: Vec<GameScanReport>,
+) -> Result<BuiltMondayV3Projection> {
+    let spec = NbaCrossMarketSpec::default();
+    let (frame, ledger, count) =
+        persist_scan_frame_and_ledger(dir, "2026-12-23", &spec, games, time)?;
+    build_monday_v3_batches(&ProjectionBuildInput {
+        options,
+        frame: &frame,
+        ledger: &ledger,
+        frame_count: count,
+        code_digest: &"c".repeat(64),
+        now_utc_ms: time,
+        max_stale_ms: DEFAULT_MAX_STALE_MS,
+    })
+}
+
+fn end_q3_frame(
+    dir: &Path,
+    time: i64,
+    options: ProjectionOptions,
+    margin: f64,
+    with_kalshi: bool,
+) -> Result<(BuiltMondayV3Projection, NbaL2GameTapeRecord)> {
+    let (game, record) = end_q3_game(time, margin, with_kalshi, "BOS", "NYK")?;
+    let built = build_q3_frame(dir, time, options, vec![game])?;
     Ok((built, record))
 }
 
@@ -1120,7 +1153,7 @@ async fn failed_q3_evaluation_defers_only_its_own_game() -> Result<()> {
         }
     }
     push(&cfg, dir.path(), &prior).await?;
-    server.lock().unwrap().fail_evaluation = true;
+    server.lock().unwrap().failed_game = Some(current.dead_ball_candidates[0].underlying.clone());
     let err = push(&cfg, dir.path(), &current).await.unwrap_err();
     assert!(err.to_string().contains("EvaluateSportsInPlayReversal"));
     {
@@ -1141,7 +1174,7 @@ async fn failed_q3_evaluation_defers_only_its_own_game() -> Result<()> {
     }
     // The next successful evaluation rejects B while A returns. Submit A
     // once and retire B without replaying or deleting the new A rows.
-    server.lock().unwrap().fail_evaluation = false;
+    server.lock().unwrap().failed_game = None;
     let (mut mixed, _) = end_q3_frame(dir.path(), at + 1000, DEAD_BALL_OPTIONS, 2.0, false)?;
     let pregame = candidate_frame(at + 1000, true);
     for batch in &mut mixed.ordered_batches {
@@ -1217,6 +1250,95 @@ async fn applied_parent_deletion_invalidates_links_even_if_leg_submission_fails(
     );
     for key in ["src:opp:nba:one", "src:oppleg:nba:one:0"] {
         assert_eq!(service.links.iter().filter(|k| *k == key).count(), 2);
+    }
+    Ok(())
+}
+
+#[tokio::test]
+async fn two_q3_games_retire_decided_keys_even_when_the_other_query_fails() -> Result<()> {
+    let at = DateTime::parse_from_rfc3339("2026-12-23T23:55:00Z")?.timestamp_millis();
+    for (failed_team, stall) in [("LAL", false), ("BOS", false), ("LAL", true)] {
+        let dir = tempdir()?;
+        let (cfg, server) = loopback().await;
+        let (bos, _) = end_q3_game(at, 0.3, false, "BOS", "NYK")?;
+        let (lal, _) = end_q3_game(at, 0.3, false, "LAL", "SAC")?;
+        let frame = build_q3_frame(dir.path(), at, DEAD_BALL_OPTIONS, vec![bos, lal])?;
+        let mut prior = candidate_frame(at - 1000, true);
+        for batch in &mut prior.ordered_batches {
+            if !matches!(batch.source, "OpportunitySource" | "OpportunityLegSource") {
+                continue;
+            }
+            let template = batch.rows.remove(0);
+            for candidate in &frame.dead_ball_candidates {
+                let mut row = template.clone();
+                if batch.source == "OpportunitySource" {
+                    row["key"] = json!(candidate.opportunity);
+                } else {
+                    row["key"] = json!(dead_ball::maker_leg_key(&candidate.opportunity));
+                    row["properties"]["opportunityRef"] = json!(candidate.opportunity);
+                    row["properties"]["marketRef"] = json!(candidate.markets[0]);
+                }
+                batch.rows.push(row);
+            }
+        }
+        push(&cfg, dir.path(), &prior).await?;
+        let failed = &frame
+            .dead_ball_candidates
+            .iter()
+            .find(|c| c.team == failed_team)
+            .unwrap()
+            .underlying;
+        if stall {
+            server.lock().unwrap().stalled_game = Some(failed.clone());
+        } else {
+            server.lock().unwrap().failed_game = Some(failed.clone());
+        }
+        let writer = StateDirWriterLock::try_acquire(dir.path())?;
+        let err = push_projection_to_foundry_locked(
+            &cfg,
+            &frame,
+            Some(&writer),
+            None,
+            at,
+            tokio::time::Instant::now() + Duration::from_secs(3),
+        )
+        .await
+        .unwrap_err();
+        assert!(err.to_string().contains(failed), "{err:#}");
+        assert_eq!(err.to_string().contains("deadline"), stall, "{err:#}");
+        let service = server.lock().unwrap();
+        assert_eq!(service.evaluations.len(), 2);
+        assert_eq!(service.scans.len(), 1);
+        for source in ["OpportunitySource", "OpportunityLegSource"] {
+            let expected: BTreeSet<_> = frame
+                .dead_ball_candidates
+                .iter()
+                .filter(|c| c.underlying != *failed)
+                .map(|c| {
+                    if source == "OpportunitySource" {
+                        c.opportunity.clone()
+                    } else {
+                        dead_ball::maker_leg_key(&c.opportunity)
+                    }
+                })
+                .collect();
+            assert_eq!(expected.len(), 2);
+            let removed: Vec<_> = service
+                .records
+                .iter()
+                .enumerate()
+                .filter(|(_, b)| b["source"] == source && b["observedAt"] == frame.observed_iso)
+                .collect();
+            assert_eq!(
+                removed.len(),
+                1,
+                "{source} for {failed_team}, stall={stall}"
+            );
+            let (index, batch) = removed[0];
+            assert!(service.reads.contains(&index));
+            assert_eq!(batch["rows"], json!([]));
+            assert_eq!(batch["deleted"], json!(expected));
+        }
     }
     Ok(())
 }

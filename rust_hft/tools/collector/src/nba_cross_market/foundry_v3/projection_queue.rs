@@ -117,7 +117,7 @@ struct Transaction {
 #[derive(Clone, Copy)]
 pub(super) enum Wave<'a> {
     Facts,
-    Adjudicated(&'a str),
+    Adjudicated { release: &'a str, game: &'a str },
 }
 
 // Compare each object separately. A new game must not refresh the whole slate.
@@ -187,11 +187,15 @@ impl Journal {
             .iter()
             .flat_map(|candidate| candidate.markets.iter().map(String::as_str))
             .collect();
-        // A Q3 evaluation owns only its potential maker and leg. Retire all
-        // other invalidated keys before the first reasoning request.
+        // Facts defer all Q3 games. Each completed query owns only its own
+        // makers and legs, including when it returns no eligible maker.
         let pending: BTreeSet<_> = built
             .dead_ball_candidates
             .iter()
+            .filter(|c| match wave {
+                Wave::Facts => true,
+                Wave::Adjudicated { game, .. } => c.underlying == game,
+            })
             .flat_map(|c| {
                 [
                     c.opportunity.clone(),
@@ -201,7 +205,7 @@ impl Journal {
             .collect();
         let owns = |key: &String| match wave {
             Wave::Facts => !pending.contains(key),
-            Wave::Adjudicated(_) => pending.contains(key),
+            Wave::Adjudicated { .. } => pending.contains(key),
         };
         for spec in &built.ordered_batches {
             let opportunity = matches!(spec.source, "OpportunitySource" | "OpportunityLegSource");
@@ -671,7 +675,10 @@ pub(super) async fn project(
     let path = proxy.path.as_deref();
     let mut journal = Journal::open(path)?;
     let release = proxy.release().await?;
-    if let Wave::Adjudicated(expected) = wave {
+    if let Wave::Adjudicated {
+        release: expected, ..
+    } = wave
+    {
         ensure!(
             expected == release,
             "Foundry release changed before candidate publication"

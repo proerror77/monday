@@ -37,6 +37,7 @@ import datetime as dt
 import json
 import math
 import re
+import sys
 import time
 from collections import Counter, defaultdict, deque
 from dataclasses import asdict, dataclass
@@ -2832,6 +2833,28 @@ def _validate_ncaa_date_windows(
             )
 
 
+def _case_insensitive_parent(path: Path) -> bool:
+    # Probe an existing directory on the same volume without creating a file.
+    for parent in path.parents:
+        if not parent.exists():
+            continue
+        if parent.is_mount():
+            break
+        alternate = parent.name.swapcase()
+        if alternate != parent.name:
+            alias = parent.with_name(alternate)
+            return alias.exists() and parent.samefile(alias)
+    return sys.platform in {"darwin", "win32"}
+
+
+def _ncaa_paths_alias(left: Path, right: Path) -> bool:
+    if left == right:
+        return True
+    if left.exists() and right.exists():
+        return left.samefile(right)
+    return str(left).casefold() == str(right).casefold() and _case_insensitive_parent(left)
+
+
 def validate_ncaa_output_paths(
     state_dir: Path, *, output_json: Path | None, monday_v3_out: Path | None = None
 ) -> None:
@@ -2842,7 +2865,7 @@ def validate_ncaa_output_paths(
             continue
         resolved = path.resolve()
         for other_label, other in paths.items():
-            if resolved == other or (resolved.exists() and other.exists() and resolved.samefile(other)):
+            if _ncaa_paths_alias(resolved, other):
                 raise ValueError(f"NCAA output path collision between {label} and {other_label}")
         paths[label] = resolved
 

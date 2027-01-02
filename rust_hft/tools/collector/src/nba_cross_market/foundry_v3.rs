@@ -10,6 +10,7 @@ use std::time::Duration;
 
 use anyhow::{bail, ensure, Context, Result};
 use chrono::{DateTime, Utc};
+use futures::{stream::FuturesUnordered, StreamExt};
 use hft_fs_safety::{write_json_atomic, WritePolicy};
 use reqwest::{redirect, Client, Url};
 use serde::{Deserialize, Serialize};
@@ -1869,22 +1870,58 @@ pub async fn push_projection_to_foundry_locked(
         "organization": cfg.organization,
         "ontology": cfg.ontology,
     });
+    let mut pending_games: BTreeSet<_> = built
+        .dead_ball_candidates
+        .iter()
+        .map(|c| c.underlying.as_str())
+        .collect();
     let (live_engine_scan, ontology_inplay_decisions) =
         tokio::time::timeout_at(decision_deadline, async {
             let mut decisions = Vec::new();
-            if !built.dead_ball_candidates.is_empty() {
-                let (slate, evaluated) = dead_ball::evaluate(&http, &base_url, cfg, built).await?;
-                assert_live_ontology_storage_boundary(&slate)?;
-                let (published, _, links, _) = projection_queue::project(
-                    &proxy,
-                    &slate,
-                    relate_cache,
-                    now_ms,
-                    Wave::Adjudicated(&release),
-                )
-                .await?;
-                submitted_batches.extend(published);
-                relate_chunks_applied += links;
+            if !pending_games.is_empty() {
+                // Read games independently. Keep one writer for the shared journal.
+                let mut queries: FuturesUnordered<_> = pending_games
+                    .iter()
+                    .copied()
+                    .map(|game| {
+                        let query = dead_ball::evaluate(&http, &base_url, cfg, built, game);
+                        async move { (game, query.await) }
+                    })
+                    .collect();
+                let mut slate = dead_ball::candidate_slate(built);
+                let mut evaluated = Vec::new();
+                let mut failures = Vec::new();
+                while let Some((game, result)) = queries.next().await {
+                    pending_games.remove(game);
+                    let best = match result {
+                        Ok(best) => best,
+                        Err(err) => {
+                            failures.push(format!("{game} ({err:#})"));
+                            continue;
+                        }
+                    };
+                    dead_ball::set_candidate(&mut slate, best.as_ref())?;
+                    assert_live_ontology_storage_boundary(&slate)?;
+                    let (published, _, links, _) = projection_queue::project(
+                        &proxy,
+                        &slate,
+                        relate_cache.as_deref_mut(),
+                        now_ms,
+                        Wave::Adjudicated {
+                            release: &release,
+                            game,
+                        },
+                    )
+                    .await?;
+                    submitted_batches.extend(published);
+                    relate_chunks_applied += links;
+                    evaluated.extend(best);
+                }
+                ensure!(
+                    failures.is_empty(),
+                    "EvaluateSportsInPlayReversal failed for {}",
+                    failures.join(", ")
+                );
                 decisions = dead_ball::validate(&http, &base_url, cfg, built, evaluated).await?;
             }
             let scan = foundry_post(
@@ -1899,7 +1936,15 @@ pub async fn push_projection_to_foundry_locked(
             Ok::<_, anyhow::Error>((scan, decisions))
         })
         .await
-        .context("NBA reasoning exceeded the scan deadline")??;
+        .with_context(|| {
+            if pending_games.is_empty() {
+                "NBA reasoning exceeded the scan deadline".to_owned()
+            } else {
+                format!(
+                    "EvaluateSportsInPlayReversal exceeded the scan deadline for {pending_games:?}"
+                )
+            }
+        })??;
     if tokio::time::Instant::now() >= decision_deadline {
         bail!("NBA decisions arrived after the scan deadline");
     }

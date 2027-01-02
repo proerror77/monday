@@ -42,6 +42,7 @@ from python.nba_backtest.ncaa import (
     run_ncaa_walkforward_backtest_and_backfill,
     update_ncaa_mov_elo,
     utc_ms_to_eastern_slate_date,
+    validate_ncaa_output_paths,
 )
 from python.nba_backtest.settlement import (
     GameOutcome,
@@ -1198,6 +1199,38 @@ class TestRound1AdversarialRemediations(unittest.TestCase):
                     ])
                 self.assertFalse(state.exists())
                 self.assertFalse(manifest.exists())
+
+    def test_ncaa_case_aliases_fail_before_any_file_exists(self) -> None:
+        from unittest.mock import patch
+
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            state = root / "state"
+            report = root / "report.json"
+            # Exercise the native volume on macOS and simulate it on case-sensitive CI.
+            if not root.with_name(root.name.swapcase()).exists():
+                validate_ncaa_output_paths(
+                    state, output_json=report, monday_v3_out=root / "REPORT.json"
+                )
+                probe = patch("python.nba_backtest.ncaa._case_insensitive_parent", return_value=True)
+                probe.start()
+                self.addCleanup(probe.stop)
+            for export in [
+                state / "SNAPSHOTS.JSONL",
+                root / "STATE" / "Shadow_Ledger.json",
+                state / "PREDICTIONS.JSON",
+                root / "REPORT.json",
+            ]:
+                with self.subTest(export=export), patch(
+                    "python.nba_backtest.ncaa.fetch_espn_ncaa_d1_team_registry",
+                    side_effect=AssertionError("unexpected fetch"),
+                ), self.assertRaisesRegex(ValueError, "output path collision"):
+                    cli_main([
+                        "predict-ncaa", "--league", "NCAAM", "--date", "2026-12-27",
+                        "--state-dir", str(state), "--monday-v3-out", str(export),
+                        "--output-json", str(report),
+                    ])
+                self.assertEqual(list(root.iterdir()), [])
 
     def test_ncaa_reports_cannot_overwrite_hardlinked_state(self) -> None:
         with tempfile.TemporaryDirectory() as td:
